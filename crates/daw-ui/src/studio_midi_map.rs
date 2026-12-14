@@ -327,6 +327,9 @@ impl Studio {
                 let Some(id) = self.selected_track else { return };
                 let mut native_update: Option<(u64, u16, f32)> = None;
                 let Some(track) = self.project.track_mut(id) else { return };
+                // Before the edit, so a structural value (GATE lookahead)
+                // takes the rebuild path instead of only the live banks.
+                let before = effect_chain_structure(&track.effects);
                 if let Some(effect) = track.effects.iter_mut().find(|effect| effect.uid == device_uid) {
                     let Some(info) = daw_core::params::effect_param_info(effect.kind, param) else {
                         return;
@@ -353,12 +356,11 @@ impl Studio {
                     values[usize::from(param)] = stored;
                     self.set_native_values(id, &values, None);
                 } else {
-                    self.dirty = true;
-                    let before = effect_chain_structure(&self.project.track_mut(id).unwrap().effects);
                     self.effect_chain_edited(id, &before);
                 }
             }
             AutomationTarget::MasterDevice { device_uid, param } => {
+                let before = effect_chain_structure(&self.project.master.effects);
                 if let Some(effect) =
                     self.project.master.effects.iter_mut().find(|effect| effect.uid == device_uid)
                 {
@@ -367,8 +369,7 @@ impl Studio {
                     };
                     effect.set_param_value(param, info.denormalize(value));
                 }
-                self.dirty = true;
-                self.push_effect_params(MASTER_CHANNEL_KEY);
+                self.effect_chain_edited(MASTER_CHANNEL_KEY, &before);
             }
             AutomationTarget::PluginParam { insert_uid, param_id } => {
                 let Some(id) = self.selected_track else { return };
@@ -997,6 +998,105 @@ mod midi_map_ui_tests {
         studio.midi_remote_event("Pads", off);
         studio.midi_remote_event("Pads", on);
         assert_eq!(studio.project.metronome_enabled, enabled);
+    }
+
+    /// Latency of the graph a rebuild would publish and of the export graph.
+    fn compiled_latency(studio: &mut Studio) -> (Option<u64>, u64) {
+        let live = studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID);
+        let export = studio.compiled_plugin_export_graph().unwrap().latency_frames;
+        (live, export)
+    }
+
+    fn gate_mapping(device_uid: u64, master: bool, param: u16, cc: u8) -> MidiMapping {
+        let target = if master {
+            AutomationTarget::MasterDevice { device_uid, param }
+        } else {
+            AutomationTarget::DeviceParam { device_uid, param }
+        };
+        MidiMapping {
+            port: "Keys".into(),
+            channel: None,
+            control: MidiControl::Cc(cc),
+            mode: MidiLearnMode::Absolute,
+            min: 0.0,
+            max: 1.0,
+            takeover: MidiTakeover::Jump,
+            target: MidiTarget::Param(target),
+        }
+    }
+
+    fn mapped(cc: u8, value: u8) -> MidiInputEvent {
+        MidiInputEvent::ControlChange { channel: 0, controller: cc, value }
+    }
+
+    /// A MIDI-mapped GATE lookahead is structural: it must reach the live
+    /// graph through the existing off-callback rebuild, on a track and on
+    /// the master, while ordinary mapped knobs stay on the live banks.
+    #[test]
+    fn mapped_gate_lookahead_rebuilds_live_delay_on_track_and_master() {
+        let lookahead = daw_core::EffectParam::GateLookahead as u16;
+        let threshold = daw_core::EffectParam::Threshold as u16;
+        for master in [false, true] {
+            for (enabled, wet) in [(true, 1.0), (true, 0.0), (false, 1.0)] {
+                let case = format!("master {master} enabled {enabled} wet {wet}");
+                let mut studio = studio();
+                let id = selected_midi_track(&studio);
+                studio.selected_track = Some(id);
+                studio.project.metronome_enabled = false;
+                let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+                gate.enabled = enabled;
+                gate.wet = wet;
+                let uid = gate.uid;
+                if master {
+                    studio.project.master.effects.push(gate);
+                } else {
+                    studio.project.track_mut(id).unwrap().effects.push(gate);
+                }
+                studio.midi_ports.insert(
+                    "Keys".into(),
+                    MidiPortSetting { remote: true, ..Default::default() },
+                );
+                studio.project.midi_mappings.push(gate_mapping(uid, master, lookahead, 20));
+                studio.project.midi_mappings.push(gate_mapping(uid, master, threshold, 21));
+                studio.compiled_graph().unwrap();
+                studio.fx_rebuild_pending = false;
+                let gate = |studio: &Studio| {
+                    let effects = if master {
+                        &studio.project.master.effects
+                    } else {
+                        &studio.project.tracks.iter().find(|t| t.id == id).unwrap().effects
+                    };
+                    effects.iter().find(|effect| effect.uid == uid).unwrap().clone()
+                };
+                let expected = |ms: f32| if enabled { (48_000.0 * ms / 1000.0) as u64 } else { 0 };
+                assert_eq!(compiled_latency(&mut studio), (Some(0), 0), "{case}");
+                // 0 -> 5 -> 5 (repeated) -> 0 ms; 5 ms is 240 frames at 48 kHz.
+                for (value, ms, rebuild) in [(127, 5.0, true), (127, 5.0, false), (0, 0.0, true)] {
+                    studio.midi_remote_event("Keys", mapped(20, value));
+                    assert_eq!(gate(&studio).dynamics.gate_lookahead, ms, "{case}: stored");
+                    assert_eq!(
+                        studio.fx_rebuild_pending, rebuild,
+                        "{case}: {ms} ms must {}request the rebuild",
+                        if rebuild { "" } else { "not " }
+                    );
+                    studio.fx_rebuild_pending = false;
+                    let latency = expected(ms);
+                    assert_eq!(compiled_latency(&mut studio), (Some(latency), latency), "{case}");
+                }
+                // An ordinary mapped knob stays live: bank updated, no rebuild.
+                studio.midi_remote_event("Keys", mapped(21, 64));
+                assert!(!studio.fx_rebuild_pending, "{case}: threshold is live");
+                if enabled {
+                    let key = (if master { MASTER_CHANNEL_KEY } else { id }, uid);
+                    assert_eq!(
+                        studio.effect_params[&key].get(usize::from(threshold)),
+                        gate(&studio).param_values()[usize::from(threshold)],
+                        "{case}: threshold reached the live bank"
+                    );
+                }
+                assert_eq!(studio.project.midi_mappings.len(), 2, "{case}: mappings kept");
+            }
+        }
     }
 
     #[test]

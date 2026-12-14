@@ -155,6 +155,10 @@ pub struct Multiband {
     attack: Ballistic,
     release: Ballistic,
     solo_frames: u32,
+    /// Set by [`Multiband::reset`]: the next frame starts each solo gain at
+    /// that frame's target, as [`Multiband::new`] does, instead of
+    /// continuing a crossfade from before the reset.
+    snap_solo: bool,
 }
 
 impl Multiband {
@@ -176,6 +180,7 @@ impl Multiband {
             attack: Ballistic::new(c.attack_ms, rate),
             release: Ballistic::new(c.release_ms, rate),
             solo_frames: frames_for_ms(SOLO_FADE_MS, rate),
+            snap_solo: false,
         };
         let solo_targets = Self::solo_targets(&c);
         for (band, target) in device.bands.iter_mut().zip(solo_targets) {
@@ -232,6 +237,12 @@ impl Multiband {
         let attack = self.attack.get(c.attack_ms, self.rate);
         let release = self.release.get(c.release_ms, self.rate);
         let solo_targets = Self::solo_targets(&c);
+        if self.snap_solo {
+            self.snap_solo = false;
+            for (band, target) in self.bands.iter_mut().zip(solo_targets) {
+                band.solo = Ramp::new(target);
+            }
+        }
         let mut out = [0.0_f64; 2];
         for (index, band) in self.bands.iter_mut().enumerate() {
             let signal = bands[index];
@@ -267,6 +278,7 @@ impl Multiband {
         self.split_high.reset();
         self.low_allpass.reset();
         self.countdown = 0;
+        self.snap_solo = true;
         for band in &mut self.bands {
             band.level_db = -120.0;
             band.gain_db = 0.0;
@@ -510,6 +522,114 @@ mod tests {
         }
     }
 
+    /// Crossover sweep from the review: warm neutral device on a 0.5
+    /// amplitude 200 Hz sine, then sweep 1000/16000 -> 40/400 Hz over 20 ms
+    /// (linear in Hz, like the engine's `AutomatedLinear`), hold 100 ms,
+    /// reverse, three times. Worst over start phases and sweep offsets
+    /// against the 32-frame coefficient interval: (peak, max adjacent step
+    /// as a multiple of the sine's own max slope, worst settled deviation
+    /// in dB from 0.5, 50 ms after each sweep ends).
+    fn crossover_sweep(rate: u32) -> (f32, f32, f32) {
+        let slope = 0.5 * std::f32::consts::TAU * 200.0 / rate as f32;
+        let glide = (0.02 * rate as f32) as usize;
+        let hold = rate as usize / 10;
+        let settle = rate as usize / 20;
+        let (mut peak, mut step, mut settled) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for phase in [0, 17, 61, 113] {
+            for offset in [0, 1, 7, 31, 64, 333] {
+                let mut c = MultibandControls {
+                    crossover_low_hz: 1000.0,
+                    crossover_high_hz: 16_000.0,
+                    ..MultibandControls::default()
+                };
+                let mut device = Multiband::new(rate, &c);
+                let mut low = Glide::new(1000.0);
+                let mut high = Glide::new(16_000.0);
+                let warm = rate as usize / 2 + offset;
+                let period = glide + hold;
+                let mut out = Vec::with_capacity(6 * period);
+                for i in 0..warm + 6 * period {
+                    if i >= warm && (i - warm).is_multiple_of(period) {
+                        let (f1, f2) = if ((i - warm) / period).is_multiple_of(2) {
+                            (40.0, 400.0)
+                        } else {
+                            (1000.0, 16_000.0)
+                        };
+                        low.to(f1, glide as u32);
+                        high.to(f2, glide as u32);
+                    }
+                    c.crossover_low_hz = low.next();
+                    c.crossover_high_hz = high.next();
+                    let y = device.process(mono(sine(200.0, rate, i + phase, 0.5)), &c)[0];
+                    if i >= warm {
+                        out.push(y);
+                    }
+                }
+                assert!(out.iter().all(|y| y.is_finite()));
+                peak = out.iter().fold(peak, |m, y| m.max(y.abs()));
+                step = step.max(max_step(&out) / slope);
+                for k in 0..6 {
+                    let start = k * period + glide + settle;
+                    let window = &out[start..(k + 1) * period];
+                    let amplitude = window.iter().fold(0.0_f32, |m, y| m.max(y.abs()));
+                    settled = settled.max((db(amplitude) - db(0.5)).abs());
+                }
+            }
+        }
+        (peak, step, settled)
+    }
+
+    /// Retuning re-derives filter memory from the signal history, so a
+    /// fast crossover sweep no longer kicks the cascade. Pins the repaired
+    /// behaviour (parent `75a5d5a`: peak 2.67-2.86, step 8.5-13.2x). The
+    /// reference bounds are not met yet: see the ignored test below.
+    #[test]
+    fn crossover_sweep_keeps_retuned_filter_state_continuous() {
+        for rate in RATES {
+            let (peak, step, settled) = crossover_sweep(rate);
+            assert!(peak < 2.0, "{rate}: peak {peak}");
+            assert!(step < 2.5, "{rate}: step {step}x the sine slope");
+            assert!(settled < 0.1, "{rate}: settled {settled} dB off");
+        }
+    }
+
+    /// Reference bounds frozen before tuning: a static neutral device is
+    /// an all-pass cascade (steady peak exactly 0.5), so allow +1 dB, and
+    /// the existing kernel click criterion of 1.5x the sine's own slope.
+    #[test]
+    #[ignore = "BLOCKER (370 review P2): no tested variant meets +1 dB on a 20 ms 1000/16000 -> 40/400 Hz sweep; see PR"]
+    fn crossover_sweep_meets_the_reference_bounds() {
+        for rate in RATES {
+            let (peak, step, settled) = crossover_sweep(rate);
+            println!("{rate}: peak {peak:.4} step {step:.2}x settled {settled:.4} dB");
+            assert!(peak <= 0.5 * 10_f32.powf(1.0 / 20.0), "{rate}: peak {peak}");
+            assert!(step <= 1.5, "{rate}: step {step}x");
+            assert!(settled < 0.1, "{rate}: settled {settled} dB");
+        }
+    }
+
+    /// Setting the frequency a section already has leaves its output
+    /// bit-identical: steady state is untouched by the re-derivation.
+    #[test]
+    fn retuning_to_the_same_frequency_is_a_no_op() {
+        for shape in [Shape::Lowpass, Shape::Highpass, Shape::Allpass] {
+            let mut plain = Section::new(shape, 300.0, 48_000);
+            let mut retuned = plain;
+            let mut noise = Noise::new(5);
+            for i in 0..4_000 {
+                if i % 32 == 0 {
+                    retuned.set(shape, 300.0, 48_000);
+                }
+                let x = f64::from(noise.next());
+                assert_eq!(
+                    plain.run(x, 0).to_bits(),
+                    retuned.run(x, 0).to_bits(),
+                    "{i}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn extremes_invalid_values_and_rate_changes_stay_finite() {
         for rate in RATES {
@@ -549,6 +669,79 @@ mod tests {
             );
             assert!(all_finite(&out[100..]));
         }
+    }
+
+    /// Reset in the middle of a solo crossfade must not carry the fade:
+    /// from the first frame after reset the device equals a fresh instance
+    /// built with the controls that frame uses.
+    #[test]
+    fn reset_mid_solo_fade_matches_a_fresh_instance() {
+        let solo = |band: Option<usize>| {
+            let mut c = MultibandControls::default();
+            if let Some(band) = band {
+                c.bands[band].solo = true;
+            }
+            c
+        };
+        // (settled controls, controls for the frame before reset,
+        //  controls after reset)
+        let cases = [
+            ("enable mid", solo(None), solo(Some(1)), solo(Some(1))),
+            ("clear mid", solo(Some(1)), solo(None), solo(None)),
+            (
+                "switch mid to high",
+                solo(Some(1)),
+                solo(Some(2)),
+                solo(Some(2)),
+            ),
+            (
+                "switch across reset",
+                solo(None),
+                solo(Some(1)),
+                solo(Some(0)),
+            ),
+        ];
+        for rate in RATES {
+            let fade = frames_for_ms(SOLO_FADE_MS, rate) as usize;
+            for (name, settled, before, after) in cases {
+                let mut used = Multiband::new(rate, &settled);
+                let mut noise = Noise::new(7);
+                for _ in 0..2 * fade {
+                    used.process([noise.next(), noise.next()], &settled);
+                }
+                used.process([noise.next(), noise.next()], &before);
+                used.reset();
+                let mut fresh = Multiband::new(rate, &after);
+                let mut noise = Noise::new(8);
+                for i in 0..3 * fade {
+                    let x = [noise.next(), noise.next()];
+                    assert_eq!(
+                        used.process(x, &after),
+                        fresh.process(x, &after),
+                        "{rate} Hz, {name}: frame {i} after reset"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ordinary solo moves still crossfade over `SOLO_FADE_MS`.
+    #[test]
+    fn solo_moves_without_reset_still_fade() {
+        let rate = 48_000;
+        let fade = frames_for_ms(SOLO_FADE_MS, rate) as usize;
+        let off = MultibandControls::default();
+        let mut on = off;
+        on.bands[1].solo = true;
+        let mut device = Multiband::new(rate, &off);
+        let gains = |device: &Multiband| device.bands.map(|band| band.solo.value());
+        device.process([0.0; 2], &on);
+        let first = gains(&device);
+        assert!(first[0] > 0.9 && first[0] < 1.0, "{first:?}");
+        for _ in 1..fade {
+            device.process([0.0; 2], &on);
+        }
+        assert_eq!(gains(&device), [0.0, 1.0, 0.0]);
     }
 
     #[test]
