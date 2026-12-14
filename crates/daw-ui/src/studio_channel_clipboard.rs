@@ -79,9 +79,9 @@ impl Studio {
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
     /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
     fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
-        // A live automation point selection owns Copy/Paste until it is
-        // cleared (the lane menu can still copy/paste per lane).
-        if self.edit_focus == EditFocus::Automation && !self.automation_selected.is_empty() {
+        // Automation focus owns Copy/Cut/Paste until a clip, channel or text
+        // editor takes focus, even after the last selected point was deleted.
+        if self.edit_focus == EditFocus::Automation {
             if copy || cut {
                 self.copy_selected_automation_points();
             }

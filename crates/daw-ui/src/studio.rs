@@ -4843,8 +4843,9 @@ impl Studio {
                 key_z,
             ) = keys;
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
+            let window_open = self.settings.open || self.show_devices;
             if command {
-                if !midi_owns_keys {
+                if !midi_owns_keys && !window_open {
                     self.edit_shortcut(key_c, key_v, key_x, key_d);
                 }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
@@ -4863,18 +4864,16 @@ impl Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete && !midi_owns_keys {
-                    // An automation lane in focus takes Delete first; a clip
-                    // selection always keeps Delete for its clips.
-                    if self.edit_focus == EditFocus::Automation
-                        && !self.automation_selected.is_empty()
-                    {
+                if key_delete && !midi_owns_keys && !window_open {
+                    // Automation focus keeps Delete even when the last point
+                    // just went away; a held repeat must not delete the clip.
+                    if self.edit_focus == EditFocus::Automation {
                         self.delete_selected_automation_points();
                     } else {
                         self.delete_selected_clip();
                     }
                 }
-                if key_s && self.view == View::Arrangement {
+                if key_s && self.view == View::Arrangement && !window_open {
                     self.split_selected_clip();
                 }
                 if key_q {

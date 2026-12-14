@@ -19,7 +19,10 @@ guards Session Envelopes and Steps, restores horizontal octave keys and uses act
 pasted bands and history retain rests. A fresh H04R at `187d174` requested changes for five further
 cases: automation Delete ownership, raw Cut/Delete with Settings/Devices open and modified Delete,
 protected recorded Session captures, FOLD-hidden notes and additive selection losing rests.
-The current local candidate fixes those too; `piano_tool_tests` is 31 passed. See
+A third H04R at `9d976a7` requested changes for the Settings/Devices pointer-focus transition,
+Edit-menu note actions restoring note key ownership, repeat Delete in Automation focus, additive
+individual-note clicks preserving rests, and velocity-menu Select All clearing obsolete spans.
+The current local candidate fixes those too; `piano_tool_tests` is 35 passed. See
 `docs/agent-reports/2026-12-14-h04-repair-report.md` and the H04 Resume for exact-head checks and
 the fresh review gate. This supersedes the original H04 limitations on history and focus.
 

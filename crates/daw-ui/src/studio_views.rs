@@ -1139,9 +1139,21 @@ impl Studio {
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
             Some("delete_clip") => self.delete_selected_clip(),
-            Some("copy_notes") => { self.piano_copy(); }
-            Some("cut_notes") => { self.piano_cut(); }
-            Some("paste_notes") => { self.piano_paste(); }
+            Some("copy_notes") => {
+                self.piano_keyboard_focus = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_copy();
+            }
+            Some("cut_notes") => {
+                self.piano_keyboard_focus = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_cut();
+            }
+            Some("paste_notes") => {
+                self.piano_keyboard_focus = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_paste();
+            }
             Some("export") => self.open_arrangement_export(),
             Some("group") => self.apply_track_action(TrackAction::NewGroup(None)),
             _ => {}

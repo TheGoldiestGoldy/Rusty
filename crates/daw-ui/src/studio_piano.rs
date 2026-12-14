@@ -352,6 +352,15 @@ impl Studio {
         }
     }
 
+    fn piano_note_extent(&self, id: PianoNoteId) -> Option<PianoSpan> {
+        let clip = self.piano_clip(self.selected_clip_pair()?.1.id)?.clone();
+        let roll = self.piano_roll(&clip);
+        let note = roll.notes.get(&id)?;
+        let start = note.start.ticks();
+        let end = note_end(note);
+        (end > start).then_some(PianoSpan { start, end })
+    }
+
     /// Retained span when one exists, else the extent of the selected notes.
     fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
         let bounds = self.piano_bounds_of(roll, &self.piano_selection)?;
