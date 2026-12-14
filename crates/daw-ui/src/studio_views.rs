@@ -996,11 +996,7 @@ impl Studio {
                             .clicked() { action = Some("delete_clip"); ui.close(); }
                         ui.separator();
                         // Note commands share the piano roll's single owner.
-                        let note_target = self.detail == Detail::Clip
-                            && self.selected_clip.is_some_and(|id| {
-                                self.piano_clip(id)
-                                    .is_some_and(|clip| matches!(clip.kind, ClipKind::Midi(_)))
-                            });
+                        let note_target = self.piano_editable_clip().is_some();
                         let has_notes = note_target && !self.piano_selection.is_empty();
                         if ui.add_enabled(has_notes,
                             egui::Button::new("copy notes").shortcut_text("ctrl+c"))

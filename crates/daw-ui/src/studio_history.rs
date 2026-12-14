@@ -24,6 +24,7 @@ struct EditorSelection {
     clip: Option<u64>,
     piano_note: Option<PianoNoteId>,
     piano_notes: BTreeSet<PianoNoteId>,
+    piano_span: Option<PianoSpan>,
     clips: Vec<u64>,
 }
 
@@ -209,6 +210,7 @@ impl Studio {
             clip: self.selected_clip,
             piano_note: self.piano_selected,
             piano_notes: self.piano_selection.clone(),
+            piano_span: self.piano_span,
             clips: self.arrangement_selection.clone(),
         }
     }
@@ -225,16 +227,23 @@ impl Studio {
         self.arrangement_selection = selection.clips;
         self.arrangement_selection.retain(|id| self.project.tracks.iter()
             .any(|t| t.clips.iter().any(|clip| clip.id == *id)));
+        self.piano_span = None;
         if let Some((_, clip)) = self.selected_clip_pair() {
             let roll = self.piano_roll(clip);
-            self.piano_selection_clips = roll.clip_ids();
+            self.sync_piano_selection(&roll);
             self.piano_selection = selection.piano_notes;
+            let count = self.piano_selection.len();
             self.piano_selection.retain(|id| roll.notes.contains_key(id));
+            if count > 0 && self.piano_selection.len() == count {
+                self.piano_span = selection.piano_span;
+            }
             self.piano_selected = selection.piano_note.filter(|id| self.piano_selection.contains(id))
                 .or_else(|| self.piano_selection.first().copied());
         } else {
             self.piano_selected = None;
             self.piano_selection.clear();
+            self.piano_selection_clips.clear();
+            self.piano_insertion = None;
         }
     }
 
@@ -343,7 +352,7 @@ mod history_tests {
     fn selection(track: u64, clip: u64, note: Option<usize>) -> EditorSelection {
         let piano_note = note.map(|index| PianoNoteId { clip, index });
         EditorSelection { track: Some(track), clip: Some(clip), piano_note,
-            piano_notes: piano_note.into_iter().collect(), clips: vec![clip] }
+            piano_notes: piano_note.into_iter().collect(), piano_span: None, clips: vec![clip] }
     }
 
     #[test]

@@ -1,0 +1,37 @@
+# H04 · piano-roll review repairs · 14 December 2026
+
+OpenCode, GPT-6.3 Astra High. Local implementation, pending independent H04R.
+Evidence directory `E` = `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/ui-hardening-2026-12-14/evidence/H04-repair`.
+The post-commit record is `E/REVIEW.md` and the dated H04 Resume; use their tested SHA and logs for qualification.
+
+## 1. What I implemented
+
+- `crates/daw-ui/src/studio.rs`: expose the actual frame shortcut dispatcher to tests. Drop old note clipboard, selection and insertion state on project replacement.
+- `crates/daw-ui/src/studio_piano_tools.rs`, `studio_views.rs`: restrict note commands to the visible editable roll. Consume focused MIDI clipboard gestures in Steps and Session Envelopes before the whole-clip fallback. Restore Ctrl/Cmd+Left/Right octave moves. Preflight every owner for paste collisions. Preserve the pasted band, growing touched clips through the last note or trailing rest, whichever ends later.
+- `crates/daw-ui/src/studio_piano.rs`: use the same active-clip placement calculation for drawing and the ruler. Invalid clicks clear the insertion target.
+- `crates/daw-ui/src/studio_history.rs`, `studio_clip_management.rs` (test literal): snapshot the musical span with the note IDs; restore only a valid selection. Clipboard and insertion remain outside undo and the project format.
+- `AGENTS.md`, `docs/FEATURE_MATRIX.md` and this report: handoff and product behavior.
+
+## 2. Current state and real screenshots
+
+Dense editor: cobalt outline and flag encode the band and insertion time; ember follows selected notes. No new animation. The original screenshots and their base-revision banners do not qualify this repair. See `E/REVIEW.md` for the post-commit capture index, reference comparison, rubric and any missing states.
+
+## 3. Verification
+
+`$HOME/Desktop/Rustie-launch-plan/rusty-cargo +1.97.0 test --locked -p daw-ui piano_tool_tests`: 20 passed / 5 failed with the new probes before repair (`E/red.log`, `E/routing-red.log`). Steps lost the parent clip; Envelopes left only tick 4800. Re-copy derived [7920,10800); Ctrl+Left left pitches unchanged. After targeting the settled ruler the off-grid probe showed 0 instead of 960 (`E/routing.log`, 23 passed / 2 failed). All five passed after repair (`E/focused.log`, 25 passed). Follow-up tests cover scrolling, second-owner collision and Steps round trip. `E/check.sh` records the SHA, tree, dirty paths, command, status and time with each candidate check. Audio hardware and listening are outside this editor check.
+
+## 4. Known issues and limitations
+
+The raw Ctrl+X regression exercises egui input, not a claim that winit delivered a raw key on Linux. Native note copy still places a text marker on the system clipboard. Only the note data and clip duration persist across a project load. The old four automation failures require an environment-specific comparison. H06/350 owns the separate sequencer entry.
+
+## 5. Next priorities
+
+P0: fresh H04R on the tested commit, especially hidden selections, multi-owner rejection and the re-copy after cut/undo. P1: requalify any later integration with main. Owner acceptance remains separate.
+
+## 6. Git and files
+
+`codex/ui-hardening-night` in `/home/johnny/.codex/worktrees/ui-hardening-night/Rustie`, repair parent `23415e4776957fb620bd8ccb0ec0da59ca4e2579`, original base `e2a319e6f3abe67a5d9a22250f19c9a19d3fc388`. Local scoped commit only. No push, PR, merge or installation. Evidence stays in `E`.
+
+## 7. Next agent
+
+Read `E/verdict.md` and the latest H04 Resume. Compare the repair against its parent and all of H04 against its original base. Verify the SHA and tree before using the logs. Select [0,3840), paste at 7680, cut/undo, re-copy at 11520 and expect 11760/12480/14400. Check that empty selections, Steps and Envelopes cannot delete the wrong object. Return the verdict to Johnny.

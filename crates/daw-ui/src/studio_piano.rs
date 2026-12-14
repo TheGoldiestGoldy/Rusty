@@ -69,8 +69,7 @@ struct PianoSpan {
 }
 
 /// One note in a copied phrase. `offset` is measured from the span's left
-/// edge on the roll axis, and `note.start` is that same relative tick, so a
-/// paste keeps rests, edge-crossing notes and each source clip's offset.
+/// edge on the roll axis. It can be negative for an edge-crossing note.
 #[derive(Clone, Debug)]
 struct PianoPhraseNote {
     clip: u64,
@@ -79,7 +78,7 @@ struct PianoPhraseNote {
 }
 
 /// A value snapshot of the selected phrase. UI state only: it is never
-/// saved into the project or the shared clip clipoard.
+/// saved into the project or the shared clip clipboard.
 #[derive(Clone, Debug)]
 struct PianoPhrase {
     /// Span length in ticks, including rests inside the selection.
@@ -269,6 +268,7 @@ impl Studio {
         }
         if self.piano_selected.is_none() {
             self.piano_selection.clear();
+            self.piano_span = None;
         } else {
             self.piano_selection
                 .retain(|id| roll.notes.contains_key(id));
@@ -1268,16 +1268,16 @@ impl Studio {
                     && pos.y < pinned_top + PIANO_RULER_H
                 {
                     let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
-                    let tick = if self.piano_snap {
-                        let grid = quantum.max(1);
-                        raw / grid * grid
+                    if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
+                        let tick = roll.active_offset().saturating_add(local);
+                        self.piano_insertion = Some(tick);
+                        self.status = format!(
+                            "paste line at tick {tick}. ctrl+v pastes the copied notes here."
+                        );
                     } else {
-                        raw
-                    };
-                    self.piano_insertion = Some(tick);
-                    self.status = format!(
-                        "paste line at tick {tick}. ctrl+v pastes the copied notes here."
-                    );
+                        self.piano_insertion = None;
+                        self.status = "click at or after the active clip's start.".into();
+                    }
                 }
                 if canvas_response.clicked()
                     && let Some(pos) = canvas_response.interact_pointer_pos() {

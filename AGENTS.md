@@ -14,6 +14,12 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-14 H04 repair:** The initial H04R requested changes at `23415e4`. The local follow-up
+guards Session Envelopes and Steps, restores horizontal octave keys and uses active-clip placement.
+Pasted bands and history now retain rests. The five red cases passed in the focused run. See
+`docs/agent-reports/2026-12-14-h04-repair-report.md` and the H04 Resume for the exact-head checks
+and fresh independent review gate. This supersedes the original H04 limitations on history and focus.
+
 **2026-12-14 H04 piano-roll phrase editing (local candidate, not merged):** The isolated checkout
 `/home/johnny/.codex/worktrees/ui-hardening-night/Rustie` adds plain ↑/↓ semitone transpose and
 Ctrl/Cmd+↑/↓ octave transpose with group range rejection, a retained musical selection span, note

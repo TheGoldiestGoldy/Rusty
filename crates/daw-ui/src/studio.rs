@@ -4460,6 +4460,13 @@ impl Studio {
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
         self.piano_selected = None;
+        self.piano_selection.clear();
+        self.piano_selection_clips.clear();
+        self.piano_span = None;
+        self.piano_insertion = None;
+        self.piano_phrase = None;
+        self.piano_clipboard_text = None;
+        self.piano_keyboard_focus = false;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
         // Multi-clip destinations refer to tracks in the previous project.
@@ -4740,22 +4747,8 @@ impl Studio {
     }
 }
 
-impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.midi_fx_editor.preview_visible = false;
-        self.poll_input_calibration(ctx);
-        if cfg!(not(test)) {
-            self.warm_output_once();
-        }
-        self.collect_retired_graphs();
-        self.poll_audio_health(ctx);
-        self.settings_shortcuts(ctx);
-        self.midi_learn_shortcut(ctx);
-        self.meters_need_repaint = false;
-        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
-        if self.meters_need_repaint {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
+impl Studio {
+    fn editor_shortcuts(&mut self, ctx: &egui::Context) {
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),
@@ -4957,6 +4950,26 @@ impl eframe::App for Studio {
                 self.start_playback();
             }
         }
+    }
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.midi_fx_editor.preview_visible = false;
+        self.poll_input_calibration(ctx);
+        if cfg!(not(test)) {
+            self.warm_output_once();
+        }
+        self.collect_retired_graphs();
+        self.poll_audio_health(ctx);
+        self.settings_shortcuts(ctx);
+        self.midi_learn_shortcut(ctx);
+        self.meters_need_repaint = false;
+        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
+        if self.meters_need_repaint {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        self.editor_shortcuts(ctx);
         self.computer_keyboard(ctx);
 
         let dropped = ctx.input(|input| {
