@@ -192,7 +192,11 @@ impl Studio {
     fn piano_roll(&self, active: &Clip) -> PianoRoll {
         let mut clips: Vec<_> = if self.view == View::Arrangement {
             self.selected_arrangement_clips()
-                .filter(|(_, clip)| clip.id != active.id && matches!(clip.kind, ClipKind::Midi(_)))
+                .filter(|(_, clip)| {
+                    clip.id != active.id
+                        && matches!(clip.kind, ClipKind::Midi(_))
+                        && clip.session_capture.is_none()
+                })
                 .map(|(track, clip)| (track.name.as_str(), clip))
                 .collect()
         } else {
@@ -216,7 +220,9 @@ impl Studio {
                 let offset = clip.start.ticks().saturating_sub(origin);
                 let length = clip.duration.ticks();
                 span = span.max(offset.saturating_add(length));
-                if let ClipKind::Midi(midi) = &clip.kind {
+                if clip.session_capture.is_none()
+                    && let ClipKind::Midi(midi) = &clip.kind
+                {
                     for (index, note) in midi.notes.iter().enumerate() {
                         if visible_note_span(note, length).is_some() && note.pitch < 128 {
                             let id = PianoNoteId {
@@ -255,6 +261,59 @@ impl Studio {
         }
     }
 
+    /// A note is visible for selection and editing unless FOLD hides its pitch.
+    fn piano_note_visible(&self, roll: &PianoRoll, note: &MidiNote) -> bool {
+        if !self.fold {
+            return true;
+        }
+        self.piano_clip(roll.active)
+            .is_some_and(|clip| self.piano_scale(clip).contains_midi_note(note.pitch))
+    }
+
+    fn piano_bounds_of(&self, roll: &PianoRoll, ids: &BTreeSet<PianoNoteId>) -> Option<PianoSpan> {
+        let mut bounds: Option<PianoSpan> = None;
+        for (id, note) in &roll.notes {
+            if !ids.contains(id) || !self.piano_note_visible(roll, note) {
+                continue;
+            }
+            let start = note.start.ticks();
+            let end = note_end(note);
+            bounds = Some(match bounds {
+                Some(span) => PianoSpan {
+                    start: span.start.min(start),
+                    end: span.end.max(end),
+                },
+                None => PianoSpan { start, end },
+            });
+        }
+        bounds.filter(|span| span.end > span.start)
+    }
+
+    /// Recorded Session captures are protected performance data.
+    fn piano_selection_has_captured(&self) -> bool {
+        if self
+            .selected_clip_pair()
+            .is_some_and(|(_, clip)| clip.session_capture.is_some())
+        {
+            return true;
+        }
+        self.view == View::Arrangement
+            && self.selected_arrangement_clips().any(|(_, clip)| {
+                clip.session_capture.is_some() && matches!(clip.kind, ClipKind::Midi(_))
+            })
+    }
+
+    fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
+        self.piano_selection_has_captured()
+            || self
+                .piano_clip(roll.active)
+                .is_some_and(|clip| clip.session_capture.is_some())
+            || roll.clips.iter().any(|item| {
+                self.piano_clip(item.id)
+                    .is_some_and(|clip| clip.session_capture.is_some())
+            })
+    }
+
     fn sync_piano_selection(&mut self, roll: &PianoRoll) {
         let clips = roll.clip_ids();
         if self.piano_selection_clips != clips {
@@ -269,37 +328,37 @@ impl Studio {
         if self.piano_selected.is_none() {
             self.piano_selection.clear();
             self.piano_span = None;
-        } else {
-            self.piano_selection
-                .retain(|id| roll.notes.contains_key(id));
-            self.piano_selected = self
-                .piano_selected
-                .filter(|id| roll.notes.contains_key(id))
-                .or_else(|| self.piano_selection.first().copied());
+            return;
+        }
+        let fold = self.fold;
+        let scale = self
+            .piano_clip(roll.active)
+            .map(|clip| self.piano_scale(clip));
+        self.piano_selection.retain(|id| {
+            roll.notes.get(id).is_some_and(|note| {
+                !fold
+                    || scale
+                        .as_ref()
+                        .is_some_and(|scale| scale.contains_midi_note(note.pitch))
+            })
+        });
+        self.piano_selected = self
+            .piano_selected
+            .filter(|id| self.piano_selection.contains(id))
+            .or_else(|| self.piano_selection.first().copied());
+        if self.piano_selection.is_empty() {
+            self.piano_selected = None;
+            self.piano_span = None;
         }
     }
 
     /// Retained span when one exists, else the extent of the selected notes.
     fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
+        let bounds = self.piano_bounds_of(roll, &self.piano_selection)?;
         if let Some(span) = self.piano_span {
             return (span.end > span.start).then_some(span);
         }
-        let mut bounds: Option<PianoSpan> = None;
-        for (id, note) in &roll.notes {
-            if !self.piano_selection.contains(id) {
-                continue;
-            }
-            let start = note.start.ticks();
-            let end = note_end(note);
-            bounds = Some(match bounds {
-                Some(span) => PianoSpan {
-                    start: span.start.min(start),
-                    end: span.end.max(end),
-                },
-                None => PianoSpan { start, end },
-            });
-        }
-        bounds.filter(|span| span.end > span.start)
+        Some(bounds)
     }
 
     fn piano_playhead(&self, roll: &PianoRoll, clip: &Clip) -> Option<i64> {
@@ -484,7 +543,9 @@ impl Studio {
     ) -> Vec<(PianoNoteId, i64, u8)> {
         let selected = roll.clips.iter().flat_map(|clip| {
             roll.notes_of(clip.id)
-                .filter(|(id, _)| self.piano_selection.contains(id))
+                .filter(|(id, note)| {
+                    self.piano_selection.contains(id) && self.piano_note_visible(roll, note)
+                })
                 .map(|(id, note)| (id, note, note.start.ticks().saturating_sub(clip.offset)))
         });
         // Stop the whole group if it reaches any owning clip's left edge.
@@ -701,6 +762,8 @@ impl Studio {
                 self.dirty = true;
             }
         }
+        // FOLD or a scale change can hide selected pitches immediately.
+        self.sync_piano_selection(&roll);
         ui.horizontal(|ui| {
             if let Some(id) = self.piano_selected
                 && let Some(note) = roll.notes.get(&id)
@@ -1221,9 +1284,9 @@ impl Studio {
                     egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                  // Drag a box on empty grid to select notes (Ctrl/Shift adds).
-                 // A plain band also fixes the phrase span, so rests inside it
-                 // travel with a copy. Additive selections derive their span
-                 // from the union of the selected notes instead.
+                 // A plain band fixes its phrase span, including rests.
+                 // An additive band preserves an existing span when it selects
+                 // no new notes, and unions it with the new area when it does.
                  if canvas_response.drag_started()
                      && let Some(pos) = canvas_response.interact_pointer_pos() {
                      let from = pos - canvas_response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1238,24 +1301,51 @@ impl Studio {
                     if canvas_response.drag_stopped() {
                         let hit = notes_in_band(&note_rects, band);
                         let additive = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                        let band_start = x_tick(view_left, anchor_tick, band.left(), px_beat).max(0);
+                        let band_end = x_tick(view_left, anchor_tick, band.right(), px_beat).max(band_start);
+                        let band_span = if self.piano_snap {
+                            let grid = quantum.max(1);
+                            PianoSpan {
+                                start: band_start / grid * grid,
+                                end: band_end.saturating_add(grid - 1) / grid * grid,
+                            }
+                        } else {
+                            PianoSpan { start: band_start, end: band_end }
+                        };
+                        let previous_selection = if additive {
+                            self.piano_selection.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let previous_span = self.piano_span;
+                        let previous_bounds = if additive {
+                            previous_span.or_else(|| {
+                                self.piano_bounds_of(&roll, &previous_selection)
+                            })
+                        } else {
+                            None
+                        };
                         if !additive {
                             self.piano_selection.clear();
                         }
                         self.piano_selection.extend(hit.iter().copied());
                         self.piano_selected = self.piano_selection.iter().next().copied();
-                        self.piano_span = (!additive).then(|| {
-                            let start = x_tick(view_left, anchor_tick, band.left(), px_beat).max(0);
-                            let end = x_tick(view_left, anchor_tick, band.right(), px_beat).max(start);
-                            if self.piano_snap {
-                                let grid = quantum.max(1);
-                                PianoSpan {
-                                    start: start / grid * grid,
-                                    end: end.saturating_add(grid - 1) / grid * grid,
-                                }
+                        if additive {
+                            let added = hit.iter().any(|id| !previous_selection.contains(id));
+                            self.piano_span = if added {
+                                Some(match previous_bounds {
+                                    Some(previous) => PianoSpan {
+                                        start: previous.start.min(band_span.start),
+                                        end: previous.end.max(band_span.end),
+                                    },
+                                    None => band_span,
+                                })
                             } else {
-                                PianoSpan { start, end }
-                            }
-                        });
+                                previous_span
+                            };
+                        } else {
+                            self.piano_span = Some(band_span);
+                        }
                         self.piano_rubber = None;
                     }
                 }

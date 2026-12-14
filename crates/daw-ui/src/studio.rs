@@ -4644,6 +4644,7 @@ impl Studio {
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
                     track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
                 ));
+                let protected_notes = self.piano_selection_has_captured();
                 match selection {
                     Some((track_id, _, clip, _)) if self.view == View::Session && self.show_clip_envelopes => {
                         self.session_envelope_editor(ui, track_id, &clip);
@@ -4655,6 +4656,13 @@ impl Studio {
                             }))) =>
                     {
                         ui.label("unfreeze the track to edit its arrangement clips.");
+                    }
+                    Some((_, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_))
+                        && protected_notes =>
+                    {
+                        ui.label(
+                            "recorded session clips can't be edited yet. delete the clip and record the performance again.",
+                        );
                     }
                     Some((track_id, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
                         if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
@@ -4834,8 +4842,11 @@ impl Studio {
                 key_period,
                 key_z,
             ) = keys;
+            let midi_owns_keys = self.midi_detail_has_keys(ctx);
             if command {
-                self.edit_shortcut(key_c, key_v, key_x, key_d);
+                if !midi_owns_keys {
+                    self.edit_shortcut(key_c, key_v, key_x, key_d);
+                }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
                 // semitone, Ctrl+Shift by an octave.
                 if (key_up || key_down) && !self.selected_audio_clips().is_empty() {
@@ -4852,7 +4863,7 @@ impl Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete {
+                if key_delete && !midi_owns_keys {
                     // An automation lane in focus takes Delete first; a clip
                     // selection always keeps Delete for its clips.
                     if self.edit_focus == EditFocus::Automation

@@ -34,4 +34,8 @@ P0: fresh H04R on the tested commit, especially hidden selections, multi-owner r
 
 ## 7. Next agent
 
-Read `E/verdict.md` and the latest H04 Resume. Compare the repair against its parent and all of H04 against its original base. Verify the SHA and tree before using the logs. Select [0,3840), paste at 7680, cut/undo, re-copy at 11520 and expect 11760/12480/14400. Check that empty selections, Steps and Envelopes cannot delete the wrong object. Return the verdict to Johnny.
+Read the H04 Resume and the fresh verdict for this candidate. Compare the repair against its parent and all of H04 against its original base. Verify the SHA and tree before using the logs. Select [0,3840), paste at 7680, cut/undo, re-copy at 11520 and expect 11760/12480/14400. Check that automation Delete deletes points not notes; Settings/Devices do not fall through via raw Cut/Delete or modified Delete; recorded Session captures are read-only; FOLD hides notes from copy/cut; additive selection preserves rests. Return the verdict to Johnny.
+
+### Second review repair (14 December 2026)
+
+The fresh independent H04R at `187d17456d41` requested changes: automation Delete could remove notes; raw Cut/Delete with Settings/Devices open or Shift+Backspace could remove the parent clip; captured Session `session_capture` MIDI was editable; FOLD left hidden notes in the selection; additive band selection lost retained rests. The current dirty candidate fixes these in `studio.rs`, `studio_piano.rs` and `studio_piano_tools.rs`, with six new focused tests (31 total). Logs: `evidence/H04-repair/red2.log` (7 failed before fixes including the updated additive case) and `green3.log` (31 passed). Fresh full exact-head gates and independent review remain pending before push, merge or install.
