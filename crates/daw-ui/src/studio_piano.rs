@@ -352,6 +352,15 @@ impl Studio {
         }
     }
 
+    fn piano_note_extent(&self, id: PianoNoteId) -> Option<PianoSpan> {
+        let clip = self.piano_clip(self.selected_clip_pair()?.1.id)?.clone();
+        let roll = self.piano_roll(&clip);
+        let note = roll.notes.get(&id)?;
+        let start = note.start.ticks();
+        let end = note_end(note);
+        (end > start).then_some(PianoSpan { start, end })
+    }
+
     /// Retained span when one exists, else the extent of the selected notes.
     fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
         let bounds = self.piano_bounds_of(roll, &self.piano_selection)?;
@@ -555,7 +564,13 @@ impl Studio {
             .map(|(_, _, start)| *start)
             .min()
             .unwrap_or(0);
-        let ticks = ticks.max(-left);
+        // Also keep a retained phrase boundary inside the roll so a leading
+        // rest is not lost when a leftward move is clamped.
+        let mut min_delta = -left;
+        if let Some(span) = self.piano_span {
+            min_delta = min_delta.max(-span.start);
+        }
+        let ticks = ticks.max(min_delta);
         targets
             .into_iter()
             .map(|(id, note, _)| (id, ticks, pitch(note.pitch)))

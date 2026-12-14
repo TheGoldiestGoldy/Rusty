@@ -277,11 +277,11 @@ impl Studio {
         } else {
             self.restart_for_edit();
         }
-        // A mouse-driven Undo/Redo restores selected notes and their span;
-        // hand note key ownership back to the visible MIDI editor too.
+        // A mouse-driven Undo/Redo restores the selected notes/span (or an
+        // empty note selection); hand note key ownership back to the visible
+        // MIDI editor too, without overriding Automation or Channel focus.
         if self.detail == Detail::Clip
             && self.edit_focus == EditFocus::Clips
-            && !self.piano_selection.is_empty()
             && self
                 .selected_clip_pair()
                 .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)))

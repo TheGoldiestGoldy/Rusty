@@ -209,6 +209,18 @@ impl Studio {
         } else {
             self.piano_selection.insert(id);
             self.piano_selected = Some(id);
+            // An edge-crossing note lies partly inside the retained area and
+            // keeps its original band. A genuinely separate note outside the
+            // band expands the phrase so it never falls beyond its extent.
+            if let Some(existing) = self.piano_span
+                && let Some(note) = self.piano_note_extent(id)
+                && !(note.start < existing.end && note.end > existing.start)
+            {
+                self.piano_span = Some(PianoSpan {
+                    start: existing.start.min(note.start),
+                    end: existing.end.max(note.end),
+                });
+            }
         }
     }
 

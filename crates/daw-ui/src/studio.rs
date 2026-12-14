@@ -4866,11 +4866,11 @@ impl Studio {
             } else {
                 if key_delete && !midi_owns_keys && !window_open {
                     // Automation focus keeps Delete even when the last point
-                    // just went away; a held repeat must not delete the clip.
-                    if self.edit_focus == EditFocus::Automation {
-                        self.delete_selected_automation_points();
-                    } else {
-                        self.delete_selected_clip();
+                    // just went away; Channel focus never deletes its clip.
+                    match self.edit_focus {
+                        EditFocus::Automation => self.delete_selected_automation_points(),
+                        EditFocus::Channel => {}
+                        EditFocus::Clips => self.delete_selected_clip(),
                     }
                 }
                 if key_s && self.view == View::Arrangement && !window_open {
