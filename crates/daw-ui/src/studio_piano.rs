@@ -1428,12 +1428,12 @@ impl Studio {
         ) {
             action = Some(edit);
         }
-        if let Some(action) = action {
-            if self.apply_piano_edit(&roll, action) {
-                self.piano_keyboard_focus = true;
-                self.piano_note_owned = true;
-                self.edit_focus = EditFocus::Clips;
-            }
+        if let Some(action) = action
+            && self.apply_piano_edit(&roll, action)
+        {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
         }
     }
 }
