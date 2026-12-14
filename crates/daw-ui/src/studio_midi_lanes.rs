@@ -191,6 +191,9 @@ impl Studio {
     }
 
     fn select_note(&mut self, id: PianoNoteId, additive: bool) {
+        // A click selection has no rest span of its own; the copy uses the
+        // selected notes' extent instead of a previous band.
+        self.piano_span = None;
         if !additive {
             self.piano_selection.clear();
         }

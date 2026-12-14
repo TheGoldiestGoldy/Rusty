@@ -59,6 +59,34 @@ struct PianoNoteDrag {
     snap: EditGestureSnap<EditDivision>,
 }
 
+/// The chosen note area on the roll's shared time axis. It is kept next to
+/// the note IDs so rests inside the span travel with a copy even though a
+/// rest has no note to select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PianoSpan {
+    start: i64,
+    end: i64,
+}
+
+/// One note in a copied phrase. `offset` is measured from the span's left
+/// edge on the roll axis, and `note.start` is that same relative tick, so a
+/// paste keeps rests, edge-crossing notes and each source clip's offset.
+#[derive(Clone, Debug)]
+struct PianoPhraseNote {
+    clip: u64,
+    offset: i64,
+    note: MidiNote,
+}
+
+/// A value snapshot of the selected phrase. UI state only: it is never
+/// saved into the project or the shared clip clipoard.
+#[derive(Clone, Debug)]
+struct PianoPhrase {
+    /// Span length in ticks, including rests inside the selection.
+    span: i64,
+    notes: Vec<PianoPhraseNote>,
+}
+
 struct PianoClipView {
     id: u64,
     label: String,
@@ -236,6 +264,8 @@ impl Studio {
             self.piano_note_drag = None;
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
+            self.piano_span = None;
+            self.piano_insertion = None;
         }
         if self.piano_selected.is_none() {
             self.piano_selection.clear();
@@ -247,6 +277,29 @@ impl Studio {
                 .filter(|id| roll.notes.contains_key(id))
                 .or_else(|| self.piano_selection.first().copied());
         }
+    }
+
+    /// Retained span when one exists, else the extent of the selected notes.
+    fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
+        if let Some(span) = self.piano_span {
+            return (span.end > span.start).then_some(span);
+        }
+        let mut bounds: Option<PianoSpan> = None;
+        for (id, note) in &roll.notes {
+            if !self.piano_selection.contains(id) {
+                continue;
+            }
+            let start = note.start.ticks();
+            let end = note_end(note);
+            bounds = Some(match bounds {
+                Some(span) => PianoSpan {
+                    start: span.start.min(start),
+                    end: span.end.max(end),
+                },
+                None => PianoSpan { start, end },
+            });
+        }
+        bounds.filter(|span| span.end > span.start)
     }
 
     fn piano_playhead(&self, roll: &PianoRoll, clip: &Clip) -> Option<i64> {
@@ -1076,6 +1129,39 @@ impl Studio {
                      }
                  }
 
+                // Retained span: a cobalt outline while selected notes stay
+                // ember, matching the reference screens.
+                if !self.piano_selection.is_empty()
+                    && let Some(span) = self.piano_selection_span(&roll)
+                {
+                    let mut low = None;
+                    let mut high = None;
+                    for (id, note) in &roll.notes {
+                        if self.piano_selection.contains(id) {
+                            low = Some(low.map_or(note.pitch, |pitch: u8| pitch.min(note.pitch)));
+                            high = Some(high.map_or(note.pitch, |pitch: u8| pitch.max(note.pitch)));
+                        }
+                    }
+                    if let (Some(low), Some(high)) = (low, high)
+                        && let (Some(top), Some(bottom)) = (row_of(high), row_of(low))
+                    {
+                        let band = Rect::from_min_max(
+                            Pos2::new(
+                                x_of(span.start),
+                                rect.top() + PIANO_RULER_H + top as f32 * PIANO_ROW_H,
+                            ),
+                            Pos2::new(
+                                x_of(span.end),
+                                rect.top()
+                                    + PIANO_RULER_H
+                                    + (bottom + 1) as f32 * PIANO_ROW_H,
+                            ),
+                        );
+                        note_painter.rect_stroke(band.intersect(grid_visible), 0.0,
+                            Stroke::new(1.0_f32, EG_COBALT), egui::StrokeKind::Inside);
+                    }
+                }
+
                 // Pin the bar ruler to the scroll viewport. A ruler painted
                 // only at rect.top() disappears when scrolling vertically.
                 let pinned_top = ui.clip_rect().top();
@@ -1084,7 +1170,7 @@ impl Studio {
                     Vec2::new(width, PIANO_RULER_H),
                 );
                 painter.rect_filled(pinned, 0.0, EG_CARBON);
-                 help_at(ui, pinned, "CLIP RULER", "bars from the start of the earliest open clip.");
+                 help_at(ui, pinned, "CLIP RULER", "click here to set the paste line. bars from the start of the earliest open clip.");
                 painter.line_segment([
                     Pos2::new(pinned.left(), pinned.bottom() - 0.5),
                     Pos2::new(pinned.right(), pinned.bottom() - 0.5),
@@ -1115,6 +1201,19 @@ impl Studio {
                     eg_playhead(&painter, px, pinned.bottom(), rect.bottom(), self.playing, reduce_motion);
                     eg_playhead_cap(&painter, px, pinned_top + 3.0);
                 }
+                // The paste line is cobalt and static. The playhead above is
+                // animated and ember, so the two never read as the same mark.
+                if let Some(tick) = self.piano_insertion {
+                    let px = x_of(tick);
+                    if px >= origin && px <= rect.right() {
+                        painter.line_segment(
+                            [Pos2::new(px + 0.5, pinned_top + 4.0), Pos2::new(px + 0.5, rect.bottom())],
+                            Stroke::new(1.0_f32, EG_COBALT));
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(px, pinned_top + 4.0), Vec2::new(7.0, 9.0)),
+                            0.0, EG_COBALT);
+                    }
+                }
                 // Keyboard corner stays black so the key column reads as hardware.
                 let corner = Rect::from_min_size(pinned.min, Vec2::new(PIANO_KEY_W, PIANO_RULER_H));
                 painter.rect_filled(corner, 0.0, EG_VOID);
@@ -1122,6 +1221,9 @@ impl Studio {
                     egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                  // Drag a box on empty grid to select notes (Ctrl/Shift adds).
+                 // A plain band also fixes the phrase span, so rests inside it
+                 // travel with a copy. Additive selections derive their span
+                 // from the union of the selected notes instead.
                  if canvas_response.drag_started()
                      && let Some(pos) = canvas_response.interact_pointer_pos() {
                      let from = pos - canvas_response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1130,18 +1232,52 @@ impl Studio {
                 if let (Some(from), Some(pos)) = (self.piano_rubber, canvas_response.interact_pointer_pos())
                     && (canvas_response.dragged() || canvas_response.drag_stopped()) {
                      let band = Rect::from_two_pos(from, pos).intersect(grid_visible);
-                    painter.rect_filled(band, 0.0, EG_EMBER.gamma_multiply(0.08));
-                    painter.rect_stroke(band, 0.0, Stroke::new(1.0_f32, EG_EMBER),
+                    painter.rect_filled(band, 0.0, EG_COBALT.gamma_multiply(0.10));
+                    painter.rect_stroke(band, 0.0, Stroke::new(1.0_f32, EG_COBALT),
                         egui::StrokeKind::Inside);
                     if canvas_response.drag_stopped() {
                         let hit = notes_in_band(&note_rects, band);
-                        if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                        let additive = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                        if !additive {
                             self.piano_selection.clear();
                         }
                         self.piano_selection.extend(hit.iter().copied());
                         self.piano_selected = self.piano_selection.iter().next().copied();
+                        self.piano_span = (!additive).then(|| {
+                            let start = x_tick(view_left, anchor_tick, band.left(), px_beat).max(0);
+                            let end = x_tick(view_left, anchor_tick, band.right(), px_beat).max(start);
+                            if self.piano_snap {
+                                let grid = quantum.max(1);
+                                PianoSpan {
+                                    start: start / grid * grid,
+                                    end: end.saturating_add(grid - 1) / grid * grid,
+                                }
+                            } else {
+                                PianoSpan { start, end }
+                            }
+                        });
                         self.piano_rubber = None;
                     }
+                }
+                // A click on the pinned ruler sets the paste line. It never
+                // draws a note, and the line stays until the clip changes.
+                if canvas_response.clicked()
+                    && let Some(pos) = canvas_response.interact_pointer_pos()
+                    && pos.x >= rect.left() + PIANO_KEY_W
+                    && pos.y >= pinned_top
+                    && pos.y < pinned_top + PIANO_RULER_H
+                {
+                    let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
+                    let tick = if self.piano_snap {
+                        let grid = quantum.max(1);
+                        raw / grid * grid
+                    } else {
+                        raw
+                    };
+                    self.piano_insertion = Some(tick);
+                    self.status = format!(
+                        "paste line at tick {tick}. ctrl+v pastes the copied notes here."
+                    );
                 }
                 if canvas_response.clicked()
                     && let Some(pos) = canvas_response.interact_pointer_pos() {

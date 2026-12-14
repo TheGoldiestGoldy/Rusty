@@ -994,7 +994,28 @@ impl Studio {
                             egui::Button::new("delete").shortcut_text("del"))
                             .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
                             .clicked() { action = Some("delete_clip"); ui.close(); }
-                    }).response.help("EDIT", "undo, copy, paste, split and delete.");
+                        ui.separator();
+                        // Note commands share the piano roll's single owner.
+                        let note_target = self.detail == Detail::Clip
+                            && self.selected_clip.is_some_and(|id| {
+                                self.piano_clip(id)
+                                    .is_some_and(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+                            });
+                        let has_notes = note_target && !self.piano_selection.is_empty();
+                        if ui.add_enabled(has_notes,
+                            egui::Button::new("copy notes").shortcut_text("ctrl+c"))
+                            .help("COPY NOTES", "copy the selected notes with the rests inside the selection.")
+                            .clicked() { action = Some("copy_notes"); ui.close(); }
+                        if ui.add_enabled(has_notes,
+                            egui::Button::new("cut notes").shortcut_text("ctrl+x"))
+                            .help("CUT NOTES", "copy the selected notes, then remove only those notes.")
+                            .clicked() { action = Some("cut_notes"); ui.close(); }
+                        if ui.add_enabled(note_target && self.piano_phrase.is_some()
+                                && self.piano_insertion.is_some(),
+                            egui::Button::new("paste notes").shortcut_text("ctrl+v"))
+                            .help("PASTE NOTES", "paste the copied phrase once at the ruler paste line.")
+                            .clicked() { action = Some("paste_notes"); ui.close(); }
+                    }).response.help("EDIT", "undo, copy, paste, split and delete. note actions follow the piano roll.");
                     ui.menu_button(eg_menu_title("view"), |ui| { eg_menu_body(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
@@ -1086,6 +1107,12 @@ impl Studio {
                     });
                 }
             });
+        self.menu_action(action);
+    }
+
+    /// Apply one top-bar or Edit menu action. The Edit menu's note entries go
+    /// through the same piano commands as the keyboard.
+    fn menu_action(&mut self, action: Option<&str>) {
         match action {
             Some("back_to_arrangement") => self.back_to_arrangement(),
             Some("play") => self.start_playback(),
@@ -1116,6 +1143,9 @@ impl Studio {
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
             Some("delete_clip") => self.delete_selected_clip(),
+            Some("copy_notes") => { self.piano_copy(); }
+            Some("cut_notes") => { self.piano_cut(); }
+            Some("paste_notes") => { self.piano_paste(); }
             Some("export") => self.open_arrangement_export(),
             Some("group") => self.apply_track_action(TrackAction::NewGroup(None)),
             _ => {}

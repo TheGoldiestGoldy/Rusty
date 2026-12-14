@@ -466,6 +466,14 @@ pub struct Studio {
     piano_selection: BTreeSet<PianoNoteId>,
     piano_selection_clips: BTreeSet<u64>,
     piano_rubber: Option<Pos2>,
+    /// Retained note-area bounds and the paste line, on the roll's shared
+    /// time axis. UI state; never saved with the project.
+    piano_span: Option<PianoSpan>,
+    piano_phrase: Option<PianoPhrase>,
+    piano_insertion: Option<i64>,
+    /// Text the OS clipboard receives after a note copy, so hosts that only
+    /// forward Ctrl+V when the clipboard is non-empty still emit Paste.
+    piano_clipboard_text: Option<String>,
     piano_keyboard_focus: bool,
     piano_quantize: PianoQuantizePrefs,
     piano_tool_dialog: Option<(u64, PianoToolDialog)>,
@@ -1304,6 +1312,10 @@ impl Studio {
             piano_selection: BTreeSet::new(),
             piano_selection_clips: BTreeSet::new(),
             piano_rubber: None,
+            piano_span: None,
+            piano_phrase: None,
+            piano_insertion: None,
+            piano_clipboard_text: None,
             piano_keyboard_focus: false,
             piano_quantize,
             piano_tool_dialog: None,
@@ -4756,6 +4768,12 @@ impl eframe::App for Studio {
             )
         });
         let piano_shortcut = self.handle_piano_shortcut(ctx);
+        let piano_clipboard = self.handle_piano_clipboard_shortcut(ctx);
+        if let Some(text) = self.piano_clipboard_text.take() {
+            // egui-winit only forwards Paste when the system clipboard is
+            // non-empty, so a note copy leaves a short description there.
+            ctx.copy_text(text);
+        }
         let tool_modal = self.piano_tool_dialog.is_some();
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
@@ -4797,7 +4815,7 @@ impl eframe::App for Studio {
         if !tool_modal && !ctx.wants_keyboard_input() {
             self.handle_midi_capture_shortcut(ctx);
         }
-        if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !piano_clipboard && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
                 shift,

@@ -14,6 +14,18 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-14 H04 piano-roll phrase editing (local candidate, not merged):** The isolated checkout
+`/home/johnny/.codex/worktrees/ui-hardening-night/Rustie` adds plain ↑/↓ semitone transpose and
+Ctrl/Cmd+↑/↓ octave transpose with group range rejection, a retained musical selection span, note
+copy/cut/paste at a persistent ruler paste line (rests, multi-clip offsets and edge-crossing notes
+preserved, one undo per action, native copy/cut/paste events de-duplicated), and Edit-menu note entries
+that route through the same commands. `piano_tool_tests` 21 passed, strict Clippy and fmt passed,
+release build passed, `rt_no_alloc` 75 passed, scripts/licensing/notices clean. The workspace suite is
+665 passed / 4 failed where the same four automation tests also fail on untouched `e2a319e` in this
+environment. Real GUI drag/copy/paste/cut/undo/save/reopen verified on a synthetic fixture. Not pushed,
+not reviewed, not installed; see
+`docs/agent-reports/2026-12-14-h04-piano-roll-phrase-editing.md` and the H04 Resume handoff.
+
 **2026-11-22 microphone workflow:** Audio tracks now retain the PulseAudio device and physical channel selection. Arrangement, Session, and Mixer show the input meter with software monitoring off by default. Arrangement shows capture-driven REC time and the growing take. Native AIR 192|6 QA captured an 11.27-second mono take with zero dropped frames, saved and reopened the project, and measured equal channels on the interface's playback stream and in the export at centered pan. The owner confirmed the pre-REC meter. The [mic workflow report](docs/agent-reports/2026-11-22-mic-workflow.md) tracks headphone acceptance separately and identifies the local QA build. Beta 1 remains NO-GO.
 
 **Desktop app identity and installation (20 Nov 2026):** User-facing name is **Rusty**, with build-time version and commit shown in the window title and top transport. The GNOME menu must point to `~/.local/bin/rusty`, backed by a matched versioned UI and plugin-worker pair under `~/.local/opt/rusty`. After every completed integration that you want the owner to test, **commit and run `scripts/install-rusty-local.sh`**, verify `rusty --version`, and do a GUI smoke, rather than leaving the menu pointing at old `master`. See `docs/RUSTY_DESKTOP_INSTALL.md`. Keep existing `.slate.json` projects loadable and do not move personal media files.
