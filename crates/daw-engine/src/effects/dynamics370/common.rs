@@ -166,6 +166,12 @@ pub struct Section {
     a2: f64,
     z1: [f64; 2],
     z2: [f64; 2],
+    /// Last two inputs and outputs per channel. TDF-II memory depends on
+    /// the coefficients; on a retune it is re-derived from this history so
+    /// the new filter continues from the signal, not from a state the old
+    /// coefficients built.
+    x: [[f64; 2]; 2],
+    y: [[f64; 2]; 2],
 }
 
 /// Butterworth Q of each LR4 section.
@@ -195,6 +201,8 @@ impl Section {
             a2: 0.0,
             z1: [0.0; 2],
             z2: [0.0; 2],
+            x: [[0.0; 2]; 2],
+            y: [[0.0; 2]; 2],
         };
         section.set(shape, freq, rate);
         section
@@ -214,11 +222,23 @@ impl Section {
             Shape::Highpass => ((1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0),
             Shape::Allpass => (1.0 - alpha, -2.0 * cos, 1.0 + alpha),
         };
-        self.b0 = b0 / a0;
-        self.b1 = b1 / a0;
-        self.b2 = b2 / a0;
-        self.a1 = -2.0 * cos / a0;
-        self.a2 = (1.0 - alpha) / a0;
+        let coefficients = [
+            b0 / a0,
+            b1 / a0,
+            b2 / a0,
+            -2.0 * cos / a0,
+            (1.0 - alpha) / a0,
+        ];
+        if coefficients == [self.b0, self.b1, self.b2, self.a1, self.a2] {
+            return;
+        }
+        [self.b0, self.b1, self.b2, self.a1, self.a2] = coefficients;
+        for channel in 0..2 {
+            let [x1, x2] = self.x[channel];
+            let [y1, y2] = self.y[channel];
+            self.z1[channel] = self.b1 * x1 - self.a1 * y1 + self.b2 * x2 - self.a2 * y2;
+            self.z2[channel] = self.b2 * x1 - self.a2 * y1;
+        }
     }
 
     #[inline]
@@ -229,11 +249,15 @@ impl Section {
         if z1.is_finite() && z2.is_finite() {
             self.z1[channel] = if z1.abs() < 1e-20 { 0.0 } else { z1 };
             self.z2[channel] = if z2.abs() < 1e-20 { 0.0 } else { z2 };
+            self.x[channel] = [input, self.x[channel][0]];
+            self.y[channel] = [output, self.y[channel][0]];
         } else {
             // A non-finite input poisons TDF-II memory forever; drop it so
             // the next finite sample is processed normally.
             self.z1[channel] = 0.0;
             self.z2[channel] = 0.0;
+            self.x[channel] = [0.0; 2];
+            self.y[channel] = [0.0; 2];
         }
         output
     }
@@ -241,6 +265,8 @@ impl Section {
     pub fn reset(&mut self) {
         self.z1 = [0.0; 2];
         self.z2 = [0.0; 2];
+        self.x = [[0.0; 2]; 2];
+        self.y = [[0.0; 2]; 2];
     }
 }
 
@@ -328,6 +354,12 @@ impl Ramp {
             self.left = frames;
             self.step = (target - self.value) / frames as f32;
         }
+    }
+
+    /// Last value returned by [`Self::tick`].
+    #[inline]
+    pub fn value(&self) -> f32 {
+        self.value
     }
 
     #[inline]
