@@ -14,6 +14,12 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-14 H04 note ownership follow-up.** Review of `cf244cc9a1ac` reproduced whole-clip
+deletion after Stop or dismissal of Edit. The repair based on main `ef3a5f4ea395` uses the
+existing note owner for shortcut dispatch. The new regression failed before repair and all 46
+focused piano tests passed afterwards. See the [repair report](docs/agent-reports/2026-12-14-h04-note-ownership.md).
+The changed head needs an independent review.
+
 **2026-12-14 H04 repair:** The initial H04R requested changes at `23415e4`. The first follow-up
 guards Session Envelopes and Steps, restores horizontal octave keys and uses active-clip placement;
 pasted bands and history retain rests. A fresh H04R at `187d174` requested changes for five further

@@ -762,7 +762,10 @@ impl Studio {
         {
             return false;
         }
-        (self.piano_keyboard_focus
+        // A transport click or a dismissed menu clears pointer focus without
+        // transferring edit ownership to the parent clip.
+        (self.piano_note_owned
+            || self.piano_keyboard_focus
             || ctx
                 .input(|i| i.pointer.hover_pos())
                 .is_some_and(|pos| self.piano_pointer_on_editor(ctx, pos)))
@@ -3901,6 +3904,27 @@ mod piano_tool_tests {
                 starts(&studio, clip_id),
                 [240, 960, 2880, 4800, 7920, 8640, 10560]
             );
+        }
+    }
+
+    #[test]
+    fn neutral_chrome_never_redirects_note_delete_or_cut_to_the_clip() {
+        for event in [
+            note_key(egui::Key::Delete, egui::Modifiers::NONE),
+            note_key(egui::Key::X, egui::Modifiers::COMMAND),
+            egui::Event::Cut,
+        ] {
+            let (mut studio, clip_id, ctx) = phrase_studio();
+            prime_editor(&mut studio, &ctx);
+            select_phrase_notes(&mut studio, clip_id);
+            // Stop and dismissed menus clear pointer focus without selecting
+            // an Arrangement object. Test both a selection and the empty roll.
+            for _ in 0..2 {
+                press_outside_editor(&mut studio, &ctx);
+                let _ = editor_frame(&mut studio, &ctx, vec![event.clone()]);
+                assert!(studio.piano_clip(clip_id).is_some(), "{event:?} removed the clip");
+                assert_eq!(starts(&studio, clip_id), [4800]);
+            }
         }
     }
 
