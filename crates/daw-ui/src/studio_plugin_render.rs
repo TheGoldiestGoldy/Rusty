@@ -383,7 +383,7 @@ impl Studio {
         }
         let same_insert = saved.is_some_and(|insert| Some(&insert.bundle) == self.plugin_selected.as_ref()
             && (is_vst3 || Some(&insert.class_id) == self.selected_class_id.as_ref()));
-        let can_change = self.recorder.is_none() && self.midi_take.is_none();
+        let can_change = self.plugin_graph_editable();
         let mut live_action: Option<&'static str> = None;
         ui.horizontal_wrapped(|ui| {
             if ui.add_enabled(can_change && track_id.is_some() &&

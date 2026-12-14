@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 14 December 2026 · LV2 insertion (H05)
+
+- The track picker and Channel insertion gaps now accept LV2 alongside CLAP and VST3. Drag a bundle onto a track to add a compatible class. If you delete the track during inspection, Rusty explains why the insert stopped.
+- Recording Session launches into Arrangement blocks plug-in insertion, including pending inspections and class choices. A disabled queued bundle now shows how to recover it. Opening another project closes the insertion picker.
+
 ## 13 December 2026: External clock rebases a running loop (brief 420 follow-up)
 
 - A MIDI-clock tempo change now moves an active Arrangement loop to the same musical start and end on the incoming map, at the same pulse boundary as the shared transport update. The loop no longer keeps frames measured under the old tempo.
