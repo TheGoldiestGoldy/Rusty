@@ -4426,6 +4426,8 @@ impl Studio {
         self.project = project;
         self.presets.reset_session_state();
         self.midi_fx_editor.reset();
+        self.plugin_windows.picker = false;
+        self.plugin_windows.picker_rack = None;
         self.plugin_windows.pending_insert = None;
         self.plugin_windows.class_choice = None;
         self.plugin_manager.inspect_only = true;
