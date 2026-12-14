@@ -239,6 +239,7 @@ impl Studio {
 
         let mut patches = BTreeMap::<u64, PianoNotePatch>::new();
         let mut pasted_span = None;
+        let mut moved_span_delta = None;
         let update_selection = match edit {
             PianoEdit::Insert(id, notes) => {
                 if !roll.clips.iter().any(|clip| clip.id == id) {
@@ -352,16 +353,21 @@ impl Studio {
                 true
             }
             PianoEdit::Positions(positions) => {
+                let mut deltas = BTreeSet::new();
                 for (id, delta, pitch) in positions
                     .into_iter()
                     .filter(|(id, ..)| roll.notes.contains_key(id))
                 {
+                    deltas.insert(delta);
                     if let Some(mut note) = self.piano_note(id) {
                         note_tools::shift_note(&mut note, delta, i16::from(pitch));
                         let patch = patches.entry(id.clip).or_default();
                         patch.indices.push(id.index);
                         patch.output.push(note);
                     }
+                }
+                if deltas.len() == 1 {
+                    moved_span_delta = deltas.iter().next().copied();
                 }
                 false
             }
@@ -449,6 +455,13 @@ impl Studio {
                 self.piano_selected = selection.first().copied();
                 self.piano_selection = selection;
                 self.piano_span = pasted_span;
+            } else if let Some(delta) = moved_span_delta
+                && let Some(span) = self.piano_span
+            {
+                self.piano_span = Some(PianoSpan {
+                    start: span.start.saturating_add(delta).max(0),
+                    end: span.end.saturating_add(delta).max(0),
+                });
             }
             self.dirty = true;
             self.restart_for_edit();
@@ -3220,6 +3233,144 @@ mod piano_tool_tests {
         let phrase = studio.piano_phrase.as_ref().expect("all notes copied");
         assert_eq!(phrase.notes.len(), 4);
         assert_eq!(phrase.span, 5040, "extent follows all four selected notes");
+    }
+
+    #[test]
+    fn edit_menu_undo_and_redo_restore_note_keyboard_focus() {
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        select_phrase_notes(&mut studio, clip_id);
+        studio.piano_span = Some(PianoSpan { start: 0, end: 3840 });
+        observe_frame(&mut studio);
+        studio.menu_action(Some("cut_notes"));
+        assert_eq!(starts(&studio, clip_id), [4800]);
+        observe_frame(&mut studio);
+        press_outside_editor(&mut studio, &ctx);
+        studio.menu_action(Some("undo"));
+        assert!(studio.piano_keyboard_focus, "menu undo restores note focus");
+        assert_eq!(studio.piano_selection.len(), 3);
+        assert_eq!(studio.piano_span, Some(PianoSpan { start: 0, end: 3840 }));
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(studio.piano_clip(clip_id).is_some());
+        assert_eq!(starts(&studio, clip_id), [4800]);
+
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        select_phrase_notes(&mut studio, clip_id);
+        studio.piano_span = Some(PianoSpan { start: 0, end: 3840 });
+        observe_frame(&mut studio);
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::ArrowUp, egui::Modifiers::NONE)],
+        );
+        observe_frame(&mut studio);
+        press_outside_editor(&mut studio, &ctx);
+        studio.menu_action(Some("undo"));
+        assert!(studio.piano_keyboard_focus, "menu undo after transpose restores note focus");
+        press_outside_editor(&mut studio, &ctx);
+        studio.menu_action(Some("redo"));
+        assert!(studio.piano_keyboard_focus, "menu redo restores note focus");
+        assert_eq!(studio.piano_selection.len(), 3);
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert!(studio.piano_clip(clip_id).is_some());
+        assert_eq!(starts(&studio, clip_id), [4800]);
+    }
+
+    #[test]
+    fn additive_note_click_toggle_keeps_edge_crossing_span() {
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+            unreachable!()
+        };
+        midi.notes = vec![
+            test_note(60, 0, 1000),
+            test_note(64, 1200, 240),
+            test_note(67, 6000, 240),
+        ];
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_snap = false;
+        prime_editor(&mut studio, &ctx);
+        let output = editor_frame(&mut studio, &ctx, vec![]);
+        let rects = note_rects(&output);
+        assert_eq!(rects.len(), 3);
+        let mut ordered = rects.clone();
+        ordered.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let px_tick = ordered[0].width() / 1000.0;
+        let x_of = |tick: i64| ordered[0].left() + tick as f32 * px_tick;
+        drag_band(
+            &mut studio,
+            &ctx,
+            Pos2::new(x_of(500), ordered[0].bottom() + 2.0),
+            Pos2::new(x_of(2000), ordered[1].top() - 2.0),
+        );
+        assert_eq!(studio.piano_selection.len(), 2);
+        let span_before = studio.piano_span.expect("band span");
+        assert!((500..=510).contains(&span_before.start));
+        assert!((1990..=2010).contains(&span_before.end));
+        let output = editor_frame(&mut studio, &ctx, vec![]);
+        let mut ordered = note_rects(&output);
+        ordered.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let first_note = ordered[0].center();
+        let command = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        click_at_with(&mut studio, &ctx, first_note, command);
+        assert_eq!(studio.piano_selection.len(), 1);
+        assert_eq!(studio.piano_span, Some(span_before));
+        click_at_with(&mut studio, &ctx, first_note, command);
+        assert_eq!(studio.piano_selection.len(), 2);
+        assert_eq!(studio.piano_span, Some(span_before));
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
+        let phrase = studio.piano_phrase.as_ref().expect("phrase copied");
+        assert_eq!(phrase.span, span_before.end - span_before.start);
+        assert_eq!(phrase.notes.iter().map(|entry| entry.offset).collect::<Vec<_>>(), [-span_before.start, 1200 - span_before.start]);
+        studio.piano_insertion = Some(5000);
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Paste("notes".into())]);
+        assert_eq!(
+            starts(&studio, clip_id),
+            [0, 1200, 5000 - span_before.start, 5000 + 1200 - span_before.start, 6000]
+        );
+    }
+
+    #[test]
+    fn time_nudge_translates_retained_phrase_span() {
+        let (mut studio, clip_id, ctx) = phrase_studio();
+        studio.piano_edit_division = EditDivision::Quarter;
+        studio.piano_snap = true;
+        prime_editor(&mut studio, &ctx);
+        let output = editor_frame(&mut studio, &ctx, vec![]);
+        let mut rects = note_rects(&output);
+        assert_eq!(rects.len(), 4);
+        rects.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let px_tick = rects[0].width() / 480.0;
+        let x_of = |tick: i64| rects[0].left() + (tick - 240) as f32 * px_tick;
+        drag_band(
+            &mut studio,
+            &ctx,
+            Pos2::new(x_of(0) + 1.0, rects[0].bottom() + 2.0),
+            Pos2::new(x_of(3840) - 1.0, rects[2].top() - 2.0),
+        );
+        assert_eq!(studio.piano_span, Some(PianoSpan { start: 0, end: 3840 }));
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::ArrowRight, egui::Modifiers::ALT)],
+        );
+        assert_eq!(starts(&studio, clip_id), [1200, 1920, 3840, 4800]);
+        assert_eq!(studio.piano_span, Some(PianoSpan { start: 960, end: 4800 }));
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Copy]);
+        assert_eq!(studio.piano_phrase.as_ref().unwrap().span, 3840);
+        studio.piano_insertion = Some(7680);
+        let _ = editor_frame(&mut studio, &ctx, vec![egui::Event::Paste("notes".into())]);
+        assert_eq!(
+            starts(&studio, clip_id),
+            [1200, 1920, 3840, 4800, 7920, 8640, 10560]
+        );
     }
 
     #[test]

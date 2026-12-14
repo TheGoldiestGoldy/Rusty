@@ -22,7 +22,9 @@ protected recorded Session captures, FOLD-hidden notes and additive selection lo
 A third H04R at `9d976a7` requested changes for the Settings/Devices pointer-focus transition,
 Edit-menu note actions restoring note key ownership, repeat Delete in Automation focus, additive
 individual-note clicks preserving rests, and velocity-menu Select All clearing obsolete spans.
-The current local candidate fixes those too; `piano_tool_tests` is 35 passed. See
+A fourth H04R at `39e09e4` requested changes for Edit-menu Undo/Redo restoring note key ownership,
+edge-crossing additive clicks preserving phrase coordinates and time nudges translating the
+retained band. The current local candidate fixes those too; `piano_tool_tests` is 38 passed. See
 `docs/agent-reports/2026-12-14-h04-repair-report.md` and the H04 Resume for exact-head checks and
 the fresh review gate. This supersedes the original H04 limitations on history and focus.
 

@@ -209,14 +209,6 @@ impl Studio {
         } else {
             self.piano_selection.insert(id);
             self.piano_selected = Some(id);
-            if let Some(existing) = self.piano_span
-                && let Some(note) = self.piano_note_extent(id)
-            {
-                self.piano_span = Some(PianoSpan {
-                    start: existing.start.min(note.start),
-                    end: existing.end.max(note.end),
-                });
-            }
         }
     }
 
