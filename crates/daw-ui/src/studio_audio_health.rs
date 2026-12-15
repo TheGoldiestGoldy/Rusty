@@ -222,17 +222,21 @@ impl Studio {
         restart: impl FnOnce(&mut Self),
     ) -> (bool, bool) {
         let had_session_take = self.session_performance.is_some();
-        if had_session_take {
+        let (previous_error, publication_error) = if had_session_take {
+            let previous_error = self.error.take();
             self.drop_all_drivers();
-        }
+            (previous_error, self.error.take())
+        } else {
+            (None, None)
+        };
         let rate = negotiate_rate(self);
         if rate == self.sample_rate {
+            if had_session_take {
+                self.error = publication_error.or(previous_error);
+            }
             return (false, had_session_take);
         }
-        // A failed take publication sets self.error. A successful restart
-        // clears it, which would hide that the captured performance was not
-        // saved, so keep the publication outcome across the restart.
-        let publication_error = if had_session_take { self.error.take() } else { None };
+        // Keep a new publication error across restart, which clears prior UI errors.
         self.audio_health.server_rate = Some(rate);
         self.status = "audio clock changed: rebuilding graph at new rate".into();
         restart(self);

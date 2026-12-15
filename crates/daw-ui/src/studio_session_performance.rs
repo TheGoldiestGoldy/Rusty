@@ -59,8 +59,7 @@ impl SessionPerformanceCapture {
         !self.awaiting_fresh_graph && self.telemetry.graph_swaps.load(Ordering::Acquire) != self.graph_swaps
     }
 
-    fn drain(&mut self) -> Result<(), &'static str> {
-        let bounds = self.bounds();
+    fn drain(&mut self, bounds: Option<(u64, Option<u64>)>) -> Result<(), &'static str> {
         if bounds.is_some() {
             self.graph_swaps = self.telemetry.session_trace_graph_swaps.load(Ordering::Relaxed);
             self.awaiting_fresh_graph = false;
@@ -404,12 +403,21 @@ impl Studio {
     }
 
     fn poll_arrangement_performance(&mut self) {
-        let Some(mut take) = self.session_performance.take() else { return };
+        let Some(take) = self.session_performance.take() else { return };
         let transport_stopped = take.telemetry.session_trace_stop_ack.load(Ordering::Acquire) == take.ticket;
         let bounds = take.bounds();
+        self.complete_or_poll_arrangement_performance(take, bounds, transport_stopped);
+    }
+
+    fn complete_or_poll_arrangement_performance(
+        &mut self,
+        mut take: SessionPerformanceCapture,
+        bounds: Option<(u64, Option<u64>)>,
+        transport_stopped: bool,
+    ) {
         let ended = bounds.and_then(|(start, end)| end.map(|end| (start, end)));
         if take.failure.is_none() {
-            take.failure = take.drain().err();
+            take.failure = take.drain(bounds).err();
         }
         let stopped = take.interrupted_end.is_some() || take.graph_changed();
         if !stopped && !transport_stopped && ended.is_none() {
@@ -442,35 +450,17 @@ impl Studio {
     }
 
     fn finish_session_performance_after_stream_loss(&mut self) {
-        // Prefer the trace's acknowledged end over the live project clock:
-        // publication uses this exact bound when EndSessionTrace won the race
-        // with output loss. The second read catches an end written while the
-        // first snapshot was being assembled.
-        let Some((end, scene_applied)) = self.session_performance.as_mut().map(|take| {
-            let first_trace_end = take.telemetry.session_trace_end.load(Ordering::Acquire);
-            let project_frame = take.telemetry.project_frame.load(Ordering::Acquire);
-            let trace_end = take.telemetry.session_trace_end.load(Ordering::Acquire);
-            let end = trace_end
-                .max(first_trace_end)
-                .checked_sub(1)
-                .unwrap_or(project_frame);
-            take.interrupted_end = Some(end);
-            (end, take.telemetry.session_scene_applied.load(Ordering::Acquire))
-        }) else { return };
-        if let Some(pending) = self.pending_performance_scene.take()
-            && scene_applied == pending.ticket
-            && end > pending.frame
-        {
-            // The callback applies the scene at pending.frame. Only a take that
-            // reaches past it may use the new map; a cutoff at or before the
-            // boundary was rendered entirely with the old one.
-            self.dirty |= self.project.tempo_map != pending.map
-                || self.project.meter_changes != pending.meters;
-            self.project.tempo_map = pending.map;
-            self.project.meter_changes = pending.meters;
-            self.session_scene = pending.scene.map(|scene| (scene, pending.frame));
+        let Some(take) = self.session_performance.as_mut() else { return };
+        // Some backends can finish a callback after stream teardown starts.
+        // Freeze one matching-ticket bound for validation and publication.
+        take.interrupted_end = Some(take.telemetry.project_frame.load(Ordering::Acquire));
+        let bounds = take.bounds();
+        // A launched scene persists even if the recording ended earlier.
+        // Scene updates retain the tempo map before their launch boundary.
+        self.poll_performance_scene();
+        if let Some(take) = self.session_performance.take() {
+            self.complete_or_poll_arrangement_performance(take, bounds, false);
         }
-        self.poll_arrangement_performance();
     }
 
     fn publish_arrangement_performance(
@@ -626,6 +616,10 @@ mod session_performance_tests {
     use daw_engine::session::{SessionLaunch, TrackLaunch};
 
     fn h02_pending_session_capture() -> Studio {
+        h02_session_capture_with_renderer().0
+    }
+
+    fn h02_session_capture_with_renderer() -> (Studio, daw_engine::Controller, daw_engine::RenderEngine) {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Performance", Tempo::default());
         let mut track = Track::new(1, "Instrument", TrackKind::Midi);
@@ -662,7 +656,7 @@ mod session_performance_tests {
             return_to_arrangement: false,
             failure: None,
         });
-        studio
+        (studio, control, renderer)
     }
 
     #[test]
@@ -810,7 +804,7 @@ mod session_performance_tests {
         };
         let (start, end) = capture.bounds().unwrap();
         let end = end.unwrap();
-        capture.drain().unwrap();
+        capture.drain(capture.bounds()).unwrap();
         assert_eq!(
             studio.publish_arrangement_performance(&capture, start, end).unwrap(),
             1 + usize::from(crossfade),
@@ -1160,72 +1154,73 @@ mod session_performance_tests {
     }
 
     #[test]
-    fn h02_output_loss_discards_acknowledged_scene_after_the_cutoff() {
+    fn h02_output_loss_keeps_scene_applied_after_trace_end() {
+        use daw_core::session::{SceneSetting, Session};
+        use daw_engine::session::SessionSceneClockUpdate;
+
         const RATE: u32 = 48_000;
-        let mut studio = h02_pending_session_capture();
-        let telemetry = Arc::clone(&studio.session_performance.as_ref().unwrap().telemetry);
-        let end_frame = telemetry.project_frame.load(Ordering::Acquire);
+        const SCENE_TICKET: u32 = 7;
+        let (mut studio, mut control, mut renderer) = h02_session_capture_with_renderer();
+        let telemetry = Arc::clone(control.telemetry());
         let old_map = studio.project.tempo_map.clone();
-        let expected_end_tick = old_map.tick_at_frame(end_frame, RATE).unwrap();
-        let mut queued_map = old_map.clone();
-        queued_map
-            .insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap())
-            .unwrap();
-        let queued_meters = vec![(0, daw_core::TimeSignature::new(3, 4).unwrap())];
-        studio.pending_performance_scene = Some(PendingPerformanceScene {
-            ticket: 7,
-            frame: end_frame + 1,
-            scene: Some(2),
-            map: queued_map,
-            meters: queued_meters,
+        let scene_tick = 96;
+        let scene_frame = old_map.sample_frame_at(MusicalTime::from_ticks(scene_tick), RATE).unwrap();
+        let mut scene_project = studio.project.clone();
+        scene_project.session = Some(Session {
+            scene_settings: vec![SceneSetting {
+                scene: 2,
+                tempo: Some(Tempo::from_bpm(60.0).unwrap()),
+                time_signature: Some(daw_core::TimeSignature::new(3, 4).unwrap()),
+                ..SceneSetting::default()
+            }],
+            ..Session::default()
         });
-        telemetry.session_scene_applied.store(7, Ordering::Release);
+        assert!(scene_project.apply_scene_at(2, scene_tick));
+        let update = SessionSceneClockUpdate::new(
+            SCENE_TICKET, scene_frame, scene_tick, SessionLaunch::new(0),
+            &scene_project.tempo_map, RATE, scene_project.time_signature, &scene_project.meter_changes,
+        ).unwrap();
+        control.schedule_session_scene(update).unwrap();
+        studio.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket: SCENE_TICKET,
+            frame: scene_frame,
+            scene: Some(2),
+            map: scene_project.tempo_map.clone(),
+            meters: scene_project.meter_changes.clone(),
+        });
+        control.immediate(EngineCommand::EndSessionTrace { ticket: 1 }).unwrap();
+        renderer.process_interleaved(&mut [0.0; 2048 * 2], 2);
+        let trace_end = telemetry.session_trace_end.load(Ordering::Acquire).checked_sub(1).unwrap();
+        assert!(trace_end < scene_frame);
+        assert!(telemetry.project_frame.load(Ordering::Acquire) > scene_frame);
+        assert_eq!(telemetry.session_scene_applied.load(Ordering::Acquire), SCENE_TICKET);
+        let expected_end_tick = old_map.tick_at_frame(trace_end, RATE).unwrap();
+        drop(renderer);
 
         studio.stop_after_stream_failure();
 
         assert!(studio.session_performance.is_none());
         assert!(studio.pending_performance_scene.is_none());
-        assert_eq!(studio.project.tempo_map, old_map);
-        assert!(studio.project.meter_changes.is_empty());
-        assert!(studio.session_scene.is_none());
+        assert_eq!(studio.project.tempo_map, scene_project.tempo_map);
+        assert_eq!(studio.project.meter_changes, scene_project.meter_changes);
+        assert_eq!(studio.session_scene, Some((2, scene_frame)));
         let clip = &studio.project.tracks[0].clips[0];
         assert_eq!(clip.start.ticks() + clip.duration.ticks(), expected_end_tick);
     }
 
     #[test]
-    fn h02_output_loss_uses_trace_end_when_clock_advanced_after_trace_end() {
-        const RATE: u32 = 48_000;
+    fn h02_pulse_auto_watchdog_does_not_restore_an_old_error_after_publication() {
         let mut studio = h02_pending_session_capture();
-        let telemetry = Arc::clone(&studio.session_performance.as_ref().unwrap().telemetry);
-        let project_frame = telemetry.project_frame.load(Ordering::Acquire);
-        let trace_end = project_frame;
-        let old_map = studio.project.tempo_map.clone();
-        let expected_end_tick = old_map.tick_at_frame(trace_end.saturating_sub(1), RATE).unwrap();
-        let mut queued_map = old_map.clone();
-        queued_map
-            .insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap())
-            .unwrap();
-        let queued_meters = vec![(0, daw_core::TimeSignature::new(3, 4).unwrap())];
-        telemetry.session_trace_end.store(trace_end, Ordering::Release);
-        telemetry.project_frame.store(trace_end + 128, Ordering::Release);
-        studio.pending_performance_scene = Some(PendingPerformanceScene {
-            ticket: 7,
-            frame: trace_end,
-            scene: Some(2),
-            map: queued_map,
-            meters: queued_meters,
-        });
-        telemetry.session_scene_applied.store(7, Ordering::Release);
+        studio.error = Some("arrangement record queue is full. try again.".into());
 
-        studio.stop_after_stream_failure();
+        let (rate_changed, had_session_take) = studio.restart_after_pulse_auto_stall(
+            |_| 44_100,
+            |studio| studio.error = None,
+        );
 
-        assert!(studio.session_performance.is_none());
-        assert!(studio.pending_performance_scene.is_none());
-        assert_eq!(studio.project.tempo_map, old_map);
-        assert!(studio.project.meter_changes.is_empty());
-        assert!(studio.session_scene.is_none());
-        let clip = &studio.project.tracks[0].clips[0];
-        assert_eq!(clip.start.ticks() + clip.duration.ticks(), expected_end_tick);
+        assert!(rate_changed && had_session_take);
+        assert!(studio.error.is_none());
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
     }
 
     #[test]
@@ -1363,7 +1358,7 @@ mod session_performance_tests {
             mix, ending: true, return_to_arrangement: false, failure: None,
         };
         let (start, end) = capture.bounds().unwrap();
-        capture.drain().unwrap();
+        capture.drain(capture.bounds()).unwrap();
         let end = end.unwrap();
         let before = studio.project.clone();
         assert_eq!(

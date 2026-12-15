@@ -49,17 +49,18 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
-        // Audio-health/device-loss handling can run before the usual UI poll.
-        // A live capture resolves its pending scene against one cutoff before
-        // publishing; without one, apply any acknowledged scene normally.
         if self.session_performance.is_some() {
+            // The take retains telemetry and trace readers after stream teardown.
+            // Stop the callback before reading its final scene and trace state.
+            self.driver = None;
+            self.parked_driver = None;
             self.finish_session_performance_after_stream_loss();
         } else {
             self.poll_performance_scene();
+            self.driver = None;
+            self.parked_driver = None;
         }
         self.pending_performance_scene = None;
-        self.driver = None;
-        self.parked_driver = None;
         self.spatial_ui.readers.clear();
         self.spatial_ui.resident_bytes = 0;
         self.spatial_ui.previous_bytes = 0;
