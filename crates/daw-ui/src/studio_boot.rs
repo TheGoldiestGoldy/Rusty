@@ -244,6 +244,11 @@ fn boot_audio_rate(backend: Backend, preferred: Option<u32>, jack_rate: Option<u
     }
 }
 
+fn audio_open_failure_message(error: &str) -> String {
+    let reason = error.strip_prefix("no supported audio output: ").unwrap_or(error);
+    format!("no supported audio output opened: {reason}")
+}
+
 enum AudioBootMessage {
     Rate(u32),
     Driver(Result<Box<AudioDriver>, String>),
@@ -454,11 +459,9 @@ impl Boot {
                     self.seq.advance(stage, 0.6);
                 }
                 AudioBootMessage::Driver(Err(error)) => {
-                    let reason = error
-                        .strip_prefix("no supported audio output: ")
-                        .unwrap_or(&error);
-                    // The compact failure panel has two lines. Lead with the device and action.
-                    self.seq.fail(stage, reason);
+                    // Keep the failed stage explicit while retaining the
+                    // backend's actionable reason in the compact panel.
+                    self.seq.fail(stage, audio_open_failure_message(&error));
                 }
             }
         }
@@ -1245,6 +1248,25 @@ mod boot_tests {
         assert_eq!(boot_audio_rate(Backend::Alsa, Some(48_000), None, || 44_100), 48_000);
         assert_eq!(boot_audio_rate(Backend::Alsa, None, None, || 44_100), 44_100);
         assert_eq!(boot_audio_rate(Backend::Jack, Some(48_000), Some(96_000), || 44_100), 96_000);
+    }
+
+    #[test]
+    fn no_output_boot_failure_keeps_the_stage_and_backend_reason() {
+        let message = audio_open_failure_message(
+            "no supported audio output: JACK: server is not running",
+        );
+        let now = Instant::now();
+        let mut seq = BootSequence::new();
+        seq.start(BootStage::AudioEngine, now);
+        seq.fail(BootStage::AudioEngine, message);
+
+        assert_eq!(
+            seq.failure(),
+            Some((
+                BootStage::AudioEngine,
+                "no supported audio output opened: JACK: server is not running",
+            ))
+        );
     }
 
     fn finish_work(seq: &mut BootSequence, now: Instant) {

@@ -5123,11 +5123,22 @@ impl eframe::App for Studio {
                     self.status = "audio clock changed: rebuilding graph at new rate".into();
                     self.restart_for_edit();
                 } else {
+                    let had_session_take = self.session_performance.is_some();
                     self.drop_all_drivers();
                     self.playing = false;
+                    let take_outcome = if had_session_take {
+                        self.error.take().unwrap_or_else(|| self.status.clone())
+                    } else {
+                        String::new()
+                    };
+                    let detail = if had_session_take {
+                        format!(" {take_outcome}")
+                    } else {
+                        " the project was not modified.".into()
+                    };
                     self.error = Some(format!(
-                        "playback stream stalled at {} Hz. check the interface clock and pulseaudio output. the project was not modified.",
-                        self.sample_rate
+                        "playback stream stalled at {} Hz. check the interface clock and pulseaudio output.{detail}",
+                        self.sample_rate,
                     ));
                     self.status = "audio device stopped delivering buffers".into();
                 }

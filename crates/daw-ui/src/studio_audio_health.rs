@@ -437,7 +437,7 @@ impl Studio {
                 _ => self.backend,
             };
             let lost = LostOutput { id, label: info.device.clone(), backend, jack_route: info.jack_route.clone() };
-            let had_take = self.recorder.is_some();
+            let had_take = self.recorder.is_some() || self.session_performance.is_some();
             self.stop_after_stream_failure();
             let outcome = if had_take { self.error.take().unwrap_or_else(|| self.status.clone()) } else { String::new() };
             if backend == self.backend && backend != Backend::PulseAudio {

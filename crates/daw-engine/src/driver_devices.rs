@@ -405,7 +405,9 @@ impl JackGraph {
 
     pub fn stream_clients(&self, capture: bool) -> BTreeSet<String> {
         // CPAL 0.18 creates one client per stream and JACK disambiguates
-        // another input from this process by adding a suffix.
+        // another stream from this process by adding a suffix. The caller's
+        // before/after diff accepts one new client only, so concurrent opens
+        // within this process remain ambiguous and fail closed.
         let direction = if capture { "in" } else { "out" };
         let prefix = format!("cpal_client_{}_{direction}", std::process::id());
         let first = format!("{direction}_0");
@@ -655,6 +657,28 @@ mod tests {
         assert_eq!(retry(&graph).unwrap().unpatched_channels(), 2);
         graph.ports.insert(format!("{client}-02:out_0"), vec![]);
         assert!(retry(&graph).is_none());
+    }
+
+    #[test]
+    fn h02_stream_client_inventory_excludes_foreign_processes() {
+        let pid = std::process::id();
+        let foreign_pid = if pid > 1 { pid - 1 } else { pid + 1 };
+        let own = format!("cpal_client_{pid}_out");
+        let own_second = format!("{own}-01");
+        let foreign = format!("cpal_client_{foreign_pid}_out");
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        for client in [&own, &own_second, &foreign] {
+            graph.ports.insert(format!("{client}:out_0"), Vec::new());
+        }
+
+        assert_eq!(
+            graph.stream_clients(false),
+            BTreeSet::from([own, own_second]),
+        );
     }
 
     #[test]

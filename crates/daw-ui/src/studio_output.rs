@@ -49,8 +49,11 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
-        if self.session_performance.take().is_some() {
-            self.error = Some("arrangement recording interrupted by the audio device".into());
+        if self.session_performance.is_some() {
+            // A dead stream may never acknowledge EndSessionTrace. Close the
+            // capture at the last completed callback and publish it before
+            // dropping its telemetry and trace readers.
+            self.finish_session_performance_after_stream_loss();
         }
         self.pending_performance_scene = None;
         self.driver = None;

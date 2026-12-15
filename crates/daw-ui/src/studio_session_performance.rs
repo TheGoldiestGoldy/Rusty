@@ -12,6 +12,7 @@ struct SessionPerformanceCapture {
     telemetry: Arc<daw_engine::engine::EngineTelemetry>,
     graph_swaps: u64,
     awaiting_fresh_graph: bool,
+    interrupted_end: Option<u64>,
     tracks: Vec<TracedSessionTrack>,
     mix: Option<SessionMixCapture>,
     ending: bool,
@@ -47,9 +48,15 @@ impl SessionPerformanceCapture {
             .then(|| self.telemetry.session_trace_start.load(Ordering::Relaxed))?
             .checked_sub(1)
             .map(|start| {
-                let end = self.telemetry.session_trace_end.load(Ordering::Acquire).checked_sub(1);
+                let end = self.telemetry.session_trace_end.load(Ordering::Acquire)
+                    .checked_sub(1)
+                    .or(self.interrupted_end);
                 (start, end)
             })
+    }
+
+    fn finish_at_last_completed_frame(&mut self) {
+        self.interrupted_end = Some(self.telemetry.project_frame.load(Ordering::Acquire));
     }
 
     fn graph_changed(&self) -> bool {
@@ -380,6 +387,7 @@ impl Studio {
         self.session_performance = Some(SessionPerformanceCapture {
             ticket, graph_swaps, telemetry, tracks, mix, ending: false, return_to_arrangement: false, failure: None,
             awaiting_fresh_graph: fresh,
+            interrupted_end: None,
         });
         self.status = "recording session to arrangement".into();
         true
@@ -406,7 +414,7 @@ impl Studio {
         if take.failure.is_none() {
             take.failure = take.drain().err();
         }
-        let stopped = take.graph_changed();
+        let stopped = take.interrupted_end.is_some() || take.graph_changed();
         if !stopped && !transport_stopped && ended.is_none() {
             let failed = take.failure.is_some();
             self.session_performance = Some(take);
@@ -431,9 +439,15 @@ impl Studio {
             if take.return_to_arrangement {
                 self.back_to_arrangement();
             }
-        } else if !self.playing {
+        } else if !self.playing && take.interrupted_end.is_none() {
             self.start_midi_monitor();
         }
+    }
+
+    fn finish_session_performance_after_stream_loss(&mut self) {
+        let Some(take) = self.session_performance.as_mut() else { return };
+        take.finish_at_last_completed_frame();
+        self.poll_arrangement_performance();
     }
 
     fn publish_arrangement_performance(
@@ -727,6 +741,7 @@ mod session_performance_tests {
         let [(id, reader)] = std::mem::take(&mut studio.session_trace_readers).try_into().ok().unwrap();
         let mut capture = SessionPerformanceCapture {
             ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0, awaiting_fresh_graph: false,
+            interrupted_end: None,
             tracks: vec![TracedSessionTrack {id, reader, material, events: Vec::new()}],
             mix: None, ending: true, return_to_arrangement: false, failure: None,
         };
@@ -910,6 +925,7 @@ mod session_performance_tests {
             ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0, awaiting_fresh_graph: false,
             tracks: vec![TracedSessionTrack {id, reader, material: [(2, clip)].into(), events: Vec::new()}],
             mix: None, ending: false, return_to_arrangement: false, failure: None,
+            interrupted_end: None,
         });
         studio.set_backend(Backend::Alsa);
         assert_eq!(studio.backend, Backend::PulseAudio);
@@ -930,6 +946,61 @@ mod session_performance_tests {
     }
 
     #[test]
+    fn h02_output_loss_publishes_pending_session_capture_once_and_restores_it() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Performance", Tempo::default());
+        let mut track = Track::new(1, "Instrument", TrackKind::Midi);
+        let mut clip = captured_midi_clip(2, 0, PPQ);
+        clip.session_capture = None;
+        track.session_slots.insert(1, clip.clone());
+        studio.project.tracks.push(track);
+        studio.next_id = 3;
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+
+        let (mut control, mut renderer) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+        control.immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 }).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        control.launch_session(launch).unwrap();
+        renderer.process_interleaved(&mut [0.0; 1024 * 2], 2);
+        let (id, reader) = studio.session_trace_readers.pop().unwrap();
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry: Arc::clone(control.telemetry()),
+            graph_swaps: 0,
+            awaiting_fresh_graph: false,
+            interrupted_end: None,
+            tracks: vec![TracedSessionTrack {
+                id,
+                reader,
+                material: [(2, clip)].into(),
+                events: Vec::new(),
+            }],
+            mix: None,
+            ending: false,
+            return_to_arrangement: false,
+            failure: None,
+        });
+
+        studio.stop_after_stream_failure();
+        studio.stop_after_stream_failure();
+
+        assert!(studio.session_performance.is_none());
+        assert!(!studio.playing);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1, "{:?}", studio.error);
+        assert!(studio.project.tracks[0].clips[0].session_capture.is_some());
+        assert!(studio.status.contains("recorded 1 performance clips to arrangement"));
+        assert!(studio.error.is_none());
+
+        let bytes = project_to_json(&studio.project, true).unwrap();
+        let restored = load_project_bytes(&bytes).unwrap().project;
+        assert_eq!(restored.tracks[0].clips.len(), 1);
+        assert!(restored.tracks[0].clips[0].session_capture.is_some());
+    }
+
+    #[test]
     fn stopped_monitor_keeps_the_driver_parked_until_arrangement_capture_finishes() {
         let mut studio = Studio::with_sample_rate(48_000);
         let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
@@ -937,6 +1008,7 @@ mod session_performance_tests {
             ticket: 1,
             telemetry: Arc::clone(control.telemetry()),
             graph_swaps: 0, awaiting_fresh_graph: false,
+            interrupted_end: None,
             tracks: Vec::new(),
             mix: None,
             ending: true,
@@ -1031,6 +1103,7 @@ mod session_performance_tests {
         let mut capture = SessionPerformanceCapture {
             ticket: 1, telemetry: Arc::clone(control.telemetry()),
             graph_swaps: 0, awaiting_fresh_graph: false,
+            interrupted_end: None,
             tracks: studio.session_trace_readers.drain(..).map(|(id, reader)| TracedSessionTrack {
                 id, reader,
                 material: studio.project.tracks.iter().find(|track| track.id == id).unwrap()

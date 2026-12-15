@@ -580,6 +580,7 @@ mod plugins_menu_tests {
             telemetry: Arc::clone(control.telemetry()),
             graph_swaps: 0,
             awaiting_fresh_graph: false,
+            interrupted_end: None,
             tracks: Vec::new(),
             mix: None,
             ending: false,
