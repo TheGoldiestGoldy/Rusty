@@ -49,8 +49,15 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
-        if self.session_performance.take().is_some() {
-            self.error = Some("arrangement recording interrupted by the audio device".into());
+        // Audio-health/device-loss handling can run before the usual UI poll.
+        // Apply a callback-acknowledged scene clock before converting any
+        // captured project frames to Arrangement ticks.
+        self.poll_performance_scene();
+        if self.session_performance.is_some() {
+            // A dead stream may never acknowledge EndSessionTrace. Close the
+            // capture at the last completed callback and publish it before
+            // dropping its telemetry and trace readers.
+            self.finish_session_performance_after_stream_loss();
         }
         self.pending_performance_scene = None;
         self.driver = None;
@@ -89,7 +96,8 @@ impl Studio {
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
-                && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
+                && (!matches!(parked.backend, Backend::Alsa | Backend::Jack)
+                    || parked.driver.fallback_reason().is_none())
                 && parked.driver.info().sample_rate == config.sample_rate
                 && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {

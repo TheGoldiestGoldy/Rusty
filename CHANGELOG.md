@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 14 December 2026 · H02 playback routes
+
+- ALSA startup respects the saved rate. Settings can switch a failed raw PCM to its matching plughw profile with explicit confirmation.
+- The footer identifies backend fallback and missing JACK links. A stopped stereo stream can connect to a single named front pair in Settings → Audio.
+
 ## 14 December 2026 · LV2 insertion (H05)
 
 - The track picker and Channel insertion gaps now accept LV2 alongside CLAP and VST3. Drag a bundle onto a track to add a compatible class. If you delete the track during inspection, Rusty explains why the insert stopped.

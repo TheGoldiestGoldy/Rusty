@@ -1286,7 +1286,9 @@ impl Studio {
                 let chosen = std::mem::replace(&mut self.backend, previous);
                 self.set_backend(chosen);
             }
-            ui.label(egui::RichText::new("OUTPUT").font(eg_mono(9.5)).color(EG_ASH));
+            let fallback = self.current_audio_driver().is_some_and(|driver| driver.fallback_reason().is_some());
+            let (label, color) = if fallback { ("REQUESTED", EG_AMBER) } else { ("OUTPUT", EG_ASH) };
+            ui.label(egui::RichText::new(label).font(eg_mono(9.5)).color(color));
         });
         save
     }

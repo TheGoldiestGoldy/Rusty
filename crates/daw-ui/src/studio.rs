@@ -3738,7 +3738,10 @@ impl Studio {
         if !record_performance {
             self.status = self.current_audio_driver().map_or_else(
                 || "playing".into(),
-                |driver| format!("playing through {}", driver.info().backend),
+                |driver| {
+                    let info = driver.info();
+                    playback_route_status(&info.backend, info.jack_route.as_ref())
+                },
             );
         }
     }
@@ -5108,23 +5111,36 @@ impl eframe::App for Studio {
                 self.status = "recording stopped: output clock lost".into();
             } else if stalled {
                 // A rate chosen in Settings is kept; only AUTO follows the server.
-                let rate = if self.backend == Backend::PulseAudio
+                let had_session_take = self.session_performance.is_some();
+                let pulse_auto = self.backend == Backend::PulseAudio
                     && self.recorder.is_none()
-                    && self.settings.preferred_sample_rate.is_none()
-                {
-                    Some(Self::negotiate_sample_rate())
+                    && self.settings.preferred_sample_rate.is_none();
+                let (rate_changed, finalized_session_take) = if pulse_auto {
+                    self.restart_after_pulse_auto_stall(
+                        |_| Self::negotiate_sample_rate(),
+                        |studio| studio.restart_for_edit(),
+                    )
                 } else {
-                    None
+                    (false, false)
                 };
-                if rate.is_some_and(|new_rate| new_rate != self.sample_rate) {
-                    self.status = "audio clock changed: rebuilding graph at new rate".into();
-                    self.restart_for_edit();
-                } else {
-                    self.drop_all_drivers();
+                if !rate_changed {
+                    if !finalized_session_take {
+                        self.drop_all_drivers();
+                    }
                     self.playing = false;
+                    let take_outcome = if had_session_take {
+                        self.error.take().unwrap_or_else(|| self.status.clone())
+                    } else {
+                        String::new()
+                    };
+                    let detail = if had_session_take {
+                        format!(" {take_outcome}")
+                    } else {
+                        " the project was not modified.".into()
+                    };
                     self.error = Some(format!(
-                        "playback stream stalled at {} Hz. check the interface clock and pulseaudio output. the project was not modified.",
-                        self.sample_rate
+                        "playback stream stalled at {} Hz. check the interface clock and pulseaudio output.{detail}",
+                        self.sample_rate,
                     ));
                     self.status = "audio device stopped delivering buffers".into();
                 }
