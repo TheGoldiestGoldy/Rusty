@@ -823,16 +823,15 @@ mod tests {
             promote_realtime: false,
             ..DriverConfig::default()
         };
-        let requested = select_device(Backend::Jack, &config, 1, None)
-            .err()
-            .expect("isolated JACK must fail discovery")
-            .to_string();
+        let Err(requested) = select_device(Backend::Jack, &config, 1, None) else {
+            panic!("isolated JACK must fail discovery");
+        };
         let error = AudioDriver::start(builder.build().unwrap(), &config)
             .err()
             .unwrap()
             .to_string();
         assert!(
-            error.contains("Jack") && error.contains(&requested),
+            error.contains("Jack") && error.contains(&requested.to_string()),
             "{error}"
         );
         assert!(error.contains("Alsa"), "{error}");
