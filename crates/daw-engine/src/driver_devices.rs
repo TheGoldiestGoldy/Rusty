@@ -660,6 +660,22 @@ mod tests {
     }
 
     #[test]
+    fn h02_sole_same_process_candidate_fails_closed_until_stereo_complete() {
+        let client = format!("cpal_client_{}_out-01", std::process::id());
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        graph.ports.insert(format!("{client}:out_0"), Vec::new());
+        let before = BTreeSet::new();
+
+        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_none());
+        graph.ports.insert(format!("{client}:out_1"), Vec::new());
+        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_some());
+    }
+
+    #[test]
     fn h02_stream_client_inventory_excludes_foreign_processes() {
         let pid = std::process::id();
         let foreign_pid = if pid > 1 { pid - 1 } else { pid + 1 };
