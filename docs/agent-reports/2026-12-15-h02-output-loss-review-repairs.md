@@ -1,67 +1,58 @@
 # H02 review repair handoff · 2026-12-15
 
-**Writer checkpoint:** 2026-12-15 03:10 UTC · OpenCode (SubQ); usage, reset and effort unknown.
+**Writer checkpoint:** 2026-12-15 04:05 UTC · OpenCode (SubQ Savant 1.4 Free); usage, reset and effort unknown.
 
-**State:** The repair candidate is committed as `a46bf98dce4b3e7e6708fe172664b791adff4b00` (tree `0d6ffe9dbebefef9cbf6582bde2d890d0832411f`) on `codex/h02-playback`, with this report carried in a following documentation commit. It is **not yet independently reviewed**. Do not treat it as CI-verified, approved, merged or installed. PR #177 remains open/draft.
+**State:** Second independent-review repair round on `codex/h02-playback`. Source commit `4d25f159a2d1de0b3bf222e5849aa10d3e4c0e2c` (tree `8b766b298a2011c1eaa86b2309de1ef06c710285`) is local; this report is carried in a following documentation commit. Not re-reviewed yet. PR #177 remains open/draft: not merged, installed or owner-accepted.
 
 ## Branch and ownership
 
 - Branch: `codex/h02-playback`
-- Source commit for the repair: `a46bf98dce4b3e7e6708fe172664b791adff4b00`, tree `0d6ffe9dbebefef9cbf6582bde2d890d0832411f`, parent `9c2ddc3da7810113b85df0cf8267e1557bd89c3e` (tree `c21abc5aab54782d23e81c2ce4dfc4a98cda9668`)
 - Base/live main: `ef3a5f4ea3955ba31030ac4ddd219b6ea3a9186f`
-- PR #177 was open/draft; the inherited eight hosted checks passed on the previous head `9c2ddc3`. There is no CI result yet for `a46bf98`.
-- The independent review on `9c2ddc3` requested changes over same-process JACK preview attribution. No independent reviewer has assessed `a46bf98`.
-- No merge, installation, owner acceptance or PR-body change occurred before this report.
+- Head reviewed by the independent H02R reviewer: `aecde16798c7d6156a745bd6affe0fde057e215c`, tree `695633006a90e58450f34dd204adf887a620c016`
+- Current source repair: `4d25f15`, parent `aecde16`
+- PR #177 was open/draft. Hosted CI on `aecde16` passed all eight checks. No hosted result exists for `4d25f15` yet.
 - Coordinator remains paused/product-disabled. No other worktree, installed app or user project was changed.
 
-## Scoped changes in the dirty source diff
+## Independent verdict on aecde16
 
-1. **Acknowledged scene state on output loss** — `studio_output.rs` polls the pending performance scene before finalizing a Session trace. `studio_session_performance.rs` can read the capture's telemetry after the normal and parked drivers are gone. An acknowledged tempo/meter update is applied before frame-to-tick conversion; an unacknowledged update is discarded. Added acknowledged and unacknowledged output-loss regressions. Existing publication/restoration coverage also ran.
-2. **Pulse AUTO watchdog ordering** — `studio_audio_health.rs` adds a testable helper that finalizes and publishes the pending Session capture before sample-rate negotiation and restart. `studio.rs` uses it on the Pulse AUTO stall path and avoids finalizing twice. The regression asserts publication precedes both closures.
-3. **JACK preview ownership** — `studio_factory.rs` gives only SamplePreviewer a process-unique CPAL JACK client via `cpal::platform::JackHost::output_device_with_name`; other default hosts keep the existing output path. `daw-ui` enables CPAL's existing `jack` feature. `driver_devices.rs` preserves the recovered preview-prefix patch and includes a regression excluding a sole preview-only same-PID candidate. Existing unique playback, ambiguous playback and foreign-PID cases ran. No broad JACK routing or engine playback-host changes were made.
+**REQUEST_CHANGES**, base `ef3a5f4`, head `aecde16`, tree `6956330`. Three P2 findings:
 
-The boot-error wording repair is already in committed head `9c2ddc3` (`studio_boot.rs`) and was tested by the prior writer; that file is not part of this dirty diff. No production engine callback/RT implementation changed. The `daw-engine` edits here are the JACK preview prefix export and device inventory/test.
+1. The scene acknowledgement and the capture cutoff were read at different instants, and a mid-capture scene boundary re-maps frames that were rendered under the old map.
+2. A failed take publication is erased by a successful PulseAudio AUTO rate-change restart.
+3. The JACK preview-attribution repair is unreachable, its naming does not take effect, and its regression cannot fail.
 
-### Dirty paths and per-file binary diff SHA-256
+## Repairs in 4d25f15
 
-These are source diffs against the prior head `9c2ddc3`; all eight source hashes were re-verified byte-for-byte in the assigned worktree before committing `a46bf98`, and `driver_devices.rs` is the exact previously recovered patch and must not be reset or reapplied.
+1. **Scene cutoff consistency** (`studio_output.rs`, `studio_session_performance.rs`). Stream-loss finalization now reads the last completed project frame and the scene acknowledgement once, sets that cutoff directly, and applies a pending scene map only when the acknowledgement matches **and** the cutoff is past the scene boundary. A cutoff at or before the boundary was rendered entirely with the old map and keeps it. New regression `h02_output_loss_discards_acknowledged_scene_after_the_cutoff`; the acknowledged and unacknowledged cases still pass.
+2. **Publication failure across restart** (`studio_audio_health.rs`). Before a Pulse AUTO rate-change restart, a publication error is taken aside and restored after the restart, combined with any restart error. New regression `h02_pulse_auto_watchdog_keeps_a_failed_publication_across_restart` forces an overlap publication failure and asserts the error survives a simulated successful reopen.
+3. **JACK preview attribution removed** (`studio_factory.rs`, `Cargo.toml`, `driver.rs`, `driver_devices.rs` reverted to `9c2ddc3`). CPAL 0.18.2's Linux `default_host()` returns PipeWire, then PulseAudio, then ALSA; JACK is never the default (`~/.cargo/registry/src/*/cpal-0.18.2/src/platform/mod.rs:832-850`). `JackHost::output_device_with_name` only assigns the host name and then returns an already-created device whose client name was fixed at `Host::new` (`host/jack/mod.rs:44-58,82-85`, `host/jack/device.rs:75-83`), so the audition stream would still be `cpal_client_{pid}_out`. The added regression could not fail if the branch were deleted. The dead branch, the redundant `jack` feature declaration (`daw-engine/Cargo.toml:13` already enables it) and the preview-prefix export/test are therefore removed. The exact recovered patch remains preserved outside the tree at `/home/johnny/.local/state/rusty-launch/20261215.Ylmdti/H02-interrupted.patch` (SHA-256 `b4002ffc195f91296254c2e6e0dcd8c94d07016ddc7d295924a1cfc781d2d06d`) and was not reapplied.
+   The remaining inventory protections are unchanged and tested: only `cpal_client_{pid}_{direction}` clients count, one unique new complete client is required, and foreign-PID or ambiguous clients fail closed.
 
-| Path | Binary diff SHA-256 |
-| --- | --- |
-| `crates/daw-engine/src/driver.rs` | `353627cb6354e6a7e1721141f9f9840343d8ff935af9652e6d8b54e19cb8c3d2` |
-| `crates/daw-engine/src/driver_devices.rs` | `b4002ffc195f91296254c2e6e0dcd8c94d07016ddc7d295924a1cfc781d2d06d` |
-| `crates/daw-ui/Cargo.toml` | `80319d782d85b1aad3d9b012b68dc9a7af785926f3f3ef8cdb284938c734ede8` |
-| `crates/daw-ui/src/studio.rs` | `839c944507d0f1a8bcbedcabc4b15b44c09d3f6572b37e3e48f35de977d28e42` |
-| `crates/daw-ui/src/studio_audio_health.rs` | `b288276db3e7d87e3dbd14a679369973a8b16ccbce6b70866a0c489255e9f0b6` |
-| `crates/daw-ui/src/studio_factory.rs` | `2440b8ea93a5507cbb7e3d6873e7e5e108624b6d10c362ae0c5331ec92b0ece2` |
-| `crates/daw-ui/src/studio_output.rs` | `79c2cea1daba2f76cdcb175c80b2ad7af0dce21f358f8b90f26505297759aa11` |
-| `crates/daw-ui/src/studio_session_performance.rs` | `83195acc70f05999e3eab2f6ec512775736c91fc373ac0913425cd8a8bc74c63` |
-| `docs/agent-reports/2026-12-15-h02-output-loss-review-repairs.md` | Documentation-only local diff; SHA-256 is recorded in the latest live H02 handoff entry. |
-
-There is no reviewed head yet. `a46bf98` is the source commit; the final PR head includes this report commit and is recorded in the live H02 handoff.
-
-## Verification on the uncommitted candidate
+## Verification on 4d25f15
 
 | Check | Command / result |
 | --- | --- |
-| Focused engine H02 tests | `/home/johnny/Desktop/Rustie-launch-plan/rusty-cargo +1.97.0 test --locked --jobs 2 -p daw-engine h02_` — 3 passed, 0 failed, 1 ignored. Covers same-PID preview exclusion, unique/ambiguous new playback, and foreign-PID exclusion. |
-| Isolated fallback reason | Existing test binary `/home/johnny/.cache/rusty-build/target/debug/deps/daw_engine-eeaf564d12dd926a --exact driver::tests::h02_failed_fallback_preserves_requested_backend_and_reason --ignored --nocapture` — 1 passed. Environment used a private ALSA null config (`pcm.!default { type null }`), unique nonexistent `JACK_DEFAULT_SERVER=h02-no-live-<pid>` with `JACK_NO_START_SERVER=1`, nonexistent private Pulse socket, private PipeWire/XDG/runtime directories and nonexistent private D-Bus socket. ALSA logged failed control probes for `hw:0`–`hw:3`; the test passed and did not open a playback stream. |
-| Focused UI H02 tests | `/home/johnny/Desktop/Rustie-launch-plan/rusty-cargo +1.97.0 test --locked --jobs 2 -p daw-ui h02_` — 6 passed, 0 failed. Includes both scene-ack cases, take publish/restore, Pulse AUTO order and JACK route status. |
-| Full engine unit suite | Existing exact-head test binary `/home/johnny/.cache/rusty-build/target/debug/deps/daw_engine-eeaf564d12dd926a --test-threads 2` — 484 passed, 0 failed, 6 ignored; 153.80 s. No Cargo rebuild. Driver-start tests were ignored. |
-| Full UI unit suite | Existing test binary was started with `--quiet --test-threads 2`, then interrupted with SIGINT (exit 130) after ALSA `snd_pcm_dmix_open: unable to open slave` messages. Detection began at 87/717; by signal delivery it had reported progress to 522/717. No final summary. This broad suite attempted to probe/open the host default ALSA PCM and is **not** a passing result. Do not rerun without explicit authorization and a genuinely isolated test environment. No successful stream or audible playback was observed. |
-| Rust format | `/home/johnny/Desktop/Rustie-launch-plan/rusty-cargo +1.97.0 fmt --all -- --check` — exit 0. |
-| Diff whitespace | `git diff --check ef3a5f4ea3955ba31030ac4ddd219b6ea3a9186f` — exit 0. |
-| Changed-crate strict Clippy | `/home/johnny/Desktop/Rustie-launch-plan/rusty-cargo +1.97.0 clippy --locked --jobs 2 -p daw-engine -p daw-ui --all-targets -- -D warnings` — exit 0. |
-| Script/license/notices checks | Re-run at this resumption on the committed source tree: `python3 -m unittest discover -s scripts/tests` 25 passed; `python3 scripts/check-license-compliance.py` passed; `python3 scripts/generate-third-party-notices.py --check` passed. |
-| Handoff integrity | Before commit, every source diff was re-hashed with `git diff HEAD --binary -- <path> \| sha256sum`; all eight matched the previous handoff table and `driver_devices.rs` matched `H02-interrupted.patch` (`b4002ffc...`). |
-| Workspace/release/hardware gates | Not run on this candidate. No build at the 60 GB ceiling, no hardware test, no live server, physical listening, or install. |
+| Rust format | `rusty-cargo +1.97.0 fmt --all -- --check` — exit 0 |
+| Diff whitespace | `git diff --check ef3a5f4...` — exit 0 |
+| Focused engine H02 | `-p daw-engine h02_` — 2 passed, 0 failed, 1 ignored (isolated fallback) |
+| Focused UI H02 | `-p daw-ui h02_` — 8 passed, 0 failed (six inherited plus the two new regressions) |
+| Strict Clippy | `-p daw-engine -p daw-ui --all-targets -- -D warnings` — exit 0 |
+| Scripts | `python3 -m unittest discover -s scripts/tests` — 25 passed |
+| Licences | `python3 scripts/check-license-compliance.py` — passed |
+| Notices | `python3 scripts/generate-third-party-notices.py --check` — passed |
+| Engine package suite | Not rerun after the revert. Reused evidence: 484/0/6 ran at `aecde16`; the reverted driver source is byte-identical to `9c2ddc3`, where the package suite passed 483/0/6 and the debug RT target 76/1. |
+| Full UI suite | **No passing result.** An earlier run attempted the host default ALSA PCM and was interrupted (exit 130) with no summary. Do not rerun without an isolated environment. |
+| Workspace/release/route/hardware | Not run on this candidate: 55.71/60 GB storage and busy AIR. No hardware, listening, latency or real device-loss test. |
 
-An initial focused UI compile used the wrong CPAL path (`cpal::JackHost`) and failed E0433. The workspace-resolved CPAL 0.18.2 public re-export is `cpal::platform::JackHost`; the code now uses that path and the focused UI tests passed. No source change followed the successful focused UI build, except this report and Handoff documentation.
+## Found, not fixed
+
+- **Mid-capture scene conversion is single-map.** `publish_arrangement_performance` converts the whole captured span with the current tempo map (`tick_at_frame` at `studio_clip_management.rs:492`, `tick_to_frame` at `studio.rs:4505`). If a tempo/meter scene changes inside a take, frames before the boundary are re-mapped. The same conversion is used by the normal Session-to-Arrangement path, so this predates and extends beyond H02's bounded stream-loss repair; a piecewise conversion would be a separate change.
+- Loop-enabled recording still stalls at 0.00 s (reproduced on installed main and the candidate; separate issue).
+- The Playback mockup asks the JACK driver to identify the connected server; the UI shows the driver plus peer labels but no server name (design gap).
+- `restart_stream` can refuse a MIDI take with timing and leave `playing` true without a stall message on the rate-change path (pre-existing, untested).
 
 ## Storage, safety and next action
 
-The last fresh guard before Clippy reported **55.71/60 GB**. The Clippy wrapper's post-check also reported **55.71/60 GB**; the UI test binary run did not build. At this resumption the storage guard again reported **55.71/60 GB**. No artifact cleanup/archive/removal occurred, and no Cargo build was started.
+Storage guard reported **55.71/60 GB** before and after this round; no Cargo growth beyond the shared target and no cleanup/archive/removal. No live audio was launched; no `/dev/snd`, audio server, AIR/PCH interface, system route or user project was touched.
 
-No live audio was intentionally launched. The isolated fallback test logged unavailable ALSA control probes. The full UI suite emitted default-PCM ALSA open failures, so it was stopped; disclose this and do not claim zero host-audio probing. AIR, system services, coordinator state, and other worktrees were not modified.
-
-**Next agent:** resume only H02 after confirming current ownership, coordinator pause, main/base, PR and storage. Preserve all eight source diffs exactly, especially the `driver_devices.rs` hash above. Inspect this report, the live review verdict/ledger and the source diff. The existing H02 authorization covers the repair through an updated draft PR, one fresh independent read-only review and CI/findings follow-through; continue those steps without an owner relay. Before any build, rerun the storage guard and estimate peak growth. The dirty candidate has no CI or independent verdict: commit/push only after completing the applicable remaining checks (including script/license/notices checks), then refresh PR #177 and bind review plus hosted checks to the exact candidate SHA/tree. Do not rerun the full UI suite; its ALSA open failures and incomplete result are documented above. Keep PR #177 draft/open; no merge/install. Physical AIR testing remains deferred while the interface is busy, and live audio must not be interrupted.
+**Next agent:** push `4d25f15` plus this report, update PR #177, and send the exact new head back to the same independent reviewer for recheck. Do not merge or install; hardware/listening remains deferred while AIR is busy.
