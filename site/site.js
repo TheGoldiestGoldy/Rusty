@@ -2,16 +2,35 @@
   // Hero sound toggle
   const v = document.getElementById("heroVideo");
   const t = document.getElementById("soundToggle");
-  if (v && t) {
-    t.addEventListener("click", () => {
-      v.muted = !v.muted;
-      if (!v.muted) v.play();
-      t.textContent = v.muted ? "SOUND OFF" : "SOUND ON";
-      t.setAttribute("aria-pressed", String(!v.muted));
+  let current = null;
+  function setSound(on) {
+    if (!v || !t) return;
+    v.muted = !on;
+    t.textContent = on ? "SOUND ON" : "SOUND OFF";
+    t.setAttribute("aria-pressed", String(on));
+  }
+  function playPreview(media) {
+    document.dispatchEvent(new Event("rusty-preview-start"));
+    if (media !== v) setSound(false);
+    if (current && current !== media && current !== v) current.pause();
+    current = media;
+    media.play().catch(() => {
+      if (media === v) setSound(false);
     });
   }
-  // Instrument previews: one at a time
-  let current = null;
+  document.addEventListener("rusty-sequencer-start", () => {
+    setSound(false);
+    if (current && current !== v) current.pause();
+  });
+  if (v && t) {
+    t.addEventListener("click", () => {
+      if (!v.muted) { setSound(false); return; }
+      v.currentTime = 0;
+      setSound(true);
+      playPreview(v);
+    });
+  }
+  // Instrument previews and the full arrangement share one transport.
   document.querySelectorAll(".card[data-src]").forEach((card) => {
     const btn = card.querySelector(".play");
     const bar = document.createElement("div");
@@ -25,17 +44,26 @@
     audio.addEventListener("timeupdate", () => {
       fill.style.width = (100 * audio.currentTime / (audio.duration || 1)) + "%";
     });
-    const reset = () => { card.classList.remove("playing"); btn.textContent = "▶"; btn.classList.remove("on"); };
-    audio.addEventListener("ended", reset);
-    audio.addEventListener("pause", reset);
+    const name = card.querySelector(".code").textContent;
+    function showPlaying(playing) {
+      card.classList.toggle("playing", playing);
+      btn.textContent = playing ? "Ⅱ" : "▶";
+      btn.classList.toggle("on", playing);
+      btn.setAttribute("aria-label", (playing ? "Pause " : "Play ") + name);
+    }
+    showPlaying(false);
+    audio.addEventListener("play", () => showPlaying(true));
+    audio.addEventListener("pause", () => showPlaying(false));
+    audio.addEventListener("error", () => showPlaying(false));
     btn.addEventListener("click", () => {
-      if (!audio.paused) { audio.pause(); return; }
-      if (current && current !== audio) current.pause();
-      current = audio;
-      audio.play();
-      card.classList.add("playing");
-      btn.textContent = "■";
-      btn.classList.add("on");
+      if (audio.paused) playPreview(audio);
+      else audio.pause();
+    });
+    card.querySelectorAll("[data-bar]").forEach((cue) => {
+      cue.addEventListener("click", () => {
+        audio.currentTime = (Number(cue.dataset.bar) - 1) * 4 * 60 / 112;
+        playPreview(audio);
+      });
     });
   });
   // Donation links are filled in from one place.
