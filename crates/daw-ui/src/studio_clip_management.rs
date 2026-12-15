@@ -714,6 +714,7 @@ impl Studio {
         if self.view == View::Session {
             let Some((track, clip)) = self.selected_clip_pair() else { return false };
             self.clip_clipboard = vec![(track.id, clip.clone())];
+            self.editor_clipboard_text = Some("rusty clips · 1".into());
             self.status = "session clip copied".into();
             return true;
         }
@@ -724,6 +725,7 @@ impl Studio {
             self.error = Some("select clips to copy".into());
             return false;
         }
+        self.editor_clipboard_text = Some(format!("rusty clips · {}", clips.len()));
         self.clip_clipboard = clips;
         self.status = "copied selection. ctrl+v pastes at the playhead.".into();
         true

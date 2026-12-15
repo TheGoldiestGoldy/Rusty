@@ -992,14 +992,24 @@ impl Studio {
                             egui::Button::new("split").shortcut_text("s"))
                             .help("SPLIT", "cut the selected clip in two at the playhead.")
                             .clicked() { action = Some("split_clip"); ui.close(); }
-                        if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("delete").shortcut_text("del"))
-                            .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
-                            .clicked() { action = Some("delete_clip"); ui.close(); }
-                        ui.separator();
-                        // Note commands share the piano roll's single owner.
                         let note_target = self.piano_editable_clip().is_some();
                         let has_notes = note_target && !self.piano_selection.is_empty();
+                        let (label, help, enabled) = match self.edit_focus {
+                            EditFocus::Clips if self.midi_detail_owns_edits() =>
+                                ("delete notes", "delete only the selected notes.", has_notes),
+                            EditFocus::Clips =>
+                                ("delete clips", "delete the selected clips.", self.selected_clip.is_some()),
+                            EditFocus::Automation =>
+                                ("delete points", "delete the selected automation points.", !self.automation_selected.is_empty()),
+                            EditFocus::Channel =>
+                                ("delete", "select notes, clips or automation points first.", false),
+                        };
+                        if ui.add_enabled(enabled && !self.settings.open && !self.show_devices
+                                && self.piano_tool_dialog.is_none(),
+                            egui::Button::new(label).shortcut_text("del"))
+                            .help("DELETE", help)
+                            .clicked() { action = Some("delete_selection"); ui.close(); }
+                        ui.separator();
                         if ui.add_enabled(has_notes,
                             egui::Button::new("copy notes").shortcut_text("ctrl+c"))
                             .help("COPY NOTES", "copy the selected notes with the rests inside the selection.")
@@ -1140,7 +1150,7 @@ impl Studio {
             Some("paste_clip") => self.paste_clip(),
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
-            Some("delete_clip") => self.delete_selected_clip(),
+            Some("delete_selection") => self.delete_edit_selection(),
             Some("copy_notes") => {
                 self.piano_keyboard_focus = true;
                 self.piano_note_owned = true;

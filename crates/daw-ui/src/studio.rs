@@ -471,9 +471,9 @@ pub struct Studio {
     piano_span: Option<PianoSpan>,
     piano_phrase: Option<PianoPhrase>,
     piano_insertion: Option<i64>,
-    /// Text the OS clipboard receives after a note copy, so hosts that only
+    /// Text the OS clipboard receives after a note or clip copy, so hosts that only
     /// forward Ctrl+V when the clipboard is non-empty still emit Paste.
-    piano_clipboard_text: Option<String>,
+    editor_clipboard_text: Option<String>,
     piano_keyboard_focus: bool,
     /// Last editing owner was the MIDI note editor, not an Arrangement clip.
     /// Persists across menu pointer presses and is restored with history.
@@ -1318,7 +1318,7 @@ impl Studio {
             piano_span: None,
             piano_phrase: None,
             piano_insertion: None,
-            piano_clipboard_text: None,
+            editor_clipboard_text: None,
             piano_keyboard_focus: false,
             piano_note_owned: false,
             piano_quantize,
@@ -4471,7 +4471,7 @@ impl Studio {
         self.piano_span = None;
         self.piano_insertion = None;
         self.piano_phrase = None;
-        self.piano_clipboard_text = None;
+        self.editor_clipboard_text = None;
         self.piano_keyboard_focus = false;
         self.piano_note_owned = false;
         self.piano_scroll_clip = None;
@@ -4805,10 +4805,10 @@ impl Studio {
             )
         });
         let piano_shortcut = self.handle_piano_shortcut(ctx);
-        let piano_clipboard = self.handle_piano_clipboard_shortcut(ctx);
-        if let Some(text) = self.piano_clipboard_text.take() {
+        let clipboard = self.handle_editor_clipboard_shortcut(ctx);
+        if let Some(text) = self.editor_clipboard_text.take() {
             // egui-winit only forwards Paste when the system clipboard is
-            // non-empty, so a note copy leaves a short description there.
+            // non-empty, so a note or clip copy leaves a short description there.
             ctx.copy_text(text);
         }
         let tool_modal = self.piano_tool_dialog.is_some();
@@ -4825,9 +4825,6 @@ impl Studio {
             (
                 command,
                 input.modifiers.shift,
-                input.key_pressed(egui::Key::C),
-                input.key_pressed(egui::Key::V),
-                input.key_pressed(egui::Key::X),
                 input.key_pressed(egui::Key::D),
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Q),
@@ -4852,13 +4849,10 @@ impl Studio {
         if !tool_modal && !ctx.wants_keyboard_input() {
             self.handle_midi_capture_shortcut(ctx);
         }
-        if !piano_shortcut && !piano_clipboard && !tool_modal && !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !clipboard && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
                 shift,
-                key_c,
-                key_v,
-                key_x,
                 key_d,
                 key_s,
                 key_q,
@@ -4881,8 +4875,8 @@ impl Studio {
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
             let window_open = self.settings.open || self.show_devices;
             if command {
-                if !midi_owns_keys && !window_open {
-                    self.edit_shortcut(key_c, key_v, key_x, key_d);
+                if key_d && !midi_owns_keys && !window_open {
+                    self.edit_shortcut(false, false, false, true);
                 }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
                 // semitone, Ctrl+Shift by an octave.
@@ -4900,14 +4894,8 @@ impl Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete && !midi_owns_keys && !window_open {
-                    // Automation focus keeps Delete even when the last point
-                    // just went away; Channel focus never deletes its clip.
-                    match self.edit_focus {
-                        EditFocus::Automation => self.delete_selected_automation_points(),
-                        EditFocus::Channel => {}
-                        EditFocus::Clips => self.delete_selected_clip(),
-                    }
+                if key_delete && !midi_owns_keys {
+                    self.delete_edit_selection();
                 }
                 if key_s && self.view == View::Arrangement && !window_open {
                     self.split_selected_clip();

@@ -14,6 +14,12 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-15 H04 menu and gesture repair.** Review of draft #176 at `db74ff95665b`
+found wrong-object deletion, hover paste and duplicate note starts. Six new regressions
+failed on that revision. All 54 focused tests passed after repair, including an additional
+native clipboard check. See the [repair report](docs/agent-reports/2026-12-15-h04-gesture-report.md)
+and H04 Resume for the exact-head qualification and independent review status.
+
 **2026-12-14 H04 transpose follow-up.** A multi-clip regression on PR #176 at
 `17503c420144` confirmed an occupied pitch could be overwritten by a duplicate at the
 same start. Arrow semitone and octave moves now reject the whole gesture before a write
