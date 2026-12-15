@@ -38,12 +38,12 @@ The follow-up H02R returned REQUEST_CHANGES with one P2 and one P3.
 
 Focused UI H02 now passes 9/9; focused engine H02 passes 3/3 (+1 ignored).
 
-## Verification on 4d25f15
+## Verification on 30b67f9
 
 | Check | Command / result |
 | --- | --- |
 | Rust format | `rusty-cargo +1.97.0 fmt --all -- --check` — exit 0 |
-| Diff whitespace | `git diff --check ef3a5f4...` — exit 0 |
+| Diff whitespace | `git diff --check aecde16...` — exit 0 |
 | Focused engine H02 | `-p daw-engine h02_` — 3 passed, 0 failed, 1 ignored (including sole-candidate incomplete-pair coverage) |
 | Focused UI H02 | `-p daw-ui h02_` — 9 passed, 0 failed (including the trace-end cutoff regression) |
 | Strict Clippy | `-p daw-engine -p daw-ui --all-targets -- -D warnings` — exit 0 |
@@ -53,6 +53,10 @@ Focused UI H02 now passes 9/9; focused engine H02 passes 3/3 (+1 ignored).
 | Engine package suite | Not rerun after the revert. Reused evidence: 484/0/6 ran at `aecde16`; the reverted driver source is byte-identical to `9c2ddc3`, where the package suite passed 483/0/6 and the debug RT target 76/1. |
 | Full UI suite | **No passing result.** An earlier run attempted the host default ALSA PCM and was interrupted (exit 130) with no summary. Do not rerun without an isolated environment. |
 | Workspace/release/route/hardware | Not run on this candidate: 55.71/60 GB storage and busy AIR. No hardware, listening, latency or real device-loss test. |
+
+## Final H02R recheck
+
+The independent read-only recheck **APPROVED** source `30b67f90da4b1312cfc74cad622f0ef52f6c2ca4` at follow-up head `d72593b6107907ab70246526399f46233d475b9f` (tree `b092d7bf60027a3ffb43dbedb2d4fbe62141e21d`), base merged H02 source `aecde16798c7d6156a745bd6affe0fde057e215c` (tree `695633006a90e58450f34dd204adf887a620c016`). It confirmed the trace-end cutoff repair and sole-candidate regression, and found no blocking issue. Hardware, listening, full workspace/release, route and hosted checks on the follow-up remain unverified.
 
 ## Found, not fixed
 
