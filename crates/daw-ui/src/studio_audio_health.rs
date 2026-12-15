@@ -59,6 +59,213 @@ fn playback_route_status(backend: &str, route: Option<&daw_engine::driver::JackR
     }
 }
 
+/// The first line of an ALSA device description: "card, device".
+fn output_first_line(label: &str) -> &str {
+    label.lines().next().unwrap_or(label).trim()
+}
+
+/// The named ALSA card an exact PCM identity belongs to, from `CARD=<name>`.
+/// Virtual PCMs such as `default` have no card.
+fn alsa_card(id: &cpal::DeviceId) -> Option<&str> {
+    if id.host() != cpal::HostId::Alsa {
+        return None;
+    }
+    let (_, address) = id.id().split_once(':')?;
+    let card = address.split(',').next()?.trim().strip_prefix("CARD=")?;
+    (!card.is_empty()).then_some(card)
+}
+
+/// A recognizable hardware family for the short list. This only decides
+/// presentation order: every identity stays reachable under all outputs.
+fn recognizable_output(label: &str) -> Option<&'static str> {
+    let lower = label.to_lowercase();
+    if lower.contains("air 192") || lower.contains("air192") {
+        Some("AIR 192|6")
+    } else if (lower.contains("hda intel") || lower.contains("built-in") || lower.contains("sof-hda"))
+        && !lower.contains("hdmi")
+        && !lower.contains("digital")
+        && !lower.contains("iec958")
+    {
+        Some("built-in audio")
+    } else {
+        None
+    }
+}
+
+/// The short-list name: the family tag plus the device part of the
+/// description, e.g. "AIR 192|6 · USB Audio".
+fn output_short_label(tag: &str, label: &str) -> String {
+    let detail = output_first_line(label).split_once(',').map_or("", |(_, device)| device.trim());
+    if detail.is_empty() {
+        tag.to_owned()
+    } else {
+        format!("{tag} · {detail}")
+    }
+}
+
+/// The ALSA device index in an exact PCM identity, for a stable choice.
+fn device_index(id: &cpal::DeviceId) -> u32 {
+    id.id().split(',').find_map(|part| part.trim().strip_prefix("DEV=")).and_then(|index| index.parse().ok()).unwrap_or(0)
+}
+
+/// The representative PCM of one card: an analog raw hardware identity
+/// first, then its plug/alias forms. The other aliases are not equivalent
+/// and remain listed under all outputs.
+fn primary_output<'a>(choices: &'a [daw_engine::driver::DeviceChoice], card: &str) -> Option<&'a daw_engine::driver::DeviceChoice> {
+    let of_card = || choices.iter().filter(|choice| alsa_card(&choice.id) == Some(card));
+    let analog = || of_card().filter(|choice| {
+        let lower = choice.label.to_lowercase();
+        !lower.contains("hdmi") && !lower.contains("digital") && !lower.contains("iec958") && !lower.contains("s/pdif")
+    });
+    let main = || analog().filter(|choice| !choice.label.to_lowercase().contains("headphone"));
+    let pick = |choices: &mut dyn Iterator<Item = &'a daw_engine::driver::DeviceChoice>, prefix: &str| {
+        choices.filter(|choice| choice.id.id().starts_with(prefix)).min_by_key(|choice| device_index(&choice.id))
+    };
+    pick(&mut main(), "hw:")
+        .or_else(|| pick(&mut main(), "plughw:"))
+        .or_else(|| pick(&mut main(), "front:"))
+        .or_else(|| main().min_by_key(|choice| device_index(&choice.id)))
+        .or_else(|| pick(&mut of_card(), "hw:"))
+        .or_else(|| of_card().next())
+}
+
+/// One selectable ALSA output. `unavailable` marks a saved identity that is
+/// no longer enumerated; it is still shown and can never be rewritten silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutputEntry {
+    id: cpal::DeviceId,
+    label: String,
+    unavailable: bool,
+}
+
+impl OutputEntry {
+    fn shown(&self, exact: bool) -> String {
+        let suffix = if self.unavailable { " (unavailable)" } else { "" };
+        if exact {
+            format!("{} · {}{suffix}", self.label, self.id.id())
+        } else {
+            format!("{}{suffix}", self.label)
+        }
+    }
+}
+
+/// The grouped ALSA output menu. Built only from the background probe's
+/// cached list: nothing is enumerated or opened while painting.
+#[derive(Default)]
+struct OutputMenu {
+    auto_label: String,
+    pinned: Option<OutputEntry>,
+    primary: Vec<OutputEntry>,
+    all: Vec<OutputEntry>,
+}
+
+impl OutputMenu {
+    fn entry(&self, id: &cpal::DeviceId) -> Option<&OutputEntry> {
+        self.pinned.iter().chain(&self.primary).chain(&self.all).find(|entry| entry.id == *id)
+    }
+
+    /// Every distinct identity in menu order, for tests and hit checks.
+    #[cfg(test)]
+    fn identities(&self) -> Vec<&cpal::DeviceId> {
+        self.pinned.iter().chain(&self.primary).chain(&self.all).map(|entry| &entry.id).collect()
+    }
+}
+
+/// Group the enumerated outputs into the short list and all outputs. The
+/// saved pin keeps its exact identity even when the device is gone.
+fn build_output_menu(
+    choices: &[daw_engine::driver::DeviceChoice],
+    pinned: Option<&cpal::DeviceId>,
+    lost_label: Option<&str>,
+) -> OutputMenu {
+    let default = choices.iter().find(|choice| choice.id.id() == "default");
+    let mut menu = OutputMenu {
+        auto_label: default.map_or_else(|| "auto · system default".into(), |choice| {
+            format!("auto · {}", output_first_line(&choice.label))
+        }),
+        ..OutputMenu::default()
+    };
+    let mut cards: Vec<(&'static str, &str)> = Vec::new();
+    for choice in choices {
+        let (Some(card), Some(tag)) = (alsa_card(&choice.id), recognizable_output(&choice.label)) else { continue };
+        if cards.iter().any(|(known, _)| *known == tag) {
+            continue;
+        }
+        cards.push((tag, card));
+    }
+    cards.sort_by_key(|(tag, _)| usize::from(*tag != "AIR 192|6"));
+    for (tag, card) in cards {
+        if let Some(choice) = primary_output(choices, card) {
+            menu.primary.push(OutputEntry {
+                id: choice.id.clone(),
+                label: output_short_label(tag, &choice.label),
+                unavailable: false,
+            });
+        }
+    }
+    if let Some(id) = pinned
+        && !menu.primary.iter().any(|entry| entry.id == *id)
+    {
+        let known = choices.iter().any(|choice| choice.id == *id);
+        let label = choices.iter().find(|choice| choice.id == *id)
+            .map(|choice| format!("saved output · {}", output_first_line(&choice.label)))
+            .or_else(|| lost_label.map(|label| format!("saved output · {label}")))
+            .unwrap_or_else(|| format!("saved output · {}", id.id()));
+        menu.pinned = Some(OutputEntry { id: id.clone(), label, unavailable: !known });
+    }
+    for choice in choices {
+        if choice.id.id() == "default"
+            || pinned == Some(&choice.id)
+            || menu.primary.iter().any(|entry| entry.id == choice.id)
+        {
+            continue;
+        }
+        menu.all.push(OutputEntry {
+            id: choice.id.clone(),
+            label: output_first_line(&choice.label).to_owned(),
+            unavailable: false,
+        });
+    }
+    menu
+}
+
+/// Draw one group of output entries. `exact` rows keep the full PCM identity
+/// visible so identical display names stay distinguishable.
+fn output_menu_entries<'a>(
+    ui: &mut egui::Ui,
+    picked: &mut Option<Option<cpal::DeviceId>>,
+    entries: impl IntoIterator<Item = &'a OutputEntry>,
+    selected: Option<&cpal::DeviceId>,
+    exact: bool,
+) {
+    for entry in entries {
+        let response = ui.selectable_label(selected == Some(&entry.id), entry.shown(exact))
+            .on_hover_text(format!("{} · {}", entry.label, entry.id));
+        if response.clicked() {
+            *picked = Some(Some(entry.id.clone()));
+            ui.close();
+        }
+    }
+}
+
+/// True when a saved ALSA output exists and the opened stream is not it
+/// (or no stream is open). Auto never counts as a saved choice.
+fn saved_output_differs(saved: Option<&cpal::DeviceId>, actual: Option<&str>) -> bool {
+    let Some(id) = saved else { return false };
+    actual.map(str::to_owned) != Some(id.to_string())
+}
+
+/// Plain channel names for an opened output. Every playback route is a
+/// stereo pair, so two channels are always 1+2.
+fn output_channel_layout(channels: u16) -> String {
+    match channels {
+        0 => "no channels".into(),
+        1 => "mono · channel 1".into(),
+        2 => "stereo · channels 1+2".into(),
+        count => format!("{count} channels · 1–{count}"),
+    }
+}
+
 /// What the background probe found.
 #[derive(Default)]
 struct DeviceProbe {
@@ -298,32 +505,66 @@ impl Studio {
         self.status = "using jack default connections".into();
     }
 
+    /// The saved pin's display label, from the probe list or the loss record.
+    fn pinned_output_label(&self) -> Option<String> {
+        let id = self.settings.alsa_output.as_ref()?;
+        self.audio_health.outputs.iter().find(|choice| choice.id == *id)
+            .map(|choice| output_first_line(&choice.label).to_owned())
+            .or_else(|| self.audio_health.lost_device.as_ref()
+                .filter(|lost| lost.id.as_ref() == Some(id))
+                .map(|lost| lost.label.clone()))
+    }
+
     fn audio_route_controls(&mut self, ui: &mut egui::Ui) {
         if self.backend == Backend::Alsa {
-            let selected = self.settings.alsa_output.as_ref();
-            let label = selected.map_or_else(|| "auto (alsa default first)".into(), |id| {
-                self.audio_health.outputs.iter().find(|choice| choice.id == *id)
-                    .map_or_else(|| format!("{id} (unavailable)"), |choice| choice.label.clone())
+            let menu = build_output_menu(
+                &self.audio_health.outputs,
+                self.settings.alsa_output.as_ref(),
+                self.pinned_output_label().as_deref(),
+            );
+            let selected = self.settings.alsa_output.clone();
+            let current = selected.as_ref().map_or_else(|| menu.auto_label.clone(), |id| {
+                menu.entry(id).map_or_else(|| {
+                    let suffix = if menu.pinned.as_ref().is_some_and(|entry| entry.unavailable) { " (unavailable)" } else { "" };
+                    format!("{}{suffix}", id.id())
+                }, |entry| entry.shown(false))
             });
             let mut picked = None;
             let editable = !self.audio_take_active() && self.settings.calibration_job.is_none();
-            ui.add_enabled_ui(editable, |ui| {
-                egui::ComboBox::from_id_salt("alsa_output_route").selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
-                    if ui.selectable_label(selected.is_none(), "auto (alsa default first)").clicked() {
-                        picked = Some(None);
-                    }
-                    for choice in &self.audio_health.outputs {
-                        if choice.id.id() != "default"
-                            && ui.selectable_label(selected == Some(&choice.id), format!("{} · {}", choice.label, choice.id.id())).clicked()
+            let combo = ui.add_enabled_ui(editable, |ui| {
+                egui::ComboBox::from_id_salt("alsa_output_route")
+                    .width(ui.available_width().min(340.0))
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        eg_menu_body(ui);
+                        if ui.selectable_label(selected.is_none(), &menu.auto_label)
+                            .on_hover_text("follow the system default output. the exact pcm is shown here and the opened route below.")
+                            .clicked()
                         {
-                            picked = Some(Some(choice.id.clone()));
+                            picked = Some(None);
+                            ui.close();
                         }
-                    }
-                }).response.help("ALSA OUTPUT", "choose a remembered pcm identity or let rusty use the system default.");
+                        output_menu_entries(ui, &mut picked, menu.pinned.iter(), selected.as_ref(), true);
+                        if !menu.primary.is_empty() {
+                            ui.separator();
+                        }
+                        output_menu_entries(ui, &mut picked, menu.primary.iter(), selected.as_ref(), false);
+                        if !menu.all.is_empty() {
+                            // A labelled section, not a collapsing header: a click
+                            // inside a combo popup closes it, so a header could not
+                            // stay open for a second choice.
+                            ui.separator();
+                            ui.label(eg_menu_title(&format!("all outputs · {}", menu.all.len())))
+                                .on_hover_text("every enumerated pcm identity, including aliases and virtual devices, with its exact id.");
+                            output_menu_entries(ui, &mut picked, menu.all.iter(), selected.as_ref(), true);
+                        }
+                    }).response
+                    .help("ALSA OUTPUT", "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases and virtual devices.")
             });
+            self.settings_anchor(ui, "output", combo.inner.rect);
             if self.current_audio_driver().is_none() && self.audio_health.lost_device.is_none()
                 && self.hardware_outputs.device.is_none() && self.audio_health.pinned_output.is_none()
-                && let Some(id) = selected.and_then(matching_plughw)
+                && let Some(id) = selected.as_ref().and_then(matching_plughw)
                 && self.audio_health.outputs.iter().any(|choice| choice.id == id)
             {
                 ui.horizontal_wrapped(|ui| {
@@ -348,6 +589,19 @@ impl Studio {
         {
             self.use_jack_default_connections();
         }
+        // The saved choice and the opened route are separate facts: show the
+        // saved one when the stream runs somewhere else (or nowhere).
+        if self.backend == Backend::Alsa
+            && let Some(id) = self.settings.alsa_output.clone()
+        {
+            let pin = id.to_string();
+            let actual = self.current_audio_driver().map(|driver| driver.info().device_id.clone());
+            if saved_output_differs(Some(&id), actual.as_deref()) {
+                let label = self.pinned_output_label().unwrap_or_else(|| id.id().to_string());
+                eg_value_row(ui, "selected", &format!("{} · {}", id.id(), label))
+                    .on_hover_text(format!("{pin} · the saved output is kept even while it is unavailable."));
+            }
+        }
         if let Some(driver) = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver)) {
             let info = driver.info();
             let route = info.jack_route.as_ref().map(daw_engine::driver::JackRoute::peer_label);
@@ -357,11 +611,20 @@ impl Studio {
                 None if info.backend == "Jack" => "jack output unknown. check ports or restart audio.",
                 None => &info.device_id,
             };
-            // ALSA hardware and plug profiles can share a display name.
+            // ALSA hardware and plug profiles can share a display name, so
+            // the exact identity leads there; channels are named separately
+            // from the device.
             let device = info.device.trim();
-            let shown = if info.backend == "Jack" || device.is_empty() || info.backend == "Alsa" { actual } else { device };
-            eg_value_row(ui, "output", shown).on_hover_text(format!(
-                "{} · {} · {actual}", info.backend, info.device));
+            let shown = if info.backend == "Jack" {
+                actual.to_owned()
+            } else if info.backend == "Alsa" {
+                let identity = if info.device_id.is_empty() { device } else { &info.device_id };
+                format!("{identity} · {}", output_channel_layout(info.channels))
+            } else {
+                device.to_owned()
+            };
+            eg_value_row(ui, "output", &shown).on_hover_text(format!(
+                "{} · {} · {} · {}", info.backend, info.device, info.device_id, output_channel_layout(info.channels)));
             if let Some(route) = &info.jack_route {
                 let missing = route.unpatched_channels();
                 if missing == 2 && info.channels == 2
@@ -857,5 +1120,202 @@ mod audio_health_tests {
         assert_eq!(studio.driver_config().buffer_frames, 64);
         studio.audio_health.server_rate = Some(44_100);
         assert_eq!(studio.play_sample_rate(), 44_100, "no pactl call on Play");
+    }
+
+    fn choice(id: &str, label: &str) -> daw_engine::driver::DeviceChoice {
+        daw_engine::driver::DeviceChoice {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, id),
+            label: label.into(),
+        }
+    }
+
+    /// The real identities on the AIR machine, with their repeated display names.
+    fn fixture_outputs() -> Vec<daw_engine::driver::DeviceChoice> {
+        vec![
+            choice("default", "Default ALSA Output (currently PulseAudio Sound Server)"),
+            choice("sysdefault", "Default Audio Device"),
+            choice("sysdefault:CARD=A6", "AIR 192 6, USB Audio\nDefault Audio Device"),
+            choice("front:CARD=A6,DEV=0", "AIR 192 6, USB Audio\nFront output / input"),
+            choice("hw:CARD=A6,DEV=0", "AIR 192 6, USB Audio\nDirect hardware device without any conversions"),
+            choice("plughw:CARD=A6,DEV=0", "AIR 192 6, USB Audio\nHardware device with all software conversions"),
+            choice("iec958:CARD=A6,DEV=0", "AIR 192 6, USB Audio\nIEC958 (S/PDIF) Digital Audio Output"),
+            choice("usbstream:CARD=A6", "AIR 192 6\nUSB Stream Output"),
+            choice("front:CARD=PCH,DEV=0", "HDA Intel PCH, ALC887-VD Analog\nFront output / input"),
+            choice("hw:CARD=PCH,DEV=0", "HDA Intel PCH, ALC887-VD Analog\nDirect hardware device without any conversions"),
+            choice("hw:CARD=PCH,DEV=1", "HDA Intel PCH, ALC887-VD Digital\nDirect hardware device without any conversions"),
+            choice("hdmi:CARD=PCH,DEV=3", "HDA Intel PCH, HDMI 0\nHDMI Audio Output"),
+            choice("surround51:CARD=NVidia,DEV=3", "HDA NVidia, HDMI 0\nHDMI Audio Output"),
+        ]
+    }
+
+    #[test]
+    fn h03_short_output_list_leads_with_auto_air_and_builtin_and_keeps_every_id() {
+        let outputs = fixture_outputs();
+        let menu = build_output_menu(&outputs, None, None);
+        assert_eq!(menu.auto_label, "auto · Default ALSA Output (currently PulseAudio Sound Server)");
+        assert_eq!(menu.primary.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(),
+            ["AIR 192|6 · USB Audio", "built-in audio · ALC887-VD Analog"]);
+        assert_eq!(menu.primary[0].id.id(), "hw:CARD=A6,DEV=0");
+        assert_eq!(menu.primary[1].id.id(), "hw:CARD=PCH,DEV=0");
+        let listed = menu.identities();
+        for output in &outputs {
+            let count = listed.iter().filter(|id| **id == &output.id).count();
+            if output.id.id() == "default" {
+                assert_eq!(count, 0, "auto is the default pcm's selector");
+            } else {
+                assert_eq!(count, 1, "{} stays reachable exactly once", output.id.id());
+            }
+        }
+    }
+
+    #[test]
+    fn h03_duplicate_display_names_stay_distinct_by_exact_id() {
+        let outputs = vec![
+            choice("front:CARD=A6,DEV=0", "AIR 192 6, USB Audio"),
+            choice("hw:CARD=A6,DEV=0", "AIR 192 6, USB Audio"),
+        ];
+        let menu = build_output_menu(&outputs, None, None);
+        assert_eq!(menu.primary[0].id.id(), "hw:CARD=A6,DEV=0");
+        assert_eq!(menu.all.len(), 1);
+        assert_eq!(menu.all[0].shown(true), "AIR 192 6, USB Audio · front:CARD=A6,DEV=0");
+    }
+
+    #[test]
+    fn h03_an_absent_pin_stays_identifiable_and_is_not_rewritten() {
+        let outputs = fixture_outputs();
+        let pin = cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=A6,DEV=0");
+        let menu = build_output_menu(&outputs, Some(&pin), Some("AIR 192|6"));
+        assert_eq!(menu.entry(&pin).unwrap().id, pin);
+        assert!(!menu.entry(&pin).unwrap().unavailable);
+        let gone: Vec<_> = outputs.into_iter().filter(|output| output.id != pin).collect();
+        let menu = build_output_menu(&gone, Some(&pin), Some("AIR 192|6"));
+        let entry = menu.pinned.as_ref().unwrap();
+        assert_eq!(entry.id, pin);
+        assert!(entry.unavailable);
+        assert_eq!(entry.shown(true), "saved output · AIR 192|6 · hw:CARD=A6,DEV=0 (unavailable)");
+        assert!(menu.auto_label.starts_with("auto · "));
+    }
+
+    #[test]
+    fn h03_a_saved_virtual_pcm_is_promoted_once_with_its_exact_id() {
+        let outputs = fixture_outputs();
+        let pin = cpal::DeviceId::new(cpal::HostId::Alsa, "usbstream:CARD=A6");
+        let menu = build_output_menu(&outputs, Some(&pin), None);
+        assert_eq!(menu.pinned.as_ref().unwrap().id, pin);
+        assert!(!menu.pinned.as_ref().unwrap().unavailable);
+        assert_eq!(menu.identities().iter().filter(|id| **id == &pin).count(), 1);
+    }
+
+    #[test]
+    fn h03_no_headphone_endpoint_is_invented() {
+        let menu = build_output_menu(&fixture_outputs(), None, None);
+        assert!(!menu.identities().iter().any(|id| id.id().to_lowercase().contains("headphone")));
+        // An independently addressable headphone PCM is kept, but never promoted
+        // over the main analog output.
+        let mut outputs = fixture_outputs();
+        outputs.push(choice("hw:CARD=A6,DEV=1", "AIR 192 6, USB Audio\nHeadphones"));
+        let menu = build_output_menu(&outputs, None, None);
+        assert_eq!(menu.primary[0].id.id(), "hw:CARD=A6,DEV=0");
+        assert!(menu.all.iter().any(|entry| entry.id.id() == "hw:CARD=A6,DEV=1"));
+    }
+
+    #[test]
+    fn h03_device_order_does_not_change_the_short_list() {
+        let outputs = fixture_outputs();
+        let mut reversed = outputs.clone();
+        reversed.reverse();
+        let forward = build_output_menu(&outputs, None, None);
+        let backward = build_output_menu(&reversed, None, None);
+        let labels = |menu: &OutputMenu| menu.primary.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&forward), labels(&backward));
+        let identities = |menu: &OutputMenu| {
+            let mut ids: Vec<String> = menu.identities().iter().map(|id| id.id().to_owned()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(identities(&forward), identities(&backward));
+    }
+
+    #[test]
+    fn h03_channel_names_distinguish_device_from_channels() {
+        assert_eq!(output_channel_layout(0), "no channels");
+        assert_eq!(output_channel_layout(1), "mono · channel 1");
+        assert_eq!(output_channel_layout(2), "stereo · channels 1+2");
+        assert_eq!(output_channel_layout(6), "6 channels · 1–6");
+    }
+
+    #[test]
+    fn h03_the_saved_route_is_shown_apart_from_the_opened_one() {
+        let pin = cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=A6,DEV=0");
+        assert!(!saved_output_differs(None, Some("alsa:hw:CARD=A6,DEV=0")), "auto has no saved route");
+        assert!(!saved_output_differs(Some(&pin), Some("alsa:hw:CARD=A6,DEV=0")));
+        assert!(saved_output_differs(Some(&pin), Some("alsa:default")));
+        assert!(saved_output_differs(Some(&pin), None), "no stream still names the saved choice");
+    }
+
+    /// One frame of the ALSA route controls with the given pointer keys.
+    fn route_frame(ctx: &egui::Context, studio: &mut Studio, events: Vec<egui::Event>) -> egui::FullOutput {
+        let modifiers = events.iter().find_map(|event| match event {
+            egui::Event::Key { modifiers, .. } => Some(*modifiers),
+            _ => None,
+        }).unwrap_or_default();
+        ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, modifiers, ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.audio_route_controls(ui));
+        })
+    }
+
+    /// Painted text and where its centre sits, so a test can click it.
+    fn painted_text(output: &egui::FullOutput) -> Vec<(String, Pos2)> {
+        output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some((
+                text.galley.text().to_owned(),
+                text.pos + text.galley.rect.center().to_vec2(),
+            )),
+            _ => None,
+        }).collect()
+    }
+
+    fn pointer(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn h03_the_grouped_output_menu_opens_and_selects_the_air_route() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.backend = Backend::Alsa;
+        studio.audio_health.outputs = fixture_outputs();
+        let first = route_frame(&ctx, &mut studio, vec![]);
+        let combo = painted_text(&first).into_iter()
+            .find(|(text, _)| text.starts_with("auto · "))
+            .expect("the closed combo shows auto with its resolved pcm").1;
+        route_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(combo)]);
+        route_frame(&ctx, &mut studio, vec![pointer(combo, true)]);
+        route_frame(&ctx, &mut studio, vec![pointer(combo, false)]);
+        // The popup's contents are painted from the next frame on.
+        let opened = route_frame(&ctx, &mut studio, vec![]);
+        let shown = painted_text(&opened);
+        for expected in ["AIR 192|6 · USB Audio", "built-in audio · ALC887-VD Analog"] {
+            assert!(shown.iter().any(|(text, _)| text == expected), "{expected} missing from {shown:?}");
+        }
+        assert!(shown.iter().any(|(text, _)| text.starts_with("all outputs · ")));
+        // Exact ids disambiguate the repeated display names under all outputs.
+        assert!(shown.iter().any(|(text, _)| text.contains("front:CARD=A6,DEV=0")));
+        let air = shown.iter().find(|(text, _)| text == "AIR 192|6 · USB Audio").unwrap().1;
+        route_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(air)]);
+        route_frame(&ctx, &mut studio, vec![pointer(air, true)]);
+        route_frame(&ctx, &mut studio, vec![pointer(air, false)]);
+        assert_eq!(studio.settings.alsa_output.as_ref().map(cpal::DeviceId::id), Some("hw:CARD=A6,DEV=0"));
+    }
+
+    #[test]
+    fn h03_jack_identities_are_not_read_as_alsa_cards() {
+        let jack = cpal::DeviceId::new(cpal::HostId::Jack, "output");
+        assert_eq!(alsa_card(&jack), None);
+        assert_eq!(alsa_card(&cpal::DeviceId::new(cpal::HostId::Alsa, "default")), None);
+        assert_eq!(alsa_card(&cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=A6,DEV=0")), Some("A6"));
     }
 }

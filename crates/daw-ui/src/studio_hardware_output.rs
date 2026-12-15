@@ -42,8 +42,16 @@ impl HardwareOutputRouting {
     }
 }
 
+/// One stereo playback pair. The output path renders stereo pairs only;
+/// individual mono output channels are not offered.
 fn hardware_pair_label(pair: usize) -> String {
-    format!("out {}–{}", pair * 2 + 1, pair * 2 + 2)
+    format!("out {}+{}", pair * 2 + 1, pair * 2 + 2)
+}
+
+/// The first pair the picker lists. Pair 0 is folded into the default entry
+/// when the default already names that same stereo pair (the master output).
+fn first_listed_pair(default: &str) -> usize {
+    usize::from(default.eq_ignore_ascii_case(&hardware_pair_label(0)))
 }
 
 fn hardware_output_picker(
@@ -63,16 +71,23 @@ fn hardware_output_picker(
     });
     ui.add_enabled_ui(enabled, |ui| {
         egui::ComboBox::from_id_salt(key).width(92.0).selected_text(label).show_ui(ui, |ui| { eg_menu_body(ui);
-            if ui.selectable_label(pair.is_none(), default).clicked() {
+            if ui.selectable_label(pair.is_none(), default)
+                .on_hover_text(if pairs == 1 { "one stereo pair: channels 1+2." } else { "the channel's normal route." })
+                .clicked() {
                 picked = Some(None);
+                ui.close();
             }
-            let first = usize::from(default == "Out 1–2");
-            for choice in first..pairs {
-                if ui.selectable_label(pair == Some(choice), hardware_pair_label(choice)).clicked() {
+            for choice in first_listed_pair(default)..pairs {
+                if ui.selectable_label(pair == Some(choice), hardware_pair_label(choice))
+                    .on_hover_text(format!("stereo pair: channels {}+{}.", choice * 2 + 1, choice * 2 + 2))
+                    .clicked() {
                     picked = Some(Some(choice));
+                    ui.close();
                 }
             }
-        }).response.help("LIVE OUTPUT", "physical playback pair for this session. the saved project and wav export keep the normal stereo mix.");
+        }).response.help("LIVE OUTPUT", format!(
+            "physical playback pair for this session: {pairs} stereo pair(s) of channels on this device, {} total channels. mono output routes are not offered. the saved project and wav export keep the normal stereo mix.",
+            pairs * 2));
     });
     picked
 }
@@ -176,6 +191,15 @@ mod physical_channel_tests {
             assert!(Instant::now() < deadline, "The virtual output did not advance");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn h03_hardware_pairs_are_stereo_and_pair_zero_is_folded_once() {
+        assert_eq!(hardware_pair_label(0), "out 1+2");
+        assert_eq!(hardware_pair_label(2), "out 5+6");
+        assert_eq!(first_listed_pair("to master"), 0, "a track route is not pair 0");
+        assert_eq!(first_listed_pair("out 1+2"), 1, "master's default already names pair 0");
+        assert_eq!(first_listed_pair("OUT 1+2"), 1);
     }
 
     #[test]

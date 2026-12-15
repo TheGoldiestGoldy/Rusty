@@ -740,7 +740,7 @@ impl Studio {
                                     .font(eg_mono(8.5)).color(EG_ASH));
                                 if (output_pairs > 1 || self.hardware_outputs.master.is_some())
                                     && let Some(pair) = hardware_output_picker(ui, "master-output",
-                                        self.hardware_outputs.master, output_pairs, "out 1–2", output_editable)
+                                        self.hardware_outputs.master, output_pairs, "out 1+2", output_editable)
                                 {
                                     output_pick = Some((None, pair));
                                 }
