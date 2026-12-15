@@ -9,8 +9,11 @@ callback change.
 The ALSA output selector in Settings → AUDIO (and the compact audio controls in the devices panel)
 is now grouped instead of one flat list of every PCM:
 
-- **Auto** leads and shows the resolved ALSA default PCM (e.g. `auto · Default ALSA Output
-  (currently PulseAudio Sound Server)`), with its exact id in the hover.
+- **Auto** leads and shows the resolved device. When ALSA's default PCM is the sound server
+  (its description says PulseAudio), the default sink's own description is shown, e.g.
+  `auto · AIR 192 6 Analog Stereo`; otherwise the default PCM description is shown. The hover
+  names the exact PCM (and sink), and a direct ALSA default is never reinterpreted through
+  the sound server.
 - **Recognizable hardware next**: AIR 192|6 and built-in audio when present, each as one exact PCM
   (analog `hw:` device preferred, lowest device index, headphones never promoted over the main pair).
 - **Saved output** stays pinned at the top, with its exact id and `(unavailable)` when it is gone.
@@ -46,7 +49,7 @@ by the in-process egui interaction test instead (`h03_the_grouped_output_menu_op
 |---|---|
 | `cargo fmt --all -- --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass |
-| workspace tests under Xvfb (`RUST_MIN_STACK=16777216`) | **1726 passed, 0 failed, 47 ignored** (daw-ui 738/0/34, daw-engine 484/0/6) |
+| workspace tests under Xvfb (`RUST_MIN_STACK=16777216`) | **1729 passed, 0 failed, 47 ignored** (daw-ui 741/0/34, daw-engine 484/0/6) |
 | release `rt-guard` engine tests | **484 passed, 0 failed, 6 ignored** |
 | `private_alsa_explicit_output_opens_by_id_and_never_uses_the_default_on_loss` | pass (H02 private `rusty-092-alsa.conf`) |
 | `private_alsa_five_channels_preserve_channel_identity` | pass (private five-channel fixture; cwd copy of `virtual-095` with standard ALSA definitions included so hint enumeration works here) |
@@ -66,11 +69,23 @@ playback or listening was performed; the AIR stayed in use by the desktop sessio
 
 - Headphone endpoints are only shown if the driver enumerates them separately; on this machine
   the AIR exposes one shared stereo pair and no separate headphone PCM, so none is invented.
-- Auto names the ALSA `default` PCM identity; resolving that plugin to a card would need extra
-  sound-server I/O and is deliberately not claimed.
+- Auto's resolution comes from the sound server's default sink when ALSA's default is the
+  PulseAudio plugin; on a pure-ALSA machine it shows the default PCM description only.
 - Xvfb could not deliver pointer clicks to the app, so expanded-menu and route-selection captures
   are not available; the in-process egui test exercises them instead.
 - Hardware listening remains unverified (H02's separate gate).
+
+## 4b. Independent review and repairs
+
+H03R (fresh read-only plan-agent session on the authorized subscription) returned
+REQUEST_CHANGES at `52f3ea840493` with two findings, both repaired on this head:
+
+1. Auto did not show the resolved device. It now reads the sound server's default sink
+   description on the probe thread (bounded `pactl`, never on the callback or paint path) and
+   shows it only when ALSA's default PCM is the PulseAudio plugin.
+2. A headphone-only card could be promoted to the short list. `primary_output` no longer falls
+   back to headphone-labelled entries for any card; they stay under All outputs, with a
+   headphone-only regression.
 
 ## 5. What remains and next priorities
 

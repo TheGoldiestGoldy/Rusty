@@ -64,6 +64,36 @@ fn output_first_line(label: &str) -> &str {
     label.lines().next().unwrap_or(label).trim()
 }
 
+/// The default sound-server sink's description, from `pactl info` and
+/// `pactl list sinks`. Pure, so the label can be tested without a server.
+fn default_sink_description(info: &str, sinks: &str) -> Option<String> {
+    let default_name = info.lines().find_map(|line| line.trim().strip_prefix("Default Sink: "))?.trim();
+    let mut name = None;
+    for line in sinks.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("Name: ") {
+            name = Some(value.trim());
+        } else if let Some(value) = line.strip_prefix("Description: ")
+            && name == Some(default_name)
+        {
+            return Some(value.trim().to_owned());
+        }
+    }
+    None
+}
+
+/// Ask the sound server which sink is default. Runs on the probe thread
+/// only, bounded like the sample-rate probe.
+fn sound_server_default() -> Option<String> {
+    let limit = Duration::from_secs(2);
+    let info = command_output_within(Command::new("pactl").arg("info"), limit)?;
+    let sinks = command_output_within(Command::new("pactl").args(["list", "sinks"]), limit)?;
+    if !info.status.success() || !sinks.status.success() {
+        return None;
+    }
+    default_sink_description(&String::from_utf8_lossy(&info.stdout), &String::from_utf8_lossy(&sinks.stdout))
+}
+
 /// The named ALSA card an exact PCM identity belongs to, from `CARD=<name>`.
 /// Virtual PCMs such as `default` have no card.
 fn alsa_card(id: &cpal::DeviceId) -> Option<&str> {
@@ -110,23 +140,24 @@ fn device_index(id: &cpal::DeviceId) -> u32 {
 
 /// The representative PCM of one card: an analog raw hardware identity
 /// first, then its plug/alias forms. The other aliases are not equivalent
-/// and remain listed under all outputs.
+/// and remain listed under all outputs. A card that only enumerates a
+/// headphone endpoint is not promoted: nothing proves it is the main output.
 fn primary_output<'a>(choices: &'a [daw_engine::driver::DeviceChoice], card: &str) -> Option<&'a daw_engine::driver::DeviceChoice> {
     let of_card = || choices.iter().filter(|choice| alsa_card(&choice.id) == Some(card));
-    let analog = || of_card().filter(|choice| {
+    let usable = || of_card().filter(|choice| !choice.label.to_lowercase().contains("headphone"));
+    let analog = || usable().filter(|choice| {
         let lower = choice.label.to_lowercase();
         !lower.contains("hdmi") && !lower.contains("digital") && !lower.contains("iec958") && !lower.contains("s/pdif")
     });
-    let main = || analog().filter(|choice| !choice.label.to_lowercase().contains("headphone"));
     let pick = |choices: &mut dyn Iterator<Item = &'a daw_engine::driver::DeviceChoice>, prefix: &str| {
         choices.filter(|choice| choice.id.id().starts_with(prefix)).min_by_key(|choice| device_index(&choice.id))
     };
-    pick(&mut main(), "hw:")
-        .or_else(|| pick(&mut main(), "plughw:"))
-        .or_else(|| pick(&mut main(), "front:"))
-        .or_else(|| main().min_by_key(|choice| device_index(&choice.id)))
-        .or_else(|| pick(&mut of_card(), "hw:"))
-        .or_else(|| of_card().next())
+    pick(&mut analog(), "hw:")
+        .or_else(|| pick(&mut analog(), "plughw:"))
+        .or_else(|| pick(&mut analog(), "front:"))
+        .or_else(|| analog().min_by_key(|choice| device_index(&choice.id)))
+        .or_else(|| pick(&mut usable(), "hw:"))
+        .or_else(|| usable().next())
 }
 
 /// One selectable ALSA output. `unavailable` marks a saved identity that is
@@ -154,6 +185,7 @@ impl OutputEntry {
 #[derive(Default)]
 struct OutputMenu {
     auto_label: String,
+    auto_help: String,
     pinned: Option<OutputEntry>,
     primary: Vec<OutputEntry>,
     all: Vec<OutputEntry>,
@@ -177,14 +209,22 @@ fn build_output_menu(
     choices: &[daw_engine::driver::DeviceChoice],
     pinned: Option<&cpal::DeviceId>,
     lost_label: Option<&str>,
+    server_default: Option<&str>,
 ) -> OutputMenu {
     let default = choices.iter().find(|choice| choice.id.id() == "default");
-    let mut menu = OutputMenu {
-        auto_label: default.map_or_else(|| "auto · system default".into(), |choice| {
-            format!("auto · {}", output_first_line(&choice.label))
-        }),
-        ..OutputMenu::default()
+    let (auto_label, auto_help) = match default {
+        Some(choice) => {
+            let pcm = output_first_line(&choice.label);
+            // ALSA's default is a plugin. Only when it is the sound server can
+            // its actual destination be named from the server's own default sink.
+            match server_default.filter(|_| pcm.to_lowercase().contains("pulseaudio")) {
+                Some(sink) => (format!("auto · {sink}"), format!("follows the system default: {pcm} → {sink}")),
+                None => (format!("auto · {pcm}"), format!("follows the system default: {pcm}")),
+            }
+        }
+        None => ("auto · system default".into(), "follows the system default output.".into()),
     };
+    let mut menu = OutputMenu { auto_label, auto_help, ..OutputMenu::default() };
     let mut cards: Vec<(&'static str, &str)> = Vec::new();
     for choice in choices {
         let (Some(card), Some(tag)) = (alsa_card(&choice.id), recognizable_output(&choice.label)) else { continue };
@@ -274,6 +314,8 @@ struct DeviceProbe {
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
     server_rate: Option<u32>,
+    /// The sound server's default sink description, when it could be read.
+    server_default: Option<String>,
     #[cfg(feature = "native-pipewire")]
     pipewire_reachable: Option<bool>,
     returned_output: Option<cpal::DeviceId>,
@@ -314,6 +356,8 @@ struct AudioHealthState {
     probed_at: Option<Instant>,
     /// Latest server rate from the probe; Play uses it instead of `pactl`.
     server_rate: Option<u32>,
+    /// Latest default sink description, so Auto can name the real device.
+    server_default: Option<String>,
     #[cfg(feature = "native-pipewire")]
     pipewire_reachable: bool,
 }
@@ -521,6 +565,7 @@ impl Studio {
                 &self.audio_health.outputs,
                 self.settings.alsa_output.as_ref(),
                 self.pinned_output_label().as_deref(),
+                self.audio_health.server_default.as_deref(),
             );
             let selected = self.settings.alsa_output.clone();
             let current = selected.as_ref().map_or_else(|| menu.auto_label.clone(), |id| {
@@ -538,7 +583,7 @@ impl Studio {
                     .show_ui(ui, |ui| {
                         eg_menu_body(ui);
                         if ui.selectable_label(selected.is_none(), &menu.auto_label)
-                            .on_hover_text("follow the system default output. the exact pcm is shown here and the opened route below.")
+                            .on_hover_text(&menu.auto_help)
                             .clicked()
                         {
                             picked = Some(None);
@@ -873,6 +918,7 @@ impl Studio {
                 jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
+                server_default: list_outputs.then(sound_server_default).flatten(),
                 #[cfg(feature = "native-pipewire")]
                 pipewire_reachable: pipewire.map(|config| config.reachable()),
                 returned_output,
@@ -902,6 +948,9 @@ impl Studio {
         }
         if probe.server_rate.is_some() {
             self.audio_health.server_rate = probe.server_rate;
+        }
+        if probe.server_default.is_some() {
+            self.audio_health.server_default = probe.server_default;
         }
         if let Some((backend, outputs)) = probe.outputs && backend == self.backend {
             self.audio_health.outputs = outputs;
@@ -1151,7 +1200,7 @@ mod audio_health_tests {
     #[test]
     fn h03_short_output_list_leads_with_auto_air_and_builtin_and_keeps_every_id() {
         let outputs = fixture_outputs();
-        let menu = build_output_menu(&outputs, None, None);
+        let menu = build_output_menu(&outputs, None, None, None);
         assert_eq!(menu.auto_label, "auto · Default ALSA Output (currently PulseAudio Sound Server)");
         assert_eq!(menu.primary.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(),
             ["AIR 192|6 · USB Audio", "built-in audio · ALC887-VD Analog"]);
@@ -1174,7 +1223,7 @@ mod audio_health_tests {
             choice("front:CARD=A6,DEV=0", "AIR 192 6, USB Audio"),
             choice("hw:CARD=A6,DEV=0", "AIR 192 6, USB Audio"),
         ];
-        let menu = build_output_menu(&outputs, None, None);
+        let menu = build_output_menu(&outputs, None, None, None);
         assert_eq!(menu.primary[0].id.id(), "hw:CARD=A6,DEV=0");
         assert_eq!(menu.all.len(), 1);
         assert_eq!(menu.all[0].shown(true), "AIR 192 6, USB Audio · front:CARD=A6,DEV=0");
@@ -1184,11 +1233,11 @@ mod audio_health_tests {
     fn h03_an_absent_pin_stays_identifiable_and_is_not_rewritten() {
         let outputs = fixture_outputs();
         let pin = cpal::DeviceId::new(cpal::HostId::Alsa, "hw:CARD=A6,DEV=0");
-        let menu = build_output_menu(&outputs, Some(&pin), Some("AIR 192|6"));
+        let menu = build_output_menu(&outputs, Some(&pin), Some("AIR 192|6"), None);
         assert_eq!(menu.entry(&pin).unwrap().id, pin);
         assert!(!menu.entry(&pin).unwrap().unavailable);
         let gone: Vec<_> = outputs.into_iter().filter(|output| output.id != pin).collect();
-        let menu = build_output_menu(&gone, Some(&pin), Some("AIR 192|6"));
+        let menu = build_output_menu(&gone, Some(&pin), Some("AIR 192|6"), None);
         let entry = menu.pinned.as_ref().unwrap();
         assert_eq!(entry.id, pin);
         assert!(entry.unavailable);
@@ -1200,7 +1249,7 @@ mod audio_health_tests {
     fn h03_a_saved_virtual_pcm_is_promoted_once_with_its_exact_id() {
         let outputs = fixture_outputs();
         let pin = cpal::DeviceId::new(cpal::HostId::Alsa, "usbstream:CARD=A6");
-        let menu = build_output_menu(&outputs, Some(&pin), None);
+        let menu = build_output_menu(&outputs, Some(&pin), None, None);
         assert_eq!(menu.pinned.as_ref().unwrap().id, pin);
         assert!(!menu.pinned.as_ref().unwrap().unavailable);
         assert_eq!(menu.identities().iter().filter(|id| **id == &pin).count(), 1);
@@ -1208,15 +1257,52 @@ mod audio_health_tests {
 
     #[test]
     fn h03_no_headphone_endpoint_is_invented() {
-        let menu = build_output_menu(&fixture_outputs(), None, None);
+        let menu = build_output_menu(&fixture_outputs(), None, None, None);
         assert!(!menu.identities().iter().any(|id| id.id().to_lowercase().contains("headphone")));
         // An independently addressable headphone PCM is kept, but never promoted
         // over the main analog output.
         let mut outputs = fixture_outputs();
         outputs.push(choice("hw:CARD=A6,DEV=1", "AIR 192 6, USB Audio\nHeadphones"));
-        let menu = build_output_menu(&outputs, None, None);
+        let menu = build_output_menu(&outputs, None, None, None);
         assert_eq!(menu.primary[0].id.id(), "hw:CARD=A6,DEV=0");
         assert!(menu.all.iter().any(|entry| entry.id.id() == "hw:CARD=A6,DEV=1"));
+    }
+
+    #[test]
+    fn h03_a_headphone_only_card_is_not_promoted_to_the_short_list() {
+        let outputs = vec![
+            choice("hw:CARD=A6,DEV=1", "AIR 192 6, USB Audio\nHeadphones"),
+            choice("front:CARD=A6,DEV=1", "AIR 192 6, USB Audio\nHeadphones"),
+        ];
+        let menu = build_output_menu(&outputs, None, None, None);
+        assert!(menu.primary.is_empty(), "nothing proves a headphone-only card is the main output");
+        assert_eq!(menu.all.len(), 2, "both headphone identities stay reachable");
+    }
+
+    #[test]
+    fn h03_the_default_sink_description_is_read_from_pactl() {
+        let info = "Server Name: PulseAudio\nDefault Sink: alsa_output.usb-M-Audio_AIR_192_6-00.analog-stereo\nDefault Source: alsa_input.x\n";
+        let sinks = "Sink #0\n\tState: RUNNING\n\tName: alsa_output.usb-M-Audio_AIR_192_6-00.analog-stereo\n\tDescription: AIR 192 6 Analog Stereo\n\tDriver: module-alsa-card.c\nSink #1\n\tName: alsa_output.pci-0000_00_1f.3.iec958-stereo\n\tDescription: Built-in Audio Digital Stereo (IEC958)\n";
+        assert_eq!(default_sink_description(info, sinks).as_deref(), Some("AIR 192 6 Analog Stereo"));
+        // Only the sink the server names as default can supply the label.
+        assert_eq!(default_sink_description("Default Sink: sink.gone\n", sinks), None);
+        assert_eq!(default_sink_description("", sinks), None);
+        assert_eq!(default_sink_description(info, "Sink #1\n\tName: other\n\tDescription: Wrong\n"), None);
+    }
+
+    #[test]
+    fn h03_auto_names_the_sound_server_sink_only_when_alsa_default_is_pulseaudio() {
+        let outputs = fixture_outputs();
+        let menu = build_output_menu(&outputs, None, None, Some("AIR 192 6 Analog Stereo"));
+        assert_eq!(menu.auto_label, "auto · AIR 192 6 Analog Stereo");
+        assert!(menu.auto_help.contains("PulseAudio") && menu.auto_help.contains("AIR 192 6 Analog Stereo"));
+        assert_eq!(build_output_menu(&outputs, None, None, None).auto_label,
+            "auto · Default ALSA Output (currently PulseAudio Sound Server)");
+        // A direct ALSA default is never reinterpreted through the sound server.
+        let mut direct = outputs.clone();
+        direct[0] = choice("default", "Default Audio Device");
+        assert_eq!(build_output_menu(&direct, None, None, Some("AIR 192 6 Analog Stereo")).auto_label,
+            "auto · Default Audio Device");
     }
 
     #[test]
@@ -1224,8 +1310,8 @@ mod audio_health_tests {
         let outputs = fixture_outputs();
         let mut reversed = outputs.clone();
         reversed.reverse();
-        let forward = build_output_menu(&outputs, None, None);
-        let backward = build_output_menu(&reversed, None, None);
+        let forward = build_output_menu(&outputs, None, None, None);
+        let backward = build_output_menu(&reversed, None, None, None);
         let labels = |menu: &OutputMenu| menu.primary.iter().map(|entry| entry.label.clone()).collect::<Vec<_>>();
         assert_eq!(labels(&forward), labels(&backward));
         let identities = |menu: &OutputMenu| {
