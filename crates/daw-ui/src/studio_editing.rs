@@ -585,6 +585,8 @@ impl Studio {
         self.selected_track = Some(id);
         self.master_focus = None;
         self.edit_focus = EditFocus::Channel;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.automation_selected.clear();
     }
 

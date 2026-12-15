@@ -59,6 +59,33 @@ struct PianoNoteDrag {
     snap: EditGestureSnap<EditDivision>,
 }
 
+/// The chosen note area on the roll's shared time axis. It is kept next to
+/// the note IDs so rests inside the span travel with a copy even though a
+/// rest has no note to select.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PianoSpan {
+    start: i64,
+    end: i64,
+}
+
+/// One note in a copied phrase. `offset` is measured from the span's left
+/// edge on the roll axis. It can be negative for an edge-crossing note.
+#[derive(Clone, Debug)]
+struct PianoPhraseNote {
+    clip: u64,
+    offset: i64,
+    note: MidiNote,
+}
+
+/// A value snapshot of the selected phrase. UI state only: it is never
+/// saved into the project or the shared clip clipboard.
+#[derive(Clone, Debug)]
+struct PianoPhrase {
+    /// Span length in ticks, including rests inside the selection.
+    span: i64,
+    notes: Vec<PianoPhraseNote>,
+}
+
 struct PianoClipView {
     id: u64,
     label: String,
@@ -165,7 +192,11 @@ impl Studio {
     fn piano_roll(&self, active: &Clip) -> PianoRoll {
         let mut clips: Vec<_> = if self.view == View::Arrangement {
             self.selected_arrangement_clips()
-                .filter(|(_, clip)| clip.id != active.id && matches!(clip.kind, ClipKind::Midi(_)))
+                .filter(|(_, clip)| {
+                    clip.id != active.id
+                        && matches!(clip.kind, ClipKind::Midi(_))
+                        && clip.session_capture.is_none()
+                })
                 .map(|(track, clip)| (track.name.as_str(), clip))
                 .collect()
         } else {
@@ -189,7 +220,9 @@ impl Studio {
                 let offset = clip.start.ticks().saturating_sub(origin);
                 let length = clip.duration.ticks();
                 span = span.max(offset.saturating_add(length));
-                if let ClipKind::Midi(midi) = &clip.kind {
+                if clip.session_capture.is_none()
+                    && let ClipKind::Midi(midi) = &clip.kind
+                {
                     for (index, note) in midi.notes.iter().enumerate() {
                         if visible_note_span(note, length).is_some() && note.pitch < 128 {
                             let id = PianoNoteId {
@@ -228,6 +261,59 @@ impl Studio {
         }
     }
 
+    /// A note is visible for selection and editing unless FOLD hides its pitch.
+    fn piano_note_visible(&self, roll: &PianoRoll, note: &MidiNote) -> bool {
+        if !self.fold {
+            return true;
+        }
+        self.piano_clip(roll.active)
+            .is_some_and(|clip| self.piano_scale(clip).contains_midi_note(note.pitch))
+    }
+
+    fn piano_bounds_of(&self, roll: &PianoRoll, ids: &BTreeSet<PianoNoteId>) -> Option<PianoSpan> {
+        let mut bounds: Option<PianoSpan> = None;
+        for (id, note) in &roll.notes {
+            if !ids.contains(id) || !self.piano_note_visible(roll, note) {
+                continue;
+            }
+            let start = note.start.ticks();
+            let end = note_end(note);
+            bounds = Some(match bounds {
+                Some(span) => PianoSpan {
+                    start: span.start.min(start),
+                    end: span.end.max(end),
+                },
+                None => PianoSpan { start, end },
+            });
+        }
+        bounds.filter(|span| span.end > span.start)
+    }
+
+    /// Recorded Session captures are protected performance data.
+    fn piano_selection_has_captured(&self) -> bool {
+        if self
+            .selected_clip_pair()
+            .is_some_and(|(_, clip)| clip.session_capture.is_some())
+        {
+            return true;
+        }
+        self.view == View::Arrangement
+            && self.selected_arrangement_clips().any(|(_, clip)| {
+                clip.session_capture.is_some() && matches!(clip.kind, ClipKind::Midi(_))
+            })
+    }
+
+    fn piano_edit_protected(&self, roll: &PianoRoll) -> bool {
+        self.piano_selection_has_captured()
+            || self
+                .piano_clip(roll.active)
+                .is_some_and(|clip| clip.session_capture.is_some())
+            || roll.clips.iter().any(|item| {
+                self.piano_clip(item.id)
+                    .is_some_and(|clip| clip.session_capture.is_some())
+            })
+    }
+
     fn sync_piano_selection(&mut self, roll: &PianoRoll) {
         let clips = roll.clip_ids();
         if self.piano_selection_clips != clips {
@@ -236,17 +322,52 @@ impl Studio {
             self.piano_note_drag = None;
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
+            self.piano_span = None;
+            self.piano_insertion = None;
         }
         if self.piano_selected.is_none() {
             self.piano_selection.clear();
-        } else {
-            self.piano_selection
-                .retain(|id| roll.notes.contains_key(id));
-            self.piano_selected = self
-                .piano_selected
-                .filter(|id| roll.notes.contains_key(id))
-                .or_else(|| self.piano_selection.first().copied());
+            self.piano_span = None;
+            return;
         }
+        let fold = self.fold;
+        let scale = self
+            .piano_clip(roll.active)
+            .map(|clip| self.piano_scale(clip));
+        self.piano_selection.retain(|id| {
+            roll.notes.get(id).is_some_and(|note| {
+                !fold
+                    || scale
+                        .as_ref()
+                        .is_some_and(|scale| scale.contains_midi_note(note.pitch))
+            })
+        });
+        self.piano_selected = self
+            .piano_selected
+            .filter(|id| self.piano_selection.contains(id))
+            .or_else(|| self.piano_selection.first().copied());
+        if self.piano_selection.is_empty() {
+            self.piano_selected = None;
+            self.piano_span = None;
+        }
+    }
+
+    fn piano_note_extent(&self, id: PianoNoteId) -> Option<PianoSpan> {
+        let clip = self.piano_clip(self.selected_clip_pair()?.1.id)?.clone();
+        let roll = self.piano_roll(&clip);
+        let note = roll.notes.get(&id)?;
+        let start = note.start.ticks();
+        let end = note_end(note);
+        (end > start).then_some(PianoSpan { start, end })
+    }
+
+    /// Retained span when one exists, else the extent of the selected notes.
+    fn piano_selection_span(&self, roll: &PianoRoll) -> Option<PianoSpan> {
+        let bounds = self.piano_bounds_of(roll, &self.piano_selection)?;
+        if let Some(span) = self.piano_span {
+            return (span.end > span.start).then_some(span);
+        }
+        Some(bounds)
     }
 
     fn piano_playhead(&self, roll: &PianoRoll, clip: &Clip) -> Option<i64> {
@@ -431,7 +552,9 @@ impl Studio {
     ) -> Vec<(PianoNoteId, i64, u8)> {
         let selected = roll.clips.iter().flat_map(|clip| {
             roll.notes_of(clip.id)
-                .filter(|(id, _)| self.piano_selection.contains(id))
+                .filter(|(id, note)| {
+                    self.piano_selection.contains(id) && self.piano_note_visible(roll, note)
+                })
                 .map(|(id, note)| (id, note, note.start.ticks().saturating_sub(clip.offset)))
         });
         // Stop the whole group if it reaches any owning clip's left edge.
@@ -441,7 +564,13 @@ impl Studio {
             .map(|(_, _, start)| *start)
             .min()
             .unwrap_or(0);
-        let ticks = ticks.max(-left);
+        // Also keep a retained phrase boundary inside the roll so a leading
+        // rest is not lost when a leftward move is clamped.
+        let mut min_delta = -left;
+        if let Some(span) = self.piano_span {
+            min_delta = min_delta.max(-span.start);
+        }
+        let ticks = ticks.max(min_delta);
         targets
             .into_iter()
             .map(|(id, note, _)| (id, ticks, pitch(note.pitch)))
@@ -634,6 +763,8 @@ impl Studio {
             let focused = self.piano_selected;
             self.select_arrangement_clip(track, id, false, true);
             self.piano_selected = focused;
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
         }
         if changed_scale {
             scale = ScaleDefinition::new(PitchClass::new(root).unwrap_or(PitchClass::C), mode);
@@ -648,6 +779,8 @@ impl Studio {
                 self.dirty = true;
             }
         }
+        // FOLD or a scale change can hide selected pitches immediately.
+        self.sync_piano_selection(&roll);
         ui.horizontal(|ui| {
             if let Some(id) = self.piano_selected
                 && let Some(note) = roll.notes.get(&id)
@@ -1076,6 +1209,39 @@ impl Studio {
                      }
                  }
 
+                // Retained span: a cobalt outline while selected notes stay
+                // ember, matching the reference screens.
+                if !self.piano_selection.is_empty()
+                    && let Some(span) = self.piano_selection_span(&roll)
+                {
+                    let mut low = None;
+                    let mut high = None;
+                    for (id, note) in &roll.notes {
+                        if self.piano_selection.contains(id) {
+                            low = Some(low.map_or(note.pitch, |pitch: u8| pitch.min(note.pitch)));
+                            high = Some(high.map_or(note.pitch, |pitch: u8| pitch.max(note.pitch)));
+                        }
+                    }
+                    if let (Some(low), Some(high)) = (low, high)
+                        && let (Some(top), Some(bottom)) = (row_of(high), row_of(low))
+                    {
+                        let band = Rect::from_min_max(
+                            Pos2::new(
+                                x_of(span.start),
+                                rect.top() + PIANO_RULER_H + top as f32 * PIANO_ROW_H,
+                            ),
+                            Pos2::new(
+                                x_of(span.end),
+                                rect.top()
+                                    + PIANO_RULER_H
+                                    + (bottom + 1) as f32 * PIANO_ROW_H,
+                            ),
+                        );
+                        note_painter.rect_stroke(band.intersect(grid_visible), 0.0,
+                            Stroke::new(1.0_f32, EG_COBALT), egui::StrokeKind::Inside);
+                    }
+                }
+
                 // Pin the bar ruler to the scroll viewport. A ruler painted
                 // only at rect.top() disappears when scrolling vertically.
                 let pinned_top = ui.clip_rect().top();
@@ -1084,7 +1250,7 @@ impl Studio {
                     Vec2::new(width, PIANO_RULER_H),
                 );
                 painter.rect_filled(pinned, 0.0, EG_CARBON);
-                 help_at(ui, pinned, "CLIP RULER", "bars from the start of the earliest open clip.");
+                 help_at(ui, pinned, "CLIP RULER", "click here to set the paste line. bars from the start of the earliest open clip.");
                 painter.line_segment([
                     Pos2::new(pinned.left(), pinned.bottom() - 0.5),
                     Pos2::new(pinned.right(), pinned.bottom() - 0.5),
@@ -1115,6 +1281,19 @@ impl Studio {
                     eg_playhead(&painter, px, pinned.bottom(), rect.bottom(), self.playing, reduce_motion);
                     eg_playhead_cap(&painter, px, pinned_top + 3.0);
                 }
+                // The paste line is cobalt and static. The playhead above is
+                // animated and ember, so the two never read as the same mark.
+                if let Some(tick) = self.piano_insertion {
+                    let px = x_of(tick);
+                    if px >= origin && px <= rect.right() {
+                        painter.line_segment(
+                            [Pos2::new(px + 0.5, pinned_top + 4.0), Pos2::new(px + 0.5, rect.bottom())],
+                            Stroke::new(1.0_f32, EG_COBALT));
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(px, pinned_top + 4.0), Vec2::new(7.0, 9.0)),
+                            0.0, EG_COBALT);
+                    }
+                }
                 // Keyboard corner stays black so the key column reads as hardware.
                 let corner = Rect::from_min_size(pinned.min, Vec2::new(PIANO_KEY_W, PIANO_RULER_H));
                 painter.rect_filled(corner, 0.0, EG_VOID);
@@ -1122,6 +1301,9 @@ impl Studio {
                     egui::Align2::LEFT_CENTER, "KEYS", EG_ASH);
 
                  // Drag a box on empty grid to select notes (Ctrl/Shift adds).
+                 // A plain band fixes its phrase span, including rests.
+                 // An additive band preserves an existing span when it selects
+                 // no new notes, and unions it with the new area when it does.
                  if canvas_response.drag_started()
                      && let Some(pos) = canvas_response.interact_pointer_pos() {
                      let from = pos - canvas_response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1130,17 +1312,78 @@ impl Studio {
                 if let (Some(from), Some(pos)) = (self.piano_rubber, canvas_response.interact_pointer_pos())
                     && (canvas_response.dragged() || canvas_response.drag_stopped()) {
                      let band = Rect::from_two_pos(from, pos).intersect(grid_visible);
-                    painter.rect_filled(band, 0.0, EG_EMBER.gamma_multiply(0.08));
-                    painter.rect_stroke(band, 0.0, Stroke::new(1.0_f32, EG_EMBER),
+                    painter.rect_filled(band, 0.0, EG_COBALT.gamma_multiply(0.10));
+                    painter.rect_stroke(band, 0.0, Stroke::new(1.0_f32, EG_COBALT),
                         egui::StrokeKind::Inside);
                     if canvas_response.drag_stopped() {
                         let hit = notes_in_band(&note_rects, band);
-                        if !ui.input(|i| i.modifiers.command || i.modifiers.shift) {
+                        let additive = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                        let band_start = x_tick(view_left, anchor_tick, band.left(), px_beat).max(0);
+                        let band_end = x_tick(view_left, anchor_tick, band.right(), px_beat).max(band_start);
+                        let band_span = if self.piano_snap {
+                            let grid = quantum.max(1);
+                            PianoSpan {
+                                start: band_start / grid * grid,
+                                end: band_end.saturating_add(grid - 1) / grid * grid,
+                            }
+                        } else {
+                            PianoSpan { start: band_start, end: band_end }
+                        };
+                        let previous_selection = if additive {
+                            self.piano_selection.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let previous_span = self.piano_span;
+                        let previous_bounds = if additive {
+                            previous_span.or_else(|| {
+                                self.piano_bounds_of(&roll, &previous_selection)
+                            })
+                        } else {
+                            None
+                        };
+                        if !additive {
                             self.piano_selection.clear();
                         }
                         self.piano_selection.extend(hit.iter().copied());
                         self.piano_selected = self.piano_selection.iter().next().copied();
+                        if additive {
+                            let added = hit.iter().any(|id| !previous_selection.contains(id));
+                            self.piano_span = if added {
+                                Some(match previous_bounds {
+                                    Some(previous) => PianoSpan {
+                                        start: previous.start.min(band_span.start),
+                                        end: previous.end.max(band_span.end),
+                                    },
+                                    None => band_span,
+                                })
+                            } else {
+                                previous_span
+                            };
+                        } else {
+                            self.piano_span = Some(band_span);
+                        }
                         self.piano_rubber = None;
+                    }
+                }
+                // A click on the pinned ruler sets the paste line. It never
+                // draws a note, and the line stays until the clip changes.
+                if canvas_response.clicked()
+                    && let Some(pos) = canvas_response.interact_pointer_pos()
+                    && pos.x >= rect.left() + PIANO_KEY_W
+                    && pos.y >= pinned_top
+                    && pos.y < pinned_top + PIANO_RULER_H
+                {
+                    let raw = x_tick(view_left, anchor_tick, pos.x, px_beat).max(0);
+                    if let Some(local) = roll.placement_tick(raw, quantum, self.piano_snap) {
+                        let tick = roll.active_offset().saturating_add(local);
+                        self.piano_insertion = Some(tick);
+                        self.status = format!(
+                            "paste line at tick {tick}. ctrl+v pastes the copied notes here."
+                        );
+                    } else {
+                        self.piano_insertion = None;
+                        self.status = "click at or after the active clip's start.".into();
                     }
                 }
                 if canvas_response.clicked()
@@ -1185,8 +1428,12 @@ impl Studio {
         ) {
             action = Some(edit);
         }
-        if let Some(action) = action {
-            self.apply_piano_edit(&roll, action);
+        if let Some(action) = action
+            && self.apply_piano_edit(&roll, action)
+        {
+            self.piano_keyboard_focus = true;
+            self.piano_note_owned = true;
+            self.edit_focus = EditFocus::Clips;
         }
     }
 }
