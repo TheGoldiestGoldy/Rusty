@@ -95,9 +95,13 @@ REQUEST_CHANGES at `52f3ea840493` with two findings, both repaired on this head:
 
 ## 6. Git and files
 
-Branch `codex/h03-outputs`, base `1cc5785cb90b7d3ff12c4dade971572b93b80b84`. Four modified source
-files plus this report; draft PR opened in TheGoldiestGoldy/Rusty. Nothing merged or installed.
-Evidence: `target/validation/h03/` (untracked build output).
+Branch `codex/h03-outputs`, base `1cc5785cb90b7d3ff12c4dade971572b93b80b84`, reviewed head
+`d042a917c413d73972892a5732f32cd38732b121` (tree `c7cbb74d82ff47fbe7bd9eac3fdbb45353f2e0ac`).
+Four modified source files plus this report; draft PR #178 in TheGoldiestGoldy/Rusty, all hosted
+checks green (check 15m13s, CodeQL, Gitar). Independent H03R recheck: APPROVE bound to that head.
+Nothing merged or installed. Evidence: `target/validation/h03/` (untracked build output).
+Storage after the required gate builds: 60.17/60 GB; no cleanup performed, the owner-approved
+hourly test-cache timer is active (read-only preview: 149,594,112 bytes reclaimable).
 
 ## 7. Instructions for the next agent
 
