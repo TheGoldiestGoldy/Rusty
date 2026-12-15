@@ -674,7 +674,9 @@ impl Studio {
                     }
                     if eg_key(ui, "mode_mix", key, "MIX", self.detail == Detail::Mixer, EgKeyStyle::Toggle)
                         .help("MIXER", "show or hide the mixer in the lower panel.").clicked() {
+                        let previous = self.detail;
                         self.detail = if self.detail == Detail::Mixer { Detail::Clip } else { Detail::Mixer };
+                        self.on_detail_changed(previous);
                     }
                     ui.add_space(metrics.group_gap);
                     let transport = Vec2::new(metrics.transport_key, 40.0);
@@ -990,11 +992,38 @@ impl Studio {
                             egui::Button::new("split").shortcut_text("s"))
                             .help("SPLIT", "cut the selected clip in two at the playhead.")
                             .clicked() { action = Some("split_clip"); ui.close(); }
-                        if ui.add_enabled(self.selected_clip.is_some(),
-                            egui::Button::new("delete").shortcut_text("del"))
-                            .help("DELETE", "delete the selected clips. ctrl+z brings them back.")
-                            .clicked() { action = Some("delete_clip"); ui.close(); }
-                    }).response.help("EDIT", "undo, copy, paste, split and delete.");
+                        let note_target = self.piano_editable_clip().is_some();
+                        let has_notes = note_target && !self.piano_selection.is_empty();
+                        let (label, help, enabled) = match self.edit_focus {
+                            EditFocus::Clips if self.midi_detail_owns_edits() =>
+                                ("delete notes", "delete only the selected notes.", has_notes),
+                            EditFocus::Clips =>
+                                ("delete clips", "delete the selected clips.", self.selected_clip.is_some()),
+                            EditFocus::Automation =>
+                                ("delete points", "delete the selected automation points.", !self.automation_selected.is_empty()),
+                            EditFocus::Channel =>
+                                ("delete", "select notes, clips or automation points first.", false),
+                        };
+                        if ui.add_enabled(enabled && !self.settings.open && !self.show_devices
+                                && self.piano_tool_dialog.is_none(),
+                            egui::Button::new(label).shortcut_text("del"))
+                            .help("DELETE", help)
+                            .clicked() { action = Some("delete_selection"); ui.close(); }
+                        ui.separator();
+                        if ui.add_enabled(has_notes,
+                            egui::Button::new("copy notes").shortcut_text("ctrl+c"))
+                            .help("COPY NOTES", "copy the selected notes with the rests inside the selection.")
+                            .clicked() { action = Some("copy_notes"); ui.close(); }
+                        if ui.add_enabled(has_notes,
+                            egui::Button::new("cut notes").shortcut_text("ctrl+x"))
+                            .help("CUT NOTES", "copy the selected notes, then remove only those notes.")
+                            .clicked() { action = Some("cut_notes"); ui.close(); }
+                        if ui.add_enabled(note_target && self.piano_phrase.is_some()
+                                && self.piano_insertion.is_some(),
+                            egui::Button::new("paste notes").shortcut_text("ctrl+v"))
+                            .help("PASTE NOTES", "paste the copied phrase once at the ruler paste line.")
+                            .clicked() { action = Some("paste_notes"); ui.close(); }
+                    }).response.help("EDIT", "undo, copy, paste, split and delete. note actions follow the piano roll.");
                     ui.menu_button(eg_menu_title("view"), |ui| { eg_menu_body(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
@@ -1086,6 +1115,12 @@ impl Studio {
                     });
                 }
             });
+        self.menu_action(action);
+    }
+
+    /// Apply one top-bar or Edit menu action. The Edit menu's note entries go
+    /// through the same piano commands as the keyboard.
+    fn menu_action(&mut self, action: Option<&str>) {
         match action {
             Some("back_to_arrangement") => self.back_to_arrangement(),
             Some("play") => self.start_playback(),
@@ -1115,7 +1150,25 @@ impl Studio {
             Some("paste_clip") => self.paste_clip(),
             Some("duplicate_clip") => self.duplicate_selected_clip(),
             Some("split_clip") => self.split_selected_clip(),
-            Some("delete_clip") => self.delete_selected_clip(),
+            Some("delete_selection") => self.delete_edit_selection(),
+            Some("copy_notes") => {
+                self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_copy();
+            }
+            Some("cut_notes") => {
+                self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_cut();
+            }
+            Some("paste_notes") => {
+                self.piano_keyboard_focus = true;
+                self.piano_note_owned = true;
+                self.edit_focus = EditFocus::Clips;
+                self.piano_paste();
+            }
             Some("export") => self.open_arrangement_export(),
             Some("group") => self.apply_track_action(TrackAction::NewGroup(None)),
             _ => {}

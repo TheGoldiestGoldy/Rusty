@@ -466,7 +466,18 @@ pub struct Studio {
     piano_selection: BTreeSet<PianoNoteId>,
     piano_selection_clips: BTreeSet<u64>,
     piano_rubber: Option<Pos2>,
+    /// Retained note-area bounds and the paste line, on the roll's shared
+    /// time axis. UI state; never saved with the project.
+    piano_span: Option<PianoSpan>,
+    piano_phrase: Option<PianoPhrase>,
+    piano_insertion: Option<i64>,
+    /// Text the OS clipboard receives after a note or clip copy, so hosts that only
+    /// forward Ctrl+V when the clipboard is non-empty still emit Paste.
+    editor_clipboard_text: Option<String>,
     piano_keyboard_focus: bool,
+    /// Last editing owner was the MIDI note editor, not an Arrangement clip.
+    /// Persists across menu pointer presses and is restored with history.
+    piano_note_owned: bool,
     piano_quantize: PianoQuantizePrefs,
     piano_tool_dialog: Option<(u64, PianoToolDialog)>,
     piano_stamp: Option<PianoStamp>,
@@ -1304,7 +1315,12 @@ impl Studio {
             piano_selection: BTreeSet::new(),
             piano_selection_clips: BTreeSet::new(),
             piano_rubber: None,
+            piano_span: None,
+            piano_phrase: None,
+            piano_insertion: None,
+            editor_clipboard_text: None,
             piano_keyboard_focus: false,
+            piano_note_owned: false,
             piano_quantize,
             piano_tool_dialog: None,
             piano_stamp: None,
@@ -4453,6 +4469,14 @@ impl Studio {
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
         self.piano_selected = None;
+        self.piano_selection.clear();
+        self.piano_selection_clips.clear();
+        self.piano_span = None;
+        self.piano_insertion = None;
+        self.piano_phrase = None;
+        self.editor_clipboard_text = None;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
         // Multi-clip destinations refer to tracks in the previous project.
@@ -4550,6 +4574,33 @@ fn clamp_detail_height(height: f32, max_height: f32) -> f32 {
 }
 
 impl Studio {
+    fn on_detail_changed(&mut self, previous: Detail) {
+        if self.detail == previous {
+            return;
+        }
+        match self.detail {
+            Detail::Channel => {
+                self.edit_focus = EditFocus::Channel;
+                self.piano_note_owned = false;
+                self.piano_keyboard_focus = false;
+                self.automation_selected.clear();
+            }
+            Detail::Clip => {
+                self.edit_focus = EditFocus::Clips;
+                self.piano_note_owned = self
+                    .selected_clip_pair()
+                    .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
+                self.piano_keyboard_focus = self.piano_note_owned;
+            }
+            Detail::Mixer => {
+                self.edit_focus = EditFocus::Channel;
+                self.piano_note_owned = false;
+                self.piano_keyboard_focus = false;
+                self.automation_selected.clear();
+            }
+        }
+    }
+
     fn detail_panel(&mut self, ctx: &egui::Context) {
         // The panel height is owned by Rusty, not inferred by egui from the
         // content. Large editors (the audio waveform, the FX chain) used to
@@ -4584,6 +4635,7 @@ impl Studio {
                         self.detail_height - grip_response.drag_delta().y, max_height);
                     ui.ctx().request_repaint();
                 }
+                let detail_before = self.detail;
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("EDITOR").font(eg_mono(9.0)).color(EG_ASH));
                     eg_tab(ui, &mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
@@ -4618,6 +4670,7 @@ impl Studio {
                         self.device_track_selector(ui);
                     }
                 });
+                self.on_detail_changed(detail_before);
                 ui.separator();
                 if self.detail == Detail::Mixer {
                     self.mixer_editor(ui);
@@ -4630,6 +4683,7 @@ impl Studio {
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
                     track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
                 ));
+                let protected_notes = self.piano_selection_has_captured();
                 match selection {
                     Some((track_id, _, clip, _)) if self.view == View::Session && self.show_clip_envelopes => {
                         self.session_envelope_editor(ui, track_id, &clip);
@@ -4641,6 +4695,13 @@ impl Studio {
                             }))) =>
                     {
                         ui.label("unfreeze the track to edit its arrangement clips.");
+                    }
+                    Some((_, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_))
+                        && protected_notes =>
+                    {
+                        ui.label(
+                            "recorded session clips can't be edited yet. delete the clip and record the performance again.",
+                        );
                     }
                     Some((track_id, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
                         if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
@@ -4733,22 +4794,8 @@ impl Studio {
     }
 }
 
-impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.midi_fx_editor.preview_visible = false;
-        self.poll_input_calibration(ctx);
-        if cfg!(not(test)) {
-            self.warm_output_once();
-        }
-        self.collect_retired_graphs();
-        self.poll_audio_health(ctx);
-        self.settings_shortcuts(ctx);
-        self.midi_learn_shortcut(ctx);
-        self.meters_need_repaint = false;
-        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
-        if self.meters_need_repaint {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
+impl Studio {
+    fn editor_shortcuts(&mut self, ctx: &egui::Context) {
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),
@@ -4761,6 +4808,12 @@ impl eframe::App for Studio {
             )
         });
         let piano_shortcut = self.handle_piano_shortcut(ctx);
+        let clipboard = self.handle_editor_clipboard_shortcut(ctx);
+        if let Some(text) = self.editor_clipboard_text.take() {
+            // egui-winit only forwards Paste when the system clipboard is
+            // non-empty, so a note or clip copy leaves a short description there.
+            ctx.copy_text(text);
+        }
         let tool_modal = self.piano_tool_dialog.is_some();
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
@@ -4775,9 +4828,6 @@ impl eframe::App for Studio {
             (
                 command,
                 input.modifiers.shift,
-                input.key_pressed(egui::Key::C),
-                input.key_pressed(egui::Key::V),
-                input.key_pressed(egui::Key::X),
                 input.key_pressed(egui::Key::D),
                 input.key_pressed(egui::Key::S),
                 input.key_pressed(egui::Key::Q),
@@ -4802,13 +4852,10 @@ impl eframe::App for Studio {
         if !tool_modal && !ctx.wants_keyboard_input() {
             self.handle_midi_capture_shortcut(ctx);
         }
-        if !piano_shortcut && !tool_modal && !ctx.wants_keyboard_input() {
+        if !piano_shortcut && !clipboard && !tool_modal && !ctx.wants_keyboard_input() {
             let (
                 command,
                 shift,
-                key_c,
-                key_v,
-                key_x,
                 key_d,
                 key_s,
                 key_q,
@@ -4828,8 +4875,12 @@ impl eframe::App for Studio {
                 key_period,
                 key_z,
             ) = keys;
+            let midi_owns_keys = self.midi_detail_has_keys(ctx);
+            let window_open = self.settings.open || self.show_devices;
             if command {
-                self.edit_shortcut(key_c, key_v, key_x, key_d);
+                if key_d && !midi_owns_keys && !window_open {
+                    self.edit_shortcut(false, false, false, true);
+                }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
                 // semitone, Ctrl+Shift by an octave.
                 if (key_up || key_down) && !self.selected_audio_clips().is_empty() {
@@ -4846,18 +4897,10 @@ impl eframe::App for Studio {
                     self.reset_zoom(self.zoom_target_at(pointer));
                 }
             } else {
-                if key_delete {
-                    // An automation lane in focus takes Delete first; a clip
-                    // selection always keeps Delete for its clips.
-                    if self.edit_focus == EditFocus::Automation
-                        && !self.automation_selected.is_empty()
-                    {
-                        self.delete_selected_automation_points();
-                    } else {
-                        self.delete_selected_clip();
-                    }
+                if key_delete && !midi_owns_keys {
+                    self.delete_edit_selection();
                 }
-                if key_s && self.view == View::Arrangement {
+                if key_s && self.view == View::Arrangement && !window_open {
                     self.split_selected_clip();
                 }
                 if key_q {
@@ -4923,11 +4966,13 @@ impl eframe::App for Studio {
         }
         if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
+                let previous = self.detail;
                 self.detail = match self.detail {
                     Detail::Clip => Detail::Channel,
                     Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
+                self.on_detail_changed(previous);
             } else {
                 let next = if self.view == View::Arrangement {
                     View::Session
@@ -4944,6 +4989,26 @@ impl eframe::App for Studio {
                 self.start_playback();
             }
         }
+    }
+}
+
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.midi_fx_editor.preview_visible = false;
+        self.poll_input_calibration(ctx);
+        if cfg!(not(test)) {
+            self.warm_output_once();
+        }
+        self.collect_retired_graphs();
+        self.poll_audio_health(ctx);
+        self.settings_shortcuts(ctx);
+        self.midi_learn_shortcut(ctx);
+        self.meters_need_repaint = false;
+        self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
+        if self.meters_need_repaint {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        self.editor_shortcuts(ctx);
         self.computer_keyboard(ctx);
 
         let dropped = ctx.input(|input| {

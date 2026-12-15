@@ -10,7 +10,7 @@
 <meta property="og:image" content="media/og.png">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=beat-cat-20261212">
+<link rel="stylesheet" href="style.css?v=ember-night-2">
 </head>
 <body>
 
@@ -45,9 +45,9 @@
   </div>
 
   <figure class="hero-video">
-    <video id="heroVideo" src="media/rusty-playing.mp4" poster="media/arrangement.png" autoplay muted loop playsinline preload="metadata"></video>
+    <video id="heroVideo" src="media/rusty-playing.mp4?v=4" poster="media/ember-night.jpg?v=4" autoplay muted loop playsinline preload="metadata"></video>
     <button id="soundToggle" class="key small" aria-pressed="false">SOUND OFF</button>
-    <figcaption>The real app playing <em>Ember Night</em>, a song built only from Rusty's own instruments. Picture and sound were captured from the running engine, not mocked up.</figcaption>
+    <figcaption>Watch <em>Ember Night</em> play in Rusty. <a href="#listen">Hear the parts and download the project</a>.</figcaption>
   </figure>
 </section>
 
@@ -159,12 +159,19 @@
 <!-- LISTEN -->
 <section id="listen" class="listen">
   <h2><span class="idx">03</span> LISTEN</h2>
-  <p class="section-lede">Four instruments ship inside Rusty, so a fresh install makes sound with no downloads. Each clip is rendered by Rusty's engine, unprocessed.</p>
-  <article class="card song" data-src="media/ember-night.mp3">
-    <header><span class="code">EMBER NIGHT</span><button class="key small play">▶</button></header>
-    <h3>The song in the video</h3>
-    <p>Drum rack, SYN-1 bass and pad, EPN-1 keys, FM-1 bells and PNO-1, with swing, sidechain ducking and automation. Recorded straight from Rusty's output while it played.</p>
+  <article class="card song" data-src="media/ember-night.mp3?v=4">
+    <header><span class="code">EMBER NIGHT</span><button class="key small play" aria-label="Play Ember Night">▶</button></header>
+    <h3>Eight tracks at 112 BPM</h3>
+    <p>A piano phrase passes to FM-1 bells over brushed drums. Listen for the LNF-1 solo when the beat drops out, then the SYN-1 arpeggio as the filter opens.</p>
+    <div class="song-cues" role="group" aria-label="Play Ember Night from a section">
+      <button class="key small" data-bar="1">0:00 · piano</button>
+      <button class="key small" data-bar="5">0:09 · bells</button>
+      <button class="key small" data-bar="13">0:26 · solo</button>
+      <button class="key small" data-bar="17">0:34 · arpeggio</button>
+    </div>
+    <p><a href="media/ember-night.zip?v=4" download>Download the Rusty project (ZIP)</a> · Unzip the folder and open <em>Ember Night.rusty</em>. The drum recordings are included.</p>
   </article>
+  <p class="section-lede">Hear four of Rusty’s built-in instruments on their own.</p>
   <div class="cards">
     <article class="card" data-src="media/instruments/pno-1.mp3">
       <header><span class="code">PNO-1</span><button class="key small play">▶</button></header>
@@ -295,7 +302,7 @@
 </footer>
 
 <script src="tour.js"></script>
-<script src="drums.js?v=beat-cat-20261212"></script>
-<script src="site.js"></script>
+<script src="drums.js?v=ember-night-2"></script>
+<script src="site.js?v=ember-night-2"></script>
 </body>
 </html>

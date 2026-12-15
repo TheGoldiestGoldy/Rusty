@@ -847,6 +847,7 @@
   });
 
   async function start() {
+    document.dispatchEvent(new Event("rusty-sequencer-start"));
     starting = true;
     const token = ++startToken;
     playBtn.textContent = "■ cancel";
@@ -880,6 +881,7 @@
     playBtn.classList.remove("down");
   }
 
+  document.addEventListener("rusty-preview-start", () => { if (playing || starting) stop(); });
   playBtn.addEventListener("click", () => (playing || starting ? stop() : start()));
   document.addEventListener("visibilitychange", () => { if (document.hidden && (playing || starting)) stop(); });
 })();

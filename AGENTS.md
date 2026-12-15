@@ -16,6 +16,59 @@ This public checkout includes the completed mic implementation and unfinished se
 
 # Rusty: Native Linux DAW | Agent Handoff and Standing Instructions
 
+**2026-12-15 H04 menu and gesture repair.** Review of draft #176 at `db74ff95665b`
+found wrong-object deletion, hover paste and duplicate note starts. Six new regressions
+failed on that revision. All 54 focused tests passed after repair, including an additional
+native clipboard check. See the [repair report](docs/agent-reports/2026-12-15-h04-gesture-report.md)
+and H04 Resume for the exact-head qualification and independent review status.
+
+**2026-12-14 H04 transpose follow-up.** A multi-clip regression on PR #176 at
+`17503c420144` confirmed an occupied pitch could be overwritten by a duplicate at the
+same start. Arrow semitone and octave moves now reject the whole gesture before a write
+when a stationary note occupies a destination. Moving chords may reuse vacated pitches.
+All 47 focused piano tests passed. See the [repair report](docs/agent-reports/2026-12-14-h04-note-ownership.md)
+and H04 Resume for the new head's verification and independent review status.
+
+**2026-12-14 H04 note ownership follow-up.** Review of `cf244cc9a1ac` reproduced whole-clip
+deletion after Stop or dismissal of Edit. The repair based on main `ef3a5f4ea395` uses the
+existing note owner for shortcut dispatch. The new regression failed before repair and all 46
+focused piano tests passed afterwards. See the [repair report](docs/agent-reports/2026-12-14-h04-note-ownership.md).
+The changed head needs an independent review.
+
+**2026-12-14 H04 repair:** The initial H04R requested changes at `23415e4`. The first follow-up
+guards Session Envelopes and Steps, restores horizontal octave keys and uses active-clip placement;
+pasted bands and history retain rests. A fresh H04R at `187d174` requested changes for five further
+cases: automation Delete ownership, raw Cut/Delete with Settings/Devices open and modified Delete,
+protected recorded Session captures, FOLD-hidden notes and additive selection losing rests.
+A third H04R at `9d976a7` requested changes for the Settings/Devices pointer-focus transition,
+Edit-menu note actions restoring note key ownership, repeat Delete in Automation focus, additive
+individual-note clicks preserving rests, and velocity-menu Select All clearing obsolete spans.
+A fourth H04R at `39e09e4` requested changes for Edit-menu Undo/Redo restoring note key ownership,
+edge-crossing additive clicks preserving phrase coordinates and time nudges translating the
+retained band. A fifth H04R at `38311b0` requested changes for empty-selection Redo and Channel
+Delete ownership, floating History-window layer focus, left-boundary phrase nudge clamping and
+separate additive notes outside the retained band. A sixth H04R at `89f20a2` requested changes for
+ direct Channel-tab/Shift+Tab ownership, velocity-menu/History-window focus transitions, pitch-only
+ tools retaining the phrase span and history distinguishing note-owned from Arrangement-owned
+ selections. The Clippy-clean local source candidate is `7e89e2ab9c01` (tree
+ `1d32219c0728`); its focused piano tests are 45/45, workspace tests are 1,599 passed / 0 failed /
+ 45 ignored with `RUST_MIN_STACK=16777216`, and release `rt_no_alloc` is 75 passed / 0 failed /
+ 1 ignored. See `docs/agent-reports/2026-12-14-h04-install-readiness-report.md` and the H04 Resume
+ for exact-head checks. Independent review, merge, installation and physical audio acceptance remain
+ outstanding. This supersedes the original H04 limitations on history and focus.
+
+**2026-12-14 H04 piano-roll phrase editing (local candidate, not merged):** The isolated checkout
+`/home/johnny/.codex/worktrees/ui-hardening-night/Rustie` adds plain ↑/↓ semitone transpose and
+Ctrl/Cmd+↑/↓ octave transpose with group range rejection, a retained musical selection span, note
+copy/cut/paste at a persistent ruler paste line (rests, multi-clip offsets and edge-crossing notes
+preserved, one undo per action, native copy/cut/paste events de-duplicated), and Edit-menu note entries
+that route through the same commands. `piano_tool_tests` 21 passed, strict Clippy and fmt passed,
+release build passed, `rt_no_alloc` 75 passed, scripts/licensing/notices clean. The workspace suite is
+665 passed / 4 failed where the same four automation tests also fail on untouched `e2a319e` in this
+environment. Real GUI drag/copy/paste/cut/undo/save/reopen verified on a synthetic fixture. Not pushed,
+not reviewed, not installed; see
+`docs/agent-reports/2026-12-14-h04-piano-roll-phrase-editing.md` and the H04 Resume handoff.
+
 **2026-11-22 microphone workflow:** Audio tracks now retain the PulseAudio device and physical channel selection. Arrangement, Session, and Mixer show the input meter with software monitoring off by default. Arrangement shows capture-driven REC time and the growing take. Native AIR 192|6 QA captured an 11.27-second mono take with zero dropped frames, saved and reopened the project, and measured equal channels on the interface's playback stream and in the export at centered pan. The owner confirmed the pre-REC meter. The [mic workflow report](docs/agent-reports/2026-11-22-mic-workflow.md) tracks headphone acceptance separately and identifies the local QA build. Beta 1 remains NO-GO.
 
 **Desktop app identity and installation (20 Nov 2026):** User-facing name is **Rusty**, with build-time version and commit shown in the window title and top transport. The GNOME menu must point to `~/.local/bin/rusty`, backed by a matched versioned UI and plugin-worker pair under `~/.local/opt/rusty`. After every completed integration that you want the owner to test, **commit and run `scripts/install-rusty-local.sh`**, verify `rusty --version`, and do a GUI smoke, rather than leaving the menu pointing at old `master`. See `docs/RUSTY_DESKTOP_INSTALL.md`. Keep existing `.slate.json` projects loadable and do not move personal media files.

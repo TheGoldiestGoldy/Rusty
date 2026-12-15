@@ -102,7 +102,7 @@ h3 { font: 700 19px/1.25 var(--label); margin: 0 0 8px; }
 .hero-video video {
   width: 100%; border-radius: 10px; border: 1px solid var(--line);
   box-shadow: none;
-  background: var(--carbon); aspect-ratio: 1540 / 940;
+  background: var(--carbon); aspect-ratio: 1920 / 1300;
 }
 .hero-video #soundToggle { position: absolute; top: 14px; right: 14px; }
 figcaption { font-size: 14px; color: var(--ash); margin-top: 12px; }
@@ -405,6 +405,8 @@ footer {
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
 .card.song { margin-bottom: 14px; background: var(--carbon); border-color: var(--ember-lo); }
 .card.song h3 { font-size: 22px; }
+.song-cues { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+.song-cues .key, .song .play { min-height: 44px; min-width: 44px; }
 
 @media (max-width: 900px) {
   .topbar { position: static; flex-wrap: wrap; gap: 8px; }

@@ -669,6 +669,8 @@ impl Studio {
 
     fn select_arrangement_clip(&mut self, track: u64, clip: u64, toggle: bool, keep_group: bool) {
         self.edit_focus = EditFocus::Clips;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.automation_selected.clear();
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection = self.selected_clip.into_iter().collect();
@@ -703,6 +705,8 @@ impl Studio {
         self.selected_clip = None;
         self.arrangement_selection.clear();
         self.piano_selected = None;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
         self.automation_selected.clear();
     }
 
@@ -710,6 +714,7 @@ impl Studio {
         if self.view == View::Session {
             let Some((track, clip)) = self.selected_clip_pair() else { return false };
             self.clip_clipboard = vec![(track.id, clip.clone())];
+            self.editor_clipboard_text = Some("rusty clips · 1".into());
             self.status = "session clip copied".into();
             return true;
         }
@@ -720,6 +725,7 @@ impl Studio {
             self.error = Some("select clips to copy".into());
             return false;
         }
+        self.editor_clipboard_text = Some(format!("rusty clips · {}", clips.len()));
         self.clip_clipboard = clips;
         self.status = "copied selection. ctrl+v pastes at the playhead.".into();
         true
@@ -1552,7 +1558,7 @@ mod clip_edit_tests {
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
                 track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
-                piano_notes: BTreeSet::new(),
+                piano_notes: BTreeSet::new(), piano_span: None, piano_note_owned: false,
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);
