@@ -229,9 +229,19 @@ impl Studio {
         if rate == self.sample_rate {
             return (false, had_session_take);
         }
+        // A failed take publication sets self.error. A successful restart
+        // clears it, which would hide that the captured performance was not
+        // saved, so keep the publication outcome across the restart.
+        let publication_error = if had_session_take { self.error.take() } else { None };
         self.audio_health.server_rate = Some(rate);
         self.status = "audio clock changed: rebuilding graph at new rate".into();
         restart(self);
+        if let Some(publication_error) = publication_error {
+            self.error = Some(match self.error.take() {
+                Some(restart_error) => format!("{publication_error}; audio restart: {restart_error}"),
+                None => publication_error,
+            });
+        }
         (true, had_session_take)
     }
 

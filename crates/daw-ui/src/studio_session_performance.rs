@@ -55,10 +55,6 @@ impl SessionPerformanceCapture {
             })
     }
 
-    fn finish_at_last_completed_frame(&mut self) {
-        self.interrupted_end = Some(self.telemetry.project_frame.load(Ordering::Acquire));
-    }
-
     fn graph_changed(&self) -> bool {
         !self.awaiting_fresh_graph && self.telemetry.graph_swaps.load(Ordering::Acquire) != self.graph_swaps
     }
@@ -446,8 +442,26 @@ impl Studio {
     }
 
     fn finish_session_performance_after_stream_loss(&mut self) {
-        let Some(take) = self.session_performance.as_mut() else { return };
-        take.finish_at_last_completed_frame();
+        // Read the cutoff and the scene acknowledgement from one snapshot so a
+        // callback that applies a scene cannot be paired with an older end.
+        let Some((end, scene_applied)) = self.session_performance.as_mut().map(|take| {
+            let end = take.telemetry.project_frame.load(Ordering::Acquire);
+            take.interrupted_end = Some(end);
+            (end, take.telemetry.session_scene_applied.load(Ordering::Acquire))
+        }) else { return };
+        if let Some(pending) = self.pending_performance_scene.take()
+            && scene_applied == pending.ticket
+            && end > pending.frame
+        {
+            // The callback applies the scene at pending.frame. Only a take that
+            // reaches past it may use the new map; a cutoff at or before the
+            // boundary was rendered entirely with the old one.
+            self.dirty |= self.project.tempo_map != pending.map
+                || self.project.meter_changes != pending.meters;
+            self.project.tempo_map = pending.map;
+            self.project.meter_changes = pending.meters;
+            self.session_scene = pending.scene.map(|scene| (scene, pending.frame));
+        }
         self.poll_arrangement_performance();
     }
 
@@ -1135,6 +1149,61 @@ mod session_performance_tests {
         assert!(rate_changed);
         assert!(had_session_take);
         assert!(restarted.get());
+    }
+
+    #[test]
+    fn h02_output_loss_discards_acknowledged_scene_after_the_cutoff() {
+        const RATE: u32 = 48_000;
+        let mut studio = h02_pending_session_capture();
+        let telemetry = Arc::clone(&studio.session_performance.as_ref().unwrap().telemetry);
+        let end_frame = telemetry.project_frame.load(Ordering::Acquire);
+        let old_map = studio.project.tempo_map.clone();
+        let expected_end_tick = old_map.tick_at_frame(end_frame, RATE).unwrap();
+        let mut queued_map = old_map.clone();
+        queued_map
+            .insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap())
+            .unwrap();
+        let queued_meters = vec![(0, daw_core::TimeSignature::new(3, 4).unwrap())];
+        studio.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket: 7,
+            frame: end_frame + 1,
+            scene: Some(2),
+            map: queued_map,
+            meters: queued_meters,
+        });
+        telemetry.session_scene_applied.store(7, Ordering::Release);
+
+        studio.stop_after_stream_failure();
+
+        assert!(studio.session_performance.is_none());
+        assert!(studio.pending_performance_scene.is_none());
+        assert_eq!(studio.project.tempo_map, old_map);
+        assert!(studio.project.meter_changes.is_empty());
+        assert!(studio.session_scene.is_none());
+        let clip = &studio.project.tracks[0].clips[0];
+        assert_eq!(clip.start.ticks() + clip.duration.ticks(), expected_end_tick);
+    }
+
+    #[test]
+    fn h02_pulse_auto_watchdog_keeps_a_failed_publication_across_restart() {
+        let mut studio = h02_pending_session_capture();
+        studio.backend = Backend::PulseAudio;
+        studio.settings.preferred_sample_rate = None;
+        studio.project.tracks[0].clips.push(captured_midi_clip(9, 0, PPQ));
+
+        let (rate_changed, had_session_take) = studio.restart_after_pulse_auto_stall(
+            |_| 44_100,
+            |studio| {
+                // A successful reopen clears the transient error and status.
+                studio.error = None;
+                studio.status = "audio clock changed: rebuilding graph at new rate".into();
+            },
+        );
+
+        assert!(rate_changed);
+        assert!(had_session_take);
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("already has arrangement clips"), "{error}");
     }
 
     #[test]

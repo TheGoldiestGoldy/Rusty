@@ -110,41 +110,8 @@ fn fill_preview_block(
     true
 }
 
-type SamplePreviewStream = Box<dyn cpal::traits::StreamTrait + Send + Sync>;
-
-fn build_sample_preview_stream<D>(
-    device: D,
-    shared: Arc<PreviewShared>,
-    stream_error: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<(SamplePreviewStream, u32), String>
-where
-    D: cpal::traits::DeviceTrait,
-    D::Stream: Send + Sync + 'static,
-{
-    use cpal::traits::StreamTrait;
-
-    let config = device.default_output_config().map_err(|error| error.to_string())?;
-    if config.sample_format() != cpal::SampleFormat::F32 {
-        return Err("audition needs a float output".into());
-    }
-    let channels = usize::from(config.channels()).max(1);
-    let rate = config.sample_rate();
-    let stream = device
-        .build_output_stream(
-            config.config(),
-            move |data: &mut [f32], _| shared.render(data, channels),
-            move |_error| {
-                stream_error.store(true, Ordering::Release);
-            },
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-    stream.play().map_err(|error| error.to_string())?;
-    Ok((Box::new(stream), rate))
-}
-
 struct SamplePreviewer {
-    stream: Option<SamplePreviewStream>,
+    stream: Option<cpal::Stream>,
     rate: u32,
     shared: Arc<PreviewShared>,
     loading: Option<(PathBuf, PreviewLoad)>,
@@ -183,33 +150,31 @@ impl Default for SamplePreviewer {
 
 impl SamplePreviewer {
     fn ensure_stream(&mut self) -> Result<(), String> {
-        use cpal::traits::HostTrait;
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         if self.stream.is_some() {
             return Ok(());
         }
         let host = cpal::default_host();
+        let device = host.default_output_device().ok_or("no audio output for audition")?;
+        let config = device.default_output_config().map_err(|e| e.to_string())?;
+        if config.sample_format() != cpal::SampleFormat::F32 {
+            return Err("audition needs a float output".into());
+        }
+        let channels = usize::from(config.channels()).max(1);
+        let rate = config.sample_rate();
         let shared = Arc::clone(&self.shared);
         let stream_error = Arc::clone(&self.stream_error);
-        let (stream, rate) = if host.id() == cpal::HostId::Jack {
-            // CPAL's default JACK client name is shared by every stream in
-            // this process. Keep the audition stream out of the playback
-            // route inventory by giving this known secondary stream its own
-            // process-scoped client identity.
-            let mut jack_host =
-                cpal::platform::JackHost::new().map_err(|error| error.to_string())?;
-            let name = format!(
-                "{}{}",
-                daw_engine::driver::JACK_SAMPLE_PREVIEW_CLIENT_PREFIX,
-                std::process::id()
-            );
-            let device = jack_host
-                .output_device_with_name(&name)
-                .ok_or("no JACK output for audition")?;
-            build_sample_preview_stream(device, shared, stream_error)?
-        } else {
-            let device = host.default_output_device().ok_or("no audio output for audition")?;
-            build_sample_preview_stream(device, shared, stream_error)?
-        };
+        let stream = device
+            .build_output_stream(
+                config.config(),
+                move |data: &mut [f32], _| shared.render(data, channels),
+                move |_error| {
+                    stream_error.store(true, Ordering::Release);
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        stream.play().map_err(|e| e.to_string())?;
         self.rate = rate;
         self.stream = Some(stream);
         Ok(())
