@@ -1,16 +1,16 @@
 # H02 review repair handoff · 2026-12-15
 
-**Writer checkpoint:** 2026-12-15 04:05 UTC · OpenCode (SubQ Savant 1.4 Free); usage, reset and effort unknown.
+**Writer checkpoint:** 2026-12-15 15:55 UTC · OpenCode (SubQ Savant 1.4 Free); usage, reset and effort unknown.
 
-**State:** Second independent-review repair round on `codex/h02-playback`. Source commit `4d25f159a2d1de0b3bf222e5849aa10d3e4c0e2c` (tree `8b766b298a2011c1eaa86b2309de1ef06c710285`) is local; this report is carried in a following documentation commit. Not re-reviewed yet. PR #177 remains open/draft: not merged, installed or owner-accepted.
+**State:** Third H02R repair round on `codex/h02-playback`. Source commit `30b67f90da4b1312cfc74cad622f0ef52f6c2ca4` (tree `ada8c0aa2c42db786545ffb735d85cc461386320`) is local; this report will be carried in a following documentation commit. The follow-up branch is not merged or installed; PR #177’s earlier head `aecde16` was merged by Johnny as merge commit `94197a2da8f403dfe4473ab08c0b8a9aef501378`.
 
 ## Branch and ownership
 
 - Branch: `codex/h02-playback`
-- Base/live main: `ef3a5f4ea3955ba31030ac4ddd219b6ea3a9186f`
-- Head reviewed by the independent H02R reviewer: `aecde16798c7d6156a745bd6affe0fde057e215c`, tree `695633006a90e58450f34dd204adf887a620c016`
-- Current source repair: `4d25f15`, parent `aecde16`
-- PR #177 was open/draft. Hosted CI on `aecde16` passed all eight checks. No hosted result exists for `4d25f15` yet.
+- Base/live main at owner merge: `1cc5785cb90b7d3ff12c4dade971572b93b80b84`; follow-up review base is merged H02 head `aecde16798c7d6156a745bd6affe0fde057e215c`
+- Prior H02R head: `a114cf4b97f28af0a78412fbdc352251f1211684`, tree `dd3ec1fff5d815f167fcc29747529431a56391ba`
+- Current source repair: `30b67f9`, parent `a114cf4`
+- No hosted result exists for `30b67f9` yet.
 - Coordinator remains paused/product-disabled. No other worktree, installed app or user project was changed.
 
 ## Independent verdict on aecde16
@@ -28,14 +28,24 @@
 3. **JACK preview attribution removed** (`studio_factory.rs`, `Cargo.toml`, `driver.rs`, `driver_devices.rs` reverted to `9c2ddc3`). CPAL 0.18.2's Linux `default_host()` returns PipeWire, then PulseAudio, then ALSA; JACK is never the default (`~/.cargo/registry/src/*/cpal-0.18.2/src/platform/mod.rs:832-850`). `JackHost::output_device_with_name` only assigns the host name and then returns an already-created device whose client name was fixed at `Host::new` (`host/jack/mod.rs:44-58,82-85`, `host/jack/device.rs:75-83`), so the audition stream would still be `cpal_client_{pid}_out`. The added regression could not fail if the branch were deleted. The dead branch, the redundant `jack` feature declaration (`daw-engine/Cargo.toml:13` already enables it) and the preview-prefix export/test are therefore removed. The exact recovered patch remains preserved outside the tree at `/home/johnny/.local/state/rusty-launch/20261215.Ylmdti/H02-interrupted.patch` (SHA-256 `b4002ffc195f91296254c2e6e0dcd8c94d07016ddc7d295924a1cfc781d2d06d`) and was not reapplied.
    The remaining inventory protections are unchanged and tested: only `cpal_client_{pid}_{direction}` clients count, one unique new complete client is required, and foreign-PID or ambiguous clients fail closed.
 
+
+## Third repair round in 30b67f9
+
+The follow-up H02R returned REQUEST_CHANGES with one P2 and one P3.
+
+- **Trace-end cutoff:** stream-loss finalization now prefers the trace’s acknowledged exclusive end (with a second atomic read to catch an end written during snapshot assembly) rather than the later live project clock. The pending scene map is compared to the same inclusive cutoff that `bounds()` publishes. Regression `h02_output_loss_uses_trace_end_when_clock_advanced_after_trace_end` covers an already-ended trace followed by a later project clock and acknowledged scene.
+- **Sole candidate fail-closed coverage:** added `h02_sole_same_process_candidate_fails_closed_until_stereo_complete`; one same-process JACK client with only `out_0` is rejected, and the complete pair is accepted. The dead CPAL preview branch remains removed.
+
+Focused UI H02 now passes 9/9; focused engine H02 passes 3/3 (+1 ignored).
+
 ## Verification on 4d25f15
 
 | Check | Command / result |
 | --- | --- |
 | Rust format | `rusty-cargo +1.97.0 fmt --all -- --check` — exit 0 |
 | Diff whitespace | `git diff --check ef3a5f4...` — exit 0 |
-| Focused engine H02 | `-p daw-engine h02_` — 2 passed, 0 failed, 1 ignored (isolated fallback) |
-| Focused UI H02 | `-p daw-ui h02_` — 8 passed, 0 failed (six inherited plus the two new regressions) |
+| Focused engine H02 | `-p daw-engine h02_` — 3 passed, 0 failed, 1 ignored (including sole-candidate incomplete-pair coverage) |
+| Focused UI H02 | `-p daw-ui h02_` — 9 passed, 0 failed (including the trace-end cutoff regression) |
 | Strict Clippy | `-p daw-engine -p daw-ui --all-targets -- -D warnings` — exit 0 |
 | Scripts | `python3 -m unittest discover -s scripts/tests` — 25 passed |
 | Licences | `python3 scripts/check-license-compliance.py` — passed |
@@ -55,4 +65,4 @@
 
 Storage guard reported **55.71/60 GB** before and after this round; no Cargo growth beyond the shared target and no cleanup/archive/removal. No live audio was launched; no `/dev/snd`, audio server, AIR/PCH interface, system route or user project was touched.
 
-**Next agent:** push `4d25f15` plus this report, update PR #177, and send the exact new head back to the same independent reviewer for recheck. Do not merge or install; hardware/listening remains deferred while AIR is busy.
+**Next agent:** commit the updated report, push `30b67f9` plus its documentation commit to `codex/h02-playback`, then send the exact new head to the same independent reviewer for recheck. Do not merge or install; hardware/listening remains deferred while AIR is busy.
