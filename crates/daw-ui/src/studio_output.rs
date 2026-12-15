@@ -49,6 +49,10 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
+        // Audio-health/device-loss handling can run before the usual UI poll.
+        // Apply a callback-acknowledged scene clock before converting any
+        // captured project frames to Arrangement ticks.
+        self.poll_performance_scene();
         if self.session_performance.is_some() {
             // A dead stream may never acknowledge EndSessionTrace. Close the
             // capture at the last completed callback and publish it before

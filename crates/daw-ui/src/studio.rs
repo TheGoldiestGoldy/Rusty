@@ -5111,20 +5111,22 @@ impl eframe::App for Studio {
                 self.status = "recording stopped: output clock lost".into();
             } else if stalled {
                 // A rate chosen in Settings is kept; only AUTO follows the server.
-                let rate = if self.backend == Backend::PulseAudio
+                let had_session_take = self.session_performance.is_some();
+                let pulse_auto = self.backend == Backend::PulseAudio
                     && self.recorder.is_none()
-                    && self.settings.preferred_sample_rate.is_none()
-                {
-                    Some(Self::negotiate_sample_rate())
+                    && self.settings.preferred_sample_rate.is_none();
+                let (rate_changed, finalized_session_take) = if pulse_auto {
+                    self.restart_after_pulse_auto_stall(
+                        |_| Self::negotiate_sample_rate(),
+                        |studio| studio.restart_for_edit(),
+                    )
                 } else {
-                    None
+                    (false, false)
                 };
-                if rate.is_some_and(|new_rate| new_rate != self.sample_rate) {
-                    self.status = "audio clock changed: rebuilding graph at new rate".into();
-                    self.restart_for_edit();
-                } else {
-                    let had_session_take = self.session_performance.is_some();
-                    self.drop_all_drivers();
+                if !rate_changed {
+                    if !finalized_session_take {
+                        self.drop_all_drivers();
+                    }
                     self.playing = false;
                     let take_outcome = if had_session_take {
                         self.error.take().unwrap_or_else(|| self.status.clone())

@@ -213,6 +213,28 @@ impl Studio {
         self.media_other_rate = Some((old, current));
     }
 
+    /// Finalize a Session capture on the dead stream before probing the Pulse
+    /// AUTO rate or restarting its output clock. The closures keep this order
+    /// testable without querying or opening a live audio device.
+    fn restart_after_pulse_auto_stall(
+        &mut self,
+        negotiate_rate: impl FnOnce(&Self) -> u32,
+        restart: impl FnOnce(&mut Self),
+    ) -> (bool, bool) {
+        let had_session_take = self.session_performance.is_some();
+        if had_session_take {
+            self.drop_all_drivers();
+        }
+        let rate = negotiate_rate(self);
+        if rate == self.sample_rate {
+            return (false, had_session_take);
+        }
+        self.audio_health.server_rate = Some(rate);
+        self.status = "audio clock changed: rebuilding graph at new rate".into();
+        restart(self);
+        (true, had_session_take)
+    }
+
     /// Audio-device controls in the devices panel.
     fn audio_output_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("AUDIO OUTPUT").size(11.0).color(STUDIO_DIM));

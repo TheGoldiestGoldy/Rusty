@@ -30,8 +30,9 @@ use crate::{
 #[path = "driver_devices.rs"]
 mod devices;
 pub use devices::{
-    DeviceChoice, JACK_CONTROL_ARG, JackGraph, JackRoute, alsa_input_channels, direct_input_device,
-    direct_input_devices, opened_device_matches, run_jack_control, set_jack_control_executable,
+    DeviceChoice, JACK_CONTROL_ARG, JACK_SAMPLE_PREVIEW_CLIENT_PREFIX, JackGraph, JackRoute,
+    alsa_input_channels, direct_input_device, direct_input_devices, opened_device_matches,
+    run_jack_control, set_jack_control_executable,
 };
 use devices::{alsa_channel_limit, device_key, devices_for_direction};
 

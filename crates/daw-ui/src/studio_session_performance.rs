@@ -261,7 +261,8 @@ impl Studio {
     fn poll_performance_scene(&mut self) {
         let Some(pending) = self.pending_performance_scene.take() else { return };
         let telemetry = self.driver.as_ref().map(|driver| driver.telemetry())
-            .or_else(|| self.parked_driver.as_ref().map(|parked| parked.driver.telemetry()));
+            .or_else(|| self.parked_driver.as_ref().map(|parked| parked.driver.telemetry()))
+            .or_else(|| self.session_performance.as_ref().map(|take| &take.telemetry));
         let Some(telemetry) = telemetry else { return };
         if telemetry.session_scene_applied.load(Ordering::Acquire) == pending.ticket {
             self.dirty |= self.project.tempo_map != pending.map || self.project.meter_changes != pending.meters;
@@ -601,6 +602,46 @@ mod session_performance_tests {
     use super::*;
     use daw_core::{load_project_bytes, project_to_json};
     use daw_engine::session::{SessionLaunch, TrackLaunch};
+
+    fn h02_pending_session_capture() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Performance", Tempo::default());
+        let mut track = Track::new(1, "Instrument", TrackKind::Midi);
+        let mut clip = captured_midi_clip(2, 0, PPQ);
+        clip.session_capture = None;
+        track.session_slots.insert(1, clip.clone());
+        studio.project.tracks.push(track);
+        studio.next_id = 3;
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+
+        let (mut control, mut renderer) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+        control.immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 }).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        control.launch_session(launch).unwrap();
+        renderer.process_interleaved(&mut [0.0; 1024 * 2], 2);
+        let (id, reader) = studio.session_trace_readers.pop().unwrap();
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry: Arc::clone(control.telemetry()),
+            graph_swaps: 0,
+            awaiting_fresh_graph: false,
+            interrupted_end: None,
+            tracks: vec![TracedSessionTrack {
+                id,
+                reader,
+                material: [(2, clip)].into(),
+                events: Vec::new(),
+            }],
+            mix: None,
+            ending: false,
+            return_to_arrangement: false,
+            failure: None,
+        });
+        studio
+    }
 
     #[test]
     fn a_track_and_remote_cc_records_the_mapped_fader_without_discarding_the_take() {
@@ -998,6 +1039,102 @@ mod session_performance_tests {
         let restored = load_project_bytes(&bytes).unwrap().project;
         assert_eq!(restored.tracks[0].clips.len(), 1);
         assert!(restored.tracks[0].clips[0].session_capture.is_some());
+    }
+
+    #[test]
+    fn h02_output_loss_applies_acknowledged_scene_clock_before_publication() {
+        const RATE: u32 = 48_000;
+        let mut studio = h02_pending_session_capture();
+        let telemetry = Arc::clone(&studio.session_performance.as_ref().unwrap().telemetry);
+        let end_frame = telemetry.project_frame.load(Ordering::Acquire);
+        let mut scene_map = studio.project.tempo_map.clone();
+        scene_map
+            .insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap())
+            .unwrap();
+        let expected_end_tick = scene_map.tick_at_frame(end_frame, RATE).unwrap();
+        let meters = vec![(0, daw_core::TimeSignature::new(3, 4).unwrap())];
+        studio.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket: 7,
+            frame: 0,
+            scene: Some(2),
+            map: scene_map.clone(),
+            meters: meters.clone(),
+        });
+        telemetry.session_scene_applied.store(7, Ordering::Release);
+
+        studio.stop_after_stream_failure();
+
+        assert!(studio.session_performance.is_none());
+        assert!(studio.pending_performance_scene.is_none());
+        assert_eq!(studio.project.tempo_map, scene_map);
+        assert_eq!(studio.project.meter_changes, meters);
+        assert_eq!(studio.session_scene, Some((2, 0)));
+        let clip = &studio.project.tracks[0].clips[0];
+        assert_eq!(clip.start.ticks() + clip.duration.ticks(), expected_end_tick);
+    }
+
+    #[test]
+    fn h02_output_loss_discards_unacknowledged_scene_clock_before_publication() {
+        const RATE: u32 = 48_000;
+        let mut studio = h02_pending_session_capture();
+        let telemetry = Arc::clone(&studio.session_performance.as_ref().unwrap().telemetry);
+        let end_frame = telemetry.project_frame.load(Ordering::Acquire);
+        let old_map = studio.project.tempo_map.clone();
+        let expected_end_tick = old_map.tick_at_frame(end_frame, RATE).unwrap();
+        let mut queued_map = old_map.clone();
+        queued_map
+            .insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap())
+            .unwrap();
+        let queued_meters = vec![(0, daw_core::TimeSignature::new(3, 4).unwrap())];
+        studio.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket: 7,
+            frame: 0,
+            scene: Some(2),
+            map: queued_map,
+            meters: queued_meters,
+        });
+
+        studio.stop_after_stream_failure();
+
+        assert!(studio.session_performance.is_none());
+        assert!(studio.pending_performance_scene.is_none());
+        assert_eq!(studio.project.tempo_map, old_map);
+        assert!(studio.project.meter_changes.is_empty());
+        assert!(studio.session_scene.is_none());
+        let clip = &studio.project.tracks[0].clips[0];
+        assert_eq!(clip.start.ticks() + clip.duration.ticks(), expected_end_tick);
+    }
+
+    #[test]
+    fn h02_pulse_auto_watchdog_finalizes_take_before_rate_probe_and_restart() {
+        use std::cell::Cell;
+
+        let mut studio = h02_pending_session_capture();
+        studio.backend = Backend::PulseAudio;
+        studio.settings.preferred_sample_rate = None;
+        let probed = Cell::new(false);
+        let restarted = Cell::new(false);
+        let (rate_changed, had_session_take) = studio.restart_after_pulse_auto_stall(
+            |studio| {
+                assert!(studio.session_performance.is_none());
+                assert_eq!(studio.project.tracks[0].clips.len(), 1);
+                assert!(studio.status.contains("recorded 1 performance clips"));
+                assert_eq!(studio.sample_rate, 48_000);
+                probed.set(true);
+                44_100
+            },
+            |studio| {
+                assert!(probed.get());
+                assert!(studio.session_performance.is_none());
+                assert_eq!(studio.project.tracks[0].clips.len(), 1);
+                assert_eq!(studio.audio_health.server_rate, Some(44_100));
+                restarted.set(true);
+            },
+        );
+
+        assert!(rate_changed);
+        assert!(had_session_take);
+        assert!(restarted.get());
     }
 
     #[test]
