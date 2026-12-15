@@ -32,3 +32,11 @@ Scoped candidate on the branch above. The live H02 brief tracks exact tested rev
 ## 7. Handoff
 
 Check the matched revision in the H02 evidence before review. Verify stale pins, no implicit conversion, no takeover of existing links, rollback on second-port failure and take preservation. Keep the 030 historical listening result separate.
+
+## 15 December review repairs
+
+The three settings setters now use the same take check as Restart Audio, including a Session performance waiting for finalization. A regression renders a Session launch, rejects all three changes and publishes the captured clip to Arrangement. The initial focused run changed the selected driver during the take.
+
+An unavailable JACK post-open snapshot leaves the route unknown. While monitoring or showing routes, the existing device worker retries discovery. The UI accepts the snapshot only for the same stream and a single new, complete client relative to the pre-open inventory. A missing original inventory requires Restart Audio. Connecting remains an explicit action. Numbered-port validation and the render callback are unchanged.
+
+The error path retains the requested driver's failure on total discovery failure and on a fallback stream open, admission or start failure. The first isolated run reported only ALSA after JACK failed. The live handoff records the revised candidate, test commands, device-free screenshots and pending physical checks under `evidence/H02-repair-20261215/`.

@@ -480,7 +480,13 @@ impl Boot {
                 "{} · {} KHZ · {}",
                 info.backend.to_uppercase(),
                 info.sample_rate / 1000,
-                if parked.driver.fallback_reason().is_some() { "FALLBACK" } else { "RUNNING" },
+                if parked.driver.fallback_reason().is_some() {
+                    "FALLBACK"
+                } else if info.backend == "Jack" && info.jack_route.is_none() {
+                    "OUTPUT UNKNOWN"
+                } else {
+                    "RUNNING"
+                },
             );
             self.detail(stage, text);
             self.seq.finish(stage);

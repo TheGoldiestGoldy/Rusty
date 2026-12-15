@@ -6,6 +6,7 @@
 //! Device enumeration, negotiation, and stream creation happen off-thread.
 
 use std::{
+    collections::BTreeSet,
     fmt,
     sync::{
         Arc,
@@ -148,6 +149,8 @@ pub struct AudioDriver {
     info: DriverInfo,
     startup: Arc<StartupTiming>,
     fallback_reason: Option<String>,
+    // Retain the original client inventory only until the post-open query succeeds.
+    jack_before: Option<BTreeSet<String>>,
 }
 
 // Zero means the callback has not arrived; elapsed nanoseconds are stored plus
@@ -234,6 +237,7 @@ impl AudioDriver {
                         info,
                         startup,
                         fallback_reason: None,
+                        jack_before: None,
                     });
                 }
                 Err((graph, reason)) => (*graph, Some(reason)),
@@ -286,8 +290,12 @@ impl AudioDriver {
                 }
             }
         }
+        let fallback_reason = fallback_reason.or(requested_error);
         let failure = |message: String| match &fallback_reason {
-            Some(reason) => format!("Native PipeWire unavailable ({reason}); {message}"),
+            Some(reason) => format!(
+                "{:?} unavailable ({reason}). {message}",
+                desired.backend_preference
+            ),
             None => message,
         };
         let (device, stream_config, mut info) = selected.ok_or_else(|| {
@@ -373,7 +381,8 @@ impl AudioDriver {
             })?;
         if workload > 0 {
             let frames = info.spatial_buffer_frames(stream.buffer_size().ok(), 0);
-            info.check_spatial_workload(workload, frames)?;
+            info.check_spatial_workload(workload, frames)
+                .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
         }
         stream.play().map_err(|error| {
             DriverError::Cpal(failure(format!(
@@ -424,18 +433,22 @@ impl AudioDriver {
             realtime::query_thread_scheduler(tid)
         };
         info.render_workers = render_workers;
-        let driver = Self {
+        let mut driver = Self {
             _cpal: Some(stream),
             #[cfg(feature = "native-pipewire")]
             _native: None,
             controller,
+            jack_before: jack_before.filter(|_| info.jack_route.is_none()),
             info,
             startup,
-            fallback_reason: fallback_reason.or(requested_error),
+            fallback_reason: None,
         };
         // The freshly opened engine is stopped. Check the first measured
         // callback before returning it to a caller that can start playback.
-        driver.check_spatial_workload(workload)?;
+        driver
+            .check_spatial_workload(workload)
+            .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
+        driver.fallback_reason = fallback_reason;
         Ok(driver)
     }
 
@@ -450,6 +463,18 @@ impl AudioDriver {
 
     pub fn info(&self) -> &DriverInfo {
         &self.info
+    }
+
+    /// Use a fresh background snapshot, never a new synchronous server query.
+    /// Without the original inventory we cannot safely attribute the client.
+    pub fn retry_jack_route(&mut self, graph: &JackGraph) {
+        if let Some(before) = &self.jack_before
+            && let Some(route) =
+                JackRoute::from_snapshot(graph, before, false, usize::from(self.info.channels))
+        {
+            self.info.jack_route = Some(route);
+            self.jack_before = None;
+        }
     }
 
     pub fn fallback_reason(&self) -> Option<&str> {
@@ -771,6 +796,47 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
+    #[test]
+    #[ignore = "requires isolated unavailable JACK and Pulse servers and ALSA null"]
+    fn h02_failed_fallback_preserves_requested_backend_and_reason() {
+        let config_path = std::env::var("ALSA_CONFIG_PATH").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path).unwrap().trim(),
+            "pcm.!default { type null }"
+        );
+        assert!(
+            std::env::var("JACK_DEFAULT_SERVER")
+                .unwrap()
+                .starts_with("h02-no-live-")
+        );
+        assert!(
+            std::env::var("PULSE_SERVER")
+                .unwrap()
+                .ends_with("/unavailable")
+        );
+        let mut builder = crate::graph::GraphBuilder::new(48_000);
+        builder.add_node(crate::graph::NodeSpec::master(1));
+        let config = DriverConfig {
+            backend_preference: Backend::Jack,
+            device_name_contains: Some("absent-output-h02".into()),
+            promote_realtime: false,
+            ..DriverConfig::default()
+        };
+        let requested = select_device(Backend::Jack, &config, 1, None)
+            .err()
+            .expect("isolated JACK must fail discovery")
+            .to_string();
+        let error = AudioDriver::start(builder.build().unwrap(), &config)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            error.contains("Jack") && error.contains(&requested),
+            "{error}"
+        );
+        assert!(error.contains("Alsa"), "{error}");
+    }
 
     #[test]
     fn convolution_admission_uses_the_selected_route_and_observed_callback() {

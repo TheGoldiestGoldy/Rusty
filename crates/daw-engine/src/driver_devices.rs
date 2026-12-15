@@ -197,14 +197,22 @@ pub struct JackRoute(Arc<Mutex<JackPorts>>);
 
 impl JackRoute {
     pub fn opened(before: &BTreeSet<String>, capture: bool, channels: usize) -> Option<Self> {
-        let graph = JackGraph::open()?;
+        Self::from_snapshot(&JackGraph::open()?, before, capture, channels)
+    }
+
+    pub(super) fn from_snapshot(
+        graph: &JackGraph,
+        before: &BTreeSet<String>,
+        capture: bool,
+        channels: usize,
+    ) -> Option<Self> {
         let current = graph.stream_clients(capture);
         let mut added = current.difference(before);
         let client = added.next()?;
         if added.next().is_some() {
             return None;
         }
-        Self::read_with(&graph, client, if capture { "in" } else { "out" }, channels)
+        Self::read_with(graph, client, if capture { "in" } else { "out" }, channels)
     }
 
     fn read_with(graph: &JackGraph, client: &str, prefix: &str, channels: usize) -> Option<Self> {
@@ -627,6 +635,26 @@ mod tests {
         );
         assert_eq!(stereo_destination(&[l.clone(), l]), None);
         assert_eq!(stereo_destination(&[r]), None);
+    }
+
+    #[test]
+    fn h02_retry_requires_a_unique_new_complete_output_for_this_process() {
+        let client = format!("cpal_client_{}_out", std::process::id());
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        graph.ports.insert(format!("{client}:out_0"), vec![]);
+        let before = graph.stream_clients(false);
+        let retry = |graph: &JackGraph| JackRoute::from_snapshot(graph, &before, false, 2);
+        assert!(retry(&graph).is_none());
+        graph.ports.insert(format!("{client}-01:out_0"), vec![]);
+        assert!(retry(&graph).is_none());
+        graph.ports.insert(format!("{client}-01:out_1"), vec![]);
+        assert_eq!(retry(&graph).unwrap().unpatched_channels(), 2);
+        graph.ports.insert(format!("{client}-02:out_0"), vec![]);
+        assert!(retry(&graph).is_none());
     }
 
     #[test]

@@ -3740,15 +3740,7 @@ impl Studio {
                 || "playing".into(),
                 |driver| {
                     let info = driver.info();
-                    if info
-                        .jack_route
-                        .as_ref()
-                        .is_some_and(|route| route.unpatched_channels() > 0)
-                    {
-                        "transport running".into()
-                    } else {
-                        format!("playing through {}", info.backend)
-                    }
+                    playback_route_status(&info.backend, info.jack_route.as_ref())
                 },
             );
         }

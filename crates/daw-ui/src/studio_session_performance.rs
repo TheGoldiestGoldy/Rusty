@@ -884,6 +884,52 @@ mod session_performance_tests {
     }
 
     #[test]
+    fn h02_audio_settings_preserve_session_capture_through_finalization() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Performance", Tempo::default());
+        let mut track = Track::new(1, "Instrument", TrackKind::Midi);
+        let mut clip = captured_midi_clip(2, 0, PPQ);
+        clip.session_capture = None;
+        track.session_slots.insert(1, clip.clone());
+        studio.project.tracks.push(track);
+        studio.next_id = 3;
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        studio.playing = true;
+        studio.backend = Backend::PulseAudio;
+        studio.settings.preferred_sample_rate = None;
+        studio.buffer_frames = 128;
+        let (mut control, mut renderer) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+        control.immediate(EngineCommand::PlayAndBeginSessionTrace { ticket: 1 }).unwrap();
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(2);
+        control.launch_session(launch).unwrap();
+        renderer.process_interleaved(&mut [0.0; 1024], 2);
+        let (id, reader) = studio.session_trace_readers.pop().unwrap();
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1, telemetry: Arc::clone(control.telemetry()), graph_swaps: 0, awaiting_fresh_graph: false,
+            tracks: vec![TracedSessionTrack {id, reader, material: [(2, clip)].into(), events: Vec::new()}],
+            mix: None, ending: false, return_to_arrangement: false, failure: None,
+        });
+        studio.set_backend(Backend::Alsa);
+        assert_eq!(studio.backend, Backend::PulseAudio);
+        assert!(studio.error.take().unwrap().contains("finish the take"));
+        studio.set_preferred_sample_rate(Some(44_100));
+        assert_eq!(studio.settings.preferred_sample_rate, None);
+        assert!(studio.error.take().unwrap().contains("finish the take"));
+        studio.set_buffer_frames(512);
+        assert_eq!(studio.buffer_frames, 128);
+        assert!(studio.error.take().unwrap().contains("finish the take"));
+        assert!(studio.session_performance.is_some() && studio.playing);
+        control.immediate(EngineCommand::EndSessionTrace { ticket: 1 }).unwrap();
+        renderer.process_interleaved(&mut [0.0; 8], 2);
+        studio.poll_arrangement_performance();
+        assert!(studio.session_performance.is_none());
+        assert_eq!(studio.project.tracks[0].clips.len(), 1, "{:?}", studio.error);
+        assert!(studio.project.tracks[0].clips[0].session_capture.is_some());
+    }
+
+    #[test]
     fn stopped_monitor_keeps_the_driver_parked_until_arrangement_capture_finishes() {
         let mut studio = Studio::with_sample_rate(48_000);
         let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
