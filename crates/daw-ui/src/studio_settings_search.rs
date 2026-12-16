@@ -28,6 +28,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
     use SettingsSection::*;
     &[
         (Audio, "driver", "choose alsa, pulseaudio or pipewire-jack for audio output."),
+        (Audio, "output", "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases, virtual devices and duplicate names. headphone endpoints appear only when the driver exposes them separately."),
         (Audio, "sample rate", "choose auto or a fixed rate: 44100, 48000, 88200 or 96000 Hz. jack sets its own rate."),
         (Audio, "buffer size", "choose the audio buffer in frames. smaller buffers lower latency but may cause dropouts (xruns)."),
         (Audio, "restart audio", "close and reopen the audio device. your project is unchanged."),
