@@ -4705,7 +4705,11 @@ impl Studio {
     }
 
     fn detail_panel(&mut self, ctx: &egui::Context) {
-        if self.step_ui.editor_choice.is_some_and(|(clip, _)| Some(clip) != self.selected_clip) {
+        if self
+            .step_ui
+            .editor_choice
+            .is_some_and(|(clip, _)| Some(clip) != self.selected_clip)
+        {
             self.step_ui.editor_choice = None;
         }
         // The panel height is owned by Rusty, not inferred by egui from the

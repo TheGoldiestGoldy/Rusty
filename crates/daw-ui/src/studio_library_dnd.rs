@@ -265,7 +265,7 @@ mod library_dnd_tests {
                     });
                 });
             }
-            assert_eq!(drops, [item]);
+            assert_eq!(drops, [Ok(item)]);
         }
         assert!(live_plugin_format(Path::new("offline.so")).is_none());
     }
