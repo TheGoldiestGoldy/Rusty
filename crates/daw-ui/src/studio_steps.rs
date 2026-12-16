@@ -108,6 +108,8 @@ struct StepUi {
     performance_cell: Option<(u64, u8, i64)>,
     performance_draft: Option<daw_core::StepPerformance>,
     geometry: StepGeometry,
+    /// Current tab choice for the selected clip, independent of its saved preference.
+    editor_choice: Option<(u64, bool)>,
 }
 
 impl Default for StepUi {
@@ -122,6 +124,7 @@ impl Default for StepUi {
             performance_cell: None,
             performance_draft: None,
             geometry: StepGeometry::default(),
+            editor_choice: None,
         }
     }
 }
@@ -437,7 +440,10 @@ impl Studio {
     fn clip_detail_shows_steps(&self) -> bool {
         !(self.view == View::Session && self.show_clip_envelopes)
             && matches!(self.drum_entry(), DrumEntry::Ready { .. })
-            && self.selected_clip_pair().is_some_and(|(_, clip)| self.clip_shows_steps(clip))
+            && self.selected_clip_pair().is_some_and(|(_, clip)| {
+                self.step_ui.editor_choice.filter(|(id, _)| *id == clip.id)
+                    .map_or_else(|| self.clip_shows_steps(clip), |(_, steps)| steps)
+            })
     }
 
     fn drum_sequencer(&mut self, ui: &mut egui::Ui) {
@@ -548,7 +554,7 @@ impl Studio {
             } else {
                 self.select_arrangement_clip(track, clip, false, false);
             }
-            self.select_detail_tab(Detail::DrumSequencer);
+            self.select_detail_tab(Detail::DrumSequencer, false);
         }
         true
     }
@@ -1258,13 +1264,28 @@ mod step_sequencer_tests {
         let (mut studio, ctx, track, clip) = drum_studio();
         studio.clear_arrangement_selection();
         let original = studio.project.clone();
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert!(studio.drum_entry() == DrumEntry::ChooseClip);
         assert_eq!(studio.project, original);
 
         studio.select_arrangement_clip(track, clip, false, false);
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert_eq!(studio.displayed_detail(), Detail::DrumSequencer);
+        let before_navigation = studio.project.clone();
+        studio.dirty = false;
+        studio.select_detail_tab(Detail::Channel, true);
+        studio.select_detail_tab(Detail::Mixer, false);
+        studio.select_detail_tab(Detail::Clip, false);
+        assert_eq!(studio.displayed_detail(), Detail::Clip);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
+        assert_eq!(studio.displayed_detail(), Detail::DrumSequencer);
+        assert_eq!(studio.project, before_navigation, "cycling editors is view-only");
+        assert!(!studio.dirty);
+        studio.select_detail_tab(Detail::Channel, true);
+        studio.select_detail_tab(Detail::Clip, true);
+        assert_eq!(studio.displayed_detail(), Detail::Clip);
+        assert_eq!(studio.project, before_navigation, "entering from Channel is view-only");
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         let before_hits = notes(&studio, clip);
         let geometry_frame = |studio: &mut Studio, events, modifiers| {
             ctx.run(RawInput {
@@ -1300,14 +1321,14 @@ mod step_sequencer_tests {
         let edited = notes(&studio, clip);
         assert_eq!(edited.len(), before_hits.len() + 2);
         assert!(edited[0].velocity < edited[1].velocity);
-        studio.select_detail_tab(Detail::Clip);
+        studio.select_detail_tab(Detail::Clip, false);
         assert_eq!(studio.piano_editable_clip().map(|clip| clip.id), Some(clip));
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert_eq!(notes(&studio, clip), edited);
 
         let first = studio.project.tracks.iter().find(|t| t.id == track).unwrap().clips[0].id;
         studio.select_arrangement_clip(track, first, true, false);
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert!(studio.drum_entry() == DrumEntry::Multiple);
         assert!(studio.piano_editable_clip().is_none());
 
@@ -1317,7 +1338,7 @@ mod step_sequencer_tests {
         let mut session_clip = track_data.clips.iter().find(|item| item.id == clip).unwrap().clone();
         session_clip.id = clip + 1;
         assert!(studio.drum_entry() == DrumEntry::Frozen(track));
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert!(studio.project.track_mut(track).unwrap().frozen.is_some());
         assert_eq!(notes(&studio, clip), edited);
 
@@ -1328,7 +1349,7 @@ mod step_sequencer_tests {
         studio.show_clip_envelopes = true;
         studio.detail = Detail::Clip;
         assert_eq!(studio.displayed_detail(), Detail::Clip);
-        studio.select_detail_tab(Detail::DrumSequencer);
+        studio.select_detail_tab(Detail::DrumSequencer, false);
         assert_eq!(studio.displayed_detail(), Detail::DrumSequencer);
         assert!(!studio.show_clip_envelopes);
         assert_eq!(notes(&studio, clip + 1), edited);

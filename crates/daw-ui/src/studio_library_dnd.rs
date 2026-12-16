@@ -83,31 +83,36 @@ fn library_drop_on_target(
 ) -> Option<LibraryItem> {
     let ctx = ui.ctx();
     let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
+    let fits = library_item_accepts(&item, kind)
+        && (accepts_clip || !matches!(&*item,
+            LibraryItem::Sample(_) | LibraryItem::FactorySample(..) | LibraryItem::Midi(_)));
+    library_drop_payload_on(ui, rect, &item, fits)
+}
+
+fn library_drop_payload_on(ui: &egui::Ui, rect: Rect, item: &LibraryItem, fits: bool) -> Option<LibraryItem> {
+    let ctx = ui.ctx();
     let pointer = ctx.input(|input| input.pointer.latest_pos())?;
     if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
     }
-    let fits = library_item_accepts(&item, kind)
-        && (accepts_clip || !matches!(&*item,
-            LibraryItem::Sample(_) | LibraryItem::FactorySample(..) | LibraryItem::Midi(_)));
     ui.painter().rect_stroke(rect.shrink(1.0), 2.0,
         Stroke::new(1.5_f32, if fits { EG_EMBER } else { EG_SMOKE }), egui::StrokeKind::Inside);
     if ctx.input(|input| input.pointer.any_released()) {
         egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
-        return Some((*item).clone());
+        return Some(item.clone());
     }
     None
 }
 
 /// A narrow slot between cards gets the drop before the whole channel does.
-fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<LibraryItem> {
+fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<Result<LibraryItem, &'static str>> {
     let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
-    if !matches!(&*item, LibraryItem::Effect(_))
-        && !matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some())
-    {
-        return None;
-    }
-    library_drop_on(ui, rect, Some(TrackKind::Audio))
+    let fits = matches!(&*item, LibraryItem::Effect(_))
+        || matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some());
+    let item = library_drop_payload_on(ui, rect, &item, fits)?;
+    // A rejection belongs to the gap as well. Don't forward it to the
+    // broader channel target, where an instrument drop could replace a synth.
+    Some(if fits { Ok(item) } else { Err("drop an audio effect in the gap") })
 }
 
 /// Label that follows the pointer while a Library item is dragged.

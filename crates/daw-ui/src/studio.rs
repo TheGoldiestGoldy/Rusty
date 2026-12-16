@@ -4558,6 +4558,7 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = Some(path);
+        self.step_ui.editor_choice = None;
         self.next_id = self.project.next_object_id().unwrap();
         self.selected_track = self.project.tracks.first().map(|t| t.id);
         self.selected_clip = self
@@ -4669,24 +4670,28 @@ impl Studio {
         }
     }
 
-    fn select_detail_tab(&mut self, tab: Detail) {
+    fn select_detail_tab(&mut self, tab: Detail, remember_view: bool) {
         let was_shown = self.displayed_detail();
         self.detail = tab;
-        if (tab == Detail::DrumSequencer || tab == Detail::Clip && was_shown != Detail::Clip)
+        if matches!(tab, Detail::Clip | Detail::DrumSequencer)
             && let DrumEntry::Ready { clip, .. } = self.drum_entry()
         {
             let steps = tab == Detail::DrumSequencer;
-            if self
-                .selected_clip_pair()
-                .is_some_and(|(_, clip)| self.clip_shows_steps(clip))
-                != steps
+            // Keep the clip's stored preference when cycling tabs or returning
+            // from Channel or Mixer. A direct switch between the two musical
+            // editors is the existing per-clip view setting.
+            if remember_view
+                && !(self.view == View::Session && self.show_clip_envelopes)
+                && matches!(was_shown, Detail::Clip | Detail::DrumSequencer)
+                && was_shown != tab
             {
                 self.set_clip_step_view(clip, steps);
             }
+            self.step_ui.editor_choice = Some((clip, steps));
             if steps {
                 self.show_clip_envelopes = false;
-                self.detail = Detail::Clip;
             }
+            self.detail = Detail::Clip;
         }
         self.focus_detail();
     }
@@ -4700,6 +4705,9 @@ impl Studio {
     }
 
     fn detail_panel(&mut self, ctx: &egui::Context) {
+        if self.step_ui.editor_choice.is_some_and(|(clip, _)| Some(clip) != self.selected_clip) {
+            self.step_ui.editor_choice = None;
+        }
         // The panel height is owned by Rusty, not inferred by egui from the
         // content. Large editors (the audio waveform, the FX chain) used to
         // push the panel back to about a third of the window after every
@@ -4751,7 +4759,7 @@ impl Studio {
                                 key.scroll_to_me(None);
                             }
                             if key.help(text, help).clicked() {
-                                self.select_detail_tab(tab);
+                                self.select_detail_tab(tab, true);
                             }
                         }
                         match self.displayed_detail() {
@@ -5092,7 +5100,7 @@ impl Studio {
                     Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
-                self.select_detail_tab(next);
+                self.select_detail_tab(next, false);
             } else {
                 let next = if self.view == View::Arrangement {
                     View::Session

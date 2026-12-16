@@ -333,8 +333,11 @@ impl Studio {
             ctx.request_repaint();
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
-        if let Some((before, item)) = drop {
-            self.apply_library_drop_at(Some(track_id), item, DeviceInsertPosition::Effect(before));
+        if let Some((before, result)) = drop {
+            match result {
+                Ok(item) => self.apply_library_drop_at(Some(track_id), item, DeviceInsertPosition::Effect(before)),
+                Err(message) => self.status = message.into(),
+            }
         } else if let Some(item) = library_drop_on(ui, zone, Some(kind)) {
             self.apply_library_drop(Some(track_id), item);
         }
@@ -788,6 +791,36 @@ mod channel_tests {
                 .unwrap();
             assert_eq!(shown, effects + usize::from(plugin));
         }
+    }
+
+    #[test]
+    fn instrument_drop_is_consumed_by_an_effect_gap_without_reaching_the_channel() {
+        let ctx = eg_test_context();
+        let gap = Rect::from_min_size(Pos2::new(60.0, 40.0), Vec2::new(20.0, 200.0));
+        let item = LibraryItem::Native(DRUM_RACK_BANK);
+        let drop_at = |position| {
+            let mut drop = None;
+            let mut draw = |events| {
+                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        drop = library_effect_drop_on(ui, gap)
+                            .or_else(|| library_drop_on(ui, ui.max_rect(), Some(TrackKind::Midi)).map(Ok));
+                    });
+                });
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(position), button(true)]);
+            egui::DragAndDrop::set_payload(&ctx, item.clone());
+            draw(vec![button(false)]);
+            drop
+        };
+        assert_eq!(drop_at(gap.center()), Some(Err("drop an audio effect in the gap")));
+        assert_eq!(drop_at(Pos2::new(125.0, 100.0)), Some(Ok(item)));
     }
 
     #[test]
