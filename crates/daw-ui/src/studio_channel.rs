@@ -253,25 +253,33 @@ impl Studio {
                             let grip = column.add_sized(Vec2::new(26.0, 24.0), egui::Button::new("↔")
                                 .selected(strip.selected == Some(effect))
                                 .sense(if can_reorder { Sense::click_and_drag() } else { Sense::click() }))
-                                .help("DEVICE POSITION", "drag to a gap, or open the move menu with click or enter.");
-                            if can_reorder {
-                                grip.dnd_set_drag_payload(ChannelEffectDrag { track: track_id, effect });
-                                egui::Popup::menu(&grip).show(|ui| {
-                                    eg_menu_body(ui);
-                                    let at = strip.effects.iter().position(|entry| *entry == effect).unwrap();
-                                    if ui.add_enabled(at > 0, egui::Button::new("move earlier")).clicked() {
-                                        move_effect = Some((effect, Some(strip.effects[at - 1])));
-                                        ui.close();
-                                    }
-                                    if ui.add_enabled(at + 1 < strip.effects.len(), egui::Button::new("move later")).clicked() {
-                                        move_effect = Some((effect, strip.effects.get(at + 2).copied()));
-                                        ui.close();
-                                    }
-                                });
+                                .help("DEVICE POSITION", "drag to a gap, or focus this grip and use left and right to move the device.");
+                            if grip.clicked() {
+                                grip.request_focus();
                             }
                             if grip.clicked() || grip.gained_focus() {
+                                self.focus_detail();
                                 strip.selected = Some(effect);
                                 show_card = true;
+                            }
+                            if can_reorder {
+                                grip.dnd_set_drag_payload(ChannelEffectDrag { track: track_id, effect });
+                                if grip.has_focus() {
+                                    ctx.memory_mut(|memory| memory.set_focus_lock_filter(grip.id, egui::EventFilter {
+                                        horizontal_arrows: true,
+                                        vertical_arrows: true,
+                                        ..Default::default()
+                                    }));
+                                    let earlier = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+                                    let later = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+                                    if let Some(at) = strip.effects.iter().position(|entry| *entry == effect) {
+                                        if earlier && at > 0 {
+                                            move_effect = Some((effect, Some(strip.effects[at - 1])));
+                                        } else if later && at + 1 < strip.effects.len() {
+                                            move_effect = Some((effect, strip.effects.get(at + 2).copied()));
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             column.allocate_space(Vec2::new(26.0, 24.0));
@@ -791,6 +799,61 @@ mod channel_tests {
                 .unwrap();
             assert_eq!(shown, effects + usize::from(plugin));
         }
+    }
+
+    #[test]
+    fn focused_device_grip_reorders_without_moving_an_arrangement_clip_or_switching_views() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        studio.view = View::Arrangement;
+        studio.add_midi_track();
+        let track = studio.selected_track.unwrap();
+        let clip = studio.selected_clip.unwrap();
+        studio.add_midi_track();
+        studio.select_arrangement_clip(track, clip, false, false);
+        let first = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let second = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        let expected = [TrackEffectRef::Builtin(second.uid), TrackEffectRef::Builtin(first.uid)];
+        studio.project.track_mut(track).unwrap().effects.extend([first, second]);
+        studio.select_detail_tab(Detail::Channel, true);
+
+        let frame = |studio: &mut Studio, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1490.0, 900.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                studio.editor_shortcuts(ctx);
+                studio.detail_panel(ctx);
+            })
+        };
+        frame(&mut studio, Vec::new());
+        let output = frame(&mut studio, Vec::new());
+        let grip = output.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == "↔"
+            {
+                Some(text.visual_bounding_rect().center())
+            } else {
+                None
+            }
+        }).unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: grip, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![egui::Event::PointerMoved(grip), button(true)]);
+        frame(&mut studio, vec![button(false)]);
+        assert!(ctx.wants_keyboard_input());
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(studio.selected_clip_pair().map(|(track, clip)| (track.id, clip.id)), Some((track, clip)));
+        frame(&mut studio, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, expected);
+        frame(&mut studio, vec![key(egui::Key::Tab)]);
+        assert_eq!(studio.view, View::Arrangement);
     }
 
     #[test]
