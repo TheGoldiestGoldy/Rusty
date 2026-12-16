@@ -117,13 +117,14 @@ impl Studio {
     /// Add a built-in effect to the selected channel: a track, a return, or
     /// the master when the MASTER strip is selected.
     fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
-        self.add_builtin_effect_before(kind, None);
+        self.add_builtin_effect_at(kind, DeviceInsertPosition::Auto);
     }
 
-    fn add_builtin_effect_before(&mut self, kind: BuiltinEffectKind, before: Option<TrackEffectRef>) {
+    fn add_builtin_effect_at(&mut self, kind: BuiltinEffectKind, position: DeviceInsertPosition) {
         if self.can_add_effect() && let Some(id) = self.chain_owner() {
+            let before = position.before();
             let mut order = self.project.tracks.iter().find(|track| track.id == id)
-                .filter(|track| before.is_some() || track.device_chain.is_some())
+                .filter(|track| position != DeviceInsertPosition::Auto || track.device_chain.is_some())
                 .map(Track::resolved_device_chain);
             if let Some(before) = before
                 && !order.as_ref().is_some_and(|order| order.effects.contains(&before))
@@ -496,12 +497,19 @@ impl Studio {
 
     fn draw_effect_cards(&mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], in_channel: bool) {
         let Some(effects) = self.effect_chain(id) else { return };
+        let structure_before = effect_chain_structure(effects);
+        let master = id == MASTER_CHANNEL_KEY;
+        // Channel invokes this for one card at a time. Only keyed faces need
+        // routing choices, and only for the slots that this call draws.
+        let key_choices: HashMap<_, _> = indices.iter().copied().filter(|&index| {
+            !master && effects.get(index).is_some_and(|effect| matches!(effect.kind,
+                BuiltinEffectKind::Compressor | BuiltinEffectKind::Gate
+                | BuiltinEffectKind::Transient | BuiltinEffectKind::Glue
+                | BuiltinEffectKind::Multiband | BuiltinEffectKind::DeEss))
+        }).map(|index| (index, sidechain_choices(&self.project, id, index))).collect();
         let effect_uids: Vec<_> = indices.iter().filter_map(|&index| {
             effects.get(index).map(|effect| (index, effect.uid))
         }).collect();
-        let count = effects.len();
-        let structure_before = effect_chain_structure(effects);
-        let master = id == MASTER_CHANNEL_KEY;
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
@@ -517,12 +525,6 @@ impl Studio {
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
-        // KEY selector entries per COMP slot, computed before the chain is
-        // borrowed mutably. The master compressor has no key input.
-        let key_choices: Vec<Vec<KeyChoice>> = (0..count)
-            .filter(|_| !master)
-            .map(|slot| sidechain_choices(&self.project, id, slot))
-            .collect();
         let group_order = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id))
             .flatten().filter(|track| track_accepts_native_rack_groups(track))
             .map(|track| track.resolved_device_chain().effects);
@@ -707,7 +709,7 @@ impl Studio {
                             changed |= edited;
                             if show_key {
                                 changed |= Studio::draw_comp_key_row(ui,
-                                    key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
+                                    key_choices.get(&index).map_or(&[][..], Vec::as_slice), id, index,
                                     &mut effect.sidechain, key_level, effect.enabled);
                             }
                         }
@@ -737,7 +739,7 @@ impl Studio {
                             });
                             if !master {
                                 changed |= Studio::draw_comp_key_row(ui,
-                                    key_choices.get(index).map_or(&[][..], Vec::as_slice), id, index,
+                                    key_choices.get(&index).map_or(&[][..], Vec::as_slice), id, index,
                                     &mut effect.sidechain, key_level, effect.enabled);
                             }
                         }

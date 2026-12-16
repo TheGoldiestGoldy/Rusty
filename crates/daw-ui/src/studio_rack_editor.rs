@@ -96,7 +96,7 @@ impl Studio {
                 self.plugin_windows.picker = true;
                 self.plugin_windows.picker_rack = Some(PluginInsertTarget {
                     track_id,
-                    position: TrackPluginPosition::Auto,
+                    position: DeviceInsertPosition::Auto,
                     rack: Some(RackPluginPlacement {
                         rack_uid,
                         chain_uid: chain,

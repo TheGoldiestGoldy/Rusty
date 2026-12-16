@@ -524,17 +524,21 @@ impl Studio {
             return false;
         }
         let mut chosen = None;
-        egui::ComboBox::from_id_salt("drum_clip_picker")
-            .selected_text("choose a drum clip")
-            .show_ui(ui, |ui| {
-                eg_menu_body(ui);
-                for (track, clip, scene, label) in choices {
-                    if ui.selectable_label(false, label).clicked() {
-                        chosen = Some((track, clip, scene));
-                        ui.close();
+        let width = ui.available_width().min(224.0);
+        ui.allocate_ui_with_layout(Vec2::new(width, 26.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::ComboBox::from_id_salt("drum_clip_picker")
+                .width(width)
+                .selected_text("choose a drum clip")
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
+                    for (track, clip, scene, label) in choices {
+                        if ui.selectable_label(false, label).clicked() {
+                            chosen = Some((track, clip, scene));
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+        });
         if let Some((track, clip, scene)) = chosen {
             if let Some(scene) = scene {
                 self.selected_track = Some(track);

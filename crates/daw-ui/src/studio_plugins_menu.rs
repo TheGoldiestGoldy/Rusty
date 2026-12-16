@@ -22,13 +22,13 @@ struct PluginWindows {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackPluginPosition {
+enum DeviceInsertPosition {
     Auto,
     /// An effect gap, optionally before a stable card ID. No anchor means end.
     Effect(Option<TrackEffectRef>),
 }
 
-impl TrackPluginPosition {
+impl DeviceInsertPosition {
     fn before(self) -> Option<TrackEffectRef> {
         match self {
             Self::Auto => None,
@@ -40,7 +40,7 @@ impl TrackPluginPosition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PluginInsertTarget {
     track_id: u64,
-    position: TrackPluginPosition,
+    position: DeviceInsertPosition,
     rack: Option<RackPluginPlacement>,
 }
 
@@ -66,7 +66,7 @@ impl PluginInsertTarget {
     }
 
     fn on_track(track_id: u64) -> Self {
-        Self { track_id, position: TrackPluginPosition::Auto, rack: None }
+        Self { track_id, position: DeviceInsertPosition::Auto, rack: None }
     }
 
     fn fits(self, track: &Track, class: &PluginClass) -> bool {
@@ -76,7 +76,7 @@ impl PluginInsertTarget {
                     && class.supports_track(placement.instrument)
             });
         }
-        if track.kind != TrackKind::Midi || self.position != TrackPluginPosition::Auto {
+        if track.kind != TrackKind::Midi || self.position != DeviceInsertPosition::Auto {
             return class.supports_track(false);
         }
         class.supports_track(true) || class.explicit_effect()
@@ -249,7 +249,7 @@ impl Studio {
     /// Start inserting `path` on the selected track. Inspection runs in the
     /// background; the insert lands when it finishes.
     fn request_plugin_insert(&mut self, path: PathBuf) {
-        self.request_plugin_insert_at(path, TrackPluginPosition::Auto);
+        self.request_plugin_insert_at(path, DeviceInsertPosition::Auto);
     }
 
     // Recording can start while an inspection or the class picker is open.
@@ -261,7 +261,7 @@ impl Studio {
         true
     }
 
-    fn request_plugin_insert_at(&mut self, path: PathBuf, position: TrackPluginPosition) {
+    fn request_plugin_insert_at(&mut self, path: PathBuf, position: DeviceInsertPosition) {
         if self.master_selected() {
             self.status =
                 "the master takes built-in effects. put plug-ins on a return or group.".into();
@@ -390,7 +390,7 @@ impl Studio {
             return;
         }
         let instrument = track.kind == TrackKind::Midi && class.supports_track(true)
-            && target.position == TrackPluginPosition::Auto;
+            && target.position == DeviceInsertPosition::Auto;
         let replaced = instrument.then(|| track.live_instrument_index()).flatten();
         let before = target.position.before();
         let explicit = track.device_chain.is_some() || before.is_some()
@@ -624,7 +624,7 @@ mod plugins_menu_tests {
             "format=clap\tid=synth\tname=Synth\tfeatures=instrument",
             "format=clap\tid=fx\tname=FX\tfeatures=audio-effect",
         ].into_iter().map(|class| PluginClass::parse(class).unwrap()).collect();
-        studio.apply_library_drop_at(Some(1), LibraryItem::Plugin(bundle), TrackPluginPosition::Effect(None));
+        studio.apply_library_drop_at(Some(1), LibraryItem::Plugin(bundle), DeviceInsertPosition::Effect(None));
         let track = &studio.project.tracks[0];
         assert!(studio.plugin_windows.class_choice.is_none());
         assert_eq!(track.live_instrument_index(), None);
@@ -763,7 +763,7 @@ mod plugins_menu_tests {
         let bundle = PathBuf::from("balance.lv2");
         let (sender, receiver) = mpsc::channel();
         studio.plugin_scan_job = Some((bundle.clone(), receiver));
-        studio.apply_library_drop_at(Some(audio), LibraryItem::Plugin(bundle), TrackPluginPosition::Effect(Some(before)));
+        studio.apply_library_drop_at(Some(audio), LibraryItem::Plugin(bundle), DeviceInsertPosition::Effect(Some(before)));
         studio.selected_track = Some(midi);
         sender.send(Ok(vec![class("balance", false)])).unwrap();
         studio.poll_plugin_scan();
@@ -816,7 +816,7 @@ mod plugins_menu_tests {
         let bundle = PathBuf::from("suite.lv2");
         studio.plugin_selected = Some(bundle.clone());
         studio.plugin_classes = vec![class("one", false), class("two", false)];
-        studio.apply_library_drop_at(Some(audio), LibraryItem::Plugin(bundle.clone()), TrackPluginPosition::Effect(Some(before)));
+        studio.apply_library_drop_at(Some(audio), LibraryItem::Plugin(bundle.clone()), DeviceInsertPosition::Effect(Some(before)));
         let target = studio.plugin_windows.class_choice.take().unwrap();
         studio.project.track_mut(audio).unwrap().effects.clear();
         studio.insert_plugin_class(target, bundle.clone(), &class("two", false));

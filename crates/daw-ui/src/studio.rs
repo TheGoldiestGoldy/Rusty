@@ -4676,7 +4676,11 @@ impl Studio {
             && let DrumEntry::Ready { clip, .. } = self.drum_entry()
         {
             let steps = tab == Detail::DrumSequencer;
-            if self.selected_clip_pair().is_some_and(|(_, clip)| self.clip_shows_steps(clip)) != steps {
+            if self
+                .selected_clip_pair()
+                .is_some_and(|(_, clip)| self.clip_shows_steps(clip))
+                != steps
+            {
                 self.set_clip_step_view(clip, steps);
             }
             if steps {
@@ -4989,7 +4993,10 @@ impl Studio {
                 }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
                 // semitone, Ctrl+Shift by an octave.
-                if !steps_own_keys && (key_up || key_down) && !self.selected_audio_clips().is_empty() {
+                if !steps_own_keys
+                    && (key_up || key_down)
+                    && !self.selected_audio_clips().is_empty()
+                {
                     let step = if shift { 12.0 } else { 1.0 };
                     self.nudge_selected_pitch(if key_up { step } else { -step });
                 }
@@ -5006,7 +5013,12 @@ impl Studio {
                 if key_delete && !midi_owns_keys {
                     self.delete_edit_selection();
                 }
-                if key_s && !steps_own_keys && self.view == View::Arrangement && !window_open && !audition_focus {
+                if key_s
+                    && !steps_own_keys
+                    && self.view == View::Arrangement
+                    && !window_open
+                    && !audition_focus
+                {
                     self.split_selected_clip();
                 }
                 if key_q && !audition_focus {

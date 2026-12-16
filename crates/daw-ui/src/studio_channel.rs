@@ -253,10 +253,11 @@ impl Studio {
                             let grip = column.add_sized(Vec2::new(26.0, 24.0), egui::Button::new("↔")
                                 .selected(strip.selected == Some(effect))
                                 .sense(if can_reorder { Sense::click_and_drag() } else { Sense::click() }))
-                                .help("DEVICE POSITION", "focus this device, or drag it to a gap to change its place in the chain.");
+                                .help("DEVICE POSITION", "drag to a gap, or open the move menu with click or enter.");
                             if can_reorder {
                                 grip.dnd_set_drag_payload(ChannelEffectDrag { track: track_id, effect });
-                                grip.context_menu(|ui| {
+                                egui::Popup::menu(&grip).show(|ui| {
+                                    eg_menu_body(ui);
                                     let at = strip.effects.iter().position(|entry| *entry == effect).unwrap();
                                     if ui.add_enabled(at > 0, egui::Button::new("move earlier")).clicked() {
                                         move_effect = Some((effect, Some(strip.effects[at - 1])));
@@ -333,7 +334,7 @@ impl Studio {
         }
         ctx.data_mut(|data| data.insert_temp(strip_id, strip));
         if let Some((before, item)) = drop {
-            self.apply_library_drop_at(Some(track_id), item, TrackPluginPosition::Effect(before));
+            self.apply_library_drop_at(Some(track_id), item, DeviceInsertPosition::Effect(before));
         } else if let Some(item) = library_drop_on(ui, zone, Some(kind)) {
             self.apply_library_drop(Some(track_id), item);
         }
@@ -826,11 +827,11 @@ mod ordered_channel_tests {
         let bundle = PathBuf::from("second.clap");
         studio.plugin_selected = Some(bundle.clone());
         studio.plugin_classes = vec![PluginClass::parse("format=clap\tid=fx\tname=FX\tfeatures=audio-effect").unwrap()];
-        studio.apply_library_drop_at(Some(1), LibraryItem::Plugin(bundle), TrackPluginPosition::Effect(Some(before)));
+        studio.apply_library_drop_at(Some(1), LibraryItem::Plugin(bundle), DeviceInsertPosition::Effect(Some(before)));
         let inserted_uid = studio.project.tracks[0].live_inserts[1].uid;
         studio.history.observe(&mut studio.project, selection.clone(), false);
         // Now insert a built-in FILTER between the new plug-in and limiter.
-        studio.apply_library_drop_at(Some(1), LibraryItem::Effect(BuiltinEffectKind::Filter), TrackPluginPosition::Effect(Some(before)));
+        studio.apply_library_drop_at(Some(1), LibraryItem::Effect(BuiltinEffectKind::Filter), DeviceInsertPosition::Effect(Some(before)));
         studio.history.observe(&mut studio.project, selection, false);
         let track = &studio.project.tracks[0];
         let sequence = [TrackEffectRef::Builtin(track.effects[0].uid), TrackEffectRef::Plugin(inserted_uid),
@@ -846,6 +847,30 @@ mod ordered_channel_tests {
             [sequence[0], sequence[1], sequence[3], sequence[4]]);
         studio.history_step(true);
         assert_eq!(studio.project.tracks[0].resolved_device_chain().effects, sequence);
+    }
+
+    #[test]
+    fn native_drop_on_end_gap_stays_after_a_legacy_external_effect() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let mut track = Track::new(1, "Channel", TrackKind::Audio);
+        let mut clap = super::plugin_param_tests::fixture_insert("fixture.clap".into());
+        clap.uid = 42;
+        track.live_inserts.push(clap);
+        studio.project.tracks = vec![track];
+        studio.history = ProjectHistory::new(&studio.project);
+
+        studio.apply_library_drop_at(Some(1), LibraryItem::Effect(BuiltinEffectKind::Utility), DeviceInsertPosition::Effect(None));
+        let track = &studio.project.tracks[0];
+        let expected = [TrackEffectRef::Plugin(42), TrackEffectRef::Builtin(track.effects[0].uid)];
+        assert_eq!(track.resolved_device_chain().effects, expected);
+        assert_eq!(channel_cards(track), [ChannelCard::Input, ChannelCard::Plugin(0), ChannelCard::Effect(0)]);
+
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        let reopened = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(reopened.project.tracks[0].resolved_device_chain().effects, expected);
+        studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].resolved_device_chain().effects, [TrackEffectRef::Plugin(42)]);
     }
 
     #[test]
