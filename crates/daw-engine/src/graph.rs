@@ -360,7 +360,7 @@ impl CrossfadeGain {
 /// One side of a crossfade. `remaining` selects the outgoing (1 -> 0) shape;
 /// otherwise the incoming clip rises from 0 to 1. An empty window is unity.
 #[inline]
-fn fade_shape(
+pub(crate) fn fade_shape(
     position: u64,
     start: u64,
     len: u64,
@@ -1375,6 +1375,7 @@ impl NodeSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RouteTap {
+    DrumPad(u8),
     PreFx,
     PostFx,
     PostMixer,
@@ -1539,6 +1540,7 @@ struct Edge {
     session_send_audible: bool,
     session_send: Option<crate::session::SessionFaderValue>,
     tap: RouteTap,
+    drum_output: usize,
     delay: DelayLine,
 }
 
@@ -1656,6 +1658,8 @@ pub struct AudioGraph {
     key_out: Vec<StereoFrame>,
     pre_fx_out: Vec<StereoFrame>,
     pre_fx_out_index: Vec<usize>,
+    drum_outputs: Vec<StereoFrame>,
+    drum_output_taps: Vec<Vec<(u8, usize)>>,
     /// Project-frame delay to each node's post-mixer output.
     output_latency: Vec<usize>,
     timings: Vec<pdc::NodeTiming>,
@@ -1881,7 +1885,11 @@ impl AudioGraph {
                     .iter()
                     .map(|&id| {
                         let edge = &self.edges[id];
-                        self.timings[edge.source].tap(edge.tap).arrival
+                        if matches!(edge.tap, RouteTap::DrumPad(_)) {
+                            0
+                        } else {
+                            self.timings[edge.source].tap(edge.tap).arrival
+                        }
                     })
                     .max()
                     .unwrap_or(0);
@@ -1900,9 +1908,13 @@ impl AudioGraph {
                 );
                 for &id in &self.incoming[index] {
                     let edge = &mut self.edges[id];
-                    let delay = self.timings[edge.source]
-                        .tap(edge.tap)
-                        .delay_to(clock, input);
+                    let delay = if matches!(edge.tap, RouteTap::DrumPad(_)) {
+                        Some(input)
+                    } else {
+                        self.timings[edge.source]
+                            .tap(edge.tap)
+                            .delay_to(clock, input)
+                    };
                     edge.delay.plan(at, delay, &mut self.excessive_live_latency);
                 }
                 for (&(source, _), delay) in self.key_incoming[index]
@@ -2038,8 +2050,10 @@ impl AudioGraph {
                 update
                     .old_clocks
                     .push(lane.replace_scene_clock(std::sync::Arc::clone(&update.clock)));
-                if !update.external {
-                    lane.queue_at(&update.launch, update.frame, Some(update.tick));
+                if !update.external
+                    && let Some(launch) = &update.launch
+                {
+                    lane.queue_at(launch, update.frame, Some(update.tick));
                 }
             }
         }
@@ -2086,6 +2100,9 @@ impl AudioGraph {
                     );
                 }
                 for edge in &self.edges {
+                    if matches!(edge.tap, RouteTap::DrumPad(_)) {
+                        continue;
+                    }
                     let from = self.nodes[edge.source].id;
                     let to = self.nodes[edge.destination].id;
                     trace.write(
@@ -2452,6 +2469,21 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| edge.gated = !audible);
     }
 
+    pub(crate) fn set_drum_pad_output_gain(&mut self, from: u32, pad: u8, gain: f32) {
+        if let Some(source) = self.nodes.iter().position(|node| node.id == from)
+            && gain.is_finite()
+        {
+            for &index in &self.outgoing[source] {
+                let edge = &mut self.edges[index];
+                if edge.tap == RouteTap::DrumPad(pad) {
+                    edge.target = gain.clamp(0.0, 4.0);
+                    edge.ramp_remaining = 128;
+                    edge.ramp_step = (edge.target - edge.gain) / 128.0;
+                }
+            }
+        }
+    }
+
     fn edit_route(&mut self, from: u32, to: u32, mut edit: impl FnMut(&mut Edge)) {
         if let (Some(a), Some(b)) = (
             self.nodes.iter().position(|n| n.id == from),
@@ -2459,7 +2491,9 @@ impl AudioGraph {
         ) {
             // Ramped per sample (`Edge::next_gain`): no recompile, no click.
             for &edge in &self.outgoing[a] {
-                if self.edges[edge].destination == b {
+                if self.edges[edge].destination == b
+                    && !matches!(self.edges[edge].tap, RouteTap::DrumPad(_))
+                {
                     edit(&mut self.edges[edge]);
                 }
             }
@@ -2850,6 +2884,8 @@ impl AudioGraph {
             key_out: self.key_out.as_mut_ptr(),
             pre_fx_out: self.pre_fx_out.as_mut_ptr(),
             pre_fx_out_index: self.pre_fx_out_index.as_ptr(),
+            drum_outputs: self.drum_outputs.as_mut_ptr(),
+            drum_output_taps: self.drum_output_taps.as_ptr(),
             node_peaks: self.node_peaks.as_mut_ptr(),
             node_energy: self.node_energy.as_mut_ptr(),
             node_frames: self.node_frames.as_mut_ptr(),
@@ -3058,6 +3094,8 @@ impl AudioGraph {
     fn can_inherit_source(&self, index: usize, old: &Self) -> bool {
         let from = self.previous_index[index];
         self.inherit_source[index]
+            && self.drum_output_taps[index].is_empty()
+            && old.drum_output_taps.get(from).is_some_and(Vec::is_empty)
             && old.nodes.get(from).is_some_and(|previous| {
                 let node = &self.nodes[index];
                 previous.id == node.id
@@ -3371,6 +3409,7 @@ impl AudioGraph {
             for &edge_id in &self.outgoing[index] {
                 let edge = &mut self.edges[edge_id];
                 let input = match edge.tap {
+                    RouteTap::DrumPad(pad) => drum_pad_output(&node.source, pad).scaled(gate),
                     RouteTap::PreFx => pre_fx,
                     RouteTap::PostFx => pre_fader,
                     RouteTap::PostMixer => result,
@@ -3382,6 +3421,13 @@ impl AudioGraph {
             }
         }
         self.scratch[self.master]
+    }
+}
+
+fn drum_pad_output(source: &Source, pad: u8) -> StereoFrame {
+    match source {
+        Source::SoundFont { instrument } => instrument.drum_pad_output(pad),
+        _ => StereoFrame::ZERO,
     }
 }
 
@@ -3404,7 +3450,8 @@ const CURVE_PAN: u8 = 2;
 /// rendered by exactly one thread. That thread alone touches the node, its
 /// incoming edges (each edge has one destination), its key and source delay
 /// lines (`key_delays[index]`, `source_delays[index]`), its
-/// `node_out`/`key_out`/`pre_fx_out` block, MIDI block and peak. Everything else it reads (`incoming`, `key_incoming`,
+/// Its output blocks, including the independent Drum Rack pad blocks, have
+/// one writer and are read only by downstream levels. Everything else it reads (`incoming`, `key_incoming`,
 /// `keys[..].connected`, MIDI links, other nodes' outputs) is either never written during
 /// the job or was written by an earlier level that finished before this
 /// level started (the caller orders levels with acquire/release).
@@ -3425,6 +3472,8 @@ pub(crate) struct BlockJob {
     key_out: *mut StereoFrame,
     pre_fx_out: *mut StereoFrame,
     pre_fx_out_index: *const usize,
+    drum_outputs: *mut StereoFrame,
+    drum_output_taps: *const Vec<(u8, usize)>,
     node_peaks: *mut f32,
     node_energy: *mut f64,
     node_frames: *mut u32,
@@ -3467,6 +3516,7 @@ impl BlockJob {
             let connected = (*self.keys.add(index)).connected;
             let own_key = *self.key_out_index.add(index);
             let own_pre_fx = *self.pre_fx_out_index.add(index);
+            let drum_taps = &*self.drum_output_taps.add(index);
             let base = index * MAX_BLOCK;
             let mut peak = *self.node_peaks.add(index);
             let mut energy = 0.0_f64;
@@ -3486,6 +3536,9 @@ impl BlockJob {
                 for &edge_id in incoming {
                     let edge = &mut *self.edges.add(edge_id);
                     let input = match edge.tap {
+                        RouteTap::DrumPad(_) => {
+                            *self.drum_outputs.add(edge.drum_output * MAX_BLOCK + i)
+                        }
                         RouteTap::PreFx => {
                             let block = *self.pre_fx_out_index.add(edge.source);
                             *self.pre_fx_out.add(block * MAX_BLOCK + i)
@@ -3544,6 +3597,10 @@ impl BlockJob {
                 } else {
                     StereoFrame::ZERO
                 };
+                for &(pad, output) in drum_taps {
+                    *self.drum_outputs.add(output * MAX_BLOCK + i) =
+                        drum_pad_output(&node.source, pad).scaled(gate);
+                }
                 source.add(lane_audio);
                 result.add(source_delay.process_at(source, i));
                 let mut keys = KeyInputs {
@@ -3702,6 +3759,26 @@ impl GraphBuilder {
         self
     }
 
+    /// Route one Drum Rack pad to a mixer bus, bypassing the source track's
+    /// inserts and fader. Identity is the source node and zero-based pad slot.
+    ///
+    /// The destination strip owns the live fader, mute, pan and automation.
+    /// The source mixer updates audibility through the source/pad command. Ordinary send commands are
+    /// addressed only by a node pair, so they never alter pad outputs, even
+    /// when a send and a pad both feed the same bus.
+    pub fn route_drum_pad(&mut self, from: u32, pad: u8, to: u32, gain: f32) -> &mut Self {
+        self.routes.push((
+            Route {
+                from,
+                to,
+                gain,
+                pre_fader: false,
+            },
+            RouteTap::DrumPad(pad),
+        ));
+        self
+    }
+
     /// Route `from`'s post-effects, pre-fader signal (the sidechain tap) to
     /// `to`: a pre-fader send. The source's fader and pan do not touch it.
     pub fn route_pre_fader(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
@@ -3842,6 +3919,7 @@ impl GraphBuilder {
         let mut degrees = vec![0_usize; count];
         let mut outgoing = vec![Vec::<usize>::new(); count];
         let mut routes = Vec::new();
+        let mut drum_masks = vec![0_u64; count];
         for (route, tap) in self.routes {
             if !route.gain.is_finite() {
                 return Err(GraphError::NonFiniteParameter);
@@ -3863,9 +3941,29 @@ impl GraphBuilder {
             {
                 return Err(GraphError::InvalidRoute);
             }
+            if let RouteTap::DrumPad(pad) = tap {
+                let bit = 1_u64
+                    .checked_shl(u32::from(pad))
+                    .ok_or(GraphError::InvalidRoute)?;
+                if self.nodes[a].kind != NodeKind::MidiTrack || drum_masks[a] & bit != 0 {
+                    return Err(GraphError::InvalidRoute);
+                }
+                drum_masks[a] |= bit;
+            }
             degrees[b] += 1;
             outgoing[a].push(routes.len());
             routes.push((a, b, route.gain, tap));
+        }
+        for (node, mask) in self.nodes.iter_mut().zip(drum_masks) {
+            if mask == 0 {
+                continue;
+            }
+            if let Source::SoundFont { instrument } = &mut node.source
+                && instrument.configure_drum_pad_outputs(mask)
+            {
+                continue;
+            }
+            return Err(GraphError::InvalidRoute);
         }
         let mut key_pairs = vec![Vec::<(usize, usize)>::new(); count];
         let mut keys = vec![KeyInputs::default(); count];
@@ -3977,6 +4075,7 @@ impl GraphBuilder {
             for &edge_index in &outgoing[a] {
                 let (_, b, _, tap) = routes[edge_index];
                 let latency = match tap {
+                    RouteTap::DrumPad(_) => 0,
                     RouteTap::PreFx => input[a] + self.nodes[a].effects.input_instrument_latency(),
                     _ => arrival[a],
                 };
@@ -3997,11 +4096,14 @@ impl GraphBuilder {
             .into_iter()
             .map(|(from, to, selector)| ((from, to), selector))
             .collect();
+        let mut drum_output_taps = vec![Vec::new(); count];
+        let mut drum_output_count = 0;
         for (a, b, gain, tap) in routes {
             let destination_input_latency = arrival[b]
                 .checked_sub(self.nodes[b].latency_samples)
                 .ok_or(GraphError::ExcessiveLatency)?;
             let latency = match tap {
+                RouteTap::DrumPad(_) => 0,
                 RouteTap::PreFx => input[a] + self.nodes[a].effects.input_instrument_latency(),
                 _ => arrival[a],
             };
@@ -4009,6 +4111,14 @@ impl GraphBuilder {
             if compensation > MAX_DELAY_SAMPLES {
                 return Err(GraphError::ExcessiveLatency);
             }
+            let drum_output = if let RouteTap::DrumPad(pad) = tap {
+                let index = drum_output_count;
+                drum_output_count += 1;
+                drum_output_taps[a].push((pad, index));
+                index
+            } else {
+                NONE
+            };
             edges.push(Edge {
                 source: a,
                 destination: b,
@@ -4022,6 +4132,7 @@ impl GraphBuilder {
                 session_send_audible: true,
                 session_send: None,
                 tap,
+                drum_output,
                 delay: DelayLine::new(compensation),
             });
         }
@@ -4135,6 +4246,7 @@ impl GraphBuilder {
                 let variable_audio = incoming[index].iter().any(|&id| {
                     let edge = &edges[id];
                     match edge.tap {
+                        RouteTap::DrumPad(_) => false,
                         RouteTap::PreFx => variable_pre_fx[edge.source],
                         _ => variable_output[edge.source],
                     }
@@ -4221,6 +4333,8 @@ impl GraphBuilder {
             key_out: vec![StereoFrame::ZERO; key_sources * MAX_BLOCK],
             pre_fx_out: vec![StereoFrame::ZERO; pre_fx_sources * MAX_BLOCK],
             pre_fx_out_index,
+            drum_outputs: vec![StereoFrame::ZERO; drum_output_count * MAX_BLOCK],
+            drum_output_taps,
             output_latency: arrival,
             timings,
             live_nodes,
@@ -4333,6 +4447,34 @@ mod tests {
             crossfade_frames: 0,
             crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
         }])
+    }
+
+    #[test]
+    fn meter_only_update_replaces_transport_at_the_current_frame() {
+        let map = TempoMap::default();
+        let meter = daw_core::TimeSignature::new(7, 8).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::master(1));
+        let (mut control, mut render) = crate::create_engine(builder.build().unwrap());
+        control.immediate(crate::EngineCommand::Play).unwrap();
+        render.process_interleaved(&mut [0.0; 524], 2);
+        let at = render.project_frame();
+        let before = render.graph().plugin_transport.at(at, true, false, None);
+        let update =
+            crate::session::SessionSceneClockUpdate::for_meter(&map, 48_000, meter, &[]).unwrap();
+        control.schedule_session_scene(update).unwrap();
+        render.process_interleaved(&mut [0.0; 516], 2);
+        let after = render.graph().plugin_transport.at(at, true, false, None);
+        assert_eq!(
+            (
+                after.time_signature_numerator,
+                after.time_signature_denominator
+            ),
+            (7, 8)
+        );
+        assert_eq!(before.tempo, after.tempo);
+        assert_eq!(before.song_pos_beats, after.song_pos_beats);
+        assert_eq!(render.project_frame(), at + 258);
     }
 
     #[test]
@@ -5862,5 +6004,104 @@ mod soundfont_graph_routing_tests {
             peak(&unreset_second) < peak(&unreset_first) * 0.75,
             "the uninterrupted cycle moved to round-robin position 2"
         );
+    }
+}
+
+#[cfg(test)]
+mod drum_pad_route_tests {
+    use super::*;
+    use crate::drum_rack::{DrumRackInstrument, DrumRackParams, DrumRackShared, PADS};
+
+    fn test_graph(routed: bool) -> AudioGraph {
+        let one_shot = |gain| -> std::sync::Arc<[StereoFrame]> {
+            (0..256)
+                .map(|index| {
+                    let sample = gain * (index as f32 * 0.1).sin();
+                    StereoFrame {
+                        left: sample,
+                        right: -sample,
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into()
+        };
+        let rack_node = |id, kick, snare| {
+            let mut node = NodeSpec::midi(id);
+            let mut samples = std::array::from_fn::<_, PADS, _>(|_| None);
+            if kick {
+                samples[0] = Some(one_shot(0.25));
+            }
+            if snare {
+                samples[1] = Some(one_shot(0.6));
+            }
+            node.source = Source::SoundFont {
+                instrument: Box::new(DrumRackInstrument::new(
+                    48_000,
+                    samples,
+                    DrumRackShared::new(DrumRackParams::default()),
+                )),
+            };
+            node
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(rack_node(1, true, routed));
+        let mut bus = NodeSpec::returns(3);
+        bus.gain = 0.4;
+        bus.pan = -0.3;
+        builder.add_node(bus);
+        builder.add_node(NodeSpec::master(4));
+        builder.route(1, 4, 1.0).route(3, 4, 1.0);
+        if routed {
+            builder.route_drum_pad(1, 1, 3, 1.0);
+        } else {
+            builder.add_node(rack_node(2, false, true));
+            builder.route(2, 3, 1.0);
+        }
+        let mut graph = builder.build().unwrap();
+        graph.note_on(1, 36, 81);
+        graph.note_on(if routed { 1 } else { 2 }, 37, 112);
+        graph
+    }
+
+    #[test]
+    fn routed_drum_pad_matches_a_separate_track_in_frame_and_block_paths() {
+        let mut separate = test_graph(false);
+        let mut routed = test_graph(true);
+        let mut routed_block = test_graph(true);
+        let mut buffer = [StereoFrame::ZERO; 128];
+        for start in [0_u64, 128, 256] {
+            routed_block.render_block(start, &mut buffer);
+            for (offset, sample) in buffer.iter().enumerate() {
+                let frame = start + offset as u64;
+                let expected = separate.render_frame(frame);
+                let actual = routed.render_frame(frame);
+                assert_eq!(
+                    expected.left.to_bits(),
+                    actual.left.to_bits(),
+                    "frame {frame}"
+                );
+                assert_eq!(
+                    expected.right.to_bits(),
+                    actual.right.to_bits(),
+                    "frame {frame}"
+                );
+                assert_eq!(
+                    expected.left.to_bits(),
+                    sample.left.to_bits(),
+                    "block {frame}"
+                );
+                assert_eq!(
+                    expected.right.to_bits(),
+                    sample.right.to_bits(),
+                    "block {frame}"
+                );
+            }
+        }
+        let strip = routed_block
+            .nodes
+            .iter()
+            .position(|node| node.id == 3)
+            .unwrap();
+        assert!(routed_block.node_peaks[strip] > 0.0);
     }
 }

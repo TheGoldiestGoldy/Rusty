@@ -5,13 +5,13 @@ use crate::live_plugin::PluginTransportTimeline;
 use daw_core::{TempoMap, TimeSignature};
 use std::sync::Arc;
 
-/// One scene launch and its replacement clock, allocated before it enters the
+/// A replacement transport clock and optional scene launch, allocated before the
 /// renderer. Retired clock owners return to the controller with the packet.
 pub struct SessionSceneClockUpdate {
     pub(crate) ticket: u32,
     pub(crate) frame: u64,
     pub(crate) tick: i64,
-    pub(crate) launch: SessionLaunch,
+    pub(crate) launch: Option<SessionLaunch>,
     pub(crate) external: bool,
     pub(crate) sequencer: Option<Box<crate::ArrangementSequencer>>,
     /// Loop bracket in frames of the incoming tempo map, adopted with the
@@ -25,6 +25,19 @@ pub struct SessionSceneClockUpdate {
 }
 
 impl SessionSceneClockUpdate {
+    /// Apply a meter-only change at the next render boundary. The unchanged
+    /// tempo preserves the time and phase of all running notes and launches.
+    pub fn for_meter(
+        map: &TempoMap,
+        rate: u32,
+        meter: TimeSignature,
+        changes: &[(u32, TimeSignature)],
+    ) -> Result<Self, &'static str> {
+        let mut update = Self::new(0, 0, 0, SessionLaunch::new(0), map, rate, meter, changes)?;
+        update.launch = None;
+        Ok(update)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         ticket: u32,
@@ -40,7 +53,7 @@ impl SessionSceneClockUpdate {
             ticket,
             frame,
             tick,
-            launch,
+            launch: Some(launch),
             external: false,
             sequencer: None,
             loop_range: None,

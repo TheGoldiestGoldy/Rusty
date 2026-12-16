@@ -271,6 +271,7 @@ mod rack_plugin_studio_tests {
         });
         let spacing = PPQ / 8;
         let note = |pitch, velocity, index| daw_core::MidiNote {
+            step: Default::default(),
             pitch,
             velocity,
             start: MusicalTime::from_ticks(spacing * index),

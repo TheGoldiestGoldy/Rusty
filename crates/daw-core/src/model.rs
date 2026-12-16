@@ -703,6 +703,44 @@ impl Project {
         }
     }
 
+    /// Whether a rack or any nested rack on this track sends a pad to a bus
+    /// accepted by the predicate.
+    pub fn has_drum_pad_output(
+        &self,
+        source: &Track,
+        mut matches: impl FnMut(u64) -> bool,
+    ) -> bool {
+        let mut found = false;
+        let mut visit = |instrument: &BuiltinInstrument| {
+            if let Some(rack) = &instrument.drum_rack {
+                found |= rack.pad_outputs.values().copied().any(&mut matches);
+            }
+        };
+        if let Some(instrument) = &source.instrument {
+            visit(instrument);
+        }
+        for rack in &source.racks {
+            rack.visit_native_instruments(&mut visit);
+        }
+        found
+    }
+
+    fn track_or_group_soloed(&self, track: &Track) -> bool {
+        track.solo || self.group_ancestors(track).any(|group| group.solo)
+    }
+
+    /// A discrete pad output follows its source mute and the solo of either
+    /// endpoint, but its volume and pan are owned by the destination strip.
+    pub fn drum_pad_output_audible(&self, source: &Track, destination: &Track) -> bool {
+        !(source.muted || self.group_ancestors(source).any(|group| group.muted))
+            && (!self
+                .tracks
+                .iter()
+                .any(|track| track.solo && track.kind != TrackKind::Return)
+                || self.track_or_group_soloed(source)
+                || self.track_or_group_soloed(destination))
+    }
+
     /// Children of a soloed group are audible; soloing one child suppresses
     /// unrelated tracks, including siblings. Parent mute always overrides solo.
     ///
@@ -730,14 +768,27 @@ impl Project {
             || track.solo
             || self.group_ancestors(track).any(|group| group.solo)
             || (track.kind == TrackKind::Group
-                && self
-                    .tracks
-                    .iter()
-                    .filter(|source| source.solo)
-                    .any(|source| {
-                        self.group_ancestors(source)
-                            .any(|group| group.id == track.id)
-                    }))
+                && self.tracks.iter().any(|source| {
+                    (source.solo
+                        && self
+                            .group_ancestors(source)
+                            .any(|group| group.id == track.id))
+                        || (self.track_or_group_soloed(source)
+                            && self.has_drum_pad_output(source, |destination| {
+                                destination == track.id
+                                    || self
+                                        .tracks
+                                        .iter()
+                                        .find(|candidate| {
+                                            candidate.id == destination
+                                                && candidate.kind == TrackKind::Group
+                                        })
+                                        .is_some_and(|bus| {
+                                            self.group_ancestors(bus)
+                                                .any(|group| group.id == track.id)
+                                        })
+                            }))
+                }))
     }
 
     /// A return is soloed and no other track is: tracks and groups stop
@@ -2793,8 +2844,48 @@ impl MidiClip {
     }
 }
 
+/// Optional STEP playback settings. The unshifted note stays on the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StepPerformance {
+    #[serde(skip_serializing_if = "StepPerformance::is_full_probability")]
+    pub probability: u8,
+    /// Signed offset in ticks, authored against the selected STEP division.
+    #[serde(skip_serializing_if = "StepPerformance::is_zero_offset")]
+    pub offset_ticks: i16,
+    /// Original tick used for deterministic chance after committing groove.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probability_seed_tick: Option<i64>,
+}
+
+impl Default for StepPerformance {
+    fn default() -> Self {
+        Self {
+            probability: 100,
+            offset_ticks: 0,
+            probability_seed_tick: None,
+        }
+    }
+}
+
+impl StepPerformance {
+    fn is_full_probability(value: &u8) -> bool {
+        *value == 100
+    }
+
+    fn is_zero_offset(value: &i16) -> bool {
+        *value == 0
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiNote {
+    #[serde(default, skip_serializing_if = "StepPerformance::is_default")]
+    pub step: StepPerformance,
     pub pitch: u8,
     pub start: MusicalTime,
     pub duration: MusicalTime,

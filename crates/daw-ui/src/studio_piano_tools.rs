@@ -1498,6 +1498,7 @@ mod piano_tool_tests {
 
     fn test_note(pitch: u8, tick: i64, length: i64) -> MidiNote {
         MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(tick),
             duration: MusicalTime::from_ticks(length),

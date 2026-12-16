@@ -109,6 +109,19 @@ fn make_track_print_project(project: &Project, id: u64) -> Result<Project, Strin
         .find(|track| track.id == id)
         .ok_or("the source track was removed")?;
     let descendants = group_print_descendants(project, id);
+    let includes = |track: u64| track == id || descendants.contains(&track);
+    for track in &project.tracks {
+        if project.has_drum_pad_output(track, |destination| {
+            includes(track.id) != includes(destination)
+                && project.tracks.iter().any(|bus| bus.id == destination
+                    && matches!(bus.kind, TrackKind::Group | TrackKind::Return))
+        }) {
+            return Err(format!(
+                "'{}' has a drum pad output across this render boundary. export the full mix or return the pad to its rack.",
+                track.name
+            ));
+        }
+    }
     let mut render = project.clone();
     render
         .tracks
@@ -1119,6 +1132,7 @@ mod track_print_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(daw_core::MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 36,
                 velocity: 100,
                 muted: false,

@@ -238,9 +238,11 @@ fn instrument_structure_changes(
     }
     let pad_samples = |instrument: &daw_core::BuiltinInstrument| {
         instrument.drum_rack.as_ref().map(|rack| {
-            rack.pads
-                .iter()
-                .map(|pad| (pad.sample.clone(), pad.region))
+            rack.all_pads()
+                .map(|pad| (
+                    pad.note, pad.sample.clone(), pad.layers.clone(), pad.region,
+                    pad.fade_in_ms, pad.fade_out_ms, pad.reversed,
+                ))
                 .collect::<Vec<_>>()
         })
     };

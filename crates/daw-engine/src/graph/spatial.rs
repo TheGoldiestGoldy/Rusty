@@ -22,6 +22,7 @@ impl AudioGraph {
                 .map(|&route| {
                     let edge = &self.edges[route];
                     match edge.tap {
+                        RouteTap::DrumPad(_) => 0,
                         RouteTap::PreFx => input_tail[edge.source],
                         RouteTap::PostFx | RouteTap::PostMixer => output_tail[edge.source],
                     }

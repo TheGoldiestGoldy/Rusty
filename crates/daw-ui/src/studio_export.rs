@@ -607,6 +607,7 @@ mod export_tests {
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip {
                 notes: (0..8).map(|beat| MidiNote {
+                    step: Default::default(),
                     pitch: 57,
                     start: MusicalTime::from_ticks(beat * PPQ),
                     duration: MusicalTime::from_ticks(PPQ - PPQ / 8),
@@ -1991,6 +1992,7 @@ mod export_tests {
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
+                    step: Default::default(),
                     pitch: 60,
                     start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ / 2),
@@ -2350,4 +2352,69 @@ mod export_tests {
         assert_eq!(followed.points().last().unwrap().source_frame, 256_000);
         assert!(followed.points().len() > 100, "tempo following must use the ramp schedule");
     }
+}
+
+#[test]
+fn legacy_sixteen_pad_song_renders() {
+    // The same old project and export probe run on upstream and the candidate.
+    let bytes = include_bytes!("test_data/legacy-sixteen.rusty");
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project = daw_core::migrate::load_project_bytes(bytes).unwrap().project;
+    let schedule = studio.compiled_arrangement_schedule();
+    let frames = studio.tick_to_frame(8 * PPQ);
+    let mut pcm = Vec::new();
+    stream_export(studio.compiled_plugin_export_graph().unwrap(), &schedule, 0, frames, false, |block| {
+        pcm.extend_from_slice(block);
+        Ok(())
+    }).unwrap();
+    assert_eq!(pcm.len(), frames as usize * 2);
+    assert!(pcm.iter().any(|sample| sample.abs() > 0.02));
+    if let Some(path) = std::env::var_os("RUSTY_LEGACY_PCM") {
+        let bytes: Vec<u8> = pcm.iter().flat_map(|sample| sample.to_bits().to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let mut graph = studio.compiled_graph_with_live(true).unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&schedule));
+    let (mut controller, mut engine) = daw_engine::create_engine(graph);
+    controller.immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 }).unwrap();
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0; 256];
+    for expected in pcm.chunks(block.len()) {
+        engine.process_interleaved(&mut block[..expected.len()], 2);
+        assert!(block.iter().zip(expected).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
+fn drum_pad_output_survives_editor_assignment_save_and_reopen() {
+    let mut studio = Studio::with_sample_rate(48_000);
+    studio.project = daw_core::migrate::load_project_bytes(include_bytes!("test_data/legacy-sixteen.rusty"))
+        .unwrap().project;
+    let track = studio.project.tracks[0].id;
+    studio.next_id = 100;
+    studio.set_drum_pad_output(track, DrumBank::A, 1, PadOutputChoice::NewTrack);
+    let id = 100;
+    let render = |studio: &mut Studio| {
+        let mut samples = Vec::new();
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_plugin_export_graph().unwrap();
+        stream_export(graph, &schedule, 0, 100_000, false, |pcm| {
+            samples.extend_from_slice(pcm);
+            Ok(())
+        }).unwrap();
+        samples
+    };
+    studio.project.track_mut(id).unwrap().volume = 0.25;
+    let before = render(&mut studio);
+    let saved = daw_core::migrate::project_to_json(&studio.project, false).unwrap();
+    studio.project = daw_core::migrate::load_project_bytes(&saved).unwrap().project;
+    let rack = studio.project.tracks[0].instrument.as_ref().unwrap().drum_rack.as_ref().unwrap();
+    assert_eq!(rack.output_track(DrumBank::A, 1), Some(id));
+    assert_eq!(render(&mut studio), before);
+    studio.project.track_mut(id).unwrap().volume = 0.0;
+    assert_ne!(render(&mut studio), before, "the assigned strip controls the pad");
+    studio.remove_track_confirmed(id);
+    let rack = studio.project.tracks[0].instrument.as_ref().unwrap().drum_rack.as_ref().unwrap();
+    assert_eq!(rack.output_track(DrumBank::A, 1), None);
 }

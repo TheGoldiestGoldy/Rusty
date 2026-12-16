@@ -598,6 +598,7 @@ impl Studio {
             )
         } else {
             vec![MidiNote {
+                step: Default::default(),
                 pitch,
                 start,
                 duration,

@@ -522,6 +522,20 @@ impl Project {
             {
                 bump(track_id, offset)?;
             }
+            let mut offset_outputs = |instrument: &mut crate::BuiltinInstrument| {
+                if let Some(rack) = &mut instrument.drum_rack {
+                    for destination in rack.pad_outputs.values_mut() {
+                        bump(destination, offset)?;
+                    }
+                }
+                Ok(())
+            };
+            if let Some(instrument) = &mut track.instrument {
+                offset_outputs(instrument)?;
+            }
+            for rack in &mut track.racks {
+                rack.try_visit_native_instruments_mut(&mut offset_outputs)?;
+            }
             for lane in &mut track.take_lanes {
                 bump(&mut lane.id, offset)?;
                 bump(&mut lane.take.id, offset)?;

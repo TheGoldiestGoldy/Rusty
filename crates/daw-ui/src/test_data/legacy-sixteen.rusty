@@ -1,0 +1,426 @@
+{
+  "schema_version": 15,
+  "time_signature": {
+    "denominator": 4,
+    "numerator": 4
+  },
+  "tempo_map": {
+    "changes": {
+      "0": {
+        "micro_bpm": 97000000
+      },
+      "15360": {
+        "micro_bpm": 120000000
+      }
+    },
+    "ramp_starts": [
+      0
+    ]
+  },
+  "name": "Legacy sixteen pad render",
+  "tracks": [
+    {
+      "armed": false,
+      "clips": [
+        {
+          "duration": 7680,
+          "groove": {
+            "amount_percent": 70.0,
+            "seed": 7,
+            "template": "Swing16"
+          },
+          "id": 20,
+          "kind": {
+            "Midi": {
+              "controllers": [
+                {
+                  "points": [
+                    {
+                      "step": true,
+                      "time": 0,
+                      "value": 0.5
+                    }
+                  ],
+                  "target": "PitchBend"
+                },
+                {
+                  "points": [],
+                  "target": {
+                    "Cc": 1
+                  }
+                }
+              ],
+              "notes": [
+                {
+                  "pitch": 36,
+                  "start": 0,
+                  "duration": 120,
+                  "velocity": 64,
+                  "muted": false
+                },
+                {
+                  "pitch": 37,
+                  "start": 240,
+                  "duration": 120,
+                  "velocity": 67,
+                  "muted": false
+                },
+                {
+                  "pitch": 38,
+                  "start": 480,
+                  "duration": 120,
+                  "velocity": 70,
+                  "muted": false
+                },
+                {
+                  "pitch": 39,
+                  "start": 720,
+                  "duration": 120,
+                  "velocity": 73,
+                  "muted": false
+                },
+                {
+                  "pitch": 40,
+                  "start": 960,
+                  "duration": 120,
+                  "velocity": 76,
+                  "muted": false
+                },
+                {
+                  "pitch": 41,
+                  "start": 1200,
+                  "duration": 120,
+                  "velocity": 79,
+                  "muted": false
+                },
+                {
+                  "pitch": 42,
+                  "start": 1440,
+                  "duration": 120,
+                  "velocity": 82,
+                  "muted": false
+                },
+                {
+                  "pitch": 43,
+                  "start": 1680,
+                  "duration": 120,
+                  "velocity": 85,
+                  "muted": false
+                },
+                {
+                  "pitch": 44,
+                  "start": 1920,
+                  "duration": 120,
+                  "velocity": 88,
+                  "muted": false
+                },
+                {
+                  "pitch": 45,
+                  "start": 2160,
+                  "duration": 120,
+                  "velocity": 91,
+                  "muted": false
+                },
+                {
+                  "pitch": 46,
+                  "start": 2400,
+                  "duration": 120,
+                  "velocity": 94,
+                  "muted": false
+                },
+                {
+                  "pitch": 47,
+                  "start": 2640,
+                  "duration": 120,
+                  "velocity": 97,
+                  "muted": false
+                },
+                {
+                  "pitch": 48,
+                  "start": 2880,
+                  "duration": 120,
+                  "velocity": 100,
+                  "muted": false
+                },
+                {
+                  "pitch": 49,
+                  "start": 3120,
+                  "duration": 120,
+                  "velocity": 103,
+                  "muted": false
+                },
+                {
+                  "pitch": 50,
+                  "start": 3360,
+                  "duration": 120,
+                  "velocity": 106,
+                  "muted": false
+                },
+                {
+                  "pitch": 51,
+                  "start": 3600,
+                  "duration": 120,
+                  "velocity": 109,
+                  "muted": false
+                }
+              ]
+            }
+          },
+          "scale_override": {
+            "mode": "Major",
+            "root": 0
+          },
+          "session_capture": {
+            "cue": "initial",
+            "end_offset_ns": -800,
+            "follow_stop": true,
+            "launch_age_ticks": 240,
+            "loop_ticks": 1920,
+            "opening_audio": {
+              "frames_to_wrap": 23900,
+              "loop_frames": 24000,
+              "position": 100,
+              "sample_rate": 48000,
+              "track_gate": 128,
+              "voice_gain": 32
+            },
+            "phase_ticks": 240,
+            "source_clip": 10001,
+            "start_offset_ns": 1500
+          },
+          "start": 0
+        }
+      ],
+      "id": 2,
+      "instrument": {
+        "bank": "drum-rack",
+        "drum_rack": {
+          "kit": "Boom Kit",
+          "pads": [
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 36,
+              "pan": -0.4,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Kick"
+              },
+              "tune_st": -2.0
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 37,
+              "pan": -0.35000000000000003,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Rim"
+              },
+              "tune_st": -1.75
+            },
+            {
+              "choke": 1,
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 38,
+              "pan": -0.30000000000000004,
+              "tune_st": -1.5,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Snare"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 39,
+              "pan": -0.25,
+              "tune_st": -1.25,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Clap"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 40,
+              "pan": -0.2,
+              "tune_st": -1.0,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Snare B"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 41,
+              "pan": -0.15000000000000002,
+              "tune_st": -0.75,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Low Tom"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 42,
+              "pan": -0.1,
+              "tune_st": -0.5,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Closed Hat"
+              },
+              "choke": 1
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 43,
+              "pan": -0.05,
+              "tune_st": -0.25,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Mid Tom"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 44,
+              "pan": 0.0,
+              "tune_st": 0.0,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Pedal Hat"
+              },
+              "choke": 1
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 45,
+              "pan": 0.05,
+              "tune_st": 0.25,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "High Tom"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 46,
+              "pan": 0.1,
+              "tune_st": 0.5,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Open Hat"
+              },
+              "choke": 1
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 47,
+              "pan": 0.15000000000000002,
+              "tune_st": 0.75,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Cowbell"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 48,
+              "pan": 0.2,
+              "tune_st": 1.0,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Conga"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 49,
+              "pan": 0.25,
+              "tune_st": 1.25,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Crash"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 50,
+              "pan": 0.30000000000000004,
+              "tune_st": 1.5,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Shaker"
+              }
+            },
+            {
+              "decay_s": 0.38,
+              "gain": 0.55,
+              "muted": false,
+              "note": 51,
+              "pan": 0.35000000000000003,
+              "tune_st": 1.75,
+              "sample": {
+                "type": "factory",
+                "kit": "Boom Kit",
+                "voice": "Ride"
+              }
+            }
+          ]
+        },
+        "preset": "Boom Kit",
+        "uid": 701
+      },
+      "kind": "Midi",
+      "muted": false,
+      "name": "Drums",
+      "pan": 0.0,
+      "pitch_bend_range": 12,
+      "solo": false,
+      "volume": 1.0
+    }
+  ]
+}

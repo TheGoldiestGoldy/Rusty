@@ -487,6 +487,10 @@ impl Studio {
             }
             TransportAction::TrackArm(id) => self.toggle_arm(id),
             TransportAction::TrackMute(id) => {
+                if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                    self.status = "end arrangement recording before changing a routed drum mix".into();
+                    return;
+                }
                 if let Some(track) = self.project.track_mut(id) {
                     track.muted = !track.muted;
                     self.dirty = true;
@@ -494,6 +498,10 @@ impl Studio {
                 }
             }
             TransportAction::TrackSolo(id) => {
+                if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                    self.status = "end arrangement recording before changing a routed drum mix".into();
+                    return;
+                }
                 if let Some(track) = self.project.track_mut(id) {
                     track.solo = !track.solo;
                     self.dirty = true;

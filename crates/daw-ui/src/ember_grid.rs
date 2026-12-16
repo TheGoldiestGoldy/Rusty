@@ -741,7 +741,7 @@ fn eg_knob_bipolar(ui: &mut egui::Ui, value: &mut f32, diameter: f32, color: Col
 }
 
 fn eg_knob_drawn(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool, color: Color32, bipolar: bool) -> egui::Response {
-    let (rect, mut response) =
+    let (_, mut response) =
         ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
     let next = eg_knob_input(ui, &response, *value);
     if (next - *value).abs() > f32::EPSILON {
@@ -749,13 +749,22 @@ fn eg_knob_drawn(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool,
         response.mark_changed();
     }
     let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    eg_paint_knob(ui, &response, *value, diameter, light, color, bipolar);
+    response
+}
+
+fn eg_paint_knob(
+    ui: &egui::Ui, response: &egui::Response, value: f32, diameter: f32,
+    light: bool, color: Color32, bipolar: bool,
+) {
+    let rect = response.rect;
     if !ui.is_rect_visible(rect) {
-        return response;
+        return;
     }
     let painter = ui.painter_at(rect);
-    let hot = response.hovered() || response.dragged();
+    let hot = response.hovered() || response.dragged() || response.has_focus();
     let center = rect.center();
-    let radius = diameter * 0.5 - 4.0;
+    let radius = (diameter * 0.5 - 4.0).max(4.0);
     let start = -225.0_f32.to_radians();
     let end = 45.0_f32.to_radians();
     let at = |angle: f32, r: f32| center + Vec2::new(angle.cos(), angle.sin()) * r;
@@ -794,9 +803,10 @@ fn eg_knob_drawn(ui: &mut egui::Ui, value: &mut f32, diameter: f32, light: bool,
     } else {
         (EG_CARBON, if hot { EG_COBALT } else { EG_LINE2 }, EG_BONE)
     };
-    painter.circle(center, radius - 5.0, body, Stroke::new(1.0_f32, outline));
-    painter.line_segment([at(angle, 3.0), at(angle, radius - 6.0)], Stroke::new(2.0_f32, pointer));
-    response
+    let body_radius = (radius - 5.0).max(radius * 0.5);
+    painter.circle(center, body_radius, body, Stroke::new(1.0_f32, outline));
+    painter.line_segment([at(angle, 3.0_f32.min(body_radius * 0.5)), at(angle, body_radius - 1.0)],
+        Stroke::new(2.0_f32, pointer));
 }
 
 /// Hardware fader: a thin black slot with tick marks and a black-glass cap
@@ -894,6 +904,10 @@ fn eg_fader(ui: &mut egui::Ui, value: &mut f32, max: f32, unity: f32, size: Vec2
 /// Mouse wheel over a hovered control: 2% a notch (Shift 0.5%), and the
 /// scroll is consumed so the panel underneath stays put.
 fn eg_wheel_nudge(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
+    eg_wheel_nudge_by(ui, response, value, EG_KNOB_WHEEL_STEP, EG_KNOB_WHEEL_FINE)
+}
+
+fn eg_wheel_nudge_by(ui: &egui::Ui, response: &egui::Response, value: f32, step: f32, fine_step: f32) -> f32 {
     if !response.hovered() {
         return value;
     }
@@ -904,7 +918,7 @@ fn eg_wheel_nudge(ui: &egui::Ui, response: &egui::Response, value: f32) -> f32 {
         input.smooth_scroll_delta = Vec2::ZERO;
         input.raw_scroll_delta = Vec2::ZERO;
     });
-    value + notches * if fine { EG_KNOB_WHEEL_FINE } else { EG_KNOB_WHEEL_STEP }
+    value + notches * if fine { fine_step } else { step }
 }
 
 /// `eg_param_knob` for a whole-number parameter such as a MIDI value or a

@@ -41,6 +41,77 @@ const FULL_KIT: &[(&str, u8)] = &[
     ("Ride", 51),
 ];
 
+// Native interpretations of the alpha.v2 rock, lo-fi, hip-hop and house
+// recipes. The genre's kick fundamental and noise/click balance carry over.
+const STUDIO_ROCK: DrumKitTone = DrumKitTone {
+    kick_hz: 73.0,
+    kick_sweep: 1.8,
+    kick_decay: 0.72,
+    kick_click: 0.55,
+    snare_hz: 198.0,
+    snare_noise: 0.56,
+    snare_decay: 1.24,
+    tom_tune: 1.12,
+    tom_decay: 1.28,
+    hat_decay: 1.24,
+    metal: 0.44,
+    cymbal_decay: 1.30,
+    drive: 0.05,
+    ..DrumKitTone::BOOM
+};
+const TAPE_ROOM: DrumKitTone = DrumKitTone {
+    kick_hz: 53.0,
+    kick_sweep: 1.6,
+    kick_decay: 0.84,
+    kick_click: 0.30,
+    snare_hz: 172.0,
+    snare_noise: 0.28,
+    snare_decay: 1.05,
+    tom_tune: 0.91,
+    tom_decay: 1.25,
+    hat_decay: 0.82,
+    metal: 0.35,
+    cymbal_decay: 0.85,
+    drive: 0.18,
+    lowpass_hz: 7_800.0,
+    ..DrumKitTone::BOOM
+};
+const DRY_BREAK: DrumKitTone = DrumKitTone {
+    kick_hz: 57.0,
+    kick_sweep: 1.9,
+    kick_decay: 1.02,
+    kick_click: 0.32,
+    snare_hz: 218.0,
+    snare_noise: 0.24,
+    snare_decay: 0.94,
+    tom_tune: 1.03,
+    tom_decay: 0.68,
+    hat_decay: 0.72,
+    metal: 0.48,
+    cymbal_decay: 0.61,
+    clap_decay: 0.67,
+    drive: 0.06,
+    ..DrumKitTone::BOOM
+};
+const LIVE_HOUSE: DrumKitTone = DrumKitTone {
+    kick_hz: 60.0,
+    kick_sweep: 2.3,
+    kick_decay: 0.80,
+    kick_click: 0.65,
+    snare_hz: 207.0,
+    snare_noise: 0.37,
+    snare_decay: 0.71,
+    tom_tune: 1.17,
+    tom_decay: 0.89,
+    hat_decay: 0.88,
+    metal: 0.60,
+    metal_tune: 1.16,
+    cymbal_decay: 1.12,
+    clap_decay: 1.23,
+    drive: 0.04,
+    ..DrumKitTone::BOOM
+};
+
 /// Kit name, its character and a one-line description for the Library.
 const KIT_TONES: &[(&str, DrumKitTone, &str)] = &[
     (
@@ -68,6 +139,26 @@ const KIT_TONES: &[(&str, DrumKitTone, &str)] = &[
         DrumKitTone::STEEL,
         "Distorted, ringing industrial metal",
     ),
+    (
+        "Studio Rock",
+        STUDIO_ROCK,
+        "Bright kick, open snare and long cymbal tails",
+    ),
+    (
+        "Tape Room",
+        TAPE_ROOM,
+        "Soft attack with warm, dark room tails",
+    ),
+    (
+        "Dry Break",
+        DRY_BREAK,
+        "Round kick, dry snare and short cymbals",
+    ),
+    (
+        "Live House",
+        LIVE_HOUSE,
+        "Firm click, bright hats and a long clap tail",
+    ),
 ];
 
 const KITS: &[FactoryKit] = &[
@@ -89,6 +180,22 @@ const KITS: &[FactoryKit] = &[
     },
     FactoryKit {
         name: "Steel Kit",
+        voices: FULL_KIT,
+    },
+    FactoryKit {
+        name: "Studio Rock",
+        voices: FULL_KIT,
+    },
+    FactoryKit {
+        name: "Tape Room",
+        voices: FULL_KIT,
+    },
+    FactoryKit {
+        name: "Dry Break",
+        voices: FULL_KIT,
+    },
+    FactoryKit {
+        name: "Live House",
         voices: FULL_KIT,
     },
 ];
@@ -130,6 +237,23 @@ pub fn render_factory_voice(kit: &str, voice: &str, sample_rate: u32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acoustic_kit_kicks_have_distinct_native_tails_and_render_deterministically() {
+        let mut lengths = Vec::new();
+        for kit in &factory_kits()[5..] {
+            let kick = render_factory_voice(kit.name, "Kick", 48_000).unwrap();
+            let repeat = render_factory_voice(kit.name, "Kick", 48_000).unwrap();
+            assert!(
+                kick.iter()
+                    .zip(&repeat)
+                    .all(|(a, b)| a.left == b.left && a.right == b.right)
+            );
+            assert!(!lengths.contains(&kick.len()), "{}", kit.name);
+            lengths.push(kick.len());
+        }
+        assert_eq!(lengths.len(), 4);
+    }
 
     #[test]
     fn every_factory_voice_renders_finite_audible_audio() {

@@ -302,6 +302,7 @@ pub struct Studio {
     /// the direct-to-master paths a soloed return cuts), with the gain last
     /// sent, so knob moves send only what changed (studio_sends.rs).
     live_routes: Vec<LiveRoute>,
+    live_pad_routes: Vec<LivePadRoute>,
     offline_routes: Vec<LiveRoute>,
     /// Live knob values of every built-in effect, keyed by track and effect
     /// uid, shared with the DSP units of the playing graph
@@ -535,6 +536,7 @@ pub struct Studio {
     session_mix_reader: Option<SessionMixerTrace>,
     session_performance: Option<SessionPerformanceCapture>,
     pending_performance_scene: Option<PendingPerformanceScene>,
+    live_meter_pending: bool,
     session_meters: HashMap<u64, Arc<daw_engine::session::SlotMeter>>,
     project_path: Option<PathBuf>,
     search: String,
@@ -1033,6 +1035,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ * 3 / 4),
@@ -1062,6 +1065,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ * 7 / 8),
@@ -1094,6 +1098,7 @@ impl Studio {
         .into_iter()
         .flat_map(|(beat, pitches)| {
             pitches.into_iter().map(move |pitch| MidiNote {
+                step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(beat * PPQ),
                 duration: MusicalTime::from_ticks(2 * PPQ - PPQ / 8),
@@ -1194,6 +1199,7 @@ impl Studio {
             spatial_ui: SpatialUi::default(),
             master_focus: None,
             live_routes: Vec::new(),
+            live_pad_routes: Vec::new(),
             offline_routes: Vec::new(),
             effect_params: HashMap::new(),
             graph_compiles: 0,
@@ -1375,6 +1381,7 @@ impl Studio {
             session_mix_reader: None,
             session_performance: None,
             pending_performance_scene: None,
+            live_meter_pending: false,
             session_meters: HashMap::new(),
             project_path: None,
             search: String::new(),
@@ -2167,6 +2174,7 @@ impl Studio {
         let mut return_nodes = Vec::<(u64, u32)>::new();
         // Keep the original fader ID for sends, meters and selection. Bus
         // inputs route through the device chain before reaching that fader.
+        let mut pad_output_routes = Vec::new();
         let mut rack_bus_inputs = HashMap::<u32, u32>::new();
         // Group buses and return channels compile alike: a bus node with the
         // channel's effects and plug-ins, routed to a parent bus or master.
@@ -2510,12 +2518,26 @@ impl Studio {
                                     RackInstrument::Plugin(insert) => rack_plugins
                                         .borrow_mut()
                                         .prepare(track, insert, node_id, true),
-                                    native => sources.build_rack_instrument(
-                                        track,
-                                        native,
-                                        node_id,
-                                        enable_live,
-                                    ),
+                                    native => {
+                                        let node = sources.build_rack_instrument(
+                                            track,
+                                            native,
+                                            node_id,
+                                            enable_live,
+                                        )?;
+                                        if let RackInstrument::Native(device) = native
+                                            && device.bank == DRUM_RACK_BANK
+                                            && let Some(rack) = &device.drum_rack
+                                            && matches!(node.source, Source::SoundFont { .. })
+                                        {
+                                            pad_output_routes.extend(rack.pad_outputs.iter().map(
+                                                |(&pad, &destination)| {
+                                                    (node_id, pad, track.id, destination)
+                                                },
+                                            ));
+                                        }
+                                        Ok(node)
+                                    }
                                 },
                                 &mut |device, node_id| {
                                     let effect = match device {
@@ -2736,6 +2758,19 @@ impl Studio {
                                 }
                                 source => source,
                             };
+                        }
+                        if let Some(rack) = track
+                            .instrument
+                            .as_ref()
+                            .filter(|device| device.bank == DRUM_RACK_BANK)
+                            .and_then(|device| device.drum_rack.as_ref())
+                            && matches!(spec.source, Source::SoundFont { .. })
+                        {
+                            pad_output_routes.extend(
+                                rack.pad_outputs
+                                    .iter()
+                                    .map(|(&pad, &destination)| (id, pad, track.id, destination)),
+                            );
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
                             spec.apply_pitch_bend_range(track.pitch_bend_range);
@@ -3408,6 +3443,40 @@ impl Studio {
             let inlet = rack_bus_inputs.get(&to).copied().unwrap_or(to);
             builder.route(from, inlet, gain);
         }
+        let mut live_pad_routes = Vec::new();
+        for (from, pad, source, destination) in pad_output_routes {
+            if usize::from(pad) >= daw_core::drum_rack::DRUM_TOTAL_PADS {
+                continue;
+            }
+            let Some(track) = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == destination)
+            else {
+                continue;
+            };
+            let bus = match track.kind {
+                TrackKind::Group => Self::group_node(track.id)?,
+                TrackKind::Return => Self::return_node(track.id)?,
+                _ => continue,
+            };
+            let inlet = rack_bus_inputs.get(&bus).copied().unwrap_or(bus);
+            let audible = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == source)
+                .is_some_and(|source| self.project.drum_pad_output_audible(source, track));
+            builder.route_drum_pad(from, pad, inlet, f32::from(audible));
+            live_pad_routes.push(LivePadRoute {
+                from,
+                pad,
+                source,
+                destination,
+                audible,
+            });
+        }
         key_nodes.extend(shared_effect_nodes);
         add_sidechain_routes(
             &mut builder,
@@ -3450,6 +3519,7 @@ impl Studio {
             self.session_trace_readers = trace_readers;
             self.session_mix_reader = session.then(|| graph.enable_session_mix_trace());
             self.live_routes = live_routes;
+            self.live_pad_routes = live_pad_routes;
         } else {
             self.offline_routes = live_routes;
         }
@@ -3518,6 +3588,7 @@ impl Studio {
                     groove.as_ref(),
                     pads.as_ref(),
                     &self.project.tempo_map,
+                    Some(clip.id),
                 );
                 for note in notes {
                     let frame = |ticks: i64| {
@@ -3857,9 +3928,10 @@ impl Studio {
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
+        self.flush_live_meter();
         self.automation_write_frame();
+        self.flush_session_mixer();
         if self.playing && self.playback_view == View::Session {
-            self.flush_session_mixer();
             self.sync_session_active();
             self.scene_follow_upkeep();
         }
@@ -4875,6 +4947,8 @@ impl Studio {
                 key_period,
                 key_z,
             ) = keys;
+            // The drum pad grid owns its audition letters when focused.
+            let audition_focus = self.drum_ui.keyboard_focus && !self.computer_keyboard;
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
             let window_open = self.settings.open || self.show_devices;
             if command {
@@ -4900,10 +4974,10 @@ impl Studio {
                 if key_delete && !midi_owns_keys {
                     self.delete_edit_selection();
                 }
-                if key_s && self.view == View::Arrangement && !window_open {
+                if key_s && self.view == View::Arrangement && !window_open && !audition_focus {
                     self.split_selected_clip();
                 }
-                if key_q {
+                if key_q && !audition_focus {
                     self.snap = !self.snap;
                 }
                 // R reverses the selected audio clips (R is a note while the
@@ -4928,7 +5002,7 @@ impl Studio {
                 if (key_comma || key_period) && !typing_keyboard {
                     self.step_marker(if key_comma { -1 } else { 1 });
                 }
-                if key_z && self.view == View::Arrangement && !typing_keyboard {
+                if key_z && self.view == View::Arrangement && !typing_keyboard && !audition_focus {
                     if shift {
                         self.zoom_to_arrangement_selection();
                     } else {
@@ -5224,6 +5298,12 @@ impl eframe::App for Studio {
         // editor instead of being clipped above the detail panel.
         self.studio_browser(ctx);
         self.detail_panel(ctx);
+        if self.session_mixer_pending && self.driver.is_some() {
+            self.flush_session_mixer();
+            if self.session_mixer_pending {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         paint_library_drag_ghost(ctx);
         self.draw_rename_window(ctx);
         self.draw_marker_rename_window(ctx);

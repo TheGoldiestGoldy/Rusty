@@ -442,6 +442,7 @@ mod history_tests {
             id: 2, start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip { notes: vec![MidiNote {
+                step: Default::default(),
                 pitch: 60, velocity: 100, muted: false,
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
             }], ..Default::default()}),
@@ -535,11 +536,11 @@ mod history_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![
-                MidiNote { pitch: 60, velocity: 100, muted: false,
+                MidiNote { step: Default::default(), pitch: 60, velocity: 100, muted: false,
                     start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
-                MidiNote { pitch: 64, velocity: 100, muted: false,
+                MidiNote { step: Default::default(), pitch: 64, velocity: 100, muted: false,
                     start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
-                MidiNote { pitch: 67, velocity: 100, muted: false,
+                MidiNote { step: Default::default(), pitch: 67, velocity: 100, muted: false,
                     start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
             ])),
             scale_override: None,

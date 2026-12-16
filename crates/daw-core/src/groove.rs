@@ -324,21 +324,39 @@ impl GroovePlan {
     }
 }
 
+fn note_noise_seed(seed: u64, tick: i64, pitch: u8) -> u64 {
+    seed ^ (tick as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ u64::from(pitch).wrapping_mul(0xD1B5_4A32_D192_ED03)
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 /// Two deterministic values in -1..1 from a seed and a note's identity.
 fn humanize_noise(seed: u32, tick: i64, pitch: u8) -> (f32, f32) {
-    let mut x = u64::from(seed)
-        ^ (tick as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ u64::from(pitch).wrapping_mul(0xD1B5_4A32_D192_ED03);
-    let mut next = || {
-        // splitmix64
-        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = x;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        ((z >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
-    };
+    let mut state = note_noise_seed(u64::from(seed), tick, pitch);
+    let mut next = || ((splitmix64(&mut state) >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
     (next(), next())
+}
+
+fn passes_step_chance(note: &MidiNote, clip_seed: u64) -> bool {
+    let probability = u64::from(note.step.probability);
+    probability >= 100
+        || (probability != 0 && {
+            let mut state = note_noise_seed(
+                clip_seed,
+                note.step
+                    .probability_seed_tick
+                    .unwrap_or(note.start.ticks()),
+                note.pitch,
+            );
+            splitmix64(&mut state) % 100 < probability
+        })
 }
 
 /// Per-pitch swing plans from a drum rack's pads. A pad whose swing is
@@ -355,12 +373,23 @@ impl PitchGrooves {
     /// pads share a note, the first one wins.
     pub fn from_drum_rack(rack: &DrumRackState) -> Option<Self> {
         let mut plans: Vec<(u8, GroovePlan)> = Vec::new();
-        for (index, pad) in rack.pads.iter().enumerate() {
-            if rack.pad_for_note(pad.note) != Some(index) {
-                continue;
-            }
-            if let Some(plan) = GroovePlan::swing(pad.swing_percent, pad.swing_grid) {
-                plans.push((pad.note, plan));
+        let mut seen = [false; 256];
+        for bank in crate::drum_rack::DrumBank::ALL {
+            for slot in 0..crate::DRUM_PADS {
+                let Some(pad) = rack.pad(bank, slot) else {
+                    continue;
+                };
+                let note = if bank == crate::drum_rack::DrumBank::A {
+                    pad.note
+                } else {
+                    bank.note(slot).expect("slot is within the bank")
+                };
+                if std::mem::replace(&mut seen[usize::from(note)], true) {
+                    continue;
+                }
+                if let Some(plan) = GroovePlan::swing(pad.swing_percent, pad.swing_grid) {
+                    plans.push((note, plan));
+                }
             }
         }
         (!plans.is_empty()).then_some(Self { plans })
@@ -396,6 +425,8 @@ pub struct GroovedNote {
 /// Same-pitch notes never overlap afterwards: a note that would still sound
 /// when the next one of its pitch starts is shortened, so no NoteOff of an
 /// earlier note can cut a later one and nothing double-triggers.
+/// A playback caller supplies the stable clip ID as `clip_seed`. Editor
+/// previews can omit it to show the timing of all authored hits.
 pub fn groove_clip_notes(
     notes: &[MidiNote],
     clip_ticks: i64,
@@ -403,6 +434,7 @@ pub fn groove_clip_notes(
     plan: Option<&GroovePlan>,
     pitch: Option<&PitchGrooves>,
     tempo: &TempoMap,
+    clip_seed: Option<u64>,
 ) -> Vec<GroovedNote> {
     let mut out: Vec<GroovedNote> = notes
         .iter()
@@ -412,6 +444,7 @@ pub fn groove_clip_notes(
                 && n.pitch <= 127
                 && n.duration.ticks() > 0
                 && (0..clip_ticks).contains(&n.start.ticks())
+                && clip_seed.is_none_or(|seed| passes_step_chance(n, seed))
         })
         .map(|(index, n)| {
             let rel = n.start.ticks();
@@ -425,7 +458,8 @@ pub fn groove_clip_notes(
                 }
                 None => (rel, n.velocity),
             };
-            let start = start.clamp(0, clip_ticks - 1);
+            let offset = i64::from(n.step.offset_ticks).clamp(-PPQ / 2, PPQ / 2);
+            let start = start.saturating_add(offset).clamp(0, clip_ticks - 1);
             let end = start.saturating_add(length).min(clip_ticks);
             GroovedNote {
                 index,
@@ -436,12 +470,20 @@ pub fn groove_clip_notes(
             }
         })
         .collect();
-    if plan.is_some() || pitch.is_some() {
+    let grooved = plan.is_some() || pitch.is_some();
+    let mut shifted = [false; 128];
+    for note in &out {
+        shifted[usize::from(note.pitch)] |= notes[note.index].step.offset_ticks != 0;
+    }
+    if grooved || shifted.contains(&true) {
+        let moved = |pitch: u8| grooved || shifted[usize::from(pitch)];
         out.sort_by_key(|n| (n.pitch, n.start, n.index));
-        // Two notes of one pitch on one tick would retrigger: keep the first.
-        out.dedup_by(|later, kept| later.pitch == kept.pitch && later.start == kept.start);
+        // Two moved notes of one pitch on one tick would retrigger: keep the first.
+        out.dedup_by(|later, kept| {
+            moved(later.pitch) && later.pitch == kept.pitch && later.start == kept.start
+        });
         for i in 1..out.len() {
-            if out[i - 1].pitch == out[i].pitch {
+            if out[i - 1].pitch == out[i].pitch && moved(out[i].pitch) {
                 out[i - 1].end = out[i - 1].end.min(out[i].start);
             }
         }
@@ -475,9 +517,14 @@ pub fn commit_groove(
             let (abs, velocity) =
                 plan.apply(origin.saturating_add(rel), rel, n.pitch, n.velocity, tempo);
             let start = abs.saturating_sub(origin).clamp(0, clip_ticks - 1);
+            let mut step = n.step;
+            if start != rel && step.probability < 100 {
+                step.probability_seed_tick.get_or_insert(rel);
+            }
             MidiNote {
                 start: MusicalTime::from_ticks(start),
                 velocity,
+                step,
                 ..*n
             }
         })
@@ -491,6 +538,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, length: i64) -> MidiNote {
         MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(length),
@@ -514,7 +562,7 @@ mod tests {
         assert!(settings.is_straight());
         assert!(GroovePlan::resolve(&settings, None).is_none());
         let notes = hats();
-        let played = groove_clip_notes(&notes, 4 * PPQ, 0, None, None, &map());
+        let played = groove_clip_notes(&notes, 4 * PPQ, 0, None, None, &map(), None);
         for (n, p) in notes.iter().zip(&played) {
             assert_eq!(p.start, n.start.ticks());
             assert_eq!(p.end, n.start.ticks() + n.duration.ticks());
@@ -531,7 +579,7 @@ mod tests {
                 grid: GrooveGrid::Sixteenth,
             };
             let plan = GroovePlan::resolve(&settings, None).unwrap();
-            let played = groove_clip_notes(&hats(), 4 * PPQ, 0, Some(&plan), None, &map());
+            let played = groove_clip_notes(&hats(), 4 * PPQ, 0, Some(&plan), None, &map(), None);
             for p in &played {
                 let original = p.index as i64 * step;
                 let shift = p.start - original;
@@ -620,11 +668,11 @@ mod tests {
         let groove = ClipGroove::new(GrooveTemplate::Humanize, 100.0, 1234);
         let plan = GroovePlan::resolve(&GrooveSettings::default(), Some(&groove)).unwrap();
         let notes = hats();
-        let a = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map());
-        let b = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map());
+        let a = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map(), None);
+        let b = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map(), None);
         assert_eq!(a, b);
         // Moving the clip keeps its humanized feel.
-        let moved = groove_clip_notes(&notes, 4 * PPQ, 16 * PPQ, Some(&plan), None, &map());
+        let moved = groove_clip_notes(&notes, 4 * PPQ, 16 * PPQ, Some(&plan), None, &map(), None);
         assert_eq!(a, moved);
         assert!(a.iter().any(|p| p.start != p.index as i64 * PPQ / 4));
         assert!(a.iter().any(|p| p.velocity != 100));
@@ -639,7 +687,7 @@ mod tests {
         let plan2 = GroovePlan::resolve(&GrooveSettings::default(), Some(&other)).unwrap();
         assert_ne!(
             a,
-            groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan2), None, &map())
+            groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan2), None, &map(), None)
         );
     }
 
@@ -652,7 +700,7 @@ mod tests {
             Some(&ClipGroove::new(GrooveTemplate::Push, 100.0, 0)),
         )
         .unwrap();
-        let played = groove_clip_notes(&notes, 2 * PPQ, 0, Some(&push), None, &map());
+        let played = groove_clip_notes(&notes, 2 * PPQ, 0, Some(&push), None, &map(), None);
         assert_eq!(played.len(), 8, "no dropped notes");
         for pair in played.windows(2) {
             assert!(pair[0].end <= pair[1].start);
@@ -668,6 +716,7 @@ mod tests {
             Some(&swing),
             None,
             &map(),
+            None,
         );
         assert_eq!(last.len(), 1);
         assert!(last[0].start < clip && last[0].end <= clip);
@@ -678,10 +727,40 @@ mod tests {
         let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
         let notes = hats();
         let committed = commit_groove(&notes, 4 * PPQ, 0, &plan, None, &map());
-        let played = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map());
+        let played = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map(), None);
         for p in &played {
             assert_eq!(committed[p.index].start.ticks(), p.start);
             assert_eq!(committed[p.index].duration, notes[p.index].duration);
+        }
+    }
+
+    #[test]
+    fn committing_groove_preserves_probability_hit_selection() {
+        let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
+        let mut notes = hats();
+        for note in &mut notes {
+            note.step.probability = 70;
+        }
+        let committed = commit_groove(&notes, 4 * PPQ, 0, &plan, None, &map());
+        let committed: Vec<MidiNote> =
+            serde_json::from_str(&serde_json::to_string(&committed).unwrap()).unwrap();
+        let committed_again = commit_groove(&committed, 4 * PPQ, 0, &plan, None, &map());
+        for seed in 0..100 {
+            let before =
+                groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map(), Some(seed));
+            let after = groove_clip_notes(&committed, 4 * PPQ, 0, None, None, &map(), Some(seed));
+            assert_eq!(
+                before.iter().map(|n| n.index).collect::<Vec<_>>(),
+                after.iter().map(|n| n.index).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            let again =
+                groove_clip_notes(&committed_again, 4 * PPQ, 0, None, None, &map(), Some(seed));
+            assert_eq!(
+                before.iter().map(|n| n.index).collect::<Vec<_>>(),
+                again.iter().map(|n| n.index).collect::<Vec<_>>(),
+                "second commit seed {seed}"
+            );
         }
     }
 
@@ -735,7 +814,7 @@ mod tests {
         let rack = rack_with_hat_swing(66.0);
         let pads = PitchGrooves::from_drum_rack(&rack).expect("hat pad swings");
         let notes = kick_and_hats();
-        let played = groove_clip_notes(&notes, 4 * PPQ, 0, None, Some(&pads), &map());
+        let played = groove_clip_notes(&notes, 4 * PPQ, 0, None, Some(&pads), &map(), None);
         let grid: Vec<i64> = (0..16).map(|i| i * PPQ / 4).collect();
         assert_eq!(starts(&played, 36), grid, "kick stays straight");
         let hats = starts(&played, 42);
@@ -757,12 +836,12 @@ mod tests {
         };
         let plan = GroovePlan::resolve(&project, None);
         let notes = kick_and_hats();
-        let before = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), None, &map());
+        let before = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), None, &map(), None);
         // A rack where every pad is straight adds nothing.
         assert!(PitchGrooves::from_drum_rack(&DrumRackState::default()).is_none());
         // With the hat pad swung, the straight kick still moves like before.
         let pads = PitchGrooves::from_drum_rack(&rack_with_hat_swing(70.0)).unwrap();
-        let after = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), Some(&pads), &map());
+        let after = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), Some(&pads), &map(), None);
         assert_eq!(starts(&after, 36), starts(&before, 36));
         assert_ne!(
             starts(&after, 42),
@@ -778,8 +857,8 @@ mod tests {
         let pads = PitchGrooves::from_drum_rack(&rack_with_hat_swing(60.0)).unwrap();
         let swing = GroovePlan::swing(60.0, GrooveGrid::Sixteenth);
         let notes = kick_and_hats();
-        let mixed = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), Some(&pads), &map());
-        let swung = groove_clip_notes(&notes, 4 * PPQ, 0, swing.as_ref(), None, &map());
+        let mixed = groove_clip_notes(&notes, 4 * PPQ, 0, plan.as_ref(), Some(&pads), &map(), None);
+        let swung = groove_clip_notes(&notes, 4 * PPQ, 0, swing.as_ref(), None, &map(), None);
         assert_eq!(starts(&mixed, 42), starts(&swung, 42));
         assert!(PitchGrooves::from_drum_rack(&rack_with_hat_swing(f32::NAN)).is_none());
     }
@@ -789,10 +868,10 @@ mod tests {
         let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
         let pads = PitchGrooves::from_drum_rack(&rack_with_hat_swing(66.0)).unwrap();
         let notes = kick_and_hats();
-        let played = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), Some(&pads), &map());
+        let played = groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), Some(&pads), &map(), None);
         let committed = commit_groove(&notes, 4 * PPQ, 0, &plan, Some(&pads), &map());
         // After the commit the clip is straight; the pad still swings.
-        let replayed = groove_clip_notes(&committed, 4 * PPQ, 0, None, Some(&pads), &map());
+        let replayed = groove_clip_notes(&committed, 4 * PPQ, 0, None, Some(&pads), &map(), None);
         assert_eq!(played, replayed);
     }
 }

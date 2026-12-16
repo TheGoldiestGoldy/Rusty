@@ -1260,6 +1260,7 @@ mod clip_edit_tests {
 
     fn note(start: i64, duration: i64) -> MidiNote {
         MidiNote {
+            step: Default::default(),
             pitch: 60, velocity: 100, muted: false,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(duration),
@@ -1921,6 +1922,7 @@ mod consolidate_tests {
         second.duration = MusicalTime::from_ticks(2 * PPQ);
         let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
         midi.notes = vec![MidiNote {
+            step: Default::default(),
             pitch: 72,
             velocity: 90,
             muted: false,
@@ -1958,10 +1960,10 @@ mod consolidate_window_tests {
         second.duration = MusicalTime::from_ticks(2 * PPQ);
         let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
         midi.notes = vec![
-            MidiNote { pitch: 72, velocity: 90, muted: false,
+            MidiNote { step: Default::default(), pitch: 72, velocity: 90, muted: false,
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
             // A trim hid this note past the clip's end; it must not reappear.
-            MidiNote { pitch: 74, velocity: 90, muted: false,
+            MidiNote { step: Default::default(), pitch: 74, velocity: 90, muted: false,
                 start: MusicalTime::from_ticks(3 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ) },
         ];

@@ -1433,6 +1433,126 @@ fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
 }
 
 #[test]
+fn routed_drum_pad_mixes_without_allocations() {
+    let audio: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.4,
+            right: -0.2
+        };
+        512
+    ]
+    .into();
+    let mut pads = std::array::from_fn(|_| None);
+    pads[1] = Some(audio);
+    let mut node = NodeSpec::midi(1);
+    node.source = Source::SoundFont {
+        instrument: Box::new(DrumRackInstrument::new(
+            48_000,
+            pads,
+            DrumRackShared::new(DrumRackParams::default()),
+        )),
+    };
+    let mut strip = NodeSpec::returns(2);
+    strip.gain = 0.4;
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(node)
+        .add_node(strip)
+        .add_node(NodeSpec::master(3));
+    builder
+        .route(1, 3, 1.0)
+        .route(2, 3, 1.0)
+        .route_drum_pad(1, 1, 2, 1.0);
+    let mut graph = builder.build().unwrap();
+    let mut out = [StereoFrame {
+        left: 0.0,
+        right: 0.0,
+    }; 128];
+    assert_no_alloc(|| {
+        for block in 0..16 {
+            graph.note_on(1, 37, 100);
+            graph.render_block(block * 128, &mut out);
+            assert!(out[0].left > 0.0);
+        }
+    });
+
+    let (mut control, mut renderer) = daw_engine::create_engine(graph);
+    control.immediate(daw_engine::EngineCommand::Play).unwrap();
+    let mut buffer = [0.0; 256];
+    control
+        .immediate(daw_engine::EngineCommand::SetDrumPadOutputGain {
+            from: 1,
+            pad: 1,
+            gain: 0.0,
+        })
+        .unwrap();
+    assert_no_alloc(|| {
+        renderer.process_interleaved(&mut buffer, 2);
+        renderer.process_interleaved(&mut buffer, 2);
+    });
+    assert!(buffer.iter().all(|sample| sample.abs() < 1e-6));
+    control
+        .immediate(daw_engine::EngineCommand::NoteOn {
+            node: 1,
+            note: 37,
+            velocity: 100,
+        })
+        .unwrap();
+    control
+        .immediate(daw_engine::EngineCommand::SetDrumPadOutputGain {
+            from: 1,
+            pad: 1,
+            gain: 1.0,
+        })
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut buffer, 2));
+    assert!(buffer.iter().any(|sample| sample.abs() > 0.01));
+}
+
+#[test]
+fn drum_bank_d_layers_trigger_and_mix_without_allocations() {
+    use daw_core::drum_rack::{DRUM_TOTAL_PADS, DrumLayerMode};
+    use daw_engine::drum_rack::{DrumLayerAudio, DrumPadAudio};
+    let audio: std::sync::Arc<[StereoFrame]> = vec![
+        StereoFrame {
+            left: 0.2,
+            right: -0.2
+        };
+        512
+    ]
+    .into();
+    let mut pads: [DrumPadAudio; DRUM_TOTAL_PADS] =
+        std::array::from_fn(|_| DrumPadAudio::default());
+    pads[63] = DrumPadAudio {
+        mode: DrumLayerMode::Stack,
+        layers: std::array::from_fn(|_| {
+            Some(DrumLayerAudio::new(
+                Some(audio.clone()),
+                0.5,
+                0.0,
+                0,
+                1..=127,
+            ))
+        }),
+    };
+    let mut rack = DrumRackInstrument::with_layers(
+        48_000,
+        pads,
+        DrumRackShared::new(DrumRackParams::default()),
+    );
+    let mut left = [0.0; 128];
+    let mut right = [0.0; 128];
+    assert_no_alloc(|| {
+        for _ in 0..32 {
+            rack.note_on(99, 100);
+            rack.render(&mut left, &mut right);
+            assert!(left[0] > 0.0);
+        }
+        rack.reset();
+    });
+}
+
+#[test]
 fn drum_rack_and_sampler_render_trigger_and_edit_without_allocations() {
     let one_shot: std::sync::Arc<[StereoFrame]> = (0..9_600)
         .map(|i| {
@@ -1601,6 +1721,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
+                    step: Default::default(),
                     pitch: 69,
                     start: MusicalTime::ZERO,
                     duration: MusicalTime::from_ticks(PPQ),
@@ -1695,6 +1816,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            step: Default::default(),
             pitch,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ / 8),
@@ -2303,6 +2425,7 @@ fn swung_session_midi_loops_without_allocating() {
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let notes = (0..8)
         .map(|i| MidiNote {
+            step: Default::default(),
             pitch: 42 + (i % 2) as u8,
             start: MusicalTime::from_ticks(i * PPQ / 4),
             duration: MusicalTime::from_ticks(PPQ / 4),
@@ -2361,6 +2484,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
     let map = TempoMap::default();
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let mut midi = MidiClip::new(vec![MidiNote {
+        step: Default::default(),
         pitch: 60,
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(PPQ),
@@ -4353,6 +4477,9 @@ fn recording_session_performance_and_changing_scene_clocks_do_not_allocate() {
         1
     );
 
+    let meter = TimeSignature::new(7, 8).unwrap();
+    let meter_only = SessionSceneClockUpdate::for_meter(&map, rate, meter, &[]).unwrap();
+    control.schedule_session_scene(meter_only).unwrap();
     control
         .immediate(EngineCommand::EndSessionTrace { ticket: 1 })
         .unwrap();
@@ -4717,6 +4844,7 @@ fn arrangement_replay_lanes_prepare_launch_stop_and_seek_without_allocating() {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
                 duration: MusicalTime::from_ticks(PPQ / 2),
@@ -5075,6 +5203,7 @@ fn external_clock_changes_arrangement_and_session_without_interrupting_a_take() 
                 muted: false,
                 start: note_tick,
                 duration: MusicalTime::from_ticks(PPQ / 2),
+                step: Default::default(),
             }])),
             scale_override: None,
             envelopes: vec![],

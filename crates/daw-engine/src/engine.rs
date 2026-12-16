@@ -128,6 +128,11 @@ pub enum EngineCommand {
         gain: f32,
         frames: u32,
     },
+    SetDrumPadOutputGain {
+        from: u32,
+        pad: u8,
+        gain: f32,
+    },
     GateRoute {
         from: u32,
         to: u32,
@@ -568,6 +573,7 @@ impl Controller {
             .store(ticket, Ordering::Release);
     }
 
+    /// Queue a clock update with an optional scene launch at an exact sample.
     /// Invalidate a pending external update on source change or driver retirement.
     pub fn cancel_external_clock(&self) {
         self.telemetry
@@ -603,7 +609,8 @@ impl Controller {
     pub fn update_session_mixer(&mut self, commands: Vec<EngineCommand>) -> Result<(), QueueError> {
         // A node can have a gain, a pan, an audibility control, a direct
         // output and a gain plus an audibility control per return.
-        const MAX_MIXER_COMMANDS: usize = crate::graph::MAX_NODES * (4 + 2 * daw_core::MAX_RETURNS);
+        const MAX_MIXER_COMMANDS: usize = crate::graph::MAX_NODES
+            * (4 + 2 * daw_core::MAX_RETURNS + daw_core::drum_rack::DRUM_TOTAL_PADS);
         if commands.len() > MAX_MIXER_COMMANDS {
             return Err(QueueError::Full);
         }
@@ -1298,9 +1305,11 @@ impl RenderEngine {
         let Some(pending) = &self.pending_scene_clock else {
             return;
         };
+        let scene = pending.update.launch.is_some();
         let valid = self.playing
-            && self.fading.is_none()
-            && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed)
+            && (!scene
+                || (self.fading.is_none()
+                    && pending.graph_swaps == self.telemetry.graph_swaps.load(Ordering::Relaxed)))
             && (!pending.update.external
                 || (pending.generation
                     == self
@@ -1314,12 +1323,13 @@ impl RenderEngine {
                     .is_none_or(|rev| incoming.revision() > rev)
             });
         if self.retired_scene_clocks.is_full()
-            || (valid && self.project_frame < pending.update.frame)
+            || (scene && valid && self.project_frame < pending.update.frame)
         {
             return;
         }
         let mut pending = self.pending_scene_clock.take().unwrap();
-        let stamp = if valid && self.project_frame == pending.update.frame {
+        let applied = valid && (!scene || self.project_frame == pending.update.frame);
+        if applied {
             // Rebase a running loop on the same boundary as the clock so its
             // musical start and end do not drift with the old tempo. A range
             // already behind the playhead would wrap backwards; keep the old
@@ -1336,17 +1346,16 @@ impl RenderEngine {
             if let Some(incoming) = pending.update.sequencer.take() {
                 pending.update.sequencer = self.swap_sequencer(incoming);
             }
-            if pending.update.external {
-                &self.telemetry.external_clock_applied
-            } else {
-                &self.telemetry.session_scene_applied
-            }
-        } else if pending.update.external {
-            &self.telemetry.external_clock_rejected
-        } else {
-            &self.telemetry.session_scene_rejected
-        };
-        stamp.store(pending.update.ticket, Ordering::Release);
+        }
+        if scene {
+            let stamp = match (pending.update.external, applied) {
+                (true, true) => &self.telemetry.external_clock_applied,
+                (true, false) => &self.telemetry.external_clock_rejected,
+                (false, true) => &self.telemetry.session_scene_applied,
+                (false, false) => &self.telemetry.session_scene_rejected,
+            };
+            stamp.store(pending.update.ticket, Ordering::Release);
+        }
         if let Err(rtrb::PushError::Full(pending)) = self.retired_scene_clocks.push(pending) {
             std::mem::forget(pending);
         }
@@ -1622,6 +1631,9 @@ impl RenderEngine {
                 frames,
             } => {
                 self.graph.automate_route_gain(from, to, gain, frames);
+            }
+            EngineCommand::SetDrumPadOutputGain { from, pad, gain } => {
+                self.graph.set_drum_pad_output_gain(from, pad, gain);
             }
             EngineCommand::GateRoute { from, to, audible } => {
                 self.graph.gate_route(from, to, audible);
@@ -2072,7 +2084,9 @@ impl RenderEngine {
             len = len.min(next.saturating_sub(self.project_frame));
         }
         if self.playing {
-            if let Some(scene) = self.pending_scene_clock.as_ref() {
+            if let Some(scene) = self.pending_scene_clock.as_ref()
+                && scene.update.launch.is_some()
+            {
                 len = len.min(scene.update.frame.saturating_sub(self.project_frame));
             }
             len = len.min(

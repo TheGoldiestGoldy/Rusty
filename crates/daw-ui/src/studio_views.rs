@@ -283,6 +283,10 @@ fn tempo_lane_ui(
 
 impl Studio {
     fn apply_tempo_lane_edit(&mut self, edit: TempoLaneEdit) {
+        let meter_edit = matches!(edit, TempoLaneEdit::Meter(..));
+        if meter_edit && !self.meter_edit_allowed() {
+            return;
+        }
         let map = &mut self.project.tempo_map;
         let changed = match edit {
             TempoLaneEdit::Point { original, at, bpm } => {
@@ -323,7 +327,12 @@ impl Studio {
         };
         if changed {
             self.dirty = true;
-            self.restart_for_edit();
+            if meter_edit {
+                self.live_meter_pending = true;
+                self.flush_live_meter();
+            } else {
+                self.restart_for_edit();
+            }
         }
     }
 }
@@ -862,7 +871,8 @@ impl Studio {
                     }
                     // Time signature: BEATS/BAR over BEAT VALUE.
                     if self.time_signature_block(ui, &metrics, recording) {
-                        action = Some("refresh");
+                        self.live_meter_pending = true;
+                        self.flush_live_meter();
                     }
                     if let Some(take) = self.recorder.as_ref() {
                         let dropped = take.dropped.load(Ordering::Relaxed);
@@ -1177,9 +1187,50 @@ impl Studio {
 }
 
 impl Studio {
+    fn meter_clock_update(&self) -> Result<daw_engine::session::SessionSceneClockUpdate, &'static str> {
+        daw_engine::session::SessionSceneClockUpdate::for_meter(
+            self.playback_tempo_map(), self.sample_rate, self.project.time_signature,
+            &self.project.meter_changes,
+        )
+    }
+
+    fn flush_live_meter(&mut self) {
+        if !self.playing {
+            self.live_meter_pending = false;
+        }
+        if !self.live_meter_pending {
+            return;
+        }
+        self.observe_clock_adoption();
+        if self.pending_performance_scene.is_some() || self.external_clock.pending.is_some() {
+            return;
+        }
+        let Ok(update) = self.meter_clock_update() else {
+            self.live_meter_pending = false;
+            self.error = Some("could not update the playback meter".into());
+            return;
+        };
+        if let Some(driver) = self.driver.as_mut()
+            && driver.controller().schedule_session_scene(update).is_ok()
+        {
+            self.live_meter_pending = false;
+        }
+    }
+
+    fn meter_edit_allowed(&mut self) -> bool {
+        if self.pending_performance_scene.is_some() {
+            self.error = Some("wait for the queued scene to launch, then edit the meter.".into());
+            return false;
+        }
+        true
+    }
+
     /// Set the time signature from a top-bar control. True when it changed.
     fn set_time_signature(&mut self, numerator: u8, denominator: u8) -> bool {
         let Ok(signature) = TimeSignature::new(numerator, denominator) else { return false };
+        if !self.meter_edit_allowed() {
+            return false;
+        }
         let legacy_override = self.project.meter_changes.first().is_some_and(|&(bar, _)| bar == 0);
         if signature == self.project.time_signature && !legacy_override {
             return false;
@@ -1914,7 +1965,11 @@ impl Studio {
                             .help(title, body).clicked()
                     };
                     if btn("M", 163.0, track.muted, "MUTE", "silence this track. its clips stay in place.") {
-                        track.muted = !track.muted;
+                        if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                            self.status = "end arrangement recording before changing mute on a routed drum mix".into();
+                        } else {
+                            track.muted = !track.muted;
+                        }
                         changed_tracks.push(track.id);
                     }
                     if btn("S", 189.0, track.solo, "SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.") {
@@ -2913,7 +2968,11 @@ impl Studio {
             self.apply_track_input(track, choice);
         }
         if let Some((id, additive)) = solo_click {
-            self.project.toggle_track_solo(id, additive);
+            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                self.status = "end arrangement recording before changing solo on a routed drum mix".into();
+            } else {
+                self.project.toggle_track_solo(id, additive);
+            }
         }
         // Knob reports feed the automation gesture recorder before the mixer
         // reacts, so a touch can bypass or write into the lane it concerns.
@@ -3661,30 +3720,32 @@ mod track_lane_context_tests {
 
     #[test]
     fn double_click_tempo_point_accepts_typed_bpm() {
-        let ctx = eg_test_context();
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.zoom = 80.0;
-        let at = MusicalTime::from_ticks(PPQ);
-        studio.project.tempo_map.insert(at, Tempo::from_bpm(120.0).unwrap()).unwrap();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_arrangement_tempo"), true));
-        let plain = egui::Modifiers::NONE;
-        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
-        let point_id = egui::Id::new(("arrangement_tempo_point", at.ticks()));
-        let point = ctx.read_response(point_id).unwrap().rect.center();
-        for pressed in [true, false, true, false] {
-            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point), pointer_button(point, pressed, plain)], plain);
+        for bpm in [50.0_f64, 137.5, 220.0, 240.0] {
+            let ctx = eg_test_context();
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.zoom = 80.0;
+            let at = MusicalTime::from_ticks(PPQ);
+            studio.project.tempo_map.insert(at, Tempo::from_bpm(120.0).unwrap()).unwrap();
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("show_arrangement_tempo"), true));
+            let plain = egui::Modifiers::NONE;
+            for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+            let point_id = egui::Id::new(("arrangement_tempo_point", at.ticks()));
+            let point = ctx.read_response(point_id).unwrap().rect.center();
+            for pressed in [true, false, true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(point), pointer_button(point, pressed, plain)], plain);
+            }
+            for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
+            let editor = point_id.with("value");
+            let field = ctx.read_response(editor).unwrap().rect.center();
+            for pressed in [true, false] {
+                arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(field), pointer_button(field, pressed, plain)], plain);
+            }
+            assert!(egui::Popup::is_id_open(&ctx, editor));
+            arrangement_frame(&ctx, &mut studio, vec![egui::Event::Text(bpm.to_string())], plain);
+            let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: plain };
+            arrangement_frame(&ctx, &mut studio, vec![enter], plain);
+            assert_eq!(studio.project.tempo_map.tempo_at(at).unwrap().bpm(), bpm);
         }
-        for _ in 0..2 { arrangement_frame(&ctx, &mut studio, vec![], plain); }
-        let editor = point_id.with("value");
-        let field = ctx.read_response(editor).unwrap().rect.center();
-        for pressed in [true, false] {
-            arrangement_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(field), pointer_button(field, pressed, plain)], plain);
-        }
-        assert!(egui::Popup::is_id_open(&ctx, editor));
-        arrangement_frame(&ctx, &mut studio, vec![egui::Event::Text("137.5".into())], plain);
-        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: plain };
-        arrangement_frame(&ctx, &mut studio, vec![enter], plain);
-        assert_eq!(studio.project.tempo_map.tempo_at(at).unwrap().bpm(), 137.5);
     }
 
     #[test]

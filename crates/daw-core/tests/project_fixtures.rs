@@ -92,6 +92,30 @@ fn full_project() -> Project {
     rack.pads[1].sample = Some(SampleRef::File {
         path: PathBuf::from("samples/snare.wav"),
     });
+    let bank = daw_core::drum_rack::DrumBank::D;
+    let layer = rack.pad_mut(bank, 0).unwrap();
+    layer.fade_in_ms = 5;
+    layer.fade_out_ms = 12;
+    layer.reversed = true;
+    layer.layers = Some(Box::new(daw_core::drum_rack::DrumLayers {
+        mode: daw_core::drum_rack::DrumLayerMode::VelocitySplit,
+        slots: [
+            Some(daw_core::drum_rack::DrumLayer {
+                sample: SampleRef::File {
+                    path: "samples/layer.wav".into(),
+                },
+                gain: 0.75,
+                tune_st: 1.0,
+                start_frame: 48,
+                min_velocity: 1,
+                max_velocity: 127,
+            }),
+            None,
+            None,
+            None,
+        ],
+    }));
+    rack.set_output_track(bank, 0, Some(1));
     rack.pads[2].choke = Some(1);
     rack.pads[2].muted = true;
     drums.instrument = Some(BuiltinInstrument {
@@ -100,6 +124,11 @@ fn full_project() -> Project {
         ..BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "Boom")
     });
     let mut notes = MidiClip::new(vec![MidiNote {
+        step: daw_core::StepPerformance {
+            probability: 70,
+            offset_ticks: -25,
+            ..Default::default()
+        },
         pitch: 36,
         start: ticks(0),
         duration: ticks(240),
@@ -1228,6 +1257,32 @@ fn version_nine_midi_effects_preserve_order_parameters_and_ids() {
     assert_eq!(load_project_bytes(&saved).unwrap().project, v9.project);
 }
 
+#[test]
+fn drum_pad_outputs_keep_track_identity_after_project_id_offset() {
+    use daw_core::drum_rack::DrumBank;
+    let mut project = full_project();
+    project.offset_object_ids(10_000).unwrap();
+    let drums = project
+        .tracks
+        .iter()
+        .find(|track| track.id == 10_002)
+        .unwrap();
+    let rack = drums
+        .instrument
+        .as_ref()
+        .unwrap()
+        .drum_rack
+        .as_ref()
+        .unwrap();
+    assert_eq!(rack.output_track(DrumBank::D, 0), Some(10_001));
+    let bytes = project_to_json(&project, false).unwrap();
+    assert_eq!(load_project_bytes(&bytes).unwrap().project, project);
+    let old = std::fs::read(fixtures().join("v15-current.slate.json")).unwrap();
+    let migrated = load_project_bytes(&old).unwrap();
+    let saved = project_to_json(&migrated.project, false).unwrap();
+    assert!(!String::from_utf8_lossy(&saved).contains("pad_outputs"));
+}
+
 /// Writes the current fixture and key list. Run after an intentional,
 /// migration-backed model change:
 /// `cargo test -p daw-core --test project_fixtures -- --ignored regenerate`
@@ -1284,21 +1339,6 @@ fn utility_and_track_colour_are_additive_and_round_trip() {
 /// not writes none of the new keys (so existing fixtures stay byte-stable).
 #[test]
 fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
-    // The fixture carries a warp block, whose own pitch key is not varispeed.
-    let mut unwarped = full_project();
-    for clip in unwarped
-        .tracks
-        .iter_mut()
-        .flat_map(|track| track.clips.iter_mut())
-    {
-        if let ClipKind::Audio(audio) = &mut clip.kind {
-            audio.warp = None;
-        }
-    }
-    let plain = String::from_utf8(project_to_json(&unwarped, false).unwrap()).unwrap();
-    for key in ["reversed", "pitch_semitones", "fine_cents", "\"region\""] {
-        assert!(!plain.contains(key), "{key} must be omitted at its default");
-    }
     let mut project = full_project();
     let audio = project
         .tracks
@@ -1309,6 +1349,13 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
             ClipKind::Midi(_) => None,
         })
         .expect("the fixture has an audio clip");
+    let plain = serde_json::to_value(&*audio).unwrap();
+    for key in ["reversed", "pitch_semitones", "fine_cents"] {
+        assert!(
+            plain.get(key).is_none(),
+            "{key} must be omitted at its default"
+        );
+    }
     audio.reversed = true;
     audio.pitch_semitones = -5.0;
     audio.fine_cents = 20.0;
@@ -1318,6 +1365,7 @@ fn clip_tool_fields_are_additive_and_round_trip_without_a_schema_bump() {
         .find_map(|track| track.instrument.as_mut()?.drum_rack.as_mut())
         .expect("the fixture has a drum rack")
         .pads[3];
+    assert!(serde_json::to_value(&*pad).unwrap().get("region").is_none());
     pad.region = Some(daw_core::PadRegion {
         start_frame: 4800,
         end_frame: 9600,
