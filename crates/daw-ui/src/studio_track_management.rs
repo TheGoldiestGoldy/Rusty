@@ -622,7 +622,11 @@ impl Studio {
                                         if eg_key(ui, ("mixer-mute", id), Vec2::new(32.0, 24.0), "M",
                                             track.muted, EgKeyStyle::Toggle)
                                             .help("MUTE", "silence this channel.").clicked() {
-                                            track.muted = !track.muted;
+                                            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                                                self.status = "end arrangement recording before changing mute on a routed drum mix".into();
+                                            } else {
+                                                track.muted = !track.muted;
+                                            }
                                             changed = true;
                                         }
                                         if eg_key(ui, ("mixer-solo", id), Vec2::new(32.0, 24.0), "S",
@@ -839,7 +843,11 @@ impl Studio {
         }
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
-            self.project.toggle_track_solo(id, additive);
+            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                self.status = "end arrangement recording before changing solo on a routed drum mix".into();
+            } else {
+                self.project.toggle_track_solo(id, additive);
+            }
         }
         if clip_reset.is_some() || master_clip_reset {
             self.reset_clip_meters();

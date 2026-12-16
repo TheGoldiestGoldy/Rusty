@@ -2469,6 +2469,21 @@ impl AudioGraph {
         self.edit_route(from, to, |edge| edge.gated = !audible);
     }
 
+    pub(crate) fn set_drum_pad_output_gain(&mut self, from: u32, pad: u8, gain: f32) {
+        if let Some(source) = self.nodes.iter().position(|node| node.id == from)
+            && gain.is_finite()
+        {
+            for &index in &self.outgoing[source] {
+                let edge = &mut self.edges[index];
+                if edge.tap == RouteTap::DrumPad(pad) {
+                    edge.target = gain.clamp(0.0, 4.0);
+                    edge.ramp_remaining = 128;
+                    edge.ramp_step = (edge.target - edge.gain) / 128.0;
+                }
+            }
+        }
+    }
+
     fn edit_route(&mut self, from: u32, to: u32, mut edit: impl FnMut(&mut Edge)) {
         if let (Some(a), Some(b)) = (
             self.nodes.iter().position(|n| n.id == from),
@@ -3747,8 +3762,8 @@ impl GraphBuilder {
     /// Route one Drum Rack pad to a mixer bus, bypassing the source track's
     /// inserts and fader. Identity is the source node and zero-based pad slot.
     ///
-    /// The edge's gain is fixed at graph build. The destination strip owns
-    /// the live gain, mute, pan and automation. Ordinary send commands are
+    /// The destination strip owns the live fader, mute, pan and automation.
+    /// The source mixer updates audibility through the source/pad command. Ordinary send commands are
     /// addressed only by a node pair, so they never alter pad outputs, even
     /// when a send and a pad both feed the same bus.
     pub fn route_drum_pad(&mut self, from: u32, pad: u8, to: u32, gain: f32) -> &mut Self {

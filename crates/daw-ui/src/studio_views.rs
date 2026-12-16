@@ -284,6 +284,9 @@ fn tempo_lane_ui(
 impl Studio {
     fn apply_tempo_lane_edit(&mut self, edit: TempoLaneEdit) {
         let meter_edit = matches!(edit, TempoLaneEdit::Meter(..));
+        if meter_edit && !self.meter_edit_allowed() {
+            return;
+        }
         let map = &mut self.project.tempo_map;
         let changed = match edit {
             TempoLaneEdit::Point { original, at, bpm } => {
@@ -1186,7 +1189,7 @@ impl Studio {
 impl Studio {
     fn meter_clock_update(&self) -> Result<daw_engine::session::SessionSceneClockUpdate, &'static str> {
         daw_engine::session::SessionSceneClockUpdate::for_meter(
-            &self.project.tempo_map, self.sample_rate, self.project.time_signature,
+            self.playback_tempo_map(), self.sample_rate, self.project.time_signature,
             &self.project.meter_changes,
         )
     }
@@ -1195,7 +1198,11 @@ impl Studio {
         if !self.playing {
             self.live_meter_pending = false;
         }
-        if !self.live_meter_pending || self.pending_performance_scene.is_some() {
+        if !self.live_meter_pending {
+            return;
+        }
+        self.observe_clock_adoption();
+        if self.pending_performance_scene.is_some() || self.external_clock.pending.is_some() {
             return;
         }
         let Ok(update) = self.meter_clock_update() else {
@@ -1210,9 +1217,20 @@ impl Studio {
         }
     }
 
+    fn meter_edit_allowed(&mut self) -> bool {
+        if self.pending_performance_scene.is_some() {
+            self.error = Some("wait for the queued scene to launch, then edit the meter.".into());
+            return false;
+        }
+        true
+    }
+
     /// Set the time signature from a top-bar control. True when it changed.
     fn set_time_signature(&mut self, numerator: u8, denominator: u8) -> bool {
         let Ok(signature) = TimeSignature::new(numerator, denominator) else { return false };
+        if !self.meter_edit_allowed() {
+            return false;
+        }
         let legacy_override = self.project.meter_changes.first().is_some_and(|&(bar, _)| bar == 0);
         if signature == self.project.time_signature && !legacy_override {
             return false;
@@ -1947,7 +1965,11 @@ impl Studio {
                             .help(title, body).clicked()
                     };
                     if btn("M", 163.0, track.muted, "MUTE", "silence this track. its clips stay in place.") {
-                        track.muted = !track.muted;
+                        if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                            self.status = "end arrangement recording before changing mute on a routed drum mix".into();
+                        } else {
+                            track.muted = !track.muted;
+                        }
                         changed_tracks.push(track.id);
                     }
                     if btn("S", 189.0, track.solo, "SOLO", "solo this channel. ctrl-click adds or removes it from the solo set.") {
@@ -2946,7 +2968,11 @@ impl Studio {
             self.apply_track_input(track, choice);
         }
         if let Some((id, additive)) = solo_click {
-            self.project.toggle_track_solo(id, additive);
+            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                self.status = "end arrangement recording before changing solo on a routed drum mix".into();
+            } else {
+                self.project.toggle_track_solo(id, additive);
+            }
         }
         // Knob reports feed the automation gesture recorder before the mixer
         // reacts, so a touch can bypass or write into the lane it concerns.

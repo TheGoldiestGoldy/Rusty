@@ -11,7 +11,7 @@
 // step because the history coalesces while a pointer is down.
 
 /// Width of the pad name column (name, half-fill ON and OFF keys, M key).
-const STEP_HEADER_W: f32 = 180.0;
+const STEP_HEADER_W: f32 = 232.0;
 /// Height of the velocity strip under the rows.
 const STEP_VEL_H: f32 = 54.0;
 /// Gap between the last row and the velocity strip.
@@ -575,7 +575,8 @@ impl Studio {
         let mut bank = self.drum_ui.bank;
         ui.add_enabled_ui(!editing, |ui| drum_bank_picker(ui, ("step-bank", track_id), &mut bank));
         self.drum_ui.bank = bank;
-        let pads: Vec<(u8, String, bool)> = editable_bank(&rack, bank).iter().enumerate()
+        let bank_pads = editable_bank(&rack, bank);
+        let pads: Vec<(u8, String, bool)> = bank_pads.iter().enumerate()
             .map(|(index, pad)| (pad.note, pad_display_name(pad, index), pad.muted)).collect();
         let rows = pads.len();
         if rows == 0 {
@@ -587,6 +588,7 @@ impl Studio {
         let mut duration = self.step_ui.duration;
         let mut mute_pad: Option<usize> = None;
         let mut half_fill: Option<(usize, bool)> = None;
+        let mut pad_gain_change = None;
 
         // ---- toolbar
         ui.horizontal_wrapped(|ui| {
@@ -633,8 +635,8 @@ impl Studio {
         let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
 
         // ---- sizes
-        let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 12.0);
-        let row_h = (grid_h / rows as f32).clamp(12.0, 24.0);
+        let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 16.0);
+        let row_h = (grid_h / rows as f32).clamp(16.0, 24.0);
         let view_w = (ui.available_width() - STEP_HEADER_W).max(120.0);
         let page_end = meters.start_tick(first_bar + u64::from(self.step_ui.page_bars))
             .unwrap_or(i64::MAX);
@@ -653,7 +655,7 @@ impl Studio {
             for (row, (note, name, muted)) in pads.iter().enumerate() {
                 let y = header.top() + row as f32 * row_h;
                 let name_rect = Rect::from_min_size(Pos2::new(header.left(), y),
-                    Vec2::new(STEP_HEADER_W - 94.0, row_h - 1.0));
+                    Vec2::new(STEP_HEADER_W - 146.0, row_h - 1.0));
                 let response = ui.interact(name_rect, egui::Id::new(("step_pad", track_id, row)), Sense::click_and_drag())
                     .help("PAD", format!("pad {} · {name} · note {note}. click to hear it and to show its velocities.", row + 1));
                 let selected = row == selected_row;
@@ -669,6 +671,37 @@ impl Studio {
                         self.step_ui.audition = self.start_audition_note_velocity(*note, STEP_VELOCITY);
                     }
                 }
+                let mut gain = bank_pads[row].gain * 0.5;
+                let initial_gain = gain;
+                let mut knob_ui = ui.new_child(egui::UiBuilder::new().id_salt(("step-pad-gain", row))
+                    .max_rect(Rect::from_min_size(Pos2::new(header.right() - 140.0, y), Vec2::splat(row_h))));
+                let knob = eg_knob(&mut knob_ui, &mut gain, row_h - 6.0, false);
+                if knob.double_clicked() {
+                    gain = 0.5;
+                }
+                if knob.has_focus() {
+                    knob_ui.input_mut(|input| {
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                            gain += 0.02;
+                        }
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                            gain -= 0.02;
+                        }
+                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                            gain = 0.5;
+                        }
+                    });
+                }
+                gain = gain.clamp(0.0, 1.0);
+                if gain != initial_gain {
+                    pad_gain_change = Some((row, 2.0 * gain));
+                }
+                let db = if gain <= 0.0001 { f32::NEG_INFINITY } else { 20.0 * (2.0 * gain).log10() };
+                let db_label = if db.is_finite() { format!("{db:+.0}") } else { "−∞".into() };
+                knob.widget_info(|| egui::WidgetInfo::slider(true, f64::from(db.max(-80.0)), format!("{name} volume in dB")));
+                knob.on_hover_text(format!("{name}: {db_label} dB · drag or scroll to adjust · double-click to reset"));
+                painter.text(Pos2::new(header.right() - 94.0, y + row_h * 0.5), egui::Align2::RIGHT_CENTER,
+                    db_label, eg_mono(7.5), EG_ASH);
                 let mut key_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
                     Pos2::new(header.right() - 24.0, y + 1.0), Vec2::new(22.0, row_h - 2.0))));
                 let pitch = *note;
@@ -842,65 +875,110 @@ impl Studio {
                     }
                     response.context_menu(|ui| self.step_performance_menu(ui, clip.id, &notes, step_ticks));
                 }
-                let pressed = ui.input(|i| i.pointer.primary_pressed());
-                let shift = ui.input(|i| i.modifiers.shift);
-                if pressed && response.is_pointer_button_down_on()
-                    && let Some(pos) = pointer {
-                    if let Some((row, step)) = geometry.cell_at(pos) {
-                        let pitch = pads[row].0;
-                        let start = step as i64 * step_ticks;
-                        let op = if shift {
-                            StepOp::Accent
-                        } else if step_cell(&notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
-                            StepOp::Set(STEP_VELOCITY)
-                        } else {
-                            StepOp::Clear
-                        };
-                        self.step_ui.selected_row = row;
-                        let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
-                        self.step_ui.paint = Some(StepPaint {
-                            clip: clip.id, op, visited: [(row, step)].into_iter().collect(),
-                            last_cell: (row, step), changed,
-                        });
-                    } else if pos.y >= geometry.vel_top {
-                        self.step_ui.vel_drag = Some((clip.id, false));
+                let events = ui.input(|input| input.events.clone());
+                let press_rect = rect.intersect(visible);
+                for event in events {
+                    let pos = match event {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers }
+                            if response.enabled() && press_rect.contains(pos)
+                                && ui.ctx().layer_id_at(pos) == Some(response.layer_id) =>
+                        {
+                            self.finish_step_gestures(false);
+                            if let Some((row, step)) = geometry.cell_at(pos) {
+                                let pitch = pads[row].0;
+                                let start = step as i64 * step_ticks;
+                                let op = if modifiers.shift {
+                                    StepOp::Accent
+                                } else if step_cell(&notes, pitch, start, step_ticks, clip_ticks) == StepCell::Empty {
+                                    StepOp::Set(STEP_VELOCITY)
+                                } else {
+                                    StepOp::Clear
+                                };
+                                self.step_ui.selected_row = row;
+                                let changed = self.step_edit(clip.id, pitch, start, step_ticks, op);
+                                self.step_ui.paint = Some(StepPaint {
+                                    clip: clip.id, op, visited: [(row, step)].into_iter().collect(),
+                                    last_cell: (row, step), changed,
+                                });
+                            } else if strip.contains(pos) {
+                                self.step_ui.vel_drag = Some((clip.id, false));
+                            }
+                            Some((pos, false))
+                        }
+                        egui::Event::PointerMoved(pos) => Some((pos, false)),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some((pos, true)),
+                        egui::Event::PointerGone | egui::Event::WindowFocused(false)
+                            | egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } =>
+                        {
+                            self.finish_step_gestures(false);
+                            None
+                        }
+                        _ => None,
+                    };
+                    let Some((pos, released)) = pos else { continue };
+                    if first < last {
+                        let clamped = Pos2::new(
+                            pos.x.clamp(rect.left() + first as f32 * cell_w + 0.1,
+                                rect.left() + last as f32 * cell_w - 0.1),
+                            pos.y,
+                        );
+                        if let Some((row, step)) = geometry.cell_at(clamped)
+                            && let Some(paint) = self.step_ui.paint.as_mut()
+                                .filter(|paint| paint.clip == clip.id && paint.op != StepOp::Accent)
+                        {
+                            let (previous_row, previous_step) = paint.last_cell;
+                            let start = if row == previous_row { previous_step } else { step };
+                            let op = paint.op;
+                            paint.last_cell = (row, step);
+                            let crossed = (start.min(step).max(first)..=start.max(step).min(last - 1))
+                                .filter(|step| paint.visited.insert((row, *step)))
+                                .collect::<Vec<_>>();
+                            let mut changed = false;
+                            for step in crossed {
+                                changed |= self.step_edit(clip.id, pads[row].0, step as i64 * step_ticks, step_ticks, op);
+                            }
+                            if let Some(paint) = self.step_ui.paint.as_mut() {
+                                paint.changed |= changed;
+                            }
+                        }
                     }
-                }
-                let released = ui.input(|input| input.pointer.primary_released());
-                if (response.is_pointer_button_down_on() || released) && let Some(pos) = pointer {
-                    let paint_cell = geometry.cell_at(pos);
-                    if let Some((row, step)) = paint_cell
-                        && let Some(paint) = self.step_ui.paint.as_mut()
-                            .filter(|paint| paint.clip == clip.id && paint.op != StepOp::Accent)
+                    if self.step_ui.vel_drag.is_some_and(|(id, _)| id == clip.id)
+                        && let Some(step) = geometry.vel_step_at(pos.x)
                     {
-                        let (last_row, last_step) = paint.last_cell;
-                        let from = if row == last_row { last_step } else { step };
-                        let op = paint.op;
-                        paint.last_cell = (row, step);
-                        let crossed = (from.min(step).max(first)..=from.max(step).min(last.saturating_sub(1)))
-                            .filter(|step| paint.visited.insert((row, *step)))
-                            .collect::<Vec<_>>();
-                        let mut changed = false;
-                        for step in crossed {
-                            changed |= self.step_edit(clip.id, pads[row].0, step as i64 * step_ticks, step_ticks, op);
-                        }
-                        if let Some(paint) = self.step_ui.paint.as_mut() {
-                            paint.changed |= changed;
-                        }
-                    }
-                    if response.is_pointer_button_down_on()
-                        && self.step_ui.vel_drag.is_some_and(|(id, _)| id == clip.id)
-                        && let Some(step) = geometry.vel_step_at(pos.x) {
                         let velocity = velocity_from_lane_y(pos.y, strip.top() + 3.0, strip.bottom() - 3.0);
                         let changed = self.step_set_velocity(clip.id, pitch, step as i64 * step_ticks, step_ticks, velocity);
                         if let Some((_, any)) = self.step_ui.vel_drag.as_mut() {
                             *any |= changed;
                         }
                     }
+                    if released {
+                        self.finish_step_gestures(false);
+                    }
+                }
+                if !response.is_pointer_button_down_on()
+                    && (self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some())
+                {
+                    self.finish_step_gestures(false);
                 }
             });
         });
 
+        if let Some((row, gain)) = pad_gain_change {
+            self.edit_drum_rack(track_id, false, |rack| {
+                if let Some(pad) = rack.pad_mut(bank, row) {
+                    pad.gain = gain;
+                }
+            });
+            if bank == DrumBank::A
+                && let Some(uid) = self.project.tracks.iter().find(|track| track.id == track_id)
+                    .and_then(|track| track.instrument.as_ref()).map(|instrument| instrument.uid)
+                && let Some(info) = daw_core::rack_params::DrumField::Gain.info(row)
+            {
+                self.automation_knob_change(track_id,
+                    AutomationTarget::DeviceParam { device_uid: uid, param: info.index },
+                    info.normalize(gain));
+            }
+        }
         if let Some((row, odd)) = half_fill {
             let step_ticks = self.step_ui.duration.ticks();
             if self.step_half_fill(clip.id, pads[row].0, step_ticks, odd) {
@@ -1448,6 +1526,32 @@ mod step_sequencer_tests {
         assert_eq!(notes(&studio, clip), expected);
         studio.history.undo(&mut studio.project, EditorSelection::default());
         assert_eq!(notes(&studio, clip), before);
+    }
+
+    #[test]
+    fn batched_step_events_preserve_press_intent_through_the_edge_and_focus_loss() {
+        let (mut studio, ctx, _, clip) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let start = g.cell_center(0, 0);
+        let next = g.cell_center(0, 1);
+        frame(&ctx, &mut studio, vec![button(next, true, none), button(next, false, none)], none);
+        assert_eq!(notes(&studio, clip).len(), 1, "same-frame click toggles");
+        let outside = g.cell_center(0, g.steps - 1) + Vec2::new(g.cell_w * 2.0, 0.0);
+        frame(&ctx, &mut studio, vec![
+            Event::PointerMoved(start), button(start, true, none),
+            Event::PointerMoved(next), Event::PointerMoved(outside), button(outside, false, none),
+        ], none);
+        let result = notes(&studio, clip);
+        assert_eq!(result.len(), g.steps, "empty origin paints through the visible edge");
+        assert!(studio.step_ui.paint.is_none());
+        frame(&ctx, &mut studio, vec![
+            Event::PointerMoved(start), button(start, true, none),
+            Event::WindowFocused(false), Event::PointerMoved(next),
+        ], none);
+        assert!(studio.step_ui.paint.is_none());
+        assert_eq!(notes(&studio, clip).len(), g.steps - 1);
     }
 
     #[test]

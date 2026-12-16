@@ -681,7 +681,8 @@ fn chassis_knob(
                 ui.spacing_mut().item_spacing.y = 1.0;
                 let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
                 let before = normal;
-                let response = eg_knob_wired(ui, &mut normal, 36.0, true, color).on_hover_text(hover);
+                let dark_panel = ui.visuals().override_text_color == Some(EG_BONE);
+                let response = eg_knob_wired(ui, &mut normal, 36.0, !dark_panel, color).on_hover_text(hover);
                 if response.double_clicked() {
                     *value = default.clamp(min, max);
                     changed = true;
@@ -691,8 +692,10 @@ fn chassis_knob(
                     *value = (min + (before + delta) * span).clamp(min, max);
                     changed = true;
                 }
-                ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5)).color(EG_CHASSIS_INK));
-                ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(CHASSIS_DIM));
+                ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5))
+                    .color(if dark_panel { EG_BONE } else { EG_CHASSIS_INK }));
+                ui.label(egui::RichText::new(label).font(eg_mono(8.5))
+                    .color(if dark_panel { EG_ASH } else { CHASSIS_DIM }));
             },
         );
     });
@@ -1139,12 +1142,16 @@ impl Studio {
         let mut knob_changed = false;
         let loaded = pads.iter().filter(|pad| pad.audible_sample().is_some()).count();
 
-        chassis_frame().show(ui, |ui| {
+        chassis_frame().fill(EG_VOID).stroke(Stroke::new(1.5_f32, EG_LINE2)).show(ui, |ui| {
+            ui.visuals_mut().override_text_color = Some(EG_BONE);
             ui.horizontal(|ui| {
-                chassis_title(ui, "DRUM RACK", &format!("16 PADS · {loaded:02} LOADED · NATIVE"),
-                    self.drum_ui.lit_until.iter().any(|until| *until > now));
+                let (led, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                eg_led(ui.painter(), led.center(), self.drum_ui.lit_until.iter().any(|until| *until > now), EG_EMBER);
+                ui.label(egui::RichText::new("DRUM RACK").font(eg_display(15.0)).color(EG_BONE));
+                ui.label(egui::RichText::new(format!("16 PADS · {loaded:02} LOADED · NATIVE"))
+                    .font(eg_mono(9.0)).color(EG_ASH));
                 ui.add_space(14.0);
-                ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(CHASSIS_DIM));
+                ui.label(egui::RichText::new("KIT").font(eg_mono(9.0)).color(EG_ASH));
                 egui::ComboBox::from_id_salt(("drum-kit", track_id))
                     .width(150.0)
                     .selected_text(rack.kit.clone().unwrap_or_else(|| "custom".into()))
@@ -1173,9 +1180,9 @@ impl Studio {
                     ui.allocate_exact_size(Vec2::new(124.0, 26.0), Sense::hover());
                 let painter = ui.painter_at(scope_rect);
                 painter.rect_filled(scope_rect, 2.0, EG_VOID);
-                painter.rect_stroke(scope_rect, 2.0, Stroke::new(1.0_f32, CHASSIS_EDGE),
+                painter.rect_stroke(scope_rect, 2.0, Stroke::new(1.5_f32, EG_LINE2),
                     egui::StrokeKind::Inside);
-                let live = self.playing || !self.master_meters_idle();
+                let live = ui.ctx().style().animation_time > 0.0 && (self.playing || !self.master_meters_idle());
                 self.refresh_master_scope(scope_rect.width().round() as usize, live);
                 let inner = scope_rect.shrink2(Vec2::new(3.0, 8.0));
                 eg_scope(&painter, inner, &self.scope_samples);
@@ -1227,7 +1234,7 @@ impl Studio {
                     // The seven pads outside the 3x3 map still play from the
                     // keyboard once focus reaches them with Tab.
                     if response.has_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        && ui.input(|input| input.modifiers.is_none() && input.key_pressed(egui::Key::Enter))
                     {
                         key_press = Some(pad);
                     }
@@ -1265,21 +1272,16 @@ impl Studio {
                     let is_selected = pad == selected;
                     let pressed = response.is_pointer_button_down_on();
                     let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
-                    if !pressed {
-                        painter.rect_filled(body.translate(Vec2::new(0.0, 2.0)), 4.0, CHASSIS_EDGE);
-                    }
-                    let (fill, ink, sub) = if is_selected {
-                        (EG_EMBER, EG_VOID, Color32::from_rgb(70, 24, 8))
-                    } else if info.audible_sample().is_none() {
-                        (Color32::from_rgb(232, 230, 224), CHASSIS_DIM, CHASSIS_EDGE)
-                    } else if response.hovered() {
-                        (Color32::WHITE, EG_CHASSIS_INK, CHASSIS_DIM)
-                    } else {
-                        (CHASSIS_KEY, EG_CHASSIS_INK, CHASSIS_DIM)
-                    };
+                    let fill = if pressed { EG_EMBER_LO } else if response.hovered() {
+                        Color32::from_rgb(17, 17, 19)
+                    } else { EG_VOID };
+                    let ink = if is_selected || pressed { EG_EMBER_HI } else if info.audible_sample().is_some() {
+                        EG_BONE
+                    } else { EG_ASH };
+                    let sub = EG_ASH;
                     painter.rect_filled(body, 4.0, fill);
-                    painter.rect_stroke(body, 4.0, Stroke::new(1.0_f32,
-                        if is_selected { EG_EMBER_HI } else { CHASSIS_EDGE }), egui::StrokeKind::Inside);
+                    painter.rect_stroke(body, 4.0, Stroke::new(1.5_f32,
+                        if is_selected || pressed { EG_EMBER_HI } else { EG_LINE2 }), egui::StrokeKind::Inside);
                     if response.has_focus() {
                         painter.rect_stroke(body.shrink(1.0), 3.0, Stroke::new(1.0_f32, EG_BONE),
                             egui::StrokeKind::Inside);
@@ -1338,7 +1340,7 @@ impl Studio {
                     ui.input(|input| {
                         for (pad, _, number, _, letter) in AUDITION_MAP {
                             for key in [number, letter] {
-                                if input.key_pressed(key) {
+                                if input.modifiers.is_none() && input.key_pressed(key) {
                                     audition_start = Some((key, pad));
                                 }
                             }
@@ -1373,7 +1375,7 @@ impl Studio {
                     let info = &pads[selected];
                     let title = format!("PAD {:02} · {} · NOTE {} {}", selected + 1,
                         pad_display_name(info, selected).to_uppercase(), info.note, midi_note_name(info.note));
-                    ui.label(egui::RichText::new(title).font(eg_mono(10.0)).color(EG_CHASSIS_INK));
+                    ui.label(egui::RichText::new(title).font(eg_mono(10.0)).color(EG_BONE));
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(318.0, 62.0), Sense::hover());
                     let ready_sample = info.audible_sample()
                         .and_then(|sample| self.native_samples.ready(sample));
@@ -1451,7 +1453,7 @@ impl Studio {
                         help_at(ui, swing.response.rect, "PAD SWING", PAD_SWING_HELP);
                     });
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("CHOKE").font(eg_mono(8.5)).color(CHASSIS_DIM));
+                        ui.label(egui::RichText::new("CHOKE").font(eg_mono(8.5)).color(EG_ASH));
                         for group in 0..=4_u8 {
                             let on = edited.choke.unwrap_or(0) == group;
                             let label = if group == 0 { "OFF".to_string() } else { group.to_string() };
@@ -1488,7 +1490,7 @@ impl Studio {
             });
             ui.add_space(4.0);
             ui.label(egui::RichText::new("CLICK A PAD TO PLAY · DRAG LIBRARY SAMPLES ONTO PADS · RIGHT-CLICK TO CLEAR")
-                .font(eg_mono(8.5)).color(CHASSIS_DIM));
+                .font(eg_mono(8.5)).color(EG_ASH));
         });
 
         // ---- apply edits.
@@ -1812,6 +1814,37 @@ mod drum_rack_ui_tests {
     }
 
     #[test]
+    fn routed_pad_solo_follows_source_or_destination_and_preserves_print_boundaries() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let source = studio.selected_track.unwrap();
+        let other = source + 10;
+        let bus = source + 20;
+        let mut second = studio.project.tracks.iter().find(|track| track.id == source).unwrap().clone();
+        second.id = other;
+        studio.project.tracks.push(second);
+        studio.project.tracks.push(Track::new(bus, "snare bus", TrackKind::Group));
+        for id in [source, other] {
+            studio.project.track_mut(id).unwrap().instrument.as_mut().unwrap()
+                .drum_rack.as_mut().unwrap().set_output_track(DrumBank::A, 2, Some(bus));
+        }
+        let source_track = |project: &Project, id| project.tracks.iter().position(|track| track.id == id).unwrap();
+        let source_index = source_track(&studio.project, source);
+        let other_index = source_track(&studio.project, other);
+        let bus_index = source_track(&studio.project, bus);
+        assert!(make_track_print_project(&studio.project, source).unwrap_err().contains("drum pad output"));
+        assert!(make_track_print_project(&studio.project, bus).unwrap_err().contains("drum pad output"));
+        studio.project.toggle_track_solo(source, false);
+        assert!(studio.project.track_audible(&studio.project.tracks[bus_index]));
+        assert!(studio.project.drum_pad_output_audible(&studio.project.tracks[source_index], &studio.project.tracks[bus_index]));
+        assert!(!studio.project.drum_pad_output_audible(&studio.project.tracks[other_index], &studio.project.tracks[bus_index]));
+        studio.project.toggle_track_solo(bus, false);
+        assert!(studio.project.drum_pad_output_audible(&studio.project.tracks[source_index], &studio.project.tracks[bus_index]));
+        studio.project.tracks[source_index].muted = true;
+        assert!(!studio.project.drum_pad_output_audible(&studio.project.tracks[source_index], &studio.project.tracks[bus_index]));
+    }
+
+    #[test]
     fn knob_edits_reach_the_handle_without_a_rebuild() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.load_native_device(None, DRUM_RACK_BANK);
@@ -1844,6 +1877,10 @@ mod drum_rack_ui_tests {
         ) {
             let _ = ctx.run(RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                modifiers: events.iter().find_map(|event| match event {
+                    Event::Key { modifiers, .. } => Some(*modifiers),
+                    _ => None,
+                }).unwrap_or_default(),
                 events,
                 ..Default::default()
             }, |ctx| {
@@ -1866,6 +1903,14 @@ mod drum_rack_ui_tests {
         frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![]);
         let grid = studio.drum_ui.grid_id.expect("the pad grid is drawn");
         ctx.memory_mut(|memory| memory.request_focus(grid));
+        let before = studio.drum_ui.selected_pad;
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![Event::Key {
+            key: Key::S, physical_key: None, pressed: true, repeat: false,
+            modifiers: Modifiers { ctrl: true, command: true, ..Modifiers::NONE },
+        }]);
+        assert_eq!(studio.drum_ui.selected_pad, before);
+        assert!(studio.drum_ui.keyboard_audition.is_none());
+        frame(&ctx, &mut studio, track, &mut text, &mut text_id, vec![key_event(Key::S, false)]);
         // Both nine-key maps reach their pads, and a release ends the note.
         for (pad, _, number, _, letter) in AUDITION_MAP {
             for key in [number, letter] {

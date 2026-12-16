@@ -1475,6 +1475,38 @@ fn routed_drum_pad_mixes_without_allocations() {
             assert!(out[0].left > 0.0);
         }
     });
+
+    let (mut control, mut renderer) = daw_engine::create_engine(graph);
+    control.immediate(daw_engine::EngineCommand::Play).unwrap();
+    let mut buffer = [0.0; 256];
+    control
+        .immediate(daw_engine::EngineCommand::SetDrumPadOutputGain {
+            from: 1,
+            pad: 1,
+            gain: 0.0,
+        })
+        .unwrap();
+    assert_no_alloc(|| {
+        renderer.process_interleaved(&mut buffer, 2);
+        renderer.process_interleaved(&mut buffer, 2);
+    });
+    assert!(buffer.iter().all(|sample| sample.abs() < 1e-6));
+    control
+        .immediate(daw_engine::EngineCommand::NoteOn {
+            node: 1,
+            note: 37,
+            velocity: 100,
+        })
+        .unwrap();
+    control
+        .immediate(daw_engine::EngineCommand::SetDrumPadOutputGain {
+            from: 1,
+            pad: 1,
+            gain: 1.0,
+        })
+        .unwrap();
+    assert_no_alloc(|| renderer.process_interleaved(&mut buffer, 2));
+    assert!(buffer.iter().any(|sample| sample.abs() > 0.01));
 }
 
 #[test]

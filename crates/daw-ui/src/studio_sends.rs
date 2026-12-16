@@ -27,6 +27,15 @@ struct LiveRoute {
     session_audible: Option<bool>,
 }
 
+#[derive(Clone, Copy)]
+struct LivePadRoute {
+    from: u32,
+    pad: u8,
+    source: u64,
+    destination: u64,
+    audible: bool,
+}
+
 impl LiveRoute {
     fn send_lane(self, project: &Project) -> Option<&AutomationLane> {
         let (track_id, return_id) = self.send?;
@@ -105,6 +114,7 @@ impl Studio {
 
     fn submit_session_mixer(&mut self, controller: &mut daw_engine::Controller) -> bool {
         let previous = self.live_routes.clone();
+        let previous_pad_routes = self.live_pad_routes.clone();
         let mut commands = self.mixer_fader_commands();
         commands.extend(self.mixer_route_commands());
         if controller.update_session_mixer(commands).is_ok() {
@@ -113,6 +123,7 @@ impl Studio {
             // The batch is all-or-nothing. Retry using the latest project
             // values and the cache of the last accepted batch.
             self.live_routes = previous;
+            self.live_pad_routes = previous_pad_routes;
             false
         }
     }
@@ -211,6 +222,18 @@ impl Studio {
                     to: route.to,
                     gain: wanted,
                 });
+            }
+        }
+        for route in &mut self.live_pad_routes {
+            let source = self.project.tracks.iter().find(|track| track.id == route.source);
+            let destination = self.project.tracks.iter().find(|track| track.id == route.destination);
+            let audible = source.zip(destination).is_some_and(|(source, destination)|
+                self.project.drum_pad_output_audible(source, destination));
+            if audible != route.audible {
+                commands.push(EngineCommand::SetDrumPadOutputGain {
+                    from: route.from, pad: route.pad, gain: f32::from(audible),
+                });
+                route.audible = audible;
             }
         }
         commands

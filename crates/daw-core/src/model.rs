@@ -703,6 +703,44 @@ impl Project {
         }
     }
 
+    /// Whether a rack or any nested rack on this track sends a pad to a bus
+    /// accepted by the predicate.
+    pub fn has_drum_pad_output(
+        &self,
+        source: &Track,
+        mut matches: impl FnMut(u64) -> bool,
+    ) -> bool {
+        let mut found = false;
+        let mut visit = |instrument: &BuiltinInstrument| {
+            if let Some(rack) = &instrument.drum_rack {
+                found |= rack.pad_outputs.values().copied().any(&mut matches);
+            }
+        };
+        if let Some(instrument) = &source.instrument {
+            visit(instrument);
+        }
+        for rack in &source.racks {
+            rack.visit_native_instruments(&mut visit);
+        }
+        found
+    }
+
+    fn track_or_group_soloed(&self, track: &Track) -> bool {
+        track.solo || self.group_ancestors(track).any(|group| group.solo)
+    }
+
+    /// A discrete pad output follows its source mute and the solo of either
+    /// endpoint, but its volume and pan are owned by the destination strip.
+    pub fn drum_pad_output_audible(&self, source: &Track, destination: &Track) -> bool {
+        !(source.muted || self.group_ancestors(source).any(|group| group.muted))
+            && (!self
+                .tracks
+                .iter()
+                .any(|track| track.solo && track.kind != TrackKind::Return)
+                || self.track_or_group_soloed(source)
+                || self.track_or_group_soloed(destination))
+    }
+
     /// Children of a soloed group are audible; soloing one child suppresses
     /// unrelated tracks, including siblings. Parent mute always overrides solo.
     ///
@@ -730,14 +768,27 @@ impl Project {
             || track.solo
             || self.group_ancestors(track).any(|group| group.solo)
             || (track.kind == TrackKind::Group
-                && self
-                    .tracks
-                    .iter()
-                    .filter(|source| source.solo)
-                    .any(|source| {
-                        self.group_ancestors(source)
-                            .any(|group| group.id == track.id)
-                    }))
+                && self.tracks.iter().any(|source| {
+                    (source.solo
+                        && self
+                            .group_ancestors(source)
+                            .any(|group| group.id == track.id))
+                        || (self.track_or_group_soloed(source)
+                            && self.has_drum_pad_output(source, |destination| {
+                                destination == track.id
+                                    || self
+                                        .tracks
+                                        .iter()
+                                        .find(|candidate| {
+                                            candidate.id == destination
+                                                && candidate.kind == TrackKind::Group
+                                        })
+                                        .is_some_and(|bus| {
+                                            self.group_ancestors(bus)
+                                                .any(|group| group.id == track.id)
+                                        })
+                            }))
+                }))
     }
 
     /// A return is soloed and no other track is: tracks and groups stop

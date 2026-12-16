@@ -77,6 +77,7 @@ impl Studio {
             return;
         };
         if !self.playing
+            || self.live_meter_pending
             || self.external_clock.pending.is_some()
             || self.pending_performance_scene.is_some()
         {
@@ -200,6 +201,43 @@ impl Studio {
 #[cfg(test)]
 mod external_clock_tests {
     use super::*;
+    #[test]
+    fn live_meter_keeps_followed_tempo_and_refuses_to_overwrite_a_queued_scene() {
+        use daw_engine::graph::{GraphBuilder, NodeSpec};
+        let mut studio = Studio::with_sample_rate(48_000);
+        let followed = daw_core::TempoMap::new(Tempo::from_bpm(60.0).unwrap());
+        studio.adopt_followed_map(followed.clone());
+        let mut builder = GraphBuilder::new(48_000);
+        let click = builder.project_timeline(&followed, studio.project.time_signature, &[]);
+        builder.add_node(NodeSpec::audio(1, click)).add_node(NodeSpec::master(2)).route(1, 2, 1.0);
+        let (mut control, mut renderer) = daw_engine::create_engine(builder.build().unwrap());
+        control.immediate(EngineCommand::Play).unwrap();
+        renderer.process_interleaved(&mut [0.0; 512 * 2], 2);
+        assert!(studio.set_time_signature(3, 4));
+        control.schedule_session_scene(studio.meter_clock_update().unwrap()).unwrap();
+        let telemetry = control.telemetry();
+        telemetry.session_scene_applied.store(9, Ordering::Release);
+        let mut signal = vec![0.0; 48_200 * 2];
+        for chunk in signal.chunks_mut(1024) {
+            renderer.process_interleaved(chunk, 2);
+        }
+        let peak = |at: usize| signal[(at - 512) * 2..(at - 512 + 160) * 2]
+            .iter().map(|sample| sample.abs()).fold(0.0_f32, f32::max);
+        assert_eq!(peak(24_000), 0.0, "project's 120 BPM click must stay silent");
+        assert!(peak(48_000) > 0.01, "followed 60 BPM click survives meter edit");
+        assert_eq!(telemetry.session_scene_applied.load(Ordering::Acquire), 9);
+
+        studio.pending_performance_scene = Some(PendingPerformanceScene {
+            ticket: 10, frame: 96_000, scene: None,
+            map: followed, meters: studio.project.meter_changes.clone(),
+        });
+        let saved_meter = studio.project.time_signature;
+        assert!(!studio.set_time_signature(7, 8));
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(2, TimeSignature::new(5, 4).unwrap()));
+        assert_eq!(studio.project.time_signature, saved_meter);
+        assert!(studio.project.meter_changes.is_empty());
+    }
+
     #[test]
     fn projected_loop_range_rebases_the_musical_loop_on_the_incoming_map() {
         let mut studio = Studio::with_sample_rate(48_000);

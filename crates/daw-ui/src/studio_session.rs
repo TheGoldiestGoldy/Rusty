@@ -1111,7 +1111,11 @@ impl Studio {
                         |ui: &mut egui::Ui| eg_key(ui, ("session-mute", track_id),
                             Vec2::new(24.0, 22.0), "M", track.muted, EgKeyStyle::Toggle))
                         .help("MUTE", "silence this track.").clicked() {
-                        track.muted = !track.muted;
+                        if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                            self.status = "end arrangement recording before changing mute on a routed drum mix".into();
+                        } else {
+                            track.muted = !track.muted;
+                        }
                         changed_tracks.push(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -1434,7 +1438,11 @@ impl Studio {
         }
         if let Some(id) = open_channel { self.open_channel(id); }
         if let Some((id, additive)) = solo_click {
-            self.project.toggle_track_solo(id, additive);
+            if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
+                self.status = "end arrangement recording before changing solo on a routed drum mix".into();
+            } else {
+                self.project.toggle_track_solo(id, additive);
+            }
         }
         for (track, target, value) in automation_changes.drain(..) {
             self.automation_knob_change(track, target, value);

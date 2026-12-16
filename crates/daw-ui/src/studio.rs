@@ -302,6 +302,7 @@ pub struct Studio {
     /// the direct-to-master paths a soloed return cuts), with the gain last
     /// sent, so knob moves send only what changed (studio_sends.rs).
     live_routes: Vec<LiveRoute>,
+    live_pad_routes: Vec<LivePadRoute>,
     offline_routes: Vec<LiveRoute>,
     /// Live knob values of every built-in effect, keyed by track and effect
     /// uid, shared with the DSP units of the playing graph
@@ -1198,6 +1199,7 @@ impl Studio {
             spatial_ui: SpatialUi::default(),
             master_focus: None,
             live_routes: Vec::new(),
+            live_pad_routes: Vec::new(),
             offline_routes: Vec::new(),
             effect_params: HashMap::new(),
             graph_compiles: 0,
@@ -2529,7 +2531,9 @@ impl Studio {
                                             && matches!(node.source, Source::SoundFont { .. })
                                         {
                                             pad_output_routes.extend(rack.pad_outputs.iter().map(
-                                                |(&pad, &destination)| (node_id, pad, destination),
+                                                |(&pad, &destination)| {
+                                                    (node_id, pad, track.id, destination)
+                                                },
                                             ));
                                         }
                                         Ok(node)
@@ -2765,7 +2769,7 @@ impl Studio {
                             pad_output_routes.extend(
                                 rack.pad_outputs
                                     .iter()
-                                    .map(|(&pad, &destination)| (id, pad, destination)),
+                                    .map(|(&pad, &destination)| (id, pad, track.id, destination)),
                             );
                         }
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
@@ -3439,7 +3443,8 @@ impl Studio {
             let inlet = rack_bus_inputs.get(&to).copied().unwrap_or(to);
             builder.route(from, inlet, gain);
         }
-        for (from, pad, destination) in pad_output_routes {
+        let mut live_pad_routes = Vec::new();
+        for (from, pad, source, destination) in pad_output_routes {
             if usize::from(pad) >= daw_core::drum_rack::DRUM_TOTAL_PADS {
                 continue;
             }
@@ -3457,7 +3462,20 @@ impl Studio {
                 _ => continue,
             };
             let inlet = rack_bus_inputs.get(&bus).copied().unwrap_or(bus);
-            builder.route_drum_pad(from, pad, inlet, 1.0);
+            let audible = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == source)
+                .is_some_and(|source| self.project.drum_pad_output_audible(source, track));
+            builder.route_drum_pad(from, pad, inlet, f32::from(audible));
+            live_pad_routes.push(LivePadRoute {
+                from,
+                pad,
+                source,
+                destination,
+                audible,
+            });
         }
         key_nodes.extend(shared_effect_nodes);
         add_sidechain_routes(
@@ -3501,6 +3519,7 @@ impl Studio {
             self.session_trace_readers = trace_readers;
             self.session_mix_reader = session.then(|| graph.enable_session_mix_trace());
             self.live_routes = live_routes;
+            self.live_pad_routes = live_pad_routes;
         } else {
             self.offline_routes = live_routes;
         }
