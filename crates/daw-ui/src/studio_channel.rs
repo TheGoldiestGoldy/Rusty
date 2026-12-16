@@ -853,7 +853,7 @@ mod channel_tests {
         frame(&mut studio, vec![key(egui::Key::ArrowRight)]);
         assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, expected);
         frame(&mut studio, vec![key(egui::Key::Tab)]);
-        assert_eq!(studio.view, View::Arrangement);
+        assert!(studio.view == View::Arrangement);
     }
 
     #[test]
