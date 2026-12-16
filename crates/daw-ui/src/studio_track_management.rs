@@ -262,7 +262,7 @@ impl Studio {
                 let id = self.take_next_id();
                 let n = self.project.tracks.iter()
                     .filter(|t| t.kind == TrackKind::Group).count() + 1;
-                let mut group = Track::new(id, format!("Group {n}"), TrackKind::Group);
+                let mut group = Track::new(id, format!("GROUP {n}"), TrackKind::Group);
                 if member.is_some() {
                     let track = &mut self.project.tracks[index];
                     group.group_id = track.group_id.replace(id);

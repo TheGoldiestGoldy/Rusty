@@ -1724,7 +1724,7 @@ impl Studio {
         self.next_id = self.next_id.saturating_add(1);
         self.project
             .tracks
-            .push(Track::new(id, format!("Audio {id}"), TrackKind::Audio));
+            .push(Track::new(id, format!("AUDIO {id}"), TrackKind::Audio));
         self.selected_track = Some(id);
         self.selected_clip = None;
         self.dirty = true;
@@ -4842,7 +4842,8 @@ impl Studio {
                         if let Some(track) = empty_audio {
                             let id = track.id;
                             ui.vertical_centered(|ui| {
-                                ui.heading("empty audio track");
+                                ui.label(egui::RichText::new("empty audio track")
+                                    .font(eg_display(EG_DISPLAY_MIN_DOT_SIZE)));
                                 ui.label("pick this track's input, arm it to hear it, then record or import audio.");
                                 ui.horizontal(|ui| {
                                     ui.add_space((ui.available_width() / 2.0 - 40.0).max(0.0));

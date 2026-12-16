@@ -557,6 +557,11 @@ fn eg_legend(text: &str) -> egui::RichText {
     egui::RichText::new(text).font(eg_legend_font(11.0))
 }
 
+/// Menu and track-action keys share a larger legend on the main toolbar.
+fn eg_toolbar_legend(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(eg_legend_font(12.0))
+}
+
 fn eg_legend_font(size: f32) -> FontId {
     FontId::new(size, egui::FontFamily::Name(EG_FONT_LEGEND.into()))
 }

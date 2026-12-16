@@ -618,7 +618,7 @@ mod hover_help_tests {
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
         let mut widths = Vec::new();
-        for width in [1280.0, 1366.0, 1540.0, 1920.0, 1100.0] {
+        for width in [1280.0, 1366.0, 1540.0, 1920.0, 1100.0, 1499.0, 1500.0] {
             for _ in 0..2 {
                 let _ = ctx.run(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
@@ -632,6 +632,10 @@ mod hover_help_tests {
             let scope = studio.top_bar_scope_rect;
             assert!(scope.right() <= width, "{width}: scope {scope:?} off screen");
             assert!(studio.top_bar_left_end < scope.left(), "{width}: left controls run into the scope");
+            let help_left = studio.hover_help.slot.map_or(scope.left(), |(_, rect)| rect.left());
+            eprintln!("{width:.0}: left end {:.1}, help left {:.1}, scope left {:.1}, meter left {:.1}, clear before help or scope {:.1}, help visible {}",
+                studio.top_bar_left_end, help_left, scope.left(), studio.top_bar_meter_rect.left(),
+                help_left - studio.top_bar_left_end, studio.hover_help.slot.is_some());
             match studio.hover_help.slot {
                 Some((_, readout)) => {
                     assert!(readout.left() >= studio.top_bar_left_end, "{width}: readout {readout:?} overlaps the LCDs");
