@@ -193,6 +193,19 @@ fn step_group_ticks(meter: TimeSignature) -> i64 {
     }
 }
 
+/// STEP cycles bar colours independently of the song's track palette.
+fn step_bar_color(clip_bar: u64) -> Color32 {
+    const PALETTE: [Color32; 6] = [
+        EG_EMBER,
+        EG_COBALT,
+        Color32::from_rgb(95, 211, 165),
+        EG_AMBER,
+        Color32::from_rgb(171, 130, 238),
+        Color32::from_rgb(232, 105, 141),
+    ];
+    PALETTE[(clip_bar % PALETTE.len() as u64) as usize]
+}
+
 /// Whether `note` is a `pitch` note starting inside `[start, start + len)`
 /// and inside the clip.
 fn note_in_step(note: &MidiNote, pitch: u8, start: i64, len: i64, clip_ticks: i64) -> bool {
@@ -299,6 +312,16 @@ fn apply_half_fill(notes: &mut Vec<MidiNote>, pitch: u8, step_ticks: i64, clip_t
         }
     }
     *notes != before
+}
+
+/// A repeat replaces one plain on-grid hit with ordinary MIDI notes.
+fn repeatable_step(notes: &[MidiNote], pitch: u8, tick: i64, step_ticks: i64, clip_ticks: i64) -> Option<usize> {
+    let start = tick - tick.rem_euclid(step_ticks);
+    let mut hits = notes.iter().enumerate()
+        .filter(|(_, note)| note_in_step(note, pitch, start, step_ticks, clip_ticks));
+    let (index, note) = hits.next()?;
+    (tick == start && note.start.ticks() == start && note.step == Default::default()
+        && !note.muted && hits.next().is_none()).then_some(index)
 }
 
 /// Set the velocity of every `pitch` note starting in the step.
@@ -415,6 +438,33 @@ impl Studio {
         }
     }
 
+    fn repeat_step_hit(&mut self, clip_id: u64, pitch: u8, tick: i64, step_ticks: i64, count: i64) -> bool {
+        let Some(clip) = self.project.tracks.iter_mut()
+            .flat_map(|track| track.all_clips_mut()).find(|clip| clip.id == clip_id) else { return false };
+        let clip_ticks = clip.duration.ticks();
+        let ClipKind::Midi(midi) = &mut clip.kind else { return false };
+        let Some(index) = repeatable_step(&midi.notes, pitch, tick, step_ticks, clip_ticks) else { return false };
+        let span = step_ticks.min(clip_ticks - tick);
+        if !(2..=4).contains(&count) || span < count {
+            return false;
+        }
+        let note = midi.notes[index];
+        midi.notes.splice(index..=index, (0..count).map(|part| {
+            let from = span * part / count;
+            let to = span * (part + 1) / count;
+            MidiNote {
+                start: MusicalTime::from_ticks(tick + from),
+                duration: MusicalTime::from_ticks(note.duration.ticks().clamp(1, to - from)),
+                ..note
+            }
+        }));
+        self.piano_selected = None;
+        self.piano_selection.clear();
+        self.dirty = true;
+        self.restart_for_edit();
+        true
+    }
+
     fn step_performance_menu(
         &mut self, ui: &mut egui::Ui, clip: u64, notes: &[MidiNote], step_ticks: i64,
     ) {
@@ -423,6 +473,25 @@ impl Studio {
             return;
         };
         let Some(note) = notes.iter().find(|note| note.pitch == pitch && note.start.ticks() == tick) else { return };
+        let clip_ticks = self.project.tracks.iter().flat_map(|track| track.all_clips())
+            .find(|candidate| candidate.id == id).map_or(0, |clip| clip.duration.ticks());
+        if repeatable_step(notes, pitch, tick, step_ticks, clip_ticks).is_some() {
+            let mut repeat = None;
+            ui.horizontal(|ui| {
+                ui.label("repeat");
+                for count in 2..=4 {
+                    if ui.add_enabled(clip_ticks - tick >= count, egui::Button::new(format!("{count}×"))).clicked() {
+                        repeat = Some(count);
+                    }
+                }
+            });
+            if let Some(count) = repeat {
+                self.repeat_step_hit(id, pitch, tick, step_ticks, count);
+                self.step_ui.performance_draft = None;
+                ui.close();
+                return;
+            }
+        }
         let mut performance = self.step_ui.performance_draft.unwrap_or(note.step);
         let mut percent = f64::from(performance.offset_ticks) * 100.0 / step_ticks as f64;
         ui.add(egui::DragValue::new(&mut performance.probability).range(0..=100)
@@ -652,69 +721,53 @@ impl Studio {
                 let visible = ui.clip_rect();
                 let first = ((visible.left() - rect.left()) / cell_w).floor().max(0.0) as usize;
                 let last = (((visible.right() - rect.left()) / cell_w).ceil() as usize).min(steps);
-                // Shade the beat groups and draw bar lines at the meter map's
-                // tick positions, including a bar line inside a step cell.
-                for step in first..last {
+                // Resolve each visible column once, then use its colour for all
+                // pad rows and velocity marks. The clip's first bar is stable
+                // when the viewport, bank or subdivision changes.
+                let colors: Vec<_> = (first..last).map(|step| {
                     let x = rect.left() + step as f32 * cell_w;
                     let tick = origin.saturating_add(step as i64 * step_ticks);
-                    let (_, bar_start, meter) = meters.bar_at_tick(tick);
+                    let (bar, bar_start, meter) = meters.bar_at_tick(tick);
                     if (tick - bar_start) / step_group_ticks(meter) % 2 == 1 {
                         painter.rect_filled(Rect::from_min_size(Pos2::new(x, rect.top()),
                             Vec2::new(cell_w, rows as f32 * row_h)), 0.0, EG_CARBON);
                     }
-                }
-                let from = origin.saturating_add(first as i64 * step_ticks);
-                let to = origin.saturating_add(last as i64 * step_ticks);
-                let (bar, start, _) = meters.bar_at_tick(from);
-                let mut bar = bar + u64::from(start < from);
-                while let Some(tick) = meters.start_tick(bar).filter(|&tick| tick < to) {
-                    let x = rect.left() + (tick - origin) as f32 / step_ticks as f32 * cell_w;
-                    painter.line_segment([Pos2::new(x + 0.5, rect.top()), Pos2::new(x + 0.5, rect.bottom())],
-                        Stroke::new(1.0_f32, EG_LINE2));
-                    painter.text(Pos2::new(x + 3.0, geometry.vel_top - STEP_VEL_GAP * 0.5),
-                        egui::Align2::LEFT_CENTER, format!("{:02}", bar + 1), eg_mono(7.5), EG_SMOKE);
-                    bar += 1;
-                }
-                if let Some(step) = playhead.filter(|step| (first..last).contains(step)) {
-                    let x = rect.left() + step as f32 * cell_w;
-                    painter.rect_filled(Rect::from_min_size(Pos2::new(x, rect.top()),
-                        Vec2::new(cell_w, rows as f32 * row_h)), 0.0, EG_EMBER.gamma_multiply(0.14));
-                    eg_playhead_cap(&painter, x + cell_w * 0.5, rect.top() + 2.0);
-                }
+                    step_bar_color(bar.saturating_sub(first_bar))
+                }).collect();
                 for (row, (pitch, _, pad_muted)) in pads.iter().enumerate() {
                     let y = rect.top() + row as f32 * row_h;
                     painter.line_segment([Pos2::new(rect.left(), y + row_h - 0.5), Pos2::new(rect.right(), y + row_h - 0.5)],
                         Stroke::new(1.0_f32, EG_LINE));
-                    for step in first..last {
+                    for (step, &bar_color) in (first..last).zip(&colors) {
                         let start = step as i64 * step_ticks;
                         let cell = Rect::from_min_size(Pos2::new(rect.left() + step as f32 * cell_w, y),
                             Vec2::new(cell_w, row_h)).shrink(2.0);
                         match step_cell(&notes, *pitch, start, step_ticks, clip_ticks) {
                             StepCell::Empty => {
-                                painter.rect_stroke(cell, 2.0, Stroke::new(1.0_f32, EG_LINE), egui::StrokeKind::Inside);
+                                painter.rect_stroke(cell, 2.0, Stroke::new(1.0_f32, bar_color.gamma_multiply(0.18)), egui::StrokeKind::Inside);
                             }
                             StepCell::On { velocity, muted, performance } => {
                                 let color = if muted || *pad_muted {
-                                    EG_SMOKE
+                                    bar_color.gamma_multiply(0.24)
                                 } else {
-                                    EG_EMBER.gamma_multiply(0.55 + 0.45 * f32::from(velocity) / 127.0)
+                                    bar_color.gamma_multiply(0.55 + 0.45 * f32::from(velocity) / 127.0)
                                 };
                                 painter.rect_filled(cell, 2.0, color);
                                 if velocity == STEP_ACCENT && !muted {
                                     eg_crop_marks(&painter, cell.expand(1.0), EG_BONE);
                                 }
                                 if performance.probability < 100 {
-                                    painter.circle_filled(cell.left_bottom() + Vec2::new(4.0, -4.0), 2.0, EG_COBALT);
+                                    painter.circle_filled(cell.left_bottom() + Vec2::new(4.0, -4.0), 2.0, EG_BONE);
                                 }
                                 if performance.offset_ticks != 0 {
                                     let fraction = (f32::from(performance.offset_ticks) / step_ticks as f32).clamp(-0.49, 0.49);
                                     let x = cell.center().x + fraction * cell.width();
                                     painter.line_segment([Pos2::new(x, cell.top()), Pos2::new(x, cell.top() + 5.0)],
-                                        Stroke::new(1.0_f32, EG_AMBER));
+                                        Stroke::new(1.0_f32, EG_VOID));
                                 }
                             }
                             StepCell::OffGrid { offset } => {
-                                painter.rect_filled(cell, 2.0, EG_EMBER.gamma_multiply(0.28));
+                                painter.rect_filled(cell, 2.0, bar_color.gamma_multiply(0.34));
                                 let tx = cell.left() + offset.clamp(0.0, 1.0) * cell.width();
                                 painter.line_segment([Pos2::new(tx, cell.top() + 1.0), Pos2::new(tx, cell.bottom() - 1.0)],
                                     Stroke::new(2.0_f32, EG_BONE));
@@ -732,7 +785,7 @@ impl Studio {
                 let strip = Rect::from_min_max(Pos2::new(rect.left(), geometry.vel_top), rect.max);
                 painter.rect_filled(strip, 0.0, EG_CARBON);
                 let pitch = pads[selected_row].0;
-                for step in first..last {
+                for (step, &bar_color) in (first..last).zip(&colors) {
                     let start = step as i64 * step_ticks;
                     let velocity = notes.iter().find(|n| note_in_step(n, pitch, start, step_ticks, clip_ticks))
                         .map(|n| n.velocity);
@@ -741,10 +794,36 @@ impl Studio {
                         let h = (strip.height() - 6.0) * f32::from(velocity) / 127.0;
                         let bar = Rect::from_min_max(Pos2::new(x + cell_w * 0.3, strip.bottom() - 3.0 - h),
                             Pos2::new(x + cell_w * 0.7, strip.bottom() - 3.0));
-                        painter.rect_filled(bar, 1.0, EG_EMBER.gamma_multiply(0.55 + 0.45 * f32::from(velocity) / 127.0));
+                        painter.rect_filled(bar, 1.0, bar_color.gamma_multiply(0.55 + 0.45 * f32::from(velocity) / 127.0));
                     } else {
                         painter.circle_filled(Pos2::new(x + cell_w * 0.5, strip.bottom() - 4.0), 1.0, EG_LINE2);
                     }
+                }
+
+                // Place bar dividers above the note cells so meter boundaries
+                // inside a step stay visible. A clipped first bar still gets a label.
+                let from = origin.saturating_add(first as i64 * step_ticks);
+                let to = origin.saturating_add(clip_ticks.min(last as i64 * step_ticks));
+                let (visible_bar, _, _) = meters.bar_at_tick(from);
+                let mut bar = visible_bar;
+                while let Some(tick) = meters.start_tick(bar).filter(|&tick| tick < to) {
+                    let x = rect.left() + (tick - origin) as f32 / step_ticks as f32 * cell_w;
+                    let label_x = x.max(visible.left()).max(rect.left());
+                    let clip_bar = bar.saturating_sub(first_bar);
+                    if x >= rect.left() && x >= visible.left() {
+                        painter.line_segment([Pos2::new(x + 0.75, rect.top()), Pos2::new(x + 0.75, rect.bottom())],
+                            Stroke::new(1.5_f32, EG_LINE2));
+                    }
+                    painter.text(Pos2::new(label_x + 3.0, geometry.vel_top - STEP_VEL_GAP * 0.5),
+                        egui::Align2::LEFT_CENTER, format!("{:02}", clip_bar + 1), eg_mono(7.5), step_bar_color(clip_bar));
+                    bar += 1;
+                }
+                if let Some(step) = playhead.filter(|step| (first..last).contains(step)) {
+                    let x = rect.left() + step as f32 * cell_w;
+                    let column = Rect::from_min_size(Pos2::new(x, rect.top()),
+                        Vec2::new(cell_w, rows as f32 * row_h));
+                    painter.rect_stroke(column, 0.0, Stroke::new(1.0_f32, EG_BONE), egui::StrokeKind::Inside);
+                    eg_playhead_cap(&painter, x + cell_w * 0.5, rect.top() + 2.0);
                 }
 
                 // ---- input
@@ -1039,6 +1118,36 @@ mod step_sequencer_tests {
     }
 
     #[test]
+    fn half_fill_in_six_eight_targets_only_the_active_bank() {
+        let (mut studio, ctx, track_id, clip_id) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        let meter = TimeSignature::new(6, 8).unwrap();
+        studio.project.time_signature = meter;
+        studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+            .find(|clip| clip.id == clip_id).unwrap().duration = MusicalTime::from_ticks(bar_ticks_for(meter));
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        assert_eq!(g.steps, 12);
+        click(&ctx, &mut studio, g.cell_center(0, 0), none);
+        observe(&mut studio);
+        let bank_a = notes(&studio, clip_id);
+        studio.drum_ui.bank = DrumBank::D;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let on_key = Pos2::new(g.origin.x - 76.0, g.origin.y + 0.5 * g.row_h);
+        click(&ctx, &mut studio, on_key, none);
+        let on = notes(&studio, clip_id);
+        assert_eq!(on.iter().filter(|n| n.pitch == 84).map(|n| n.start.ticks() / (PPQ / 4)).collect::<Vec<_>>(), vec![0, 2, 4, 6, 8, 10]);
+        assert!(on.contains(&bank_a[0]));
+        observe(&mut studio);
+        click(&ctx, &mut studio, on_key, none);
+        assert_eq!(notes(&studio, clip_id), bank_a);
+        observe(&mut studio);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip_id), on);
+    }
+
+    #[test]
     fn shift_click_accents_and_paint_over_eight_cells_is_one_undo_step() {
         let (mut studio, ctx, _, clip_id) = drum_studio();
         let none = egui::Modifiers::NONE;
@@ -1250,6 +1359,64 @@ mod step_sequencer_tests {
     }
 
     #[test]
+    fn repeat_step_records_ordinary_notes_restoreable_in_one_undo() {
+        let (mut studio, _, _, clip) = drum_studio();
+        let step = StepDivision::Sixteenth.ticks();
+        assert!(studio.step_edit(clip, 36, 0, step, StepOp::Set(88)));
+        assert!(studio.step_edit(clip, 37, 0, step, StepOp::Set(113)));
+        observe(&mut studio);
+        let before = notes(&studio, clip);
+        assert!(studio.repeat_step_hit(clip, 36, 0, step, 3));
+        assert!(!studio.repeat_step_hit(clip, 36, 0, step, 2));
+        let result = notes(&studio, clip);
+        assert_eq!(result.iter().filter(|n| n.pitch == 36).map(|n| n.start.ticks()).collect::<Vec<_>>(),
+            [0, step / 3, 2 * step / 3]);
+        assert_eq!(result.iter().find(|n| n.pitch == 37), before.iter().find(|n| n.pitch == 37));
+        let json = daw_core::project_to_json(&studio.project, true).unwrap();
+        let restored = daw_core::load_project_bytes(&json).unwrap().project;
+        let restored_clip = restored.tracks.iter().flat_map(|track| track.all_clips())
+            .find(|candidate| candidate.id == clip).unwrap();
+        let ClipKind::Midi(midi) = &restored_clip.kind else { panic!("expected MIDI clip") };
+        assert_eq!(midi.notes, result);
+        observe(&mut studio);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        assert_eq!(notes(&studio, clip), before);
+    }
+
+    #[test]
+    fn step_bar_palette_follows_musical_bars_across_meters_and_scroll() {
+        let four = TimeSignature::new(4, 4).unwrap();
+        let three = TimeSignature::new(3, 4).unwrap();
+        let six = TimeSignature::new(6, 8).unwrap();
+        let five = TimeSignature::new(5, 4).unwrap();
+        let timeline = daw_core::meter::MeterTimeline::new(four, &[(2, three), (4, six), (6, five)]);
+        let origin = timeline.start_tick(1).unwrap() + PPQ;
+        let first = timeline.bar_at_tick(origin).0;
+        assert_eq!(first, 1);
+        for bar_count in [1, 4, 5, 6, 9] {
+            let partial_end = timeline.start_tick(first + bar_count - 1).unwrap() + PPQ / 2;
+            let end = partial_end.max(origin + PPQ / 2);
+            for division in [StepDivision::Eighth, StepDivision::Sixteenth, StepDivision::ThirtySecond] {
+                let step = division.ticks();
+                let colors = (origin..end).step_by(step as usize)
+                    .map(|tick| step_bar_color(timeline.bar_at_tick(tick).0 - first))
+                    .collect::<Vec<_>>();
+                let scrolled = colors.len() / 2;
+                let tick = origin + scrolled as i64 * step;
+                assert_eq!(colors[scrolled], step_bar_color(timeline.bar_at_tick(tick).0 - first));
+                assert_eq!(colors[0], step_bar_color(0));
+                assert_eq!(*colors.last().unwrap(), step_bar_color(bar_count - 1));
+            }
+        }
+        let colors = (0..6).map(step_bar_color).collect::<Vec<_>>();
+        for (index, color) in colors.iter().enumerate() {
+            assert!(!colors[..index].contains(color));
+        }
+        assert_eq!(step_bar_color(6), step_bar_color(0));
+        assert_ne!(step_bar_color(6), step_bar_color(5));
+    }
+
+    #[test]
     fn fast_reverse_erase_preserves_other_banks_and_untouched_step_settings() {
         let (mut studio, ctx, _, clip) = drum_studio();
         studio.drum_ui.bank = DrumBank::D;
@@ -1260,7 +1427,7 @@ mod step_sequencer_tests {
             let at = index * step;
             assert!(studio.step_edit(clip, bank_d, at, step, StepOp::Set(70)));
             studio.set_step_performance(clip, bank_d, at, daw_core::StepPerformance {
-                probability: 64, offset_ticks: -19,
+                probability: 64, offset_ticks: -19, ..Default::default()
             });
         }
         assert!(studio.step_edit(clip, other_bank, 3 * step, step, StepOp::Set(113)));
@@ -1292,7 +1459,7 @@ mod step_sequencer_tests {
         let step = StepDivision::Sixteenth.ticks();
         assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
         studio.set_step_performance(clip, pitch, 0, daw_core::StepPerformance {
-            probability: 42, offset_ticks: 7,
+            probability: 42, offset_ticks: 7, ..Default::default()
         });
         assert!(studio.step_edit(clip, other, 2 * step, step, StepOp::Set(90)));
         observe(&mut studio);
@@ -1344,6 +1511,7 @@ mod step_sequencer_tests {
             let performance = daw_core::StepPerformance {
                 probability: match index { 0 | 1 => 100, 15 => 0, _ => 70 },
                 offset_ticks: if index % 2 == 0 { 30 } else { -30 },
+                ..Default::default()
             };
             studio.set_step_performance(clip_id, pitch, at, performance);
             authored.push((at, performance));
@@ -1358,6 +1526,20 @@ mod step_sequencer_tests {
         }
         assert_eq!(studio.step_ui.performance_cell, Some((clip_id, pitch, step)));
         assert_eq!(notes(&studio, clip_id).iter().map(|n| (n.start.ticks(), n.step)).collect::<Vec<_>>(), authored);
+
+        let repeat_pitch = DrumBank::D.note(1).unwrap();
+        studio.edit_drum_rack(track, true, |rack| {
+            rack.pad_mut(DrumBank::D, 1).unwrap().sample = rack.pads[1].sample.clone();
+        });
+        let repeat_start = 4 * step;
+        assert!(studio.step_edit(clip_id, repeat_pitch, repeat_start, step, StepOp::Set(96)));
+        assert!(studio.repeat_step_hit(clip_id, repeat_pitch, repeat_start, step, 3));
+        let repeat_frames = |studio: &Studio| studio.compiled_arrangement_schedule().events().iter()
+            .filter_map(|(frame, command)| matches!(command, daw_engine::ArrangementAction::Command(EngineCommand::NoteOn { note, .. }) if *note == repeat_pitch)
+                .then_some(*frame))
+            .collect::<Vec<_>>();
+        let repeat_before = repeat_frames(&studio);
+        assert_eq!(repeat_before, (0..3).map(|part| studio.tick_to_frame(repeat_start + step * part / 3)).collect::<Vec<_>>());
 
         let hits = |studio: &Studio| studio.compiled_arrangement_schedule().events().iter()
             .filter_map(|(frame, command)| matches!(command, daw_engine::ArrangementAction::Command(EngineCommand::NoteOn { note, .. }) if *note == pitch)
@@ -1386,6 +1568,7 @@ mod step_sequencer_tests {
         reopened.project = daw_core::load_project_bytes(&saved).unwrap().project;
         reopened.set_step_division(StepDivision::Eighth);
         assert_eq!(hits(&reopened), before_hits, "view grid does not retime the song");
+        assert_eq!(repeat_frames(&reopened), repeat_before);
         let schedule = reopened.compiled_arrangement_schedule();
         assert_eq!(export(&mut reopened, &schedule), before);
 

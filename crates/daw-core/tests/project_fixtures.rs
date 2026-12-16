@@ -127,6 +127,7 @@ fn full_project() -> Project {
         step: daw_core::StepPerformance {
             probability: 70,
             offset_ticks: -25,
+            ..Default::default()
         },
         pitch: 36,
         start: ticks(0),

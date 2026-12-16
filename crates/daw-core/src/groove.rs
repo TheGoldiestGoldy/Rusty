@@ -348,7 +348,13 @@ fn passes_step_chance(note: &MidiNote, clip_seed: u64) -> bool {
     let probability = u64::from(note.step.probability);
     probability >= 100
         || (probability != 0 && {
-            let mut state = note_noise_seed(clip_seed, note.start.ticks(), note.pitch);
+            let mut state = note_noise_seed(
+                clip_seed,
+                note.step
+                    .probability_seed_tick
+                    .unwrap_or(note.start.ticks()),
+                note.pitch,
+            );
             splitmix64(&mut state) % 100 < probability
         })
 }
@@ -511,9 +517,14 @@ pub fn commit_groove(
             let (abs, velocity) =
                 plan.apply(origin.saturating_add(rel), rel, n.pitch, n.velocity, tempo);
             let start = abs.saturating_sub(origin).clamp(0, clip_ticks - 1);
+            let mut step = n.step;
+            if start != rel && step.probability < 100 {
+                step.probability_seed_tick.get_or_insert(rel);
+            }
             MidiNote {
                 start: MusicalTime::from_ticks(start),
                 velocity,
+                step,
                 ..*n
             }
         })
@@ -720,6 +731,36 @@ mod tests {
         for p in &played {
             assert_eq!(committed[p.index].start.ticks(), p.start);
             assert_eq!(committed[p.index].duration, notes[p.index].duration);
+        }
+    }
+
+    #[test]
+    fn committing_groove_preserves_probability_hit_selection() {
+        let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
+        let mut notes = hats();
+        for note in &mut notes {
+            note.step.probability = 70;
+        }
+        let committed = commit_groove(&notes, 4 * PPQ, 0, &plan, None, &map());
+        let committed: Vec<MidiNote> =
+            serde_json::from_str(&serde_json::to_string(&committed).unwrap()).unwrap();
+        let committed_again = commit_groove(&committed, 4 * PPQ, 0, &plan, None, &map());
+        for seed in 0..100 {
+            let before =
+                groove_clip_notes(&notes, 4 * PPQ, 0, Some(&plan), None, &map(), Some(seed));
+            let after = groove_clip_notes(&committed, 4 * PPQ, 0, None, None, &map(), Some(seed));
+            assert_eq!(
+                before.iter().map(|n| n.index).collect::<Vec<_>>(),
+                after.iter().map(|n| n.index).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            let again =
+                groove_clip_notes(&committed_again, 4 * PPQ, 0, None, None, &map(), Some(seed));
+            assert_eq!(
+                before.iter().map(|n| n.index).collect::<Vec<_>>(),
+                again.iter().map(|n| n.index).collect::<Vec<_>>(),
+                "second commit seed {seed}"
+            );
         }
     }
 

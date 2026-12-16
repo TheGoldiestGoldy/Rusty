@@ -98,7 +98,6 @@ fn hash_native_source(
     use std::hash::Hash;
     instrument.uid.hash(hasher);
     instrument.bank.hash(hasher);
-    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>, hasher: &mut _| {
     // Zone structure is hashed before the sample closure borrows the hasher.
     if let Some(sampler) = &instrument.sampler {
         (sampler.round_robin == daw_core::RoundRobinMode::Random).hash(hasher);
@@ -129,7 +128,7 @@ fn hash_native_source(
                 .hash(hasher);
         }
     }
-    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>| {
+    let mut sample = |reference: Option<&SampleRef>, region: Option<daw_core::PadRegion>, hasher: &mut _| {
         reference.hash(hasher);
         let frames = reference.and_then(|r| samples.frames(r, !enable_live));
         frames.map_or(0, |frames| frames.as_ptr() as usize).hash(hasher);
@@ -164,9 +163,8 @@ fn hash_native_source(
     }
     if let Some(sampler) = &instrument.sampler {
         sample(sampler.sample.as_ref(), None, hasher);
-        sample(sampler.sample.as_ref(), None);
         for zone in &sampler.zones {
-            sample(Some(&zone.sample), None);
+            sample(Some(&zone.sample), None, hasher);
         }
     }
 }

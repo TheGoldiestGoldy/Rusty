@@ -2802,6 +2802,9 @@ pub struct StepPerformance {
     /// Signed offset in ticks, authored against the selected STEP division.
     #[serde(skip_serializing_if = "StepPerformance::is_zero_offset")]
     pub offset_ticks: i16,
+    /// Original tick used for deterministic chance after committing groove.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probability_seed_tick: Option<i64>,
 }
 
 impl Default for StepPerformance {
@@ -2809,6 +2812,7 @@ impl Default for StepPerformance {
         Self {
             probability: 100,
             offset_ticks: 0,
+            probability_seed_tick: None,
         }
     }
 }
