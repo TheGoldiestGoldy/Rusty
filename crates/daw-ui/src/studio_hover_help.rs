@@ -632,10 +632,6 @@ mod hover_help_tests {
             let scope = studio.top_bar_scope_rect;
             assert!(scope.right() <= width, "{width}: scope {scope:?} off screen");
             assert!(studio.top_bar_left_end < scope.left(), "{width}: left controls run into the scope");
-            let help_left = studio.hover_help.slot.map_or(scope.left(), |(_, rect)| rect.left());
-            eprintln!("{width:.0}: left end {:.1}, help left {:.1}, scope left {:.1}, meter left {:.1}, clear before help or scope {:.1}, help visible {}",
-                studio.top_bar_left_end, help_left, scope.left(), studio.top_bar_meter_rect.left(),
-                help_left - studio.top_bar_left_end, studio.hover_help.slot.is_some());
             match studio.hover_help.slot {
                 Some((_, readout)) => {
                     assert!(readout.left() >= studio.top_bar_left_end, "{width}: readout {readout:?} overlaps the LCDs");
