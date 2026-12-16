@@ -3930,8 +3930,8 @@ impl Studio {
     fn playback_upkeep(&mut self) {
         self.flush_live_meter();
         self.automation_write_frame();
+        self.flush_session_mixer();
         if self.playing && self.playback_view == View::Session {
-            self.flush_session_mixer();
             self.sync_session_active();
             self.scene_follow_upkeep();
         }
@@ -5298,6 +5298,12 @@ impl eframe::App for Studio {
         // editor instead of being clipped above the detail panel.
         self.studio_browser(ctx);
         self.detail_panel(ctx);
+        if self.session_mixer_pending && self.driver.is_some() {
+            self.flush_session_mixer();
+            if self.session_mixer_pending {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+        }
         paint_library_drag_ghost(ctx);
         self.draw_rename_window(ctx);
         self.draw_marker_rename_window(ctx);

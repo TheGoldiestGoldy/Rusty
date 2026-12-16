@@ -206,6 +206,52 @@ fn step_bar_color(clip_bar: u64) -> Color32 {
     PALETTE[(clip_bar % PALETTE.len() as u64) as usize]
 }
 
+/// A rotary pad level with the STEP keyboard and wheel contract.
+fn step_pad_gain_knob(ui: &mut egui::Ui, voice: &str, gain: &mut f32, diameter: f32) {
+    let (_, mut response) = ui.allocate_exact_size(Vec2::splat(diameter + 6.0), Sense::click_and_drag());
+    let mut next = *gain;
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    if response.double_clicked() {
+        next = 1.0;
+    } else if response.dragged() {
+        next -= response.drag_delta().y * if ui.input(|input| input.modifiers.shift) { 0.001 } else { 0.006 };
+    }
+    if response.has_focus() {
+        ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, egui::EventFilter {
+            horizontal_arrows: true, vertical_arrows: true, ..Default::default()
+        }));
+        ui.input_mut(|input| {
+            let mods = if input.modifiers.shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+            let arrow = if mods.shift { 0.01 } else { 0.05 };
+            for (key, delta) in [(egui::Key::ArrowUp, arrow), (egui::Key::ArrowRight, arrow),
+                (egui::Key::ArrowDown, -arrow), (egui::Key::ArrowLeft, -arrow),
+                (egui::Key::PageUp, 0.10), (egui::Key::PageDown, -0.10)]
+            {
+                if input.consume_key(mods, key) {
+                    next += delta;
+                }
+            }
+            if input.consume_key(mods, egui::Key::Home) {
+                next = 0.0;
+            }
+            if input.consume_key(mods, egui::Key::End) {
+                next = 1.0;
+            }
+        });
+    }
+    next = eg_wheel_nudge_by(ui, &response, next, 0.02, 0.01);
+    if next != *gain {
+        *gain = next.clamp(0.0, 1.0);
+        response.mark_changed();
+    }
+    let label = format!("{voice} volume {:.0}%", *gain * 100.0);
+    response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*gain) * 100.0, &label));
+    eg_paint_knob(ui, &response, *gain, diameter, false, EG_EMBER, false);
+    response.on_hover_text(label);
+}
+
 /// Whether `note` is a `pitch` note starting inside `[start, start + len)`
 /// and inside the clip.
 fn note_in_step(note: &MidiNote, pitch: u8, start: i64, len: i64, clip_ticks: i64) -> bool {
@@ -527,7 +573,7 @@ impl Studio {
             let tick = (meter.progress(self.playhead_frame) as f64 * clip_ticks as f64) as i64;
             return Some(tick.clamp(0, clip_ticks.saturating_sub(1)));
         }
-        let tick = self.tick_at_frame(self.playhead_frame) - clip.start.ticks();
+        let tick = self.playback_tick_at(self.playhead_frame) - clip.start.ticks();
         (0..clip_ticks).contains(&tick).then_some(tick)
     }
 
@@ -635,8 +681,8 @@ impl Studio {
         let steps = ((clip_ticks - 1) / step_ticks + 1) as usize;
 
         // ---- sizes
-        let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 16.0);
-        let row_h = (grid_h / rows as f32).clamp(16.0, 24.0);
+        let grid_h = (ui.available_height() - STEP_VEL_H - STEP_VEL_GAP - 14.0).max(rows as f32 * 22.0);
+        let row_h = (grid_h / rows as f32).clamp(22.0, 28.0);
         let view_w = (ui.available_width() - STEP_HEADER_W).max(120.0);
         let page_end = meters.start_tick(first_bar + u64::from(self.step_ui.page_bars))
             .unwrap_or(i64::MAX);
@@ -671,37 +717,16 @@ impl Studio {
                         self.step_ui.audition = self.start_audition_note_velocity(*note, STEP_VELOCITY);
                     }
                 }
-                let mut gain = bank_pads[row].gain * 0.5;
-                let initial_gain = gain;
+                let initial_gain = bank_pads[row].gain;
+                let mut gain = initial_gain;
                 let mut knob_ui = ui.new_child(egui::UiBuilder::new().id_salt(("step-pad-gain", row))
                     .max_rect(Rect::from_min_size(Pos2::new(header.right() - 140.0, y), Vec2::splat(row_h))));
-                let knob = eg_knob(&mut knob_ui, &mut gain, row_h - 6.0, false);
-                if knob.double_clicked() {
-                    gain = 0.5;
-                }
-                if knob.has_focus() {
-                    knob_ui.input_mut(|input| {
-                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                            gain += 0.02;
-                        }
-                        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                            gain -= 0.02;
-                        }
-                        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
-                            gain = 0.5;
-                        }
-                    });
-                }
-                gain = gain.clamp(0.0, 1.0);
+                step_pad_gain_knob(&mut knob_ui, name, &mut gain, row_h - 6.0);
                 if gain != initial_gain {
-                    pad_gain_change = Some((row, 2.0 * gain));
+                    pad_gain_change = Some((row, gain));
                 }
-                let db = if gain <= 0.0001 { f32::NEG_INFINITY } else { 20.0 * (2.0 * gain).log10() };
-                let db_label = if db.is_finite() { format!("{db:+.0}") } else { "−∞".into() };
-                knob.widget_info(|| egui::WidgetInfo::slider(true, f64::from(db.max(-80.0)), format!("{name} volume in dB")));
-                knob.on_hover_text(format!("{name}: {db_label} dB · drag or scroll to adjust · double-click to reset"));
                 painter.text(Pos2::new(header.right() - 94.0, y + row_h * 0.5), egui::Align2::RIGHT_CENTER,
-                    db_label, eg_mono(7.5), EG_ASH);
+                    format!("{:.0}%", gain * 100.0), eg_mono(7.5), EG_ASH);
                 let mut key_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(
                     Pos2::new(header.right() - 24.0, y + 1.0), Vec2::new(22.0, row_h - 2.0))));
                 let pitch = *note;
@@ -1526,6 +1551,65 @@ mod step_sequencer_tests {
         assert_eq!(notes(&studio, clip), expected);
         studio.history.undo(&mut studio.project, EditorSelection::default());
         assert_eq!(notes(&studio, clip), before);
+    }
+
+    #[test]
+    fn step_row_volume_reaches_pad_from_wheel_keys_double_click_and_undo() {
+        let (mut studio, ctx, track, _) = drum_studio();
+        let none = egui::Modifiers::NONE;
+        let shift = egui::Modifiers::SHIFT;
+        frame(&ctx, &mut studio, vec![], none);
+        let g = studio.step_ui.geometry;
+        let pos = Pos2::new(g.origin.x - 132.0, g.cell_center(0, 0).y);
+        let wheel = |delta, modifiers| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, delta), modifiers,
+        };
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        let gain = |studio: &Studio| studio.project.tracks.iter().find(|t| t.id == track).unwrap()
+            .instrument.as_ref().unwrap().drum_rack.as_ref().unwrap().pads[0].gain;
+        let expect = |studio: &Studio, value: f32| assert!((gain(studio) - value).abs() < 0.001,
+            "expected {value}, got {}", gain(studio));
+        expect(&studio, 1.0);
+        frame(&ctx, &mut studio, vec![Event::PointerMoved(pos)], none);
+        frame(&ctx, &mut studio, vec![wheel(-1.0, none)], none);
+        expect(&studio, 0.98);
+        observe(&mut studio);
+        studio.history.undo(&mut studio.project, EditorSelection::default());
+        expect(&studio, 1.0);
+        frame(&ctx, &mut studio, vec![wheel(-1.0, shift)], shift);
+        expect(&studio, 0.99);
+        click(&ctx, &mut studio, pos, none);
+        frame(&ctx, &mut studio, vec![key(egui::Key::ArrowLeft, none)], none);
+        expect(&studio, 0.94);
+        frame(&ctx, &mut studio, vec![key(egui::Key::ArrowRight, shift)], shift);
+        expect(&studio, 0.95);
+        frame(&ctx, &mut studio, vec![key(egui::Key::PageDown, none)], none);
+        expect(&studio, 0.85);
+        frame(&ctx, &mut studio, vec![key(egui::Key::End, none)], none);
+        expect(&studio, 1.0);
+        frame(&ctx, &mut studio, vec![key(egui::Key::Home, none)], none);
+        expect(&studio, 0.0);
+        for _ in 0..24 {
+            frame(&ctx, &mut studio, vec![], none);
+        }
+        click(&ctx, &mut studio, pos, none);
+        click(&ctx, &mut studio, pos, none);
+        expect(&studio, 1.0);
+    }
+
+    #[test]
+    fn arrangement_step_playhead_follows_external_clock_instead_of_saved_bpm() {
+        let (mut studio, _, track, clip) = drum_studio();
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        studio.adopt_followed_map(daw_core::TempoMap::new(Tempo::from_bpm(60.0).unwrap()));
+        studio.playhead_frame = 48_000;
+        let clip = studio.project.tracks.iter().find(|candidate| candidate.id == track).unwrap()
+            .clips.iter().find(|candidate| candidate.id == clip).unwrap();
+        assert_eq!(studio.step_playhead_tick(clip), Some(PPQ));
     }
 
     #[test]

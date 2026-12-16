@@ -95,7 +95,9 @@ fn return_letter(name: &str, index: usize) -> String {
 
 impl Studio {
     fn defer_session_mixer_update(&mut self) -> bool {
-        if self.playing && self.playback_view == View::Session && self.driver.is_some() {
+        if self.driver.is_some()
+            && ((self.playing && self.playback_view == View::Session) || !self.live_pad_routes.is_empty())
+        {
             self.session_mixer_pending = true;
             return true;
         }
@@ -539,6 +541,36 @@ fn master_gain(master: &daw_core::MasterChannel) -> f32 {
 #[cfg(test)]
 mod send_return_tests {
     use super::*;
+
+    #[test]
+    fn arrangement_can_retry_more_pad_changes_than_the_immediate_ring_holds() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        studio.project.tracks.clear();
+        let bus = 24;
+        studio.project.tracks.push(Track::new(bus, "pad returns", TrackKind::Group));
+        for id in 1..=18 {
+            studio.project.tracks.push(Track::new(id, "drums", TrackKind::Midi));
+            for pad in 0..64 {
+                studio.live_pad_routes.push(LivePadRoute {
+                    from: id as u32, pad, source: id, destination: bus, audible: true,
+                });
+            }
+        }
+        let mut solo = Track::new(25, "unrelated", TrackKind::Midi);
+        solo.solo = true;
+        studio.project.tracks.push(solo);
+        let mut builder = daw_engine::graph::GraphBuilder::new(48_000);
+        builder.add_node(daw_engine::graph::NodeSpec::master(MASTER_ID));
+        let (mut control, mut renderer) = daw_engine::create_engine(builder.build().unwrap());
+        while control.update_session_mixer(Vec::new()).is_ok() {}
+        assert!(!studio.submit_session_mixer(&mut control));
+        assert!(studio.live_pad_routes.iter().all(|route| route.audible));
+        renderer.process_interleaved(&mut [0.0; 256], 2);
+        assert!(studio.submit_session_mixer(&mut control));
+        assert!(studio.live_pad_routes.iter().all(|route| !route.audible));
+    }
 
     #[test]
     fn session_mixer_retries_a_full_batch_and_gates_all_routes() {
