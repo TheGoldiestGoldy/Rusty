@@ -243,12 +243,12 @@ fn step_pad_gain_knob(ui: &mut egui::Ui, voice: &str, gain: &mut f32, diameter: 
     }
     next = eg_wheel_nudge_by(ui, &response, next, 0.02, 0.01);
     if next != *gain {
-        *gain = next.clamp(0.0, 1.0);
+        *gain = next.clamp(0.0, 2.0);
         response.mark_changed();
     }
     let label = format!("{voice} volume {:.0}%", *gain * 100.0);
     response.widget_info(|| egui::WidgetInfo::slider(true, f64::from(*gain) * 100.0, &label));
-    eg_paint_knob(ui, &response, *gain, diameter, false, EG_EMBER, false);
+    eg_paint_knob(ui, &response, *gain * 0.5, diameter, false, EG_EMBER, false);
     response.on_hover_text(label);
 }
 
@@ -692,7 +692,7 @@ impl Studio {
         let playhead = self.step_playhead_tick(clip).map(|tick| (tick / step_ticks) as usize);
         let selected_row = self.step_ui.selected_row;
 
-        ui.horizontal_top(|ui| {
+        let draw_rows = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             // ---- pad names
             let (header, _) = ui.allocate_exact_size(Vec2::new(STEP_HEADER_W, canvas_h), Sense::hover());
@@ -986,7 +986,15 @@ impl Studio {
                     self.finish_step_gestures(false);
                 }
             });
-        });
+        };
+        egui::ScrollArea::vertical()
+            .id_salt(("step_rows", clip.id))
+            .max_height(ui.available_height().max(1.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.style_mut().always_scroll_the_only_direction = false;
+                ui.horizontal_top(draw_rows);
+            });
 
         if let Some((row, gain)) = pad_gain_change {
             self.edit_drum_rack(track_id, false, |rack| {
@@ -1597,6 +1605,44 @@ mod step_sequencer_tests {
         click(&ctx, &mut studio, pos, none);
         click(&ctx, &mut studio, pos, none);
         expect(&studio, 1.0);
+        studio.edit_drum_rack(track, false, |rack| rack.pads[0].gain = 1.50);
+        frame(&ctx, &mut studio, vec![key(egui::Key::ArrowRight, none)], none);
+        expect(&studio, 1.55);
+        frame(&ctx, &mut studio, vec![key(egui::Key::ArrowDown, none)], none);
+        expect(&studio, 1.50);
+    }
+
+    #[test]
+    fn step_detail_scrolls_lower_pads_and_velocity_into_normal_and_short_panels() {
+        for height in [420.0, 250.0] {
+            let (mut studio, ctx, _, _) = drum_studio();
+            studio.detail_height = height;
+            studio.detail = Detail::Clip;
+            let draw = |studio: &mut Studio, events| {
+                let _ = ctx.run(RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0))),
+                    events,
+                    ..Default::default()
+                }, |ctx| studio.detail_panel(ctx));
+            };
+            draw(&mut studio, vec![]);
+            let before = studio.step_ui.geometry.vel_top;
+            let point = studio.step_ui.geometry.cell_center(1, 1);
+            draw(&mut studio, vec![Event::PointerMoved(point)]);
+            for _ in 0..7 {
+                draw(&mut studio, vec![Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -180.0),
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            draw(&mut studio, vec![]);
+            let after = studio.step_ui.geometry;
+            assert!(after.vel_top < before, "rows must scroll at {height} px: velocity {before} → {}, point {point:?}, panel {:?}", after.vel_top, studio.detail_rect);
+            assert!(after.vel_top + STEP_VEL_H <= studio.detail_rect.bottom() + 1.0,
+                "velocity lane must be fully reachable at {height} px");
+            assert!(after.cell_center(15, 0).y > studio.detail_rect.top(),
+                "last pad remains in reach at {height} px");
+        }
     }
 
     #[test]
