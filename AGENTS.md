@@ -1,5 +1,7 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-16 H09 toolbar candidate.** A passive 64 × 24 OLED uses the space left by the existing controls and help. See the [H09 report](docs/agent-reports/2026-12-16-h09-oled.md) for reproduction and limits.
+
 **2026-12-16 H07 toolbar candidate.** Arrangement Loop sits next to Fit and Follow. The clock and menu legends have new alignment and the Arrangement and Session headers show generated track names in uppercase. See the [H07 report](docs/agent-reports/2026-12-16-h07-toolbar.md) for desktop verification and the measured toolbar geometry.
 
 **2026-12-16 H06 editor dashboard candidate.** Channel keeps the input or instrument and ordered effects on one horizontal strip. Drum Sequencer is next to Piano Roll / Clip and reuses the existing Steps editor. See the [H06 report](docs/agent-reports/2026-12-16-h06-dashboard.md) for the controls, verification and the remaining owner gates.

@@ -330,6 +330,7 @@ pub struct Studio {
     /// `pending_live_adoptions` only when the live swap is accepted.
     planned_live_adoptions: Vec<u64>,
     hover_help: HoverHelp,
+    oled: OledState,
     top_bar_left_end: f32,
     top_bar_scope_rect: Rect,
     /// Where the top bar's L/R output meter was drawn (Rect::NOTHING if hidden).
@@ -1211,6 +1212,7 @@ impl Studio {
             pending_live_adoptions: Vec::new(),
             planned_live_adoptions: Vec::new(),
             hover_help: HoverHelp::default(),
+            oled: OledState::default(),
             top_bar_left_end: 0.0,
             top_bar_scope_rect: Rect::NOTHING,
             top_bar_meter_rect: Rect::NOTHING,
@@ -5566,6 +5568,7 @@ include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");
 include!("studio_views.rs");
+include!("studio_oled.rs");
 include!("studio_browser.rs");
 include!("studio_piano.rs");
 include!("studio_piano_tools.rs");
