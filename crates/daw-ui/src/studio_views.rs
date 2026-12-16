@@ -705,6 +705,7 @@ impl Studio {
                     if eg_key(ui, "home", transport, "|◀", false, EgKeyStyle::Toggle)
                         .help("RETURN", "back to the start of the song. key: home.").clicked() {
                         self.playhead_frame = 0;
+                        self.oled.reset_motion();
                         action = Some("refresh");
                     }
                     if eg_key(ui, "stop", transport, "■", false, EgKeyStyle::Toggle)
@@ -947,8 +948,11 @@ impl Studio {
                             let right = self.hover_help.slot.map_or(scope_rect.left(), |(_, r)| r.left());
                             let gap = Rect::from_min_max(Pos2::new(self.top_bar_left_end, scope_rect.top()),
                                 Pos2::new(right, scope_rect.bottom()));
-                            let phase = offset as f32 / bar_ticks_for(valid) as f32;
-                            self.oled.paint(ui, gap, self.playing.then_some((bar, phase)));
+                            let bar_ticks = bar_ticks_for(valid);
+                            let phase = offset as f32 / bar_ticks as f32;
+                            let bar_seconds = bar_ticks as f64 / PPQ as f64 * 60.0 / bpm;
+                            self.oled.paint(ui, gap, self.playing.then_some((bar, phase)),
+                                bar_seconds, self.arrangement_seek_revision);
                         }
                     });
                 });

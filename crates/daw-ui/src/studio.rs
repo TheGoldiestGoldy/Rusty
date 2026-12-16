@@ -966,6 +966,7 @@ impl Studio {
             self.playhead_frame = frame;
             self.restart_for_edit();
         }
+        self.oled.reset_motion();
         self.status = format!("seek: {}", self.time_display());
     }
 
