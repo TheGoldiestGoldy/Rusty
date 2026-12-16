@@ -245,7 +245,7 @@ impl Studio {
                         }
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
                         let mut column = ui.new_child(egui::UiBuilder::new()
-                            .id_salt(("channel-card", effect, effect.is_none().then_some(card)))
+                            .id(scroll_id.with(("card", effect, effect.is_none().then_some(card))))
                             .max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
                         column.set_clip_rect(ui.clip_rect().intersect(rect));
                         let mut show_card = effect.is_some() && reveal == effect;
@@ -264,20 +264,23 @@ impl Studio {
                             }
                             if can_reorder {
                                 grip.dnd_set_drag_payload(ChannelEffectDrag { track: track_id, effect });
-                                if grip.has_focus() {
-                                    ctx.memory_mut(|memory| memory.set_focus_lock_filter(grip.id, egui::EventFilter {
-                                        horizontal_arrows: true,
-                                        vertical_arrows: true,
-                                        ..Default::default()
-                                    }));
-                                    let earlier = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
-                                    let later = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
-                                    if let Some(at) = strip.effects.iter().position(|entry| *entry == effect) {
-                                        if earlier && at > 0 {
-                                            move_effect = Some((effect, Some(strip.effects[at - 1])));
-                                        } else if later && at + 1 < strip.effects.len() {
-                                            move_effect = Some((effect, strip.effects.get(at + 2).copied()));
-                                        }
+                            }
+                            if grip.has_focus() && ui.input(|input| {
+                                !input.key_pressed(egui::Key::Tab) && [
+                                    egui::Key::ArrowLeft, egui::Key::ArrowRight,
+                                    egui::Key::ArrowUp, egui::Key::ArrowDown,
+                                ].into_iter().any(|key| input.key_pressed(key))
+                            }) {
+                                // Keep focus on the grip even on the first key
+                                // frame after a click. Tab still traverses widgets.
+                                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                                let earlier = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+                                let later = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+                                if can_reorder && let Some(at) = strip.effects.iter().position(|entry| *entry == effect) {
+                                    if earlier && at > 0 {
+                                        move_effect = Some((effect, Some(strip.effects[at - 1])));
+                                    } else if later && at + 1 < strip.effects.len() {
+                                        move_effect = Some((effect, strip.effects.get(at + 2).copied()));
                                     }
                                 }
                             }
@@ -852,6 +855,11 @@ mod channel_tests {
         assert_eq!(studio.selected_clip_pair().map(|(track, clip)| (track.id, clip.id)), Some((track, clip)));
         frame(&mut studio, vec![key(egui::Key::ArrowRight)]);
         assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, expected);
+        frame(&mut studio, Vec::new());
+        assert!(ctx.wants_keyboard_input(), "reordering should retain the same grip's focus");
+        frame(&mut studio, vec![key(egui::Key::ArrowLeft)]);
+        assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, [expected[1], expected[0]]);
+        frame(&mut studio, Vec::new());
         frame(&mut studio, vec![key(egui::Key::Tab)]);
         assert!(studio.view == View::Arrangement);
     }
