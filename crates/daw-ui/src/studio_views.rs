@@ -368,20 +368,33 @@ const TOP_BAR_COMPACT_BELOW: f32 = 1640.0;
 /// Below this the keys, LCDs and scope trim further so the readout still
 /// fits at 1280 px next to the BEATS/BAR and BEAT VALUE block.
 const TOP_BAR_NARROW_BELOW: f32 = 1460.0;
+/// Room for the grid keys, output picker and label, project field and Save.
+const TOP_BAR_INLINE_PROJECT_WIDTH: f32 = 640.0;
 
 impl TopBarMetrics {
-    /// Lay out the actual strings: bar, beat and minute counts can gain digits.
+    fn readout_columns(lcd: Rect) -> [Rect; 2] {
+        let middle = lcd.center().x;
+        [
+            Rect::from_min_max(lcd.min, Pos2::new(middle, lcd.bottom())),
+            Rect::from_min_max(Pos2::new(middle, lcd.top()), lcd.max),
+        ]
+    }
+
+    /// Scale each string to its own column and align both to the LCD baseline.
     fn readouts(&self, lcd: Rect, position: &str, clock: &str) -> [(Pos2, f32); 2] {
-        let inner = lcd.shrink2(Vec2::new(6.0, 3.0));
-        let position_units = eg_dot_matrix_width(position, 1.0);
-        let clock_units = eg_dot_matrix_width(clock, 1.0);
-        let natural_width = position_units * self.position_pitch + clock_units * self.clock_pitch;
-        let scale = ((inner.width() - 6.0) / natural_width).min(1.0);
-        let bar_pitch = self.position_pitch * scale;
-        let clock_pitch = self.clock_pitch * scale;
-        let baseline = inner.bottom() - 2.0;
-        [(Pos2::new(inner.left(), baseline - 7.0 * bar_pitch), bar_pitch),
-         (Pos2::new(inner.right() - clock_units * clock_pitch, baseline - 7.0 * clock_pitch), clock_pitch)]
+        let [position_column, time_column] = Self::readout_columns(lcd);
+        let centered = |column: Rect, text, fit_text, preferred_pitch: f32| {
+            let pitch = preferred_pitch.min((column.width() - 6.0) / eg_dot_matrix_width(fit_text, 1.0));
+            let width = eg_dot_matrix_width(text, pitch);
+            (Pos2::new(column.center().x - width / 2.0, lcd.bottom() - 5.0 - 7.0 * pitch), pitch)
+        };
+        // Reserve three minute digits so the regular clock keeps its dot
+        // pitch across 59:59.99 → 100:00.00 and while the position grows.
+        let clock_fit = if clock.len() < "000:00.00".len() { "000:00.00" } else { clock };
+        [
+            centered(position_column, position, position, self.position_pitch),
+            centered(time_column, clock, clock_fit, self.clock_pitch),
+        ]
     }
 
     fn for_width(row_width: f32) -> Self {
@@ -389,7 +402,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
                 automation_key: 44.0,
-                position_lcd: 268.0, position_lcd_height: 46.0, position_pitch: 3.2, clock_pitch: 2.2,
+                position_lcd: 268.0, position_lcd_height: 46.0, position_pitch: 3.2, clock_pitch: 2.4,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
             }
@@ -397,7 +410,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
                 automation_key: 40.0,
-                position_lcd: 216.0, position_lcd_height: 38.0, position_pitch: 2.6, clock_pitch: 1.75,
+                position_lcd: 216.0, position_lcd_height: 38.0, position_pitch: 2.6, clock_pitch: 2.0,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
             }
@@ -405,7 +418,7 @@ impl TopBarMetrics {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
                 automation_key: 30.0,
-                position_lcd: 180.0, position_lcd_height: 32.0, position_pitch: 2.2, clock_pitch: 1.55,
+                position_lcd: 180.0, position_lcd_height: 32.0, position_pitch: 2.2, clock_pitch: 1.65,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
             }
@@ -746,15 +759,16 @@ impl Studio {
                     }));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let loop_key = Vec2::new(metrics.click_key, 19.0);
-                        let looping = self.project.arrangement_loop.is_some_and(|r| r.active());
-                        if eg_key(ui, "loop", loop_key, "⟲", looping, EgKeyStyle::Toggle)
-                            .help("LOOP", "repeat the bracket in the ruler. key: l.").clicked() {
-                            self.toggle_arrangement_loop();
+                        let key = Vec2::new(metrics.click_key, 19.0);
+                        if self.view == View::Session {
+                            self.arrangement_loop_key(ui, key, "⟲");
+                        } else {
+                            // Keep CLICK on the same row when LOOP moves to the ruler.
+                            ui.allocate_space(key);
                         }
                         let click_on = self.project.metronome_enabled;
                         let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
-                            eg_key(ui, "click", loop_key, "CLICK", click_on, EgKeyStyle::Toggle)
+                            eg_key(ui, "click", key, "CLICK", click_on, EgKeyStyle::Toggle)
                         }).inner.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
                                 self.project.metronome_volume * 100.0));
                         if click.clicked() {
@@ -810,8 +824,11 @@ impl Studio {
                     let (lcd, lcd_response) = ui.allocate_exact_size(Vec2::new(metrics.position_lcd, metrics.position_lcd_height), Sense::hover());
                     let painter = ui.painter_at(lcd);
                     eg_lcd_backdrop(&painter, lcd);
-                    eg_label(&painter, lcd.left_top() + Vec2::new(8.0, 3.0), egui::Align2::LEFT_TOP,
-                        "position · time", EG_EMBER.gamma_multiply(0.45));
+                    let [position_column, time_column] = TopBarMetrics::readout_columns(lcd);
+                    for (column, label) in [(position_column, "position"), (time_column, "time")] {
+                        eg_label(&painter, Pos2::new(column.center().x, lcd.top() + 3.0),
+                            egui::Align2::CENTER_TOP, label, EG_EMBER.gamma_multiply(0.45));
+                    }
                     let position = self.count_in_display().unwrap_or_else(|| format!("{bars:03}.{beat}.{sixteenth}"));
                     let [(bar_origin, bar_pitch), (clock_origin, clock_pitch)] = metrics.readouts(lcd, &position, &clock);
                     eg_dot_matrix(&painter, bar_origin, &position, bar_pitch, EG_EMBER, true);
@@ -929,14 +946,14 @@ impl Studio {
                 });
                 ui.add_space(4.0);
                 // Keep the narrow layout stable when playback exposes additional controls.
-                let split_controls = ui.available_width() < 1500.0;
+                let mut split_controls = ui.available_width() < 1500.0;
                 // ---- Menus, track controls and seek
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     // Menu titles are text buttons: boxed, lamp legend,
                     // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
-                    ui.menu_button(eg_menu_title("file"), |ui| { eg_menu_body(ui);
+                    ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_body(ui);
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -976,7 +993,7 @@ impl Studio {
                             .on_hover_text("save every midi track of the arrangement as one type 1 .mid file with tempo")
                             .clicked() { action = Some("export_midi_all"); ui.close(); }
                     }).response.help("FILE", "open, save, recover, import and export.");
-                    ui.menu_button(eg_menu_title("edit"), |ui| { eg_menu_body(ui);
+                    ui.menu_button(eg_toolbar_legend("EDIT"), |ui| { eg_menu_body(ui);
                         if ui.add_enabled(self.history.can_undo(),
                             egui::Button::new("undo").shortcut_text("ctrl+z"))
                             .help("UNDO", "undo the last change to notes, clips or tracks.")
@@ -1034,7 +1051,7 @@ impl Studio {
                             .help("PASTE NOTES", "paste the copied phrase once at the ruler paste line.")
                             .clicked() { action = Some("paste_notes"); ui.close(); }
                     }).response.help("EDIT", "undo, copy, paste, split and delete. note actions follow the piano roll.");
-                    ui.menu_button(eg_menu_title("view"), |ui| { eg_menu_body(ui);
+                    ui.menu_button(eg_toolbar_legend("VIEW"), |ui| { eg_menu_body(ui);
                         if self.view == View::Arrangement {
                             let id = egui::Id::new("show_arrangement_tempo");
                             let mut shown = ui.ctx().data(|data| data.get_temp::<bool>(id)).unwrap_or(false);
@@ -1058,7 +1075,7 @@ impl Studio {
                     }).response.help("VIEW", "tempo lane, audio / midi devices and hover help.");
                     self.plugins_menu(ui);
                     // Boxed like the menu titles; lit while settings are open.
-                    if ui.add(egui::Button::new(eg_menu_title("settings")).selected(self.settings.open))
+                    if ui.add(egui::Button::new(eg_toolbar_legend("SETTINGS")).selected(self.settings.open))
                         .help("SETTINGS", "open preferences. F1 or ctrl+/ searches settings, help, and shortcuts.")
                         .clicked()
                     {
@@ -1067,10 +1084,10 @@ impl Studio {
                     // The rest of the row keeps the shared key look.
                     *ui.visuals_mut() = menu_bar_visuals;
                     ui.separator();
-                    if ui.small_button(eg_legend("+ AUDIO")).help("ADD AUDIO", "import audio onto the selected audio track.").clicked() {
+                    if ui.button(eg_toolbar_legend("+ AUDIO")).help("ADD AUDIO", "import audio onto the selected audio track.").clicked() {
                         action = Some("audio");
                     }
-                    if ui.small_button(eg_legend("+ MIDI")).help("ADD MIDI", "add a midi instrument track.").clicked() {
+                    if ui.button(eg_toolbar_legend("+ MIDI")).help("ADD MIDI", "add a midi instrument track.").clicked() {
                         action = Some("midi");
                     }
                     if midi_track_selected {
@@ -1080,13 +1097,13 @@ impl Studio {
                         if overdub.clicked() { self.midi_overdub = !self.midi_overdub; }
                     }
                     if self.midi_capture_track().is_some()
-                        && ui.add_enabled(!recording, egui::Button::new(eg_legend("CAPTURE")).small())
+                        && ui.add_enabled(!recording, egui::Button::new(eg_toolbar_legend("CAPTURE")))
                             .help("CAPTURE MIDI", "make an arrangement clip from recent hardware midi. ctrl+shift+r.")
                             .clicked()
                     {
                         self.capture_recent_midi(live_clock_ns());
                     }
-                    if ui.small_button(eg_legend("+ GROUP")).help("ADD GROUP", "add an empty group bus.").clicked() {
+                    if ui.button(eg_toolbar_legend("+ GROUP")).help("ADD GROUP", "add an empty group bus.").clicked() {
                         action = Some("group");
                     }
                     if self.playing && self.playback_view == View::Session
@@ -1112,6 +1129,9 @@ impl Studio {
                     }
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && let Some(target) = self.seek_preview_frame.take() { self.seek_to_frame(target); }
+                    // Capture, OVR and Session playback actions can use the space
+                    // that the grid and project controls need on a regular row.
+                    split_controls |= ui.available_width() < TOP_BAR_INLINE_PROJECT_WIDTH;
                     if !split_controls && self.grid_and_project_controls(ui, recording) {
                         action = Some("save");
                     }
@@ -1466,6 +1486,19 @@ impl Studio {
         }
     }
 
+    fn arrangement_loop_key(&mut self, ui: &mut egui::Ui, size: Vec2, legend: &str) {
+        let looping = self.project.arrangement_loop.is_some_and(|range| range.active());
+        let (style, help) = if self.view == View::Arrangement {
+            (EgKeyStyle::Loop, "repeat the bracket in the ruler. key: l.")
+        } else {
+            (EgKeyStyle::Toggle, "set whether the bracket repeats during arrangement playback.")
+        };
+        if eg_key(ui, "loop", size, legend, looping, style)
+            .help("LOOP", help).clicked() {
+            self.toggle_arrangement_loop();
+        }
+    }
+
     fn studio_arrangement(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!(
@@ -1495,6 +1528,7 @@ impl Studio {
                 .clicked() {
                 self.follow_playhead = !self.follow_playhead;
             }
+            self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
         });
         ui.add_space(4.0);
         let recording = self.recorder.is_some() || self.midi_take.is_some();
@@ -1896,7 +1930,7 @@ impl Studio {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(egui::Label::new(egui::RichText::new(track_name)
                                 .color(if track_selected { EG_EMBER } else { EG_BONE })
-                                .font(eg_ui(12.5)))
+                                .font(eg_display(13.5)))
                                 .sense(Sense::click()).truncate())
                         }).inner
                     });
@@ -3237,10 +3271,21 @@ mod track_lane_context_tests {
 
     #[test]
     fn clock_and_position_fit_at_each_transport_width() {
-        for width in [1024.0, 1280.0, 1460.0, 1640.0] {
+        for width in [980.0, 1280.0, 1459.0, 1460.0, 1499.0, 1500.0, 1639.0, 1640.0, 1920.0] {
             let metrics = TopBarMetrics::for_width(width);
             let lcd = Rect::from_min_size(Pos2::ZERO, Vec2::new(metrics.position_lcd, metrics.position_lcd_height));
-            for (position, clock) in [("001.1.1", "00:00.00"), ("1024.16.4", "125:59.99")] {
+            let [position_column, time_column] = TopBarMetrics::readout_columns(lcd);
+            let clock_pitch = metrics.readouts(lcd, "001.1.1", "00:00.00")[1].1;
+            for (position, clock) in [
+                ("001.1.1", "00:00.00"),
+                ("030.4.4", "00:59.99"),
+                ("031.1.1", "01:00.00"),
+                ("3000.16.4", "99:59.99"),
+                ("3001.1.1", "100:00.00"),
+                ("1024.16.4", "125:59.99"),
+                ("-04", "125:59.99"),
+                ("18446744073709551615.16.4", "6405119470038:02.32"),
+            ] {
                 let [(p, pp), (c, cp)] = metrics.readouts(lcd, position, clock);
                 let dots = |origin, text, pitch| Rect::from_min_size(origin,
                     Vec2::new(eg_dot_matrix_width(text, pitch), 7.0 * pitch));
@@ -3248,38 +3293,50 @@ mod track_lane_context_tests {
                 let elapsed = dots(c, clock, cp);
                 assert!(lcd.shrink(2.0).contains_rect(bars) && lcd.shrink(2.0).contains_rect(elapsed));
                 assert!(bars.right() + 5.0 < elapsed.left());
+                assert!((bars.center().x - position_column.center().x).abs() < 0.001);
+                assert!((elapsed.center().x - time_column.center().x).abs() < 0.001);
                 assert!((bars.bottom() - elapsed.bottom()).abs() < 0.001);
+                if clock.len() <= 9 {
+                    assert_eq!(cp, clock_pitch, "{width}: {position} / {clock}");
+                }
             }
         }
     }
 
     #[test]
-    fn narrow_session_playback_keeps_output_clear_of_grid_controls() {
+    fn session_playback_keeps_output_clear_of_grid_controls() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Session;
         studio.playback_view = View::Session;
         studio.playing = true;
+        studio.dirty = true;
+        studio.project.name = "Long MiXeD project name for the Session toolbar".into();
         studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
         studio.selected_track = Some(73);
-        let input = || egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-            ..Default::default()
-        };
-        // TopBottomPanel learns the toolbar height on the first frame.
-        let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
-        let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
-        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) =>
-                Some((text.galley.text(), text.visual_bounding_rect())),
-            _ => None,
-        }).collect();
-        let label = |name| labels.iter().find(|(text, _)| text.trim() == name)
-            .unwrap_or_else(|| panic!("missing {name}: {labels:?}")).1;
-        let adapt = label("ADAPT");
-        let output = label("OUTPUT");
-        assert!(adapt.right() + EG_GRID < output.left());
-        assert!(label("back to arrangement").bottom() < adapt.top());
+        for width in [1280.0, 1499.0, 1500.0, 1526.0, 1540.0, 1920.0] {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.0))),
+                ..Default::default()
+            };
+            // TopBottomPanel learns the toolbar height on the first frame.
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) =>
+                    Some((text.galley.text(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let label = |name| labels.iter().find(|(text, _)| text.trim() == name)
+                .unwrap_or_else(|| panic!("{width}: missing {name}: {labels:?}")).1;
+            let adapt = label("ADAPT");
+            let output = label("OUTPUT");
+            assert!(adapt.right() + EG_GRID < output.left(),
+                "{width}: ADAPT {adapt:?} runs into OUTPUT {output:?}");
+            if width <= 1500.0 {
+                assert!(label("back to arrangement").bottom() < adapt.top());
+            }
+        }
     }
 
     #[test]
@@ -3376,32 +3433,62 @@ mod track_lane_context_tests {
             egui::epaint::Shape::Text(text) => Some(text.galley.text()),
             _ => None,
         }).collect();
-        assert!(labels.iter().any(|label| label.eq_ignore_ascii_case("Settings")), "{labels:?}");
+        for key in ["FILE", "EDIT", "VIEW", "PLUGINS", "SETTINGS", "+ AUDIO", "+ MIDI", "+ GROUP"] {
+            assert!(labels.contains(&key), "{key} missing: {labels:?}");
+        }
         assert!(!labels.iter().any(|label| label.eq_ignore_ascii_case("Help")));
     }
 
     #[test]
-    fn arrangement_header_keeps_zoom_without_duplicate_snap_loop_or_instruction() {
+    fn arrangement_header_places_the_only_loop_after_fit_and_follow() {
         let ctx = eg_test_context();
         install_midnight_ember_theme(&ctx);
         let mut studio = Studio::with_sample_rate(44_100);
-        let output = ctx.run(egui::RawInput {
+        let frame = |studio: &mut Studio, events| ctx.run(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events,
             ..Default::default()
         }, |ctx| {
+            studio.studio_transport(ctx);
             egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
         });
+        frame(&mut studio, vec![]);
+        let output = frame(&mut studio, vec![]);
         let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            egui::epaint::Shape::Text(text) => Some((text.galley.text(), text.visual_bounding_rect().center())),
             _ => None,
         }).collect::<Vec<_>>();
-        assert!(labels.iter().any(|label| label == "ZOOM"), "timeline-local Zoom stays");
-        assert!(!labels.iter().any(|label| label.starts_with("SNAP ")),
-            "the top-bar SNAP/GRID is the only visible snap control");
-        assert!(!labels.iter().any(|label| label.starts_with("LOOP ")),
-            "the transport LOOP is the only visible loop control");
-        assert!(!labels.iter().any(|label| label.contains("CLICK RULER OR LANE TO SEEK")),
-            "the persistent instruction line is gone");
+        let positions = |name| labels.iter().filter_map(|(label, center)| (*label == name).then_some(*center))
+            .collect::<Vec<_>>();
+        assert_eq!(positions("ZOOM").len(), 1);
+        assert!(positions("SNAP").len() <= 1);
+        assert!(positions("⟲").is_empty());
+        assert!(positions("CLICK RULER OR LANE TO SEEK").is_empty());
+        let [loop_key]: [Pos2; 1] = positions("LOOP").try_into().expect("one Arrangement Loop key");
+        let follow = positions("FOLLOW")[0];
+        assert!(positions("FIT")[0].x < follow.x && follow.x < loop_key.x);
+        assert!((follow.y - loop_key.y).abs() < 1.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: loop_key, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![egui::Event::PointerMoved(loop_key), button(true)]);
+        frame(&mut studio, vec![button(false)]);
+        let before = studio.project.arrangement_loop.expect("the pointer creates the bracket");
+        assert!(before.active());
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::L, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| studio.editor_shortcuts(ctx));
+        let after = studio.project.arrangement_loop.expect("L preserves the bracket");
+        assert!(!after.enabled);
+        assert_eq!((after.start, after.end), (before.start, before.end));
+        studio.view = View::Session;
+        let session = ctx.run(egui::RawInput::default(), |ctx| studio.studio_transport(ctx));
+        assert!(session.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == "⟲"
+        )), "the Session transport keeps the Loop key");
     }
 
     #[test]

@@ -1073,11 +1073,8 @@ impl Studio {
                         Vec2::new(header.width(), 3.0)),
                         egui::CornerRadius { nw: 3, ne: 3, sw: 0, se: 0 },
                         if track.muted { EG_SMOKE } else { color });
-                    let name = if track.name.chars().count() > 17 {
-                        format!("{}…", track.name.chars().take(16).collect::<String>())
-                    } else { track.name.clone() };
-                    let name = if track.group_id.is_some() { format!("· {name}") }
-                        else { name };
+                    let name = if track.group_id.is_some() { format!("· {}", track.name) }
+                        else { track.name.clone() };
                     let header_response = ui.interact(
                         Rect::from_min_size(header.min, Vec2::new(track_w - 10.0, 26.0)),
                         egui::Id::new(("session_track_header", track.id)), Sense::click())
@@ -1092,8 +1089,10 @@ impl Studio {
                     let parent = track.group_id;
                     header_response.context_menu(|ui| track_context_menu(
                         ui, id, kind, parent, &groups, can_paste, &mut track_action));
-                    painter.text(header.min + Vec2::new(12.0, 10.0),
-                        egui::Align2::LEFT_TOP, name, eg_ui(12.5),
+                    let name = egui::WidgetText::from(egui::RichText::new(name).font(eg_display(13.5)));
+                    let name = name.into_galley(ui, Some(egui::TextWrapMode::Truncate),
+                        header.width() - 24.0, eg_display(13.5));
+                    painter.galley(header.min + Vec2::new(12.0, 10.0), name,
                         if is_selected_track { EG_EMBER } else { EG_BONE });
                     painter.text(header.min + Vec2::new(12.0, 30.0),
                         egui::Align2::LEFT_TOP,

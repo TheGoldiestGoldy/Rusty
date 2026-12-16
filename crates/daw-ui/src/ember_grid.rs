@@ -545,6 +545,8 @@ fn eg_hatch(painter: &egui::Painter, rect: Rect, spacing: f32, color: Color32) {
 enum EgKeyStyle {
     /// Toggle with an LED in the corner.
     Toggle,
+    /// Amber toggle for the Arrangement range.
+    Loop,
     /// The one filled orange key (Play).
     Primary,
     /// Record: red glyph, red LED.
@@ -555,6 +557,11 @@ enum EgKeyStyle {
 /// face and size as `eg_key`, so every key in the chrome reads alike.
 fn eg_legend(text: &str) -> egui::RichText {
     egui::RichText::new(text).font(eg_legend_font(11.0))
+}
+
+/// Menu and track-action keys share a larger legend on the main toolbar.
+fn eg_toolbar_legend(text: &str) -> egui::RichText {
+    egui::RichText::new(text).font(eg_legend_font(12.0))
 }
 
 fn eg_legend_font(size: f32) -> FontId {
@@ -634,6 +641,8 @@ fn eg_key(
         (EgKeyStyle::Primary, false) if hovered => (EG_COBALT_LO, EG_COBALT, EG_EMBER),
         (EgKeyStyle::Primary, false) => (EG_CARBON, EG_LINE2, EG_EMBER),
         (EgKeyStyle::Record, true) => (Color32::from_rgb(52, 8, 8), EG_REC, EG_BONE),
+        (EgKeyStyle::Loop, true) => (EG_AMBER.gamma_multiply(0.13),
+            if hovered { EG_COBALT } else { EG_AMBER.gamma_multiply(0.75) }, EG_AMBER),
         (_, true) => (EG_EMBER_LO, if hovered { EG_COBALT } else { EG_EMBER.gamma_multiply(0.75) }, EG_BONE),
         _ if hovered => (EG_COBALT_LO, EG_COBALT, EG_BONE),
         _ => (EG_CARBON, EG_LINE2, EG_BONE),
@@ -644,7 +653,8 @@ fn eg_key(
         // contained by the key's own outline.
         painter.rect_stroke(body.shrink(1.0), EG_KEY_RADIUS, Stroke::new(2.0_f32, EG_EMBER_HI.gamma_multiply(0.55)), egui::StrokeKind::Inside);
     } else if lit {
-        painter.rect_stroke(body.shrink(1.0), EG_KEY_RADIUS, Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.18)), egui::StrokeKind::Inside);
+        let rim = if style == EgKeyStyle::Loop { EG_AMBER } else { EG_EMBER };
+        painter.rect_stroke(body.shrink(1.0), EG_KEY_RADIUS, Stroke::new(1.0_f32, rim.gamma_multiply(0.18)), egui::StrokeKind::Inside);
     }
     painter.rect_stroke(body, EG_KEY_RADIUS, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
     // 1 px top highlight: depth from light, not from lighter fills.
@@ -657,6 +667,7 @@ fn eg_key(
     );
     let led_color = match style {
         EgKeyStyle::Record => EG_REC,
+        EgKeyStyle::Loop => EG_AMBER,
         _ => EG_EMBER,
     };
     // Keys under 30 pt wide (M, S, ‹, ›) have no room for an LED.

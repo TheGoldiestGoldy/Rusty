@@ -618,7 +618,7 @@ mod hover_help_tests {
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
         let mut widths = Vec::new();
-        for width in [1280.0, 1366.0, 1540.0, 1920.0, 1100.0] {
+        for width in [1280.0, 1366.0, 1540.0, 1920.0, 1100.0, 1499.0, 1500.0] {
             for _ in 0..2 {
                 let _ = ctx.run(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),

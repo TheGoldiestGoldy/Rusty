@@ -1,5 +1,7 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-16 H07 toolbar candidate.** Arrangement Loop sits next to Fit and Follow. The clock and menu legends have new alignment and the Arrangement and Session headers show generated track names in uppercase. See the [H07 report](docs/agent-reports/2026-12-16-h07-toolbar.md) for desktop verification and the measured toolbar geometry.
+
 **2026-12-16 H06 editor dashboard candidate.** Channel keeps the input or instrument and ordered effects on one horizontal strip. Drum Sequencer is next to Piano Roll / Clip and reuses the existing Steps editor. See the [H06 report](docs/agent-reports/2026-12-16-h06-dashboard.md) for the controls, verification and the remaining owner gates.
 
 **2026-12-15 H02 playback candidate.** Review repairs guard Session capture and distinguish unknown JACK output and failed fallback. Private ALSA and JACK fixtures exercised saved-rate startup, explicit conversion, missing links and peer recovery. Physical routes and listening remain open. See the [H02 report](docs/agent-reports/2026-12-14-launch-H02-playback.md).
