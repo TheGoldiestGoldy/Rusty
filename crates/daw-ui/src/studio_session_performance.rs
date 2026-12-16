@@ -1210,17 +1210,27 @@ mod session_performance_tests {
 
     #[test]
     fn h02_pulse_auto_watchdog_does_not_restore_an_old_error_after_publication() {
-        let mut studio = h02_pending_session_capture();
-        studio.error = Some("arrangement record queue is full. try again.".into());
+        for rate in [44_100, 48_000] {
+            let mut studio = h02_pending_session_capture();
+            studio.error = Some("arrangement record queue is full. try again.".into());
+            let expected_restart = rate != studio.sample_rate;
+            let restarted = std::cell::Cell::new(false);
 
-        let (rate_changed, had_session_take) = studio.restart_after_pulse_auto_stall(
-            |_| 44_100,
-            |studio| studio.error = None,
-        );
+            let (rate_changed, had_session_take) = studio.restart_after_pulse_auto_stall(
+                |_| rate,
+                |studio| {
+                    restarted.set(true);
+                    studio.error = None;
+                },
+            );
 
-        assert!(rate_changed && had_session_take);
-        assert!(studio.error.is_none());
-        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+            assert!(had_session_take);
+            assert_eq!(rate_changed, expected_restart);
+            assert_eq!(restarted.get(), expected_restart);
+            assert!(studio.error.is_none());
+            assert_eq!(studio.project.tracks[0].clips.len(), 1);
+            assert!(studio.status.contains("recorded 1 performance clips") || expected_restart);
+        }
     }
 
     #[test]

@@ -222,17 +222,17 @@ impl Studio {
         restart: impl FnOnce(&mut Self),
     ) -> (bool, bool) {
         let had_session_take = self.session_performance.is_some();
-        let (previous_error, publication_error) = if had_session_take {
-            let previous_error = self.error.take();
+        let publication_error = if had_session_take {
+            self.error = None;
             self.drop_all_drivers();
-            (previous_error, self.error.take())
+            self.error.take()
         } else {
-            (None, None)
+            None
         };
         let rate = negotiate_rate(self);
         if rate == self.sample_rate {
             if had_session_take {
-                self.error = publication_error.or(previous_error);
+                self.error = publication_error;
             }
             return (false, had_session_take);
         }
