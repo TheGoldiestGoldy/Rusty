@@ -104,7 +104,9 @@ impl Studio {
             return;
         };
         if let Some(reason) = self.plugin_manager.blocked_reason(&path) {
-            self.plugin_windows.pending_insert = None;
+            if self.plugin_windows.pending_insert.take().is_some() {
+                self.status = PluginInsertTarget::unavailable(reason);
+            }
             self.plugin_scan_error = Some(reason.to_owned());
             return;
         }

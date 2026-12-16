@@ -170,4 +170,44 @@ with sync_playwright() as pw:
     expect(clap).to_have_attribute("aria-pressed", "true")
     assert not errors, errors
     print("PASS 32 recorded sample responses, decoded waveforms, kit labels, stable patterns and playback")
+    # The demo, instrument previews and drum sequencer share one audio lane.
+    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+    page.add_init_script("""window.demoAudio = [];
+        const NativeAudio = window.Audio;
+        window.Audio = class extends NativeAudio {
+            constructor(...args) {
+                super(...args);
+                window.demoAudio.push(this);
+            }
+        };
+    """)
+    page.goto(f"{url}/#listen")
+    hero = page.locator("#soundToggle")
+    song = page.locator(".card.song")
+    song_button = song.locator(".play")
+    piano = page.locator('.card[data-src$="/pno-1.mp3"] .play')
+    sequencer = page.locator("#playBtn")
+    hero.tap()
+    expect(hero).to_have_attribute("aria-pressed", "true")
+    page.wait_for_function("document.querySelector('#heroVideo').currentTime > 0.1")
+    song.get_by_role("button", name="0:26 · solo").tap()
+    expect(hero).to_have_attribute("aria-pressed", "false")
+    expect(song_button).to_have_attribute("aria-label", "Pause EMBER NIGHT")
+    page.wait_for_function("""() => window.demoAudio.some(audio =>
+        audio.src.includes('/ember-night.mp3') && !audio.paused &&
+        audio.currentTime >= 25.7 && audio.currentTime < 28)""")
+    piano.tap()
+    expect(song_button).to_have_attribute("aria-label", "Play EMBER NIGHT")
+    expect(piano).to_have_attribute("aria-label", "Pause PNO-1")
+    sequencer.tap()
+    expect(piano).to_have_attribute("aria-label", "Play PNO-1")
+    expect(sequencer).to_have_text("■ stop", timeout=20000)
+    song_button.tap()
+    expect(sequencer).to_have_text("▶ play")
+    expect(song_button).to_have_attribute("aria-label", "Pause EMBER NIGHT")
+    with page.expect_download() as downloaded:
+        song.get_by_role("link", name="Download the Rusty project (ZIP)").tap()
+    assert downloaded.value.suggested_filename == "ember-night.zip"
+    assert downloaded.value.failure() is None
+    print("PASS Ember Night video, section cue, playback exclusion and project download")
     browser.close()

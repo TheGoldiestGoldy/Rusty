@@ -103,7 +103,7 @@ fn library_drop_on_target(
 fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<LibraryItem> {
     let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
     if !matches!(&*item, LibraryItem::Effect(_))
-        && !matches!(&*item, LibraryItem::Plugin(path) if matches!(plugin_format(path), Some("CLAP" | "VST3")))
+        && !matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some())
     {
         return None;
     }
@@ -132,6 +132,9 @@ impl Studio {
     }
 
     fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
+        if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
+            return;
+        }
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before changing devices".into();
             return;
@@ -154,6 +157,9 @@ impl Studio {
                 LibraryItem::Sample(_) | LibraryItem::FactorySample(..) => "audio files go on audio tracks".into(),
                 LibraryItem::Midi(_) => "midi files go on midi tracks or empty space".into(),
                 LibraryItem::MidiEffect(_) => "midi effects go on midi tracks".into(),
+                LibraryItem::Plugin(_) if kind == Some(TrackKind::Master) => {
+                    "the master takes built-in effects. put plug-ins on a return or group.".into()
+                }
                 _ => "drop effects onto a track, the fx chain or a mixer strip".into(),
             };
             return;
@@ -228,6 +234,36 @@ impl Studio {
 #[cfg(test)]
 mod library_dnd_tests {
     use super::*;
+
+    #[test]
+    fn a_live_plugin_gap_consumes_the_release_before_the_channel() {
+        for extension in ["lv2", "clap", "vst3"] {
+            let ctx = eg_test_context();
+            let pos = Pos2::new(30.0, 30.0);
+            let item = LibraryItem::Plugin(format!("bundle.{extension}").into());
+            let mut drops = Vec::new();
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    events: vec![egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if pressed {
+                            egui::DragAndDrop::set_payload(ctx, item.clone());
+                        }
+                        let gap = Rect::from_center_size(pos, Vec2::new(20.0, 16.0));
+                        drops.extend(library_effect_drop_on(ui, gap));
+                        assert!(library_drop_on(ui, ui.max_rect(), Some(TrackKind::Audio)).is_none());
+                    });
+                });
+            }
+            assert_eq!(drops, [item]);
+        }
+        assert!(live_plugin_format(Path::new("offline.so")).is_none());
+    }
 
     #[test]
     fn library_items_only_drop_where_they_fit() {

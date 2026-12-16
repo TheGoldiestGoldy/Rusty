@@ -316,7 +316,7 @@ impl Studio {
         if backend == self.backend || self.settings.calibration_job.is_some() {
             return;
         }
-        if self.recorder.is_some() {
+        if self.audio_take_active() {
             self.error = Some("finish the take before changing the audio driver".into());
             return;
         }
@@ -345,7 +345,7 @@ impl Studio {
         {
             return;
         }
-        if self.recorder.is_some() {
+        if self.audio_take_active() {
             self.error = Some("finish the take before changing the sample rate".into());
             return;
         }
@@ -618,7 +618,7 @@ impl Studio {
             self.settings_input_calibration(ui);
             return;
         }
-        let recording = self.recorder.is_some();
+        let recording = self.audio_take_active();
         eg_group_row(ui, "driver", None);
         ui.add_space(4.0);
         let mut backend = None;
@@ -646,7 +646,8 @@ impl Studio {
         if let Some(driver) = self.current_audio_driver()
             && let Some(reason) = driver.fallback_reason()
         {
-            ui.label(format!("Using {}. Native PipeWire unavailable ({reason}).", driver.info().backend));
+            ui.colored_label(EG_AMBER, format!("{} unavailable. Using {}. {reason}",
+                backend_key(self.backend).to_uppercase(), driver.info().backend));
         }
         ui.add_space(8.0);
         eg_group_row(ui, "sample rate", None);

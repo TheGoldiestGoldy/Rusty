@@ -76,12 +76,31 @@ fn channel_clipboard_menu(
 }
 
 impl Studio {
+    /// Edit → Delete and the Delete key must never disagree about the target.
+    fn delete_edit_selection(&mut self) {
+        if self.settings.open || self.show_devices || self.piano_tool_dialog.is_some() {
+            return;
+        }
+        match self.edit_focus {
+            EditFocus::Channel => {}
+            EditFocus::Automation => self.delete_selected_automation_points(),
+            EditFocus::Clips if self.midi_detail_owns_edits() => {
+                if let Some(clip) = self.piano_editable_clip() {
+                    let roll = self.piano_roll(clip);
+                    self.sync_piano_selection(&roll);
+                    self.apply_piano_edit(&roll, PianoEdit::Delete(self.piano_selection.clone()));
+                }
+            }
+            EditFocus::Clips => self.delete_selected_clip(),
+        }
+    }
+
     /// Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+D. With the channel in focus they act
     /// on the selected channel (Ctrl+X does nothing there); otherwise on clips.
     fn edit_shortcut(&mut self, copy: bool, paste: bool, cut: bool, duplicate: bool) {
-        // A live automation point selection owns Copy/Paste until it is
-        // cleared (the lane menu can still copy/paste per lane).
-        if self.edit_focus == EditFocus::Automation && !self.automation_selected.is_empty() {
+        // Automation focus owns Copy/Cut/Paste until a clip, channel or text
+        // editor takes focus, even after the last selected point was deleted.
+        if self.edit_focus == EditFocus::Automation {
             if copy || cut {
                 self.copy_selected_automation_points();
             }
@@ -93,11 +112,10 @@ impl Studio {
             }
             return;
         }
-        let channel = self
-            .selected_track
-            .filter(|id| self.project.tracks.iter().any(|track| track.id == *id))
-            .filter(|_| self.edit_focus == EditFocus::Channel);
-        if let Some(id) = channel {
+        if self.edit_focus == EditFocus::Channel {
+            let Some(id) = self.selected_track
+                .filter(|id| self.project.tracks.iter().any(|track| track.id == *id))
+            else { return };
             if copy {
                 self.copy_channel(id);
             }

@@ -49,12 +49,18 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
-        if self.session_performance.take().is_some() {
-            self.error = Some("arrangement recording interrupted by the audio device".into());
+        if self.session_performance.is_some() {
+            // The take retains telemetry and trace readers after stream teardown.
+            // Stop the callback before reading its final scene and trace state.
+            self.driver = None;
+            self.parked_driver = None;
+            self.finish_session_performance_after_stream_loss();
+        } else {
+            self.poll_performance_scene();
+            self.driver = None;
+            self.parked_driver = None;
         }
         self.pending_performance_scene = None;
-        self.driver = None;
-        self.parked_driver = None;
         self.spatial_ui.readers.clear();
         self.spatial_ui.resident_bytes = 0;
         self.spatial_ui.previous_bytes = 0;
@@ -89,7 +95,8 @@ impl Studio {
                 && healthy
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
-                && (parked.backend != Backend::Jack || parked.driver.info().backend == "Jack")
+                && (!matches!(parked.backend, Backend::Alsa | Backend::Jack)
+                    || parked.driver.fallback_reason().is_none())
                 && parked.driver.info().sample_rate == config.sample_rate
                 && config.device_id.as_ref().is_none_or(|id| parked.driver.info().device_id == id.to_string())
             {

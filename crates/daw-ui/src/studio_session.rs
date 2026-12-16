@@ -106,6 +106,8 @@ impl Studio {
             .and_then(|t| t.playback_clips(next == View::Session).next())
             .map(|c| c.id);
         self.piano_selected = None;
+        self.piano_keyboard_focus = false;
+        self.piano_note_owned = false;
     }
 
     fn first_empty_scene(&self, track: u64) -> Option<u64> {

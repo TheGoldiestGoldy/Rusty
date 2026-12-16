@@ -1324,7 +1324,6 @@ impl RenderEngine {
         let mut pending = self.pending_scene_clock.take().unwrap();
         let applied = valid && (!scene || self.project_frame == pending.update.frame);
         let stamp = if applied {
-        let stamp = if valid && self.project_frame == pending.update.frame {
             // Rebase a running loop on the same boundary as the clock so its
             // musical start and end do not drift with the old tempo. A range
             // already behind the playhead would wrap backwards; keep the old

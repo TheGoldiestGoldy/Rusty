@@ -197,14 +197,22 @@ pub struct JackRoute(Arc<Mutex<JackPorts>>);
 
 impl JackRoute {
     pub fn opened(before: &BTreeSet<String>, capture: bool, channels: usize) -> Option<Self> {
-        let graph = JackGraph::open()?;
+        Self::from_snapshot(&JackGraph::open()?, before, capture, channels)
+    }
+
+    pub(super) fn from_snapshot(
+        graph: &JackGraph,
+        before: &BTreeSet<String>,
+        capture: bool,
+        channels: usize,
+    ) -> Option<Self> {
         let current = graph.stream_clients(capture);
         let mut added = current.difference(before);
         let client = added.next()?;
         if added.next().is_some() {
             return None;
         }
-        Self::read_with(&graph, client, if capture { "in" } else { "out" }, channels)
+        Self::read_with(graph, client, if capture { "in" } else { "out" }, channels)
     }
 
     fn read_with(graph: &JackGraph, client: &str, prefix: &str, channels: usize) -> Option<Self> {
@@ -236,6 +244,34 @@ impl JackRoute {
             .flat_map(|(_, peers)| peers.iter().map(String::as_str))
             .collect::<Vec<_>>()
             .join(", ")
+    }
+
+    /// An empty manual patch is valid while waiting for the user, but
+    /// should never be advertised as a working stereo output.
+    pub fn unpatched_channels(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, peers)| peers.is_empty())
+            .count()
+    }
+
+    /// The caller explicitly selected this destination. Never repatch an
+    /// existing edge, including one made since the last background probe.
+    pub fn connect_stereo(&self, destination: &str) -> Result<(), String> {
+        let sources = {
+            let routes = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let [(left, l), (right, r)] = routes.as_slice() else {
+                return Err("JACK output is not stereo".into());
+            };
+            if !l.is_empty() || !r.is_empty() {
+                return Err("JACK output is already patched".into());
+            }
+            [left.clone(), right.clone()]
+        };
+        jack_control(&JackRequest::ConnectStereo(sources, destination.into()))?;
+        Ok(())
     }
 
     pub fn connected(&self, graph: &JackGraph) -> bool {
@@ -327,6 +363,7 @@ pub(super) fn has_jack_control() -> bool {
 pub struct JackGraph {
     pub sample_rate: u32,
     ports: BTreeMap<String, Vec<String>>,
+    pub stereo_destination: Option<String>,
 }
 
 impl JackGraph {
@@ -368,7 +405,9 @@ impl JackGraph {
 
     pub fn stream_clients(&self, capture: bool) -> BTreeSet<String> {
         // CPAL 0.18 creates one client per stream and JACK disambiguates
-        // another input from this process by adding a suffix.
+        // another stream from this process by adding a suffix. The caller's
+        // before/after diff accepts one new client only, so concurrent opens
+        // within this process remain ambiguous and fail closed.
         let direction = if capture { "in" } else { "out" };
         let prefix = format!("cpal_client_{}_{direction}", std::process::id());
         let first = format!("{direction}_0");
@@ -392,6 +431,7 @@ impl JackGraph {
 enum JackRequest {
     Snapshot(u32),
     Restore(Vec<JackConnection>),
+    ConnectStereo([String; 2], String),
 }
 
 #[derive(Deserialize, Serialize)]
@@ -464,6 +504,27 @@ pub fn run_jack_control(request: &str) -> Result<(), String> {
     serde_json::to_writer(std::io::stdout().lock(), &response).map_err(|error| error.to_string())
 }
 
+// PipeWire JACK commonly exports named playback_FL/FR ports instead of
+// the numbered system ports CPAL connects. Do not guess among devices.
+fn stereo_destination(ports: &[String]) -> Option<String> {
+    let [a, b] = ports else { return None };
+    let (left, right) = if a.ends_with(":playback_FL") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let client = left.strip_suffix(":playback_FL")?;
+    (!client.is_empty() && right.strip_suffix(":playback_FR")? == client).then(|| client.to_owned())
+}
+
+fn physical_stereo(client: &jack::Client) -> Option<String> {
+    stereo_destination(&client.ports(
+        None,
+        Some(jack::jack_sys::FLOAT_MONO_AUDIO),
+        jack::PortFlags::IS_PHYSICAL | jack::PortFlags::IS_INPUT,
+    ))
+}
+
 fn query_jack(request: JackRequest) -> Result<Option<JackGraph>, String> {
     let (client, _) = jack::Client::new("rusty_control", jack::ClientOptions::NO_START_SERVER)
         .map_err(|error| format!("The JACK server is unavailable: {error}"))?;
@@ -484,8 +545,30 @@ fn query_jack(request: JackRequest) -> Result<Option<JackGraph>, String> {
                 .collect();
             Ok(Some(JackGraph {
                 sample_rate: client.sample_rate(),
+                stereo_destination: physical_stereo(&client),
                 ports,
             }))
+        }
+        JackRequest::ConnectStereo([left, right], destination) => {
+            if physical_stereo(&client).as_ref() != Some(&destination)
+                || [&left, &right].iter().any(|port| {
+                    port.contains('\0')
+                        || client.port_by_name(port).is_none()
+                        || !jack_connections(&client, port).is_empty()
+                })
+            {
+                return Err("JACK ports changed. Check the patch and retry.".into());
+            }
+            let fl = format!("{destination}:playback_FL");
+            let fr = format!("{destination}:playback_FR");
+            client
+                .connect_ports_by_name(&left, &fl)
+                .map_err(|e| format!("Connect JACK left: {e}"))?;
+            if let Err(e) = client.connect_ports_by_name(&right, &fr) {
+                let _ = client.disconnect_ports_by_name(&left, &fl);
+                return Err(format!("Connect JACK right: {e}. Check both ports."));
+            }
+            Ok(None)
         }
         JackRequest::Restore(changes) => {
             for JackConnection {
@@ -535,6 +618,108 @@ fn jack_connections(client: &jack::Client, name: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_single_matching_physical_pair_is_offered() {
+        let l = "A:playback_FL".to_owned();
+        let r = "A:playback_FR".to_owned();
+        assert_eq!(
+            stereo_destination(&[r.clone(), l.clone()]).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            stereo_destination(&[l.clone(), "B:playback_FR".into()]),
+            None
+        );
+        assert_eq!(
+            stereo_destination(&[l.clone(), r.clone(), "B:playback_FL".into()]),
+            None
+        );
+        assert_eq!(stereo_destination(&[l.clone(), l]), None);
+        assert_eq!(stereo_destination(&[r]), None);
+    }
+
+    #[test]
+    fn h02_retry_requires_a_unique_new_complete_output_for_this_process() {
+        let client = format!("cpal_client_{}_out", std::process::id());
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        graph.ports.insert(format!("{client}:out_0"), vec![]);
+        let before = graph.stream_clients(false);
+        let retry = |graph: &JackGraph| JackRoute::from_snapshot(graph, &before, false, 2);
+        assert!(retry(&graph).is_none());
+        graph.ports.insert(format!("{client}-01:out_0"), vec![]);
+        assert!(retry(&graph).is_none());
+        graph.ports.insert(format!("{client}-01:out_1"), vec![]);
+        assert_eq!(retry(&graph).unwrap().unpatched_channels(), 2);
+        graph.ports.insert(format!("{client}-02:out_0"), vec![]);
+        assert!(retry(&graph).is_none());
+    }
+
+    #[test]
+    fn h02_sole_same_process_candidate_fails_closed_until_stereo_complete() {
+        let client = format!("cpal_client_{}_out-01", std::process::id());
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        graph.ports.insert(format!("{client}:out_0"), Vec::new());
+        let before = BTreeSet::new();
+
+        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_none());
+        graph.ports.insert(format!("{client}:out_1"), Vec::new());
+        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_some());
+    }
+
+    #[test]
+    fn h02_stream_client_inventory_excludes_foreign_processes() {
+        let pid = std::process::id();
+        let foreign_pid = if pid > 1 { pid - 1 } else { pid + 1 };
+        let own = format!("cpal_client_{pid}_out");
+        let own_second = format!("{own}-01");
+        let foreign = format!("cpal_client_{foreign_pid}_out");
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: BTreeMap::new(),
+            stereo_destination: Some("sink".into()),
+        };
+        for client in [&own, &own_second, &foreign] {
+            graph.ports.insert(format!("{client}:out_0"), Vec::new());
+        }
+
+        assert_eq!(
+            graph.stream_clients(false),
+            BTreeSet::from([own, own_second]),
+        );
+    }
+
+    #[test]
+    fn manual_stereo_links_are_learned_and_loss_is_distinct_from_waiting() {
+        let route = JackRoute(Arc::new(Mutex::new(vec![
+            ("out_0".into(), vec![]),
+            ("out_1".into(), vec![]),
+        ])));
+        let mut graph = JackGraph {
+            sample_rate: 48000,
+            ports: route.0.lock().unwrap().iter().cloned().collect(),
+            stereo_destination: None,
+        };
+        assert!(route.connected(&graph));
+        assert_eq!(route.unpatched_channels(), 2);
+        graph.ports.get_mut("out_0").unwrap().push("L".into());
+        assert!(route.connected(&graph));
+        assert_eq!(route.unpatched_channels(), 1);
+        assert!(route.connect_stereo("A").is_err());
+        graph.ports.get_mut("out_1").unwrap().push("R".into());
+        assert!(route.connected(&graph));
+        assert_eq!(route.unpatched_channels(), 0);
+        graph.ports.get_mut("out_0").unwrap().clear();
+        assert!(!route.connected(&graph));
+    }
 
     #[test]
     fn a_named_alsa_pcm_survives_card_renumbering_without_inheriting_the_old_slot() {

@@ -45,6 +45,12 @@ impl RackPluginPlacement {
 }
 
 impl PluginInsertTarget {
+    const MISSING_TRACK: &'static str = "the target track no longer exists. choose another track.";
+
+    fn unavailable(reason: &str) -> String {
+        format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.")
+    }
+
     fn on_track(track_id: u64, before: Option<TrackEffectRef>) -> Self {
         Self { track_id, before, rack: None }
     }
@@ -136,10 +142,19 @@ fn scan_plugin_roots(roots: &[PluginScanRoot]) -> Vec<PathBuf> {
 }
 
 fn plugin_format(path: &Path) -> Option<&'static str> {
+    if path.extension().is_some_and(|ext| ext == "so") {
+        Some("VST2")
+    } else {
+        live_plugin_format(path)
+    }
+}
+
+/// Library drags, gaps and the picker all use the same live worker formats.
+/// VST2 has a separate offline render path.
+fn live_plugin_format(path: &Path) -> Option<&'static str> {
     match path.extension().and_then(|ext| ext.to_str()) {
         Some("clap") => Some("CLAP"),
         Some("vst3") => Some("VST3"),
-        Some("so") => Some("VST2"),
         Some("lv2") => Some("LV2"),
         _ => None,
     }
@@ -164,7 +179,7 @@ impl Studio {
                 )
                 .help(
                     "INSERT PLUG-IN",
-                    "search your plug-ins and put one on the selected track. same as clicking it in the library.",
+                    "search your plug-ins and put one on the selected track. or drag it from the library.",
                 )
                 .on_disabled_hover_text("select a track first.")
                 .clicked()
@@ -226,11 +241,16 @@ impl Studio {
         self.request_plugin_insert_before(path, None);
     }
 
-    fn request_plugin_insert_before(&mut self, path: PathBuf, before: Option<TrackEffectRef>) {
-        if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "finish the take before changing plug-ins".into();
-            return;
+    // Recording can start while an inspection or the class picker is open.
+    fn plugin_insert_blocked(&mut self) -> bool {
+        if self.plugin_graph_editable() {
+            return false;
         }
+        self.status = "finish the take before changing plug-ins".into();
+        true
+    }
+
+    fn request_plugin_insert_before(&mut self, path: PathBuf, before: Option<TrackEffectRef>) {
         if self.master_selected() {
             self.status =
                 "the master takes built-in effects. put plug-ins on a return or group.".into();
@@ -252,28 +272,23 @@ impl Studio {
     }
 
     fn request_plugin_at(&mut self, path: PathBuf, target: PluginInsertTarget) {
-        if !self.plugin_graph_editable() {
-            self.status = "finish the take before changing plug-ins".into();
+        if self.plugin_insert_blocked() {
             return;
         }
         if let Some(reason) = self.plugin_manager.blocked_reason(&path) {
-            self.status = format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.");
+            self.status = PluginInsertTarget::unavailable(reason);
             return;
         }
-        match plugin_format(&path) {
-            Some("CLAP" | "VST3") => {}
-            Some("LV2") if target.rack.is_some() => {}
-            Some("VST2") if target.rack.is_none() => {
+        if live_plugin_format(&path).is_none() {
+            if target.rack.is_none() && plugin_format(&path) == Some("VST2") {
                 // VST2 bundles only render offline: open that tool for it.
                 self.select_plugin_bundle(path);
                 self.plugin_windows.tools = true;
                 self.status = "vst2 plug-ins render clips offline: choose a clip and render".into();
-                return;
-            }
-            _ => {
+            } else {
                 self.status = "this plug-in format cannot be loaded".into();
-                return;
             }
+            return;
         }
         self.plugin_manager.inspect_only = false;
         self.plugin_windows.pending_insert = Some(target);
@@ -294,7 +309,13 @@ impl Studio {
     /// optional card anchor, even if the user has selected a different track.
     fn finish_pending_plugin_insert(&mut self) {
         let Some(target) = self.plugin_windows.pending_insert.take() else { return };
-        let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else { return };
+        if self.plugin_insert_blocked() {
+            return;
+        }
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else {
+            self.status = PluginInsertTarget::MISSING_TRACK.into();
+            return;
+        };
         let Some(bundle) = self.plugin_selected.clone() else { return };
         let fits: Vec<_> = self.plugin_classes.iter().filter(|class| target.fits(track, class)).cloned().collect();
         match fits.as_slice() {
@@ -308,15 +329,17 @@ impl Studio {
     }
 
     fn insert_plugin_class(&mut self, target: PluginInsertTarget, bundle: PathBuf, class: &PluginClass) {
-        if !self.plugin_graph_editable() {
-            self.status = "finish the take before changing plug-ins".into();
+        if self.plugin_insert_blocked() {
             return;
         }
         if let Some(reason) = self.plugin_manager.blocked_reason(&bundle) {
-            self.status = format!("plug-in unavailable: {reason}. open plug-ins > manager to recover.");
+            self.status = PluginInsertTarget::unavailable(reason);
             return;
         }
-        let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else { return };
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else {
+            self.status = PluginInsertTarget::MISSING_TRACK.into();
+            return;
+        };
         if self.view == View::Arrangement && track.frozen.is_some() {
             self.status = "unfreeze the track before changing arrangement devices".into();
             return;
@@ -377,8 +400,8 @@ impl Studio {
             enabled: true,
             state: None,
             last_touched: None,
-                    sidechain: None,
-};
+            sidechain: None,
+        };
         let Some(track) = self.project.track_mut(target.track_id) else { return };
         if let Some(index) = replaced {
             track.live_inserts[index] = insert;
@@ -445,8 +468,7 @@ impl Studio {
                     let query = self.plugin_windows.picker_query.trim().to_lowercase();
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
                         for path in self.plugin_paths.iter().filter(|path| {
-                            (matches!(plugin_format(path), Some("CLAP" | "VST3"))
-                                || (rack_target.is_some() && plugin_format(path) == Some("LV2")))
+                            live_plugin_format(path).is_some()
                                 && path
                                     .file_stem()
                                     .unwrap_or_default()
@@ -481,7 +503,11 @@ impl Studio {
         if let Some(target) = self.plugin_windows.class_choice {
             let mut open = true;
             let mut chosen = None;
-            let track = self.project.tracks.iter().find(|track| track.id == target.track_id);
+            let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track_id) else {
+                self.plugin_windows.class_choice = None;
+                self.status = PluginInsertTarget::MISSING_TRACK.into();
+                return;
+            };
             eg_window("choose plug-in class")
                 .id(egui::Id::new("plugin_class_window"))
                 .collapsible(false)
@@ -489,7 +515,7 @@ impl Studio {
                 .open(&mut open)
                 .show(ctx, |ui| {
                     ui.label("this plug-in has several parts. which one goes on the track?");
-                    for class in self.plugin_classes.iter().filter(|class| track.is_some_and(|track| target.fits(track, class))) {
+                    for class in self.plugin_classes.iter().filter(|class| target.fits(track, class)) {
                         let detail = [class.vendor.as_str(), class.category.as_str()]
                             .into_iter()
                             .filter(|field| !field.is_empty())
@@ -541,6 +567,231 @@ mod plugins_menu_tests {
             version: "1.0".into(),
             category: if instrument { "instrument" } else { "audio-effect" }.into(),
         }
+    }
+
+    fn start_session_capture(studio: &mut Studio) {
+        studio.view = View::Session;
+        studio.playback_view = View::Session;
+        let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+        studio.playing = true;
+        studio.dirty = false;
+        studio.session_performance = Some(SessionPerformanceCapture {
+            ticket: 1,
+            telemetry: Arc::clone(control.telemetry()),
+            graph_swaps: 0,
+            awaiting_fresh_graph: false,
+            interrupted_end: None,
+            tracks: Vec::new(),
+            mix: None,
+            ending: false,
+            return_to_arrangement: false,
+            failure: None,
+        });
+    }
+
+    fn assert_capture_unchanged(studio: &Studio, before: &[u8]) {
+        assert!(studio.project.tracks[0].live_inserts.is_empty(),
+            "insert committed during capture, restart error: {:?}", studio.error);
+        assert_eq!(daw_core::project_to_json(&studio.project, false).unwrap(), before);
+        assert!(!studio.dirty && studio.error.is_none());
+        assert!(studio.playing && studio.session_performance.is_some());
+        assert!(studio.plugin_windows.pending_insert.is_none() && studio.plugin_windows.class_choice.is_none());
+        assert!(studio.status.contains("finish the take"), "{}", studio.status);
+    }
+
+    #[test]
+    fn lv2_capture_rejects_direct_library_drop_before_mutation() {
+        let (mut studio, audio, midi) = studio_with_tracks();
+        let bundle = PathBuf::from("balance.lv2");
+        studio.plugin_selected = Some(bundle.clone());
+        studio.plugin_classes = vec![class("balance", false)];
+        start_session_capture(&mut studio);
+        let before = daw_core::project_to_json(&studio.project, false).unwrap();
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
+        assert_capture_unchanged(&studio, &before);
+        assert_eq!(studio.selected_track, Some(midi));
+    }
+
+    #[test]
+    fn lv2_capture_rejects_deferred_inspection_before_mutation() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let bundle = PathBuf::from("balance.lv2");
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
+        assert!(studio.plugin_windows.pending_insert.is_some());
+        start_session_capture(&mut studio);
+        let before = daw_core::project_to_json(&studio.project, false).unwrap();
+        sender.send(Ok(vec![class("balance", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert_capture_unchanged(&studio, &before);
+        studio.session_performance = None;
+        studio.playing = false;
+        studio.finish_pending_plugin_insert();
+        assert!(studio.project.tracks[0].live_inserts.is_empty());
+        studio.request_plugin_insert("balance.lv2".into());
+        assert_eq!(studio.project.tracks[0].live_inserts.len(), 1);
+    }
+
+    #[test]
+    fn lv2_capture_blocks_picker_requests_and_deferred_class_choices() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let bundle = PathBuf::from("suite.lv2");
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
+        start_session_capture(&mut studio);
+        let before = daw_core::project_to_json(&studio.project, false).unwrap();
+        sender.send(Ok(vec![class("one", false), class("two", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert_capture_unchanged(&studio, &before);
+        studio.request_plugin_insert(bundle);
+        assert_capture_unchanged(&studio, &before);
+    }
+
+    #[test]
+    fn lv2_capture_rejects_class_confirmation_after_record_starts() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let bundle = PathBuf::from("suite.lv2");
+        studio.plugin_selected = Some(bundle.clone());
+        studio.plugin_classes = vec![class("one", false), class("two", false)];
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
+        let target = studio.plugin_windows.class_choice.take().unwrap();
+        start_session_capture(&mut studio);
+        let before = daw_core::project_to_json(&studio.project, false).unwrap();
+        studio.insert_plugin_class(target, bundle, &class("two", false));
+        assert_capture_unchanged(&studio, &before);
+    }
+
+    #[test]
+    fn lv2_queued_disabled_bundle_reports_recovery_and_allows_retry() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let bundle = PathBuf::from("balance.lv2");
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some(("earlier.clap".into(), receiver));
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
+        assert!(studio.plugin_windows.pending_insert.is_some());
+        studio.plugin_manager.disabled.insert(bundle.clone());
+        sender.send(Ok(vec![class("earlier", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert!(studio.plugin_windows.pending_insert.is_none() && studio.plugin_scan_job.is_none());
+        assert!(studio.project.tracks[0].live_inserts.is_empty());
+        assert_eq!(studio.plugin_scan_error.as_deref(), Some("disabled in plug-in manager"));
+        assert!(studio.status.contains("disabled") && studio.status.contains("recover"), "{}", studio.status);
+        studio.plugin_manager.disabled.remove(&bundle);
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.request_plugin_insert(bundle);
+        sender.send(Ok(vec![class("balance", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert_eq!(studio.project.tracks[0].live_inserts.len(), 1);
+    }
+
+    #[test]
+    fn lv2_project_install_dismisses_picker_even_with_matching_rack_ids() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let rack_uid = studio.project.insert_rack_preset(audio, &DeviceRack {
+            uid: 10, kind: RackKind::Audio, selector: 0,
+            chains: vec![RackChain::new(11)], macros: Default::default(),
+        }).unwrap();
+        let chain = studio.project.tracks[0].racks[0].chains[0].uid;
+        studio.apply_rack_edit(audio, rack_uid, RackEdit::ChoosePlugin { chain, instrument: false }).unwrap();
+        let target = studio.plugin_windows.picker_rack.unwrap();
+        assert!(studio.plugin_windows.picker);
+        let copy = studio.project.clone();
+        studio.install_project("copy.rusty".into(), copy, HashMap::new(), Vec::new());
+        assert!(target.rack.unwrap().chain(&studio.project.tracks[0]).is_some());
+        assert!(!studio.plugin_windows.picker && studio.plugin_windows.picker_rack.is_none());
+    }
+
+    #[test]
+    fn ordinary_lv2_library_drop_inserts_one_effect_card() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let bundle = PathBuf::from("balance.lv2");
+        studio.plugin_selected = Some(bundle.clone());
+        studio.plugin_classes = vec![class("balance", false), class("synth", true)];
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle));
+        let track = &studio.project.tracks[0];
+        assert_eq!(
+            channel_cards(track),
+            [ChannelCard::Input, ChannelCard::Plugin(0)],
+            "{}", studio.status
+        );
+        assert_eq!(track.live_inserts[0].class_id, "balance");
+        assert_eq!(studio.detail, Detail::Channel);
+    }
+
+    #[test]
+    fn lv2_inspection_keeps_the_drop_track_and_gap_and_consumes_one_request() {
+        let (mut studio, audio, midi) = studio_with_tracks();
+        let eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let before = TrackEffectRef::Builtin(eq.uid);
+        studio.project.track_mut(audio).unwrap().effects.push(eq);
+        let bundle = PathBuf::from("balance.lv2");
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.apply_library_drop_before(Some(audio), LibraryItem::Plugin(bundle), Some(before));
+        studio.selected_track = Some(midi);
+        sender.send(Ok(vec![class("balance", false)])).unwrap();
+        studio.poll_plugin_scan();
+        studio.finish_pending_plugin_insert();
+        let track = &studio.project.tracks[0];
+        assert_eq!(channel_cards(track), [ChannelCard::Input, ChannelCard::Plugin(0), ChannelCard::Effect(0)]);
+        assert_eq!(studio.selected_track, Some(midi));
+        assert!(studio.project.tracks[1].live_inserts.is_empty());
+    }
+
+    #[test]
+    fn lv2_inspection_reports_deleted_target_and_failed_scan_without_redirecting() {
+        let (mut studio, audio, midi) = studio_with_tracks();
+        let bundle = PathBuf::from("suite.lv2");
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.apply_library_drop(Some(audio), LibraryItem::Plugin(bundle.clone()));
+        studio.project.tracks.retain(|t| t.id != audio);
+        studio.selected_track = Some(midi);
+        sender.send(Ok(vec![class("effect", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert!(studio.status.contains("track no longer exists"));
+        assert!(studio.plugin_windows.pending_insert.is_none());
+
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.request_plugin_insert(bundle.clone());
+        sender.send(Err(PluginScanFailure::error("broken fixture"))).unwrap();
+        studio.poll_plugin_scan();
+        assert!(studio.status.contains("broken fixture"));
+        assert!(studio.plugin_windows.pending_insert.is_none());
+        assert!(studio.plugin_windows.class_choice.is_none());
+        assert!(studio.project.tracks[0].live_inserts.is_empty());
+
+        let (sender, receiver) = mpsc::channel();
+        studio.plugin_scan_job = Some((bundle.clone(), receiver));
+        studio.request_plugin_insert(bundle);
+        sender.send(Ok(vec![class("one", false), class("two", false)])).unwrap();
+        studio.poll_plugin_scan();
+        assert_eq!(studio.plugin_windows.class_choice, Some(PluginInsertTarget::on_track(midi, None)));
+        assert!(studio.project.tracks[0].live_inserts.is_empty());
+    }
+
+    #[test]
+    fn lv2_class_choice_rechecks_anchor_and_bundle_policy() {
+        let (mut studio, audio, _) = studio_with_tracks();
+        let eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let before = TrackEffectRef::Builtin(eq.uid);
+        studio.project.track_mut(audio).unwrap().effects.push(eq);
+        let bundle = PathBuf::from("suite.lv2");
+        studio.plugin_selected = Some(bundle.clone());
+        studio.plugin_classes = vec![class("one", false), class("two", false)];
+        studio.apply_library_drop_before(Some(audio), LibraryItem::Plugin(bundle.clone()), Some(before));
+        let target = studio.plugin_windows.class_choice.take().unwrap();
+        studio.project.track_mut(audio).unwrap().effects.clear();
+        studio.insert_plugin_class(target, bundle.clone(), &class("two", false));
+        assert!(studio.status.contains("target card"));
+        studio.plugin_manager.disabled.insert(bundle.clone());
+        studio.request_plugin_insert(bundle);
+        assert!(studio.status.contains("disabled"));
+        assert!(studio.project.tracks[0].live_inserts.is_empty());
     }
 
     #[test]
