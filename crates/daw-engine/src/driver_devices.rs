@@ -192,10 +192,6 @@ pub fn opened_device_matches(raw: &DeviceId, expected: &DeviceId) -> bool {
 /// A port on the application client and the peers found when it opened.
 type JackPorts = Vec<(String, Vec<String>)>;
 
-/// Prefix reserved for the UI's separately named JACK sample-preview client.
-/// It must not be confused with the default CPAL client used by playback.
-pub const JACK_SAMPLE_PREVIEW_CLIENT_PREFIX: &str = "rusty_sample_preview_";
-
 #[derive(Clone, Debug)]
 pub struct JackRoute(Arc<Mutex<JackPorts>>);
 
@@ -408,12 +404,10 @@ impl JackGraph {
     }
 
     pub fn stream_clients(&self, capture: bool) -> BTreeSet<String> {
-        // CPAL's default JACK host creates the engine playback client with this
-        // process-scoped prefix. SamplePreviewer uses a separately named JACK
-        // host/client, so its output can never be mistaken for engine playback.
-        // JACK suffixes concurrent default-host clients; the caller's
-        // before/after diff accepts one new client only, so those remain
-        // ambiguous and fail closed.
+        // CPAL 0.18 creates one client per stream and JACK disambiguates
+        // another stream from this process by adding a suffix. The caller's
+        // before/after diff accepts one new client only, so concurrent opens
+        // within this process remain ambiguous and fail closed.
         let direction = if capture { "in" } else { "out" };
         let prefix = format!("cpal_client_{}_{direction}", std::process::id());
         let first = format!("{direction}_0");
@@ -666,23 +660,19 @@ mod tests {
     }
 
     #[test]
-    fn h02_same_process_preview_only_client_is_not_adopted_as_playback() {
-        let preview = format!(
-            "{}{}_out",
-            JACK_SAMPLE_PREVIEW_CLIENT_PREFIX,
-            std::process::id()
-        );
+    fn h02_sole_same_process_candidate_fails_closed_until_stereo_complete() {
+        let client = format!("cpal_client_{}_out-01", std::process::id());
         let mut graph = JackGraph {
             sample_rate: 48000,
             ports: BTreeMap::new(),
             stereo_destination: Some("sink".into()),
         };
-        graph.ports.insert(format!("{preview}:out_0"), vec![]);
-        graph.ports.insert(format!("{preview}:out_1"), vec![]);
+        graph.ports.insert(format!("{client}:out_0"), Vec::new());
         let before = BTreeSet::new();
 
-        assert!(graph.stream_clients(false).is_empty());
         assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_none());
+        graph.ports.insert(format!("{client}:out_1"), Vec::new());
+        assert!(JackRoute::from_snapshot(&graph, &before, false, 2).is_some());
     }
 
     #[test]

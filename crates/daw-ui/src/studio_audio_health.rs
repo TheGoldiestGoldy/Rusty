@@ -222,16 +222,30 @@ impl Studio {
         restart: impl FnOnce(&mut Self),
     ) -> (bool, bool) {
         let had_session_take = self.session_performance.is_some();
-        if had_session_take {
+        let publication_error = if had_session_take {
+            self.error = None;
             self.drop_all_drivers();
-        }
+            self.error.take()
+        } else {
+            None
+        };
         let rate = negotiate_rate(self);
         if rate == self.sample_rate {
+            if had_session_take {
+                self.error = publication_error;
+            }
             return (false, had_session_take);
         }
+        // Keep a new publication error across restart, which clears prior UI errors.
         self.audio_health.server_rate = Some(rate);
         self.status = "audio clock changed: rebuilding graph at new rate".into();
         restart(self);
+        if let Some(publication_error) = publication_error {
+            self.error = Some(match self.error.take() {
+                Some(restart_error) => format!("{publication_error}; audio restart: {restart_error}"),
+                None => publication_error,
+            });
+        }
         (true, had_session_take)
     }
 
