@@ -1483,12 +1483,12 @@ impl Studio {
 
     fn arrangement_loop_key(&mut self, ui: &mut egui::Ui, size: Vec2, legend: &str) {
         let looping = self.project.arrangement_loop.is_some_and(|range| range.active());
-        let help = if self.view == View::Arrangement {
-            "repeat the bracket in the ruler. key: l."
+        let (style, help) = if self.view == View::Arrangement {
+            (EgKeyStyle::Loop, "repeat the bracket in the ruler. key: l.")
         } else {
-            "set whether the bracket repeats during arrangement playback."
+            (EgKeyStyle::Toggle, "set whether the bracket repeats during arrangement playback.")
         };
-        if eg_key(ui, "loop", size, legend, looping, EgKeyStyle::Toggle)
+        if eg_key(ui, "loop", size, legend, looping, style)
             .help("LOOP", help).clicked() {
             self.toggle_arrangement_loop();
         }
