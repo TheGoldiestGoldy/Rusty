@@ -5074,13 +5074,13 @@ impl Studio {
         }
         if !tool_modal && shortcuts.1 && !ctx.wants_keyboard_input() {
             if shortcuts.2 {
-                let previous = self.detail;
-                self.detail = match self.detail {
-                    Detail::Clip | Detail::DrumSequencer => Detail::Channel,
+                let next = match self.displayed_detail() {
+                    Detail::Clip => Detail::DrumSequencer,
+                    Detail::DrumSequencer => Detail::Channel,
                     Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };
-                self.on_detail_changed(previous);
+                self.select_detail_tab(next);
             } else {
                 let next = if self.view == View::Arrangement {
                     View::Session

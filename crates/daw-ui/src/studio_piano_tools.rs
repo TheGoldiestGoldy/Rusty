@@ -4052,6 +4052,19 @@ mod piano_tool_tests {
             &ctx,
             vec![note_key(egui::Key::Tab, egui::Modifiers::SHIFT)],
         );
+        assert_eq!(studio.detail, Detail::DrumSequencer);
+        let before = studio.project.clone();
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert_eq!(studio.project, before, "Drum Sequencer focus must keep the melodic clip");
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Tab, egui::Modifiers::SHIFT)],
+        );
         assert_eq!(studio.detail, Detail::Channel);
         assert_eq!(studio.edit_focus, EditFocus::Channel);
         let before = studio.project.clone();
