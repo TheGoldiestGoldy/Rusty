@@ -179,16 +179,6 @@ impl Studio {
             .unwrap_or(ScaleDefinition::new(PitchClass::C, ScaleMode::Major))
     }
 
-    fn piano_multi_clip(&self) -> bool {
-        self.view == View::Arrangement
-            && self
-                .selected_arrangement_clips()
-                .filter(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)))
-                .take(2)
-                .count()
-                > 1
-    }
-
     fn piano_roll(&self, active: &Clip) -> PianoRoll {
         let mut clips: Vec<_> = if self.view == View::Arrangement {
             self.selected_arrangement_clips()

@@ -109,6 +109,7 @@ enum PluginGraphMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Detail {
     Clip,
+    DrumSequencer,
     /// Everything on the selected track's channel, in signal order: the
     /// instrument (or input), then each effect and plug-in insert.
     Channel,
@@ -4647,29 +4648,50 @@ fn clamp_detail_height(height: f32, max_height: f32) -> f32 {
 
 impl Studio {
     fn on_detail_changed(&mut self, previous: Detail) {
-        if self.detail == previous {
-            return;
+        if self.detail != previous {
+            self.focus_detail();
         }
+    }
+
+    fn focus_detail(&mut self) {
         match self.detail {
-            Detail::Channel => {
+            Detail::Channel | Detail::Mixer => {
                 self.edit_focus = EditFocus::Channel;
                 self.piano_note_owned = false;
                 self.piano_keyboard_focus = false;
                 self.automation_selected.clear();
             }
-            Detail::Clip => {
+            Detail::Clip | Detail::DrumSequencer => {
                 self.edit_focus = EditFocus::Clips;
-                self.piano_note_owned = self
-                    .selected_clip_pair()
-                    .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
+                self.piano_note_owned = self.midi_detail_open();
                 self.piano_keyboard_focus = self.piano_note_owned;
             }
-            Detail::Mixer => {
-                self.edit_focus = EditFocus::Channel;
-                self.piano_note_owned = false;
-                self.piano_keyboard_focus = false;
-                self.automation_selected.clear();
+        }
+    }
+
+    fn select_detail_tab(&mut self, tab: Detail) {
+        let was_shown = self.displayed_detail();
+        self.detail = tab;
+        if (tab == Detail::DrumSequencer || tab == Detail::Clip && was_shown != Detail::Clip)
+            && let DrumEntry::Ready { clip, .. } = self.drum_entry()
+        {
+            let steps = tab == Detail::DrumSequencer;
+            if self.selected_clip_pair().is_some_and(|(_, clip)| self.clip_shows_steps(clip)) != steps {
+                self.set_clip_step_view(clip, steps);
             }
+            if steps {
+                self.show_clip_envelopes = false;
+                self.detail = Detail::Clip;
+            }
+        }
+        self.focus_detail();
+    }
+
+    fn displayed_detail(&self) -> Detail {
+        if self.detail == Detail::Clip && self.clip_detail_shows_steps() {
+            Detail::DrumSequencer
+        } else {
+            self.detail
         }
     }
 
@@ -4687,6 +4709,7 @@ impl Studio {
                 self.detail_rect = ui.max_rect();
                 help_region(ui, ui.max_rect(), match self.detail {
                     Detail::Clip => "EDITOR",
+                    Detail::DrumSequencer => "DRUM SEQUENCER",
                     Detail::Channel => "CHANNEL",
                     Detail::Mixer => "MIXER",
                 });
@@ -4707,50 +4730,62 @@ impl Studio {
                         self.detail_height - grip_response.drag_delta().y, max_height);
                     ui.ctx().request_repaint();
                 }
-                let detail_before = self.detail;
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("EDITOR").font(eg_mono(9.0)).color(EG_ASH));
-                    eg_tab(ui, &mut self.detail, Detail::Clip, eg_legend("PIANO ROLL / CLIP"))
-                        .help("CLIP EDITOR", "edit the selected clip's notes or audio.");
-                    eg_tab(ui, &mut self.detail, Detail::Channel, eg_legend("CHANNEL"))
-                        .help("CHANNEL", "what is on the selected track, in signal order: its instrument or input, then its effects and plug-ins. add more from the library.");
-                    eg_tab(ui, &mut self.detail, Detail::Mixer, eg_legend("MIXER"))
-                        .help("MIXER", "faders, pan, mute and solo for every track.");
-
-                    ui.separator();
-                    // CHANNEL names its track with the picker's own legend.
-                    if self.detail == Detail::Channel {
-                    } else if let Some((track, _)) = self.selected_clip_pair() {
-                        let editable = self.view == View::Session || track.frozen.is_none();
-                        ui.label(&track.name).help("CLIP TRACK", "the track that holds the clip being edited.");
-                        if self.detail == Detail::Clip && self.view == View::Session &&
-                            ui.selectable_label(self.show_clip_envelopes, "envelopes")
-                                .help("envelopes", "edit the selected slot's looping automation.")
-                                .clicked()
-                        {
-                            self.show_clip_envelopes = !self.show_clip_envelopes;
+                let mut current_tab = self.displayed_detail();
+                egui::ScrollArea::horizontal()
+                    .id_salt("detail-tabs")
+                    .scroll_source(CHANNEL_SCROLL_SOURCE)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.horizontal(|ui| {
+                        for (tab, text, help) in [
+                            (Detail::Clip, "PIANO ROLL / CLIP", "edit the selected clip's notes or audio."),
+                            (Detail::DrumSequencer, "DRUM SEQUENCER", "open a drum clip in the step grid."),
+                            (Detail::Channel, "CHANNEL", "see the track's instrument or input and its effects in signal order."),
+                            (Detail::Mixer, "MIXER", "faders, pan, mute and solo for every track."),
+                        ] {
+                            let key = eg_tab(ui, &mut current_tab, tab, eg_legend(text));
+                            if key.gained_focus() {
+                                key.scroll_to_me(None);
+                            }
+                            if key.help(text, help).clicked() {
+                                self.select_detail_tab(tab);
+                            }
                         }
-                        if self.detail == Detail::Clip && editable
-                            && !(self.view == View::Session && self.show_clip_envelopes)
-                        {
-                            self.step_view_switch(ui);
+                        match self.displayed_detail() {
+                            Detail::Channel => {
+                                ui.separator();
+                                self.device_track_selector(ui);
+                            }
+                            Detail::Clip | Detail::DrumSequencer => {
+                                if let Some((track, _)) = self.selected_clip_pair() {
+                                    ui.separator();
+                                    ui.label(&track.name)
+                                        .help("CLIP TRACK", "the track that holds the clip being edited.");
+                                    if self.view == View::Session && self.detail == Detail::Clip
+                                        && ui.selectable_label(self.show_clip_envelopes, "envelopes")
+                                            .help("envelopes", "edit the selected slot's looping automation.").clicked()
+                                    {
+                                        self.show_clip_envelopes = !self.show_clip_envelopes;
+                                    }
+                                }
+                            }
+                            Detail::Mixer => {}
                         }
-                    } else {
-                        ui.weak("select a clip");
-                    }
-                    if self.detail == Detail::Channel {
-                        self.device_track_selector(ui);
-                    }
-                });
-                self.on_detail_changed(detail_before);
+                    }));
                 ui.separator();
-                if self.detail == Detail::Mixer {
-                    self.mixer_editor(ui);
-                    return;
-                }
-                if self.detail == Detail::Channel {
-                    self.channel_panel(ui);
-                    return;
+                match self.displayed_detail() {
+                    Detail::Mixer => {
+                        self.mixer_editor(ui);
+                        return;
+                    }
+                    Detail::Channel => {
+                        self.channel_panel(ui);
+                        return;
+                    }
+                    Detail::DrumSequencer => {
+                        self.drum_sequencer(ui);
+                        return;
+                    }
+                    Detail::Clip => {}
                 }
                 let selection = self.selected_clip_pair().map(|(track, clip)| (
                     track.id, track.name.clone(), clip.clone(), track.frozen.is_some()
@@ -4775,12 +4810,8 @@ impl Studio {
                             "recorded session clips can't be edited yet. delete the clip and record the performance again.",
                         );
                     }
-                    Some((track_id, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
-                        if self.clip_shows_steps(&clip) && !self.piano_multi_clip() {
-                            self.step_editor(ui, track_id, &clip);
-                        } else {
-                            self.piano_editor(ui, &clip);
-                        }
+                    Some((_, _, clip, _)) if matches!(clip.kind, ClipKind::Midi(_)) => {
+                        self.piano_editor(ui, &clip);
                     }
                     Some((track_id, name, clip @ Clip {
                         kind: ClipKind::Audio(_), ..
@@ -4950,6 +4981,7 @@ impl Studio {
             // The drum pad grid owns its audition letters when focused.
             let audition_focus = self.drum_ui.keyboard_focus && !self.computer_keyboard;
             let midi_owns_keys = self.midi_detail_has_keys(ctx);
+            let steps_own_keys = midi_owns_keys && self.displayed_detail() == Detail::DrumSequencer;
             let window_open = self.settings.open || self.show_devices;
             if command {
                 if key_d && !midi_owns_keys && !window_open {
@@ -4957,7 +4989,7 @@ impl Studio {
                 }
                 // Ctrl+Up / Ctrl+Down repitch the selected audio clips by a
                 // semitone, Ctrl+Shift by an octave.
-                if (key_up || key_down) && !self.selected_audio_clips().is_empty() {
+                if !steps_own_keys && (key_up || key_down) && !self.selected_audio_clips().is_empty() {
                     let step = if shift { 12.0 } else { 1.0 };
                     self.nudge_selected_pitch(if key_up { step } else { -step });
                 }
@@ -4974,7 +5006,7 @@ impl Studio {
                 if key_delete && !midi_owns_keys {
                     self.delete_edit_selection();
                 }
-                if key_s && self.view == View::Arrangement && !window_open && !audition_focus {
+                if key_s && !steps_own_keys && self.view == View::Arrangement && !window_open && !audition_focus {
                     self.split_selected_clip();
                 }
                 if key_q && !audition_focus {
@@ -4984,7 +5016,7 @@ impl Studio {
                 // instrument rack's typing keyboard is live, see `L` below).
                 let typing_rack = self.show_devices
                     && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
-                if key_r && !typing_rack {
+                if key_r && !steps_own_keys && !typing_rack {
                     let clips = self.selected_audio_clips();
                     if !clips.is_empty() {
                         self.toggle_reverse(&clips);
@@ -5015,17 +5047,19 @@ impl Studio {
                 }
                 // Arrows move the selected clips on the grid; with no clip
                 // selected they keep seeking the playhead.
-                let moved_clip = if key_left || key_right {
-                    self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
-                } else if key_up || key_down {
-                    self.move_selected_clips_vertically(if key_up { -1 } else { 1 })
-                } else {
-                    false
-                };
-                if (key_left || key_right) && !moved_clip {
-                    let target = self.playhead_step_tick(if key_left { -1 } else { 1 }, shift);
-                    let frame = self.tick_to_frame(target);
-                    self.seek_to_frame(frame);
+                if !steps_own_keys {
+                    let moved_clip = if key_left || key_right {
+                        self.nudge_selected_clips(if key_left { -1 } else { 1 }, shift)
+                    } else if key_up || key_down {
+                        self.move_selected_clips_vertically(if key_up { -1 } else { 1 })
+                    } else {
+                        false
+                    };
+                    if (key_left || key_right) && !moved_clip {
+                        let target = self.playhead_step_tick(if key_left { -1 } else { 1 }, shift);
+                        let frame = self.tick_to_frame(target);
+                        self.seek_to_frame(frame);
+                    }
                 }
             }
         }
@@ -5042,7 +5076,7 @@ impl Studio {
             if shortcuts.2 {
                 let previous = self.detail;
                 self.detail = match self.detail {
-                    Detail::Clip => Detail::Channel,
+                    Detail::Clip | Detail::DrumSequencer => Detail::Channel,
                     Detail::Channel => Detail::Mixer,
                     Detail::Mixer => Detail::Clip,
                 };

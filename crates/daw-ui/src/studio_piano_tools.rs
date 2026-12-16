@@ -775,8 +775,8 @@ impl Studio {
     }
 
     fn midi_detail_open(&self) -> bool {
-        self.detail == Detail::Clip
-            && self.selected_clip_pair().is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)))
+        self.detail == Detail::DrumSequencer || (self.detail == Detail::Clip
+            && self.selected_clip_pair().is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_))))
     }
 
     fn piano_pointer_on_editor(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
@@ -810,7 +810,7 @@ impl Studio {
         }
         let (track, clip) = self.selected_clip_pair()?;
         if !matches!(clip.kind, ClipKind::Midi(_))
-            || self.clip_shows_steps(clip) && !self.piano_multi_clip()
+            || self.clip_detail_shows_steps()
         {
             return None;
         }

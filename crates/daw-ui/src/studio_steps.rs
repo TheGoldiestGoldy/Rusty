@@ -382,6 +382,15 @@ fn set_step_velocity(notes: &mut [MidiNote], pitch: u8, start: i64, len: i64, cl
     changed
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrumEntry {
+    ChooseClip,
+    Multiple,
+    Frozen(u64),
+    Captured,
+    Ready { track: u64, clip: u64 },
+}
+
 impl Studio {
     /// The DRUM RACK track holding `clip_id`, if the clip is on one.
     fn drum_track_of_clip(&self, clip_id: u64) -> Option<u64> {
@@ -408,23 +417,136 @@ impl Studio {
         }
     }
 
-    /// PIANO | STEPS key pair in the editor header, for a MIDI clip on a
-    /// DRUM RACK track.
-    fn step_view_switch(&mut self, ui: &mut egui::Ui) {
-        let Some(clip) = self.selected_clip_pair().map(|(_, clip)| clip.clone()) else { return };
-        if !matches!(clip.kind, ClipKind::Midi(_)) || self.drum_track_of_clip(clip.id).is_none() {
+    fn drum_entry(&self) -> DrumEntry {
+        if self.view == View::Arrangement && self.selected_arrangement_clips().take(2).count() > 1 {
+            return DrumEntry::Multiple;
+        }
+        let Some((track, clip)) = self.selected_clip_pair() else { return DrumEntry::ChooseClip };
+        if !matches!(clip.kind, ClipKind::Midi(_)) || self.native_kind(track.id) != Some(NativeKind::DrumRack) {
+            return DrumEntry::ChooseClip;
+        }
+        if self.view == View::Arrangement && track.frozen.is_some() {
+            return DrumEntry::Frozen(track.id);
+        }
+        if self.piano_selection_has_captured() {
+            return DrumEntry::Captured;
+        }
+        DrumEntry::Ready { track: track.id, clip: clip.id }
+    }
+
+    fn clip_detail_shows_steps(&self) -> bool {
+        !(self.view == View::Session && self.show_clip_envelopes)
+            && matches!(self.drum_entry(), DrumEntry::Ready { .. })
+            && self.selected_clip_pair().is_some_and(|(_, clip)| self.clip_shows_steps(clip))
+    }
+
+    fn drum_sequencer(&mut self, ui: &mut egui::Ui) {
+        let entry = self.drum_entry();
+        if let DrumEntry::Ready { track, .. } = entry
+            && let Some((_, clip)) = self.selected_clip_pair()
+        {
+            self.step_editor(ui, track, &clip.clone());
             return;
         }
-        let steps = self.clip_shows_steps(&clip);
-        let size = Vec2::new(64.0, 22.0);
-        if eg_key(ui, "editor-view-piano", size, "PIANO", !steps, EgKeyStyle::Toggle)
-            .help("PIANO ROLL", "show this drum clip as a piano roll with pad names.").clicked() {
-            self.set_clip_step_view(clip.id, false);
+        ui.vertical_centered(|ui| {
+            match entry {
+                DrumEntry::Frozen(track) => {
+                    ui.heading("drum track frozen");
+                    ui.label("unfreeze the track in arrangement to edit this clip.");
+                    if ui.button("show track").clicked() {
+                        self.open_channel(track);
+                    }
+                }
+                DrumEntry::Captured => {
+                    ui.heading("recorded session clip");
+                    ui.label("choose an editable drum clip to use the sequencer.");
+                }
+                DrumEntry::Multiple | DrumEntry::ChooseClip => {
+                    if entry == DrumEntry::Multiple {
+                        ui.heading("choose one drum clip");
+                        ui.label("select one clip to edit its steps.");
+                    } else {
+                        ui.heading("open a drum clip");
+                    }
+                    if !self.drum_clip_picker(ui, entry == DrumEntry::Multiple) && entry == DrumEntry::ChooseClip {
+                        if self.view == View::Session {
+                            ui.label("load drum rack on a MIDI track, then add a MIDI clip to an empty slot.");
+                        } else {
+                            ui.label("drag drum rack from the library to empty track space, then select its MIDI clip.");
+                        }
+                    }
+                }
+                DrumEntry::Ready { .. } => {}
+            }
+        });
+    }
+
+    fn drum_clip_picker(&mut self, ui: &mut egui::Ui, selected_only: bool) -> bool {
+        let meter = daw_core::meter::MeterTimeline::new(
+            self.project.time_signature, &self.project.meter_changes,
+        );
+        let mut choices = Vec::new();
+        let mut add = |track: &Track, clip: &Clip, scene: Option<(usize, u64)>| {
+            if !matches!(clip.kind, ClipKind::Midi(_)) || clip.session_capture.is_some()
+                || selected_only && !self.arrangement_clip_selected(clip.id)
+            {
+                return;
+            }
+            let placement = scene.map_or_else(
+                || {
+                    let tick = clip.start.ticks();
+                    let (bar, start, signature) = meter.bar_at_tick(tick);
+                    let beat = 4 * PPQ / i64::from(signature.denominator);
+                    let offset = tick - start;
+                    format!("bar {}.{}.{:03}", bar + 1, offset / beat + 1, offset % beat)
+                },
+                |(index, _)| format!("scene {}", index + 1),
+            );
+            choices.push((track.id, clip.id, scene.map(|(_, id)| id), format!("{} · {placement}", track.name)));
+        };
+        for track in &self.project.tracks {
+            if self.native_kind(track.id) != Some(NativeKind::DrumRack) {
+                continue;
+            }
+            if self.view == View::Arrangement {
+                for clip in &track.clips {
+                    add(track, clip, None);
+                }
+            } else if let Some(session) = &self.project.session {
+                for (index, &scene) in session.scenes.iter().enumerate() {
+                    if let Some(clip) = track.session_slots.get(&scene) {
+                        add(track, clip, Some((index, scene)));
+                    }
+                }
+            }
         }
-        if eg_key(ui, "editor-view-steps", size, "STEPS", steps, EgKeyStyle::Toggle)
-            .help("STEP SEQUENCER", "show this drum clip as a step grid: one row per pad, one column per grid step.").clicked() {
-            self.set_clip_step_view(clip.id, true);
+        if choices.is_empty() {
+            return false;
         }
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("drum_clip_picker")
+            .selected_text("choose a drum clip")
+            .show_ui(ui, |ui| {
+                eg_menu_body(ui);
+                for (track, clip, scene, label) in choices {
+                    if ui.selectable_label(false, label).clicked() {
+                        chosen = Some((track, clip, scene));
+                        ui.close();
+                    }
+                }
+            });
+        if let Some((track, clip, scene)) = chosen {
+            if let Some(scene) = scene {
+                self.selected_track = Some(track);
+                self.selected_clip = Some(clip);
+                self.session_slot = Some((track, scene));
+                self.piano_selected = None;
+            } else {
+                self.select_arrangement_clip(track, clip, false, false);
+            }
+            self.select_detail_tab(Detail::DrumSequencer);
+        }
+        true
     }
 
     /// Apply one cell edit to the live project. Deleting notes shifts note
@@ -1125,6 +1247,87 @@ mod step_sequencer_tests {
 
     fn observe(studio: &mut Studio) {
         studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+    }
+
+    #[test]
+    fn drum_sequencer_tab_shares_notes_and_respects_multi_frozen_and_session_targets() {
+        let (mut studio, ctx, track, clip) = drum_studio();
+        studio.clear_arrangement_selection();
+        let original = studio.project.clone();
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert!(studio.drum_entry() == DrumEntry::ChooseClip);
+        assert_eq!(studio.project, original);
+
+        studio.select_arrangement_clip(track, clip, false, false);
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert_eq!(studio.displayed_detail(), Detail::DrumSequencer);
+        let before_hits = notes(&studio, clip);
+        let geometry_frame = |studio: &mut Studio, events, modifiers| {
+            ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+                events,
+                modifiers,
+                ..Default::default()
+            }, |ctx| studio.detail_panel(ctx))
+        };
+        geometry_frame(&mut studio, vec![], egui::Modifiers::NONE);
+        let output = geometry_frame(&mut studio, vec![], egui::Modifiers::NONE);
+        let tab = |label| output.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == label
+            {
+                Some(text.visual_bounding_rect().center())
+            } else {
+                None
+            }
+        }).unwrap();
+        let piano = tab("PIANO ROLL / CLIP");
+        let drum = tab("DRUM SEQUENCER");
+        let channel = tab("CHANNEL");
+        assert!(piano.x < drum.x && drum.x < channel.x);
+        assert!((piano.y - drum.y).abs() < 3.0 && (drum.y - channel.y).abs() < 3.0);
+
+        let grid = studio.step_ui.geometry;
+        for (step, modifiers) in [(0, egui::Modifiers::NONE), (2, egui::Modifiers::SHIFT)] {
+            let at = grid.cell_center(0, step);
+            geometry_frame(&mut studio, vec![Event::PointerMoved(at), button(at, true, modifiers)], modifiers);
+            geometry_frame(&mut studio, vec![button(at, false, modifiers)], modifiers);
+        }
+        let edited = notes(&studio, clip);
+        assert_eq!(edited.len(), before_hits.len() + 2);
+        assert!(edited[0].velocity < edited[1].velocity);
+        studio.select_detail_tab(Detail::Clip);
+        assert_eq!(studio.piano_editable_clip().map(|clip| clip.id), Some(clip));
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert_eq!(notes(&studio, clip), edited);
+
+        let first = studio.project.tracks.iter().find(|t| t.id == track).unwrap().clips[0].id;
+        studio.select_arrangement_clip(track, first, true, false);
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert!(studio.drum_entry() == DrumEntry::Multiple);
+        assert!(studio.piano_editable_clip().is_none());
+
+        studio.select_arrangement_clip(track, clip, false, false);
+        let track_data = studio.project.track_mut(track).unwrap();
+        track_data.frozen = Some(daw_core::FrozenRender { path: "frozen.wav".into(), frames: 48_000 });
+        let mut session_clip = track_data.clips.iter().find(|item| item.id == clip).unwrap().clone();
+        session_clip.id = clip + 1;
+        assert!(studio.drum_entry() == DrumEntry::Frozen(track));
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert!(studio.project.track_mut(track).unwrap().frozen.is_some());
+        assert_eq!(notes(&studio, clip), edited);
+
+        studio.view = View::Session;
+        let scene = studio.project.session.as_ref().unwrap().scenes[0];
+        studio.selected_clip = Some(session_clip.id);
+        studio.project.track_mut(track).unwrap().session_slots.insert(scene, session_clip);
+        studio.show_clip_envelopes = true;
+        studio.detail = Detail::Clip;
+        assert_eq!(studio.displayed_detail(), Detail::Clip);
+        studio.select_detail_tab(Detail::DrumSequencer);
+        assert_eq!(studio.displayed_detail(), Detail::DrumSequencer);
+        assert!(!studio.show_clip_envelopes);
+        assert_eq!(notes(&studio, clip + 1), edited);
     }
 
     #[test]

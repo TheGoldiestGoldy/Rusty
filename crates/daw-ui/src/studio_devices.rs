@@ -491,17 +491,17 @@ impl Studio {
             return;
         };
         let indices: Vec<_> = (0..self.effect_chain(id).map_or(0, Vec::len)).collect();
-        let _ = self.draw_effect_cards(ui, id, &indices, false);
+        self.draw_effect_cards(ui, id, &indices, false);
     }
 
-    fn draw_effect_cards(
-        &mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], ordered_drop: bool,
-    ) -> Option<(TrackEffectRef, LibraryItem)> {
-        let effects = self.effect_chain(id)?;
+    fn draw_effect_cards(&mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], in_channel: bool) {
+        let Some(effects) = self.effect_chain(id) else { return };
+        let effect_uids: Vec<_> = indices.iter().filter_map(|&index| {
+            effects.get(index).map(|effect| (index, effect.uid))
+        }).collect();
         let count = effects.len();
         let structure_before = effect_chain_structure(effects);
         let master = id == MASTER_CHANNEL_KEY;
-        let mut drop = None;
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
@@ -523,46 +523,32 @@ impl Studio {
             .filter(|_| !master)
             .map(|slot| sidechain_choices(&self.project, id, slot))
             .collect();
-        let group_order = ordered_drop.then(|| self.project.tracks.iter().find(|track| track.id == id))
+        let group_order = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id))
             .flatten().filter(|track| track_accepts_native_rack_groups(track))
             .map(|track| track.resolved_device_chain().effects);
         let editing = self.recorder.is_none() && self.midi_take.is_none();
         // Preset strip state per card, read before the chain is borrowed.
-        let effect_uids: Vec<u64> = self.effect_chain(id)?.iter().map(|effect| effect.uid).collect();
         self.ensure_presets_loaded();
         let mut preset_infos: HashMap<usize, PresetStripInfo> = HashMap::new();
-        for (index, uid) in effect_uids.iter().enumerate() {
+        for (index, uid) in effect_uids {
             if let Some(info) = self.preset_info(
-                PresetTarget::Effect { track: id, uid: *uid },
+                PresetTarget::Effect { track: id, uid },
                 editing,
             ) {
                 preset_infos.insert(index, info);
             }
         }
-        if !editing {
+        if !editing && !in_channel {
             ui.weak("finish the take to edit this chain.");
         }
         if let Some(chain) = self.effect_chain_mut(id) {
-            // The chain reads left to right like the signal: one device card
-            // per insert, side by side, scrolling sideways when it overflows.
-            egui::ScrollArea::horizontal()
-                .id_salt(("fx_chain_row", id, indices.first().copied()))
-                .auto_shrink([false, true])
-                .show(ui, |ui| ui.horizontal_top(|ui| {
+            let mut draw_cards = |ui: &mut egui::Ui| {
             for (column, &index) in indices.iter().enumerate() {
                 let Some(effect) = chain.get_mut(index) else { continue };
                 if column > 0 {
-                    if ordered_drop {
-                        let (gap, _) = ui.allocate_exact_size(Vec2::new(18.0, ui.available_height().max(28.0)), Sense::hover());
-                        ui.painter().text(gap.center_top(), egui::Align2::CENTER_TOP, "→", eg_mono(14.0), EG_ASH);
-                        if let Some(item) = library_effect_drop_on(ui, gap) {
-                            drop = Some((TrackEffectRef::Builtin(effect.uid), item));
-                        }
-                    } else {
-                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
-                    }
+                    ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
                 }
-                let card_width = fx_card_width(effect.kind);
+                let card_width = if in_channel { ui.available_width() } else { fx_card_width(effect.kind) };
                 let card_uid = effect.uid;
                 let card_kind = effect.kind;
                 let values_before = effect.param_values();
@@ -607,6 +593,7 @@ impl Studio {
                             ui.label(egui::RichText::new("BYPASSED")
                                 .font(eg_mono(9.0)).color(EG_SMOKE));
                         }
+                        if !in_channel {
                         ui.add_space(5.0);
                         if ui
                             .add_enabled(column > 0, egui::Button::new("◀"))
@@ -621,6 +608,7 @@ impl Studio {
                             .clicked()
                         {
                             operation = Some((index, Some(indices[column + 1])));
+                        }
                         }
                         if ui
                             .button("remove")
@@ -834,7 +822,15 @@ impl Studio {
                     }
                 }
             }
-                }));
+            };
+            if in_channel {
+                draw_cards(ui);
+            } else {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("fx_chain_row", id))
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.horizontal_top(draw_cards));
+            }
         }
         self.spatial_ui.readers = analysis_readers;
         if let Some(error) = impulse_error {
@@ -897,11 +893,12 @@ impl Studio {
         if let Some((uid, param)) = native_lane {
             self.show_native_effect_lane_index(ui.ctx(), id, uid, param);
         }
-        ui.add_space(3.0);
-        ui.label(egui::RichText::new(
-            "device settings are saved with the project. knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
-            .color(STUDIO_DIM).size(10.0));
-        drop
+        if !in_channel {
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(
+                "device settings are saved with the project. knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
+                .color(STUDIO_DIM).size(10.0));
+        }
     }
 }
 

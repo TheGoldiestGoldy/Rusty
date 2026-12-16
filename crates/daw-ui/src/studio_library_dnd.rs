@@ -128,10 +128,10 @@ impl Studio {
     /// Apply a dropped Library item to `target` (a track id), or to a new
     /// track when dropped on empty Arrangement space.
     fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
-        self.apply_library_drop_before(target, item, None);
+        self.apply_library_drop_at(target, item, TrackPluginPosition::Auto);
     }
 
-    fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
+    fn apply_library_drop_at(&mut self, target: Option<u64>, item: LibraryItem, position: TrackPluginPosition) {
         if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
             return;
         }
@@ -193,12 +193,12 @@ impl Studio {
                 self.load_native_device(target, bank);
             }
             LibraryItem::Effect(kind) => {
-                self.add_builtin_effect_before(kind, before);
+                self.add_builtin_effect_before(kind, position.before());
             }
             LibraryItem::MidiEffect(kind) => {
                 self.add_midi_effect(kind);
             }
-            LibraryItem::Plugin(path) => self.request_plugin_insert_before(path, before),
+            LibraryItem::Plugin(path) => self.request_plugin_insert_at(path, position),
             LibraryItem::Sample(path) => {
                 if target.is_none() {
                     self.selected_track = None;
