@@ -173,6 +173,7 @@ Reuse these before drawing anything new. To add a glyph, character or painter, p
 | `eg_scope` (589) | honest waveform polyline (book R10) |
 | `eg_list_row` (643) | list row |
 | `eg_gain_reduction_vu` (`studio_devices.rs:1097`) | gain-reduction needle from real telemetry |
+| `studio_oled.rs::oled_scene` | H09 toolbar only, 64 × 24. Beat cat, fern, tunnel, orbit, paper fan, ripple, loom, moon, staircase, spirograph, comet, kite, dominoes, kaleidoscope, jump rope, seed pod, folded cube, pendulums, fireflies and vinyl. The cat is a scene, with no mascot role. |
 
 Characters: none approved yet. Until the owner approves one, empty states use a quiet object (an empty crate, a resting reel) rather than a new mascot on each screen.
 

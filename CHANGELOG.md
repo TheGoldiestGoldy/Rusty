@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 16 December 2026 · H09 toolbar display
+
+- A small drawing follows the bar when the toolbar has space. The display yields to recording and stays still with reduced motion.
+
 ## 14 December 2026 · H02 playback routes
 
 - ALSA startup respects the saved rate. Settings can switch a failed raw PCM to its matching plughw profile with explicit confirmation.
