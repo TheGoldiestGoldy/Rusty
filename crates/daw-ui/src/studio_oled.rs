@@ -2,10 +2,14 @@
 // The small toolbar OLED: one sparse, original dot-grid drawing at a time.
 //
 // This painter is deliberately independent of the audio graph. Musical phase
-// selects the pose while playing; the stopped pose uses only egui's UI clock.
+// selects the pose while playing, except for the Moon's slower UI-clock phase.
+// The stopped pose uses only egui's UI clock.
 
 const OLED_IDLE_CYCLE: f64 = 4.0;
 const OLED_IDLE_TIMEOUT: f64 = 60.0;
+const OLED_MOON_CYCLE: f64 = 2.0;
+const OLED_IDLE_REPAINT: Duration = Duration::from_millis(250);
+const OLED_TRANSITION_REPAINT: Duration = Duration::from_millis(34);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum OledScene {
@@ -160,6 +164,13 @@ impl OledState {
         let reveal = self
             .transition
             .map_or(1.0, |start| ((now - start) / 0.09).clamp(0., 1.) as f32);
+        // A short, fast bar can wrap several times per second. Keep the Moon's
+        // changing lit area on a slow clock while scene changes stay on downbeats.
+        let phase = if self.bag[self.index] == OledScene::Moon {
+            (now.rem_euclid(OLED_MOON_CYCLE) / OLED_MOON_CYCLE) as f32
+        } else {
+            phase
+        };
         (phase, reveal, position.is_none())
     }
 
@@ -178,7 +189,15 @@ impl OledState {
         ui.painter_at(rect)
             .add(egui::Shape::mesh(grid.mesh(rect.min, step)));
         if repaint {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
+            let interval = if reveal < 1.0 {
+                OLED_TRANSITION_REPAINT
+            } else {
+                OLED_IDLE_REPAINT
+            };
+            // egui subtracts the predicted frame time from delayed requests.
+            let predicted = ui.input(|input| Duration::try_from_secs_f32(input.predicted_dt));
+            ui.ctx()
+                .request_repaint_after(interval + predicted.unwrap_or_default());
         }
     }
 }
@@ -665,6 +684,21 @@ mod oled_tests {
     }
 
     #[test]
+    fn moon_phase_stays_slow_across_fast_short_bars() {
+        let mut state = OledState::new(42);
+        state.bag[0] = OledScene::Moon;
+        state.transition = Some(0.);
+        for (now, bar, bar_phase) in [(0.0, 0, 0.9), (0.125, 1, 0.1), (0.25, 2, 0.9)] {
+            let (phase, _, _) = state.pose(now, Some((bar, bar_phase)), false, false);
+            assert_eq!(state.index, 0);
+            assert_eq!(phase, (now / 2.) as f32);
+        }
+        let stopped = state.pose(0.375, None, false, false);
+        assert_eq!(stopped.0, 0.1875);
+        assert_eq!(state.pose(0.5, None, false, true), (0.36, 1., false));
+    }
+
+    #[test]
     fn still_and_timeout_hold_even_when_other_widgets_repaint() {
         let mut state = OledState::new(7);
         state.pose(1., None, true, false);
@@ -758,9 +792,11 @@ mod oled_tests {
         assert_eq!(held.1, Duration::MAX);
         assert_eq!(held, draw(12., false, true));
         let animated = draw(13., false, false);
-        assert!(animated.1 <= Duration::from_millis(33));
+        assert_eq!(animated.1, OLED_IDLE_REPAINT);
         assert_ne!(animated.0, draw(14., false, false).0);
-        draw(15., true, false);
+        assert_eq!(draw(17., false, false).1, OLED_TRANSITION_REPAINT);
+        assert_eq!(draw(17.12, false, false).1, OLED_IDLE_REPAINT);
+        draw(18., true, false);
         assert_eq!(draw(19., true, false), (None, Duration::MAX));
         draw(70., false, false);
         assert_eq!(draw(80., false, false).1, Duration::MAX);
