@@ -625,7 +625,7 @@ const PAD_SWING_GRIDS: [(daw_core::GrooveGrid, &str); 2] = [
     (daw_core::GrooveGrid::Eighth, "swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
 ];
 
-/// Small flat key on the light chassis with an ember LED when `on`.
+/// Small flat chassis key with an ember LED when `on`.
 fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -633,21 +633,30 @@ fn chassis_key(ui: &mut egui::Ui, label: &str, on: bool, width: f32) -> egui::Re
         return response;
     }
     let painter = ui.painter_at(rect.expand(6.0));
+    let dark_panel = ui.visuals().override_text_color == Some(EG_BONE);
     let pressed = response.is_pointer_button_down_on();
     let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
-    if !pressed {
+    if !pressed && !dark_panel {
         painter.rect_filled(body.translate(Vec2::new(0.0, 1.5)), 3.0, CHASSIS_EDGE);
     }
-    let fill = if response.hovered() { Color32::WHITE } else { CHASSIS_KEY };
+    let (fill, edge, ink) = if dark_panel {
+        let fill = if pressed { EG_EMBER_LO } else if response.hovered() {
+            Color32::from_rgb(17, 17, 19)
+        } else { EG_VOID };
+        (fill, Stroke::new(1.5_f32, EG_LINE2), EG_BONE)
+    } else {
+        let fill = if response.hovered() { Color32::WHITE } else { CHASSIS_KEY };
+        (fill, Stroke::new(1.0_f32, CHASSIS_EDGE), EG_CHASSIS_INK)
+    };
     painter.rect_filled(body, 3.0, fill);
-    painter.rect_stroke(body, 3.0, Stroke::new(1.0_f32, CHASSIS_EDGE), egui::StrokeKind::Inside);
+    painter.rect_stroke(body, 3.0, edge, egui::StrokeKind::Inside);
     let led_room = if width >= 34.0 { 8.0 } else { 0.0 };
     painter.text(
         body.center() - Vec2::new(led_room * 0.5, 0.0),
         egui::Align2::CENTER_CENTER,
         label,
         eg_mono(9.5),
-        if on { EG_EMBER } else { EG_CHASSIS_INK },
+        if on { EG_EMBER } else { ink },
     );
     if led_room > 0.0 {
         eg_led(&painter, Pos2::new(body.right() - 7.0, body.center().y), on, EG_EMBER);
