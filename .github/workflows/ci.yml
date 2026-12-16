@@ -34,12 +34,18 @@ jobs:
           toolchain: 1.97.0
           components: rustfmt, clippy
       - name: Dependency licences, bans, sources and RustSec advisories
-        uses: EmbarkStudios/cargo-deny-action@v2
-        with:
-          # deny.toml deliberately checks the default feature graph; the
-          # action's default --all-features would pull the opt-in rt-guard
-          # dev dependency and is not the shipped configuration.
-          arguments: ""
+        # Audit the default feature graph, matching the shipped configuration.
+        run: |
+          set -euo pipefail
+          audit_dir=$(mktemp -d)
+          trap 'rm -rf -- "$audit_dir"' EXIT
+          release=cargo-deny-0.22.2-x86_64-unknown-linux-musl
+          archive="$audit_dir/$release.tar.gz"
+          curl --fail --silent --show-error --location --retry 3 \
+            --output "$archive" "https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/$release.tar.gz"
+          printf "%s  %s\n" 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$audit_dir" "$release/cargo-deny"
+          "$audit_dir/$release/cargo-deny" --log-level warn --manifest-path ./Cargo.toml check
       - name: Compliance guard fixture tests
         run: python3 -m unittest discover -s scripts/tests -v
       - name: Source headers and content provenance
