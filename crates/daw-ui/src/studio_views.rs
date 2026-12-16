@@ -368,6 +368,8 @@ const TOP_BAR_COMPACT_BELOW: f32 = 1640.0;
 /// Below this the keys, LCDs and scope trim further so the readout still
 /// fits at 1280 px next to the BEATS/BAR and BEAT VALUE block.
 const TOP_BAR_NARROW_BELOW: f32 = 1460.0;
+/// Room for the grid keys, output picker and label, project field and Save.
+const TOP_BAR_INLINE_PROJECT_WIDTH: f32 = 640.0;
 
 impl TopBarMetrics {
     fn readout_columns(lcd: Rect) -> [Rect; 2] {
@@ -944,7 +946,7 @@ impl Studio {
                 });
                 ui.add_space(4.0);
                 // Keep the narrow layout stable when playback exposes additional controls.
-                let split_controls = ui.available_width() < 1500.0;
+                let mut split_controls = ui.available_width() < 1500.0;
                 // ---- Menus, track controls and seek
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
@@ -1127,6 +1129,9 @@ impl Studio {
                     }
                     if (response.drag_stopped() || (response.changed() && !response.dragged()))
                         && let Some(target) = self.seek_preview_frame.take() { self.seek_to_frame(target); }
+                    // Capture, OVR and Session playback actions can use the space
+                    // that the grid and project controls need on a regular row.
+                    split_controls |= ui.available_width() < TOP_BAR_INLINE_PROJECT_WIDTH;
                     if !split_controls && self.grid_and_project_controls(ui, recording) {
                         action = Some("save");
                     }
@@ -3299,32 +3304,39 @@ mod track_lane_context_tests {
     }
 
     #[test]
-    fn narrow_session_playback_keeps_output_clear_of_grid_controls() {
+    fn session_playback_keeps_output_clear_of_grid_controls() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Session;
         studio.playback_view = View::Session;
         studio.playing = true;
+        studio.dirty = true;
+        studio.project.name = "Long MiXeD project name for the Session toolbar".into();
         studio.project.tracks = vec![Track::new(73, "Keys", TrackKind::Midi)];
         studio.selected_track = Some(73);
-        let input = || egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
-            ..Default::default()
-        };
-        // TopBottomPanel learns the toolbar height on the first frame.
-        let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
-        let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
-        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) =>
-                Some((text.galley.text(), text.visual_bounding_rect())),
-            _ => None,
-        }).collect();
-        let label = |name| labels.iter().find(|(text, _)| text.trim() == name)
-            .unwrap_or_else(|| panic!("missing {name}: {labels:?}")).1;
-        let adapt = label("ADAPT");
-        let output = label("OUTPUT");
-        assert!(adapt.right() + EG_GRID < output.left());
-        assert!(label("back to arrangement").bottom() < adapt.top());
+        for width in [1280.0, 1499.0, 1500.0, 1526.0, 1540.0, 1920.0] {
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 800.0))),
+                ..Default::default()
+            };
+            // TopBottomPanel learns the toolbar height on the first frame.
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) =>
+                    Some((text.galley.text(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let label = |name| labels.iter().find(|(text, _)| text.trim() == name)
+                .unwrap_or_else(|| panic!("{width}: missing {name}: {labels:?}")).1;
+            let adapt = label("ADAPT");
+            let output = label("OUTPUT");
+            assert!(adapt.right() + EG_GRID < output.left(),
+                "{width}: ADAPT {adapt:?} runs into OUTPUT {output:?}");
+            if width <= 1500.0 {
+                assert!(label("back to arrangement").bottom() < adapt.top());
+            }
+        }
     }
 
     #[test]
