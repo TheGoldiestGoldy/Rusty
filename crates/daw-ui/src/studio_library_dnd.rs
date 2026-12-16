@@ -107,6 +107,12 @@ fn library_drop_payload_on(ui: &egui::Ui, rect: Rect, item: &LibraryItem, fits: 
 /// A narrow slot between cards gets the drop before the whole channel does.
 fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<Result<LibraryItem, &'static str>> {
     let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
+    // These items use the enclosing track target even when released over an audio effect gap.
+    if matches!(&*item,
+        LibraryItem::MidiEffect(_) | LibraryItem::Midi(_) | LibraryItem::Sample(_) | LibraryItem::FactorySample(..))
+    {
+        return None;
+    }
     let fits = matches!(&*item, LibraryItem::Effect(_))
         || matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some());
     let item = library_drop_payload_on(ui, rect, &item, fits)?;

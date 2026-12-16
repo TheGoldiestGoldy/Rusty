@@ -865,17 +865,16 @@ mod channel_tests {
     }
 
     #[test]
-    fn instrument_drop_is_consumed_by_an_effect_gap_without_reaching_the_channel() {
+    fn effect_gap_rejects_instruments_and_preserves_track_drops() {
         let ctx = eg_test_context();
         let gap = Rect::from_min_size(Pos2::new(60.0, 40.0), Vec2::new(20.0, 200.0));
-        let item = LibraryItem::Native(DRUM_RACK_BANK);
-        let drop_at = |position| {
+        let drop_at = |position, kind, item: LibraryItem| {
             let mut drop = None;
             let mut draw = |events| {
                 let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         drop = library_effect_drop_on(ui, gap)
-                            .or_else(|| library_drop_on(ui, ui.max_rect(), Some(TrackKind::Midi)).map(Ok));
+                            .or_else(|| library_drop_on(ui, ui.max_rect(), Some(kind)).map(Ok));
                     });
                 });
             };
@@ -890,8 +889,18 @@ mod channel_tests {
             draw(vec![button(false)]);
             drop
         };
-        assert_eq!(drop_at(gap.center()), Some(Err("drop an audio effect in the gap")));
-        assert_eq!(drop_at(Pos2::new(125.0, 100.0)), Some(Ok(item)));
+        let instrument = LibraryItem::Native(DRUM_RACK_BANK);
+        assert_eq!(drop_at(gap.center(), TrackKind::Midi, instrument.clone()),
+            Some(Err("drop an audio effect in the gap")));
+        assert_eq!(drop_at(Pos2::new(125.0, 100.0), TrackKind::Midi, instrument.clone()), Some(Ok(instrument)));
+
+        for (kind, item) in [
+            (TrackKind::Midi, LibraryItem::MidiEffect(MidiEffectKind::Pitch)),
+            (TrackKind::Midi, LibraryItem::Midi("notes.mid".into())),
+            (TrackKind::Audio, LibraryItem::Sample("kick.wav".into())),
+        ] {
+            assert_eq!(drop_at(gap.center(), kind, item.clone()), Some(Ok(item)));
+        }
     }
 
     #[test]
