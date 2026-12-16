@@ -248,11 +248,8 @@ impl Studio {
             self.piano_insertion = None;
         }
         let owned = selection.piano_note_owned
-            && self.detail == Detail::Clip
             && self.edit_focus == EditFocus::Clips
-            && self
-                .selected_clip_pair()
-                .is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)));
+            && self.midi_detail_open();
         self.piano_note_owned = owned;
         self.piano_keyboard_focus = owned;
     }
@@ -353,7 +350,6 @@ impl Studio {
             && ctx.input(|input| input.pointer.any_pressed())
             && self.piano_note_owned
             && self.edit_focus == EditFocus::Clips
-            && self.detail == Detail::Clip
             && self.midi_detail_open()
         {
             self.piano_keyboard_focus = true;

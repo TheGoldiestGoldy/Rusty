@@ -4,7 +4,7 @@
 // comes first, followed by the effects. Library drops can target any gap.
 
 /// One device card in the CHANNEL tab, in signal order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ChannelCard {
     /// The audio track's input: drop-down and meter.
     Input,
@@ -55,18 +55,78 @@ fn channel_device_count(track: &Track) -> usize {
         .count()
 }
 
-fn channel_instrument_card_height(
-    zone_height: f32,
-    has_instrument: bool,
-    devices: usize,
-) -> Option<f32> {
-    has_instrument.then(|| {
-        if devices > 0 {
-            (zone_height * 0.58).max(120.0)
-        } else {
-            (zone_height - 22.0).max(60.0)
+const CHANNEL_SCROLL_SOURCE: egui::scroll_area::ScrollSource = egui::scroll_area::ScrollSource {
+    drag: false,
+    ..egui::scroll_area::ScrollSource::ALL
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ChannelEffectDrag {
+    track: u64,
+    effect: TrackEffectRef,
+}
+
+#[derive(Clone, Default)]
+struct ChannelStrip {
+    effects: Vec<TrackEffectRef>,
+    selected: Option<TrackEffectRef>,
+    max_offset: f32,
+    reveal: Option<TrackEffectRef>,
+}
+
+impl ChannelCard {
+    fn width(self, track: &Track) -> f32 {
+        match self {
+            Self::Input => 292.0,
+            Self::Instrument if track.instrument.is_none() => EG_CARD_SIZE.x,
+            Self::Instrument | Self::InstrumentRack(_) | Self::Rack(_) => 540.0,
+            Self::MidiEffect(_) => 500.0,
+            Self::Plugin(_) | Self::PluginInstrument(_) => 424.0,
+            Self::Effect(index) => fx_card_width(track.effects[index].kind) + 10.0,
         }
-    })
+    }
+
+    fn effect(self, track: &Track) -> Option<TrackEffectRef> {
+        match self {
+            Self::Effect(index) => Some(track.effect_ref(TrackEffectSlot::Builtin(index))),
+            Self::Plugin(index) => Some(track.effect_ref(TrackEffectSlot::Plugin(index))),
+            Self::Rack(index) => Some(track.effect_ref(TrackEffectSlot::Rack(index))),
+            _ => None,
+        }
+    }
+}
+
+fn channel_gap(ui: &mut egui::Ui, height: f32, last: bool) -> Rect {
+    let (gap, response) = ui.allocate_exact_size(Vec2::new(22.0, height), Sense::hover());
+    response.on_hover_text(if last { "drop at the end of the chain" } else { "drop before this device" });
+    ui.painter_at(gap).text(
+        gap.center_top() + Vec2::new(0.0, 10.0),
+        egui::Align2::CENTER_CENTER,
+        if last { "+" } else { "→" },
+        eg_mono(12.0),
+        EG_ASH,
+    );
+    gap
+}
+
+fn channel_move_target(
+    ui: &egui::Ui,
+    rect: Rect,
+    track: u64,
+    before: Option<TrackEffectRef>,
+) -> Option<TrackEffectRef> {
+    let payload = egui::DragAndDrop::payload::<ChannelEffectDrag>(ui.ctx())?;
+    if payload.track != track || Some(payload.effect) == before
+        || !ui.rect_contains_pointer(rect)
+    {
+        return None;
+    }
+    ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.5_f32, EG_COBALT), egui::StrokeKind::Inside);
+    if ui.input(|input| input.pointer.any_released()) {
+        egui::DragAndDrop::take_payload::<ChannelEffectDrag>(ui.ctx());
+        return Some(payload.effect);
+    }
+    None
 }
 
 impl Studio {
@@ -79,21 +139,15 @@ impl Studio {
             .selected_track
             .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
             .map(|track| {
-                (
-                    track.id,
-                    track.kind,
-                    channel_cards(track).into_iter().map(|card| {
-                        let before = match card {
-                            ChannelCard::Effect(index) => Some(track.effect_ref(TrackEffectSlot::Builtin(index))),
-                            ChannelCard::Plugin(index) => Some(track.effect_ref(TrackEffectSlot::Plugin(index))),
-                            ChannelCard::Rack(index) => Some(track.effect_ref(TrackEffectSlot::Rack(index))),
-                            _ => None,
-                        };
-                        (card, before)
-                    }).collect::<Vec<_>>(),
-                    track.instrument.is_some(),
-                    channel_device_count(track),
-                )
+                let mut midi_fx_shown = false;
+                let cards = channel_cards(track).into_iter().filter_map(|card| {
+                    // The MIDI FX editor already covers the whole ordered MIDI chain.
+                    if matches!(card, ChannelCard::MidiEffect(_)) && std::mem::replace(&mut midi_fx_shown, true) {
+                        return None;
+                    }
+                    Some((card, card.effect(track), card.width(track)))
+                }).collect::<Vec<_>>();
+                (track.id, track.kind, cards, track.instrument.is_some(), channel_device_count(track))
             })
         else {
             ui.centered_and_justified(|ui| {
@@ -116,95 +170,252 @@ impl Studio {
             && self.recorder.is_none() && self.midi_take.is_none();
         let group_shortcut = can_group && !ui.ctx().wants_keyboard_input()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G));
-        let group_button = can_group && ui.button("group").on_hover_text("group the selected devices (ctrl+g)").clicked();
-        if group_shortcut || group_button {
-            self.group_selected_native_devices(ui.ctx(), track_id);
-            return;
-        }
         let can_create_rack = self.project.tracks.iter().find(|track| track.id == track_id)
             .is_some_and(track_can_create_instrument_rack)
             && self.recorder.is_none() && self.midi_take.is_none();
-        if can_create_rack && ui.button("add instrument rack").clicked() {
+        let scroll_id = ui.make_persistent_id(egui::Id::new(("channel_chain", track_id)));
+        let strip_id = scroll_id.with("strip");
+        let ctx = ui.ctx().clone();
+        let saved_strip = ctx.data_mut(|data| data.get_temp::<ChannelStrip>(strip_id));
+        let effects: Vec<_> = cards.iter().filter_map(|(_, effect, _)| *effect).collect();
+        let reveal = saved_strip.as_ref().and_then(|old| {
+            old.reveal.or_else(|| effects.iter().copied().find(|effect| !old.effects.contains(effect)))
+        });
+        let mut strip = saved_strip.unwrap_or_default();
+        strip.reveal = None;
+        strip.selected = reveal.or(strip.selected).filter(|effect| effects.contains(effect));
+        strip.effects = effects;
+        let offset = egui::scroll_area::State::load(&ctx, scroll_id).map_or(0.0, |state| state.offset.x);
+        let mut scroll_by = 0.0;
+        let mut group = group_shortcut;
+        let mut create_rack = false;
+        ui.horizontal_wrapped(|ui| {
+            if ui.add_enabled(offset > 0.0, egui::Button::new("‹"))
+                .help("SCROLL LEFT", "show earlier devices. you can also scroll over the chain.").clicked()
+            {
+                scroll_by = 0.75 * ui.clip_rect().width();
+            }
+            if ui.add_enabled(offset + 1.0 < strip.max_offset, egui::Button::new("›"))
+                .help("SCROLL RIGHT", "show later devices. you can also scroll over the chain.").clicked()
+            {
+                scroll_by = -0.75 * ui.clip_rect().width();
+            }
+            if can_group && ui.button("group").on_hover_text("group the selected devices (ctrl+g)").clicked() {
+                group = true;
+            }
+            if can_create_rack && ui.button("add instrument rack").clicked() {
+                create_rack = true;
+            }
+        });
+        if group {
+            self.group_selected_native_devices(ui.ctx(), track_id);
+            return;
+        }
+        if create_rack {
             if let Err(error) = self.create_channel_instrument_rack(track_id) {
                 self.error = Some(error.into());
             }
             return;
         }
-        let zone = ui.available_rect_before_wrap();
+        let zone = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let mut drop = None;
-        egui::ScrollArea::vertical().id_salt(("channel_chain", track_id)).show(ui, |ui| {
-            let mut cards = cards.into_iter().peekable();
-            while let Some((card, before)) = cards.next() {
-                if let Some(before) = before {
-                    let (gap, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
-                    ui.painter().text(gap.left_center(), egui::Align2::LEFT_CENTER, "↓", eg_mono(12.0), EG_ASH);
+        let mut move_effect = None;
+        let can_reorder = self.plugin_graph_editable() && strip.effects.len() > 1;
+        let scroll = egui::ScrollArea::horizontal()
+            .id_salt(("channel_chain", track_id))
+            .scroll_source(CHANNEL_SCROLL_SOURCE)
+            .animated(ctx.style().animation_time > 0.0)
+            .auto_shrink([false, false])
+            .min_scrolled_height(0.0)
+            .show(ui, |ui| {
+                let height = ui.available_height().max(0.0);
+                if scroll_by != 0.0 {
+                    ui.scroll_with_delta(Vec2::new(scroll_by, 0.0));
+                }
+                ui.horizontal_top(|ui| {
+                    for (card, effect, width) in cards {
+                        if effect.is_some() {
+                            let gap = channel_gap(ui, height, false);
+                            if let Some(item) = library_effect_drop_on(ui, gap) {
+                                drop = Some((effect, item));
+                            }
+                            if can_reorder && let Some(source) = channel_move_target(ui, gap, track_id, effect) {
+                                move_effect = Some((source, effect));
+                            }
+                        }
+                        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
+                        let mut column = ui.new_child(egui::UiBuilder::new()
+                            .id(scroll_id.with(("card", effect, effect.is_none().then_some(card))))
+                            .max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                        column.set_clip_rect(ui.clip_rect().intersect(rect));
+                        let mut show_card = effect.is_some() && reveal == effect;
+                        if let Some(effect) = effect {
+                            let grip = column.add_sized(Vec2::new(26.0, 24.0), egui::Button::new("↔")
+                                .selected(strip.selected == Some(effect))
+                                .sense(if can_reorder { Sense::click_and_drag() } else { Sense::click() }))
+                                .help("DEVICE POSITION", "drag to a gap, or focus this grip and use left and right to move the device.");
+                            if grip.clicked() {
+                                grip.request_focus();
+                            }
+                            if grip.clicked() || grip.gained_focus() {
+                                self.focus_detail();
+                                strip.selected = Some(effect);
+                                show_card = true;
+                            }
+                            if can_reorder {
+                                grip.dnd_set_drag_payload(ChannelEffectDrag { track: track_id, effect });
+                            }
+                            if grip.has_focus() && ui.input(|input| {
+                                !input.key_pressed(egui::Key::Tab) && [
+                                    egui::Key::ArrowLeft, egui::Key::ArrowRight,
+                                    egui::Key::ArrowUp, egui::Key::ArrowDown,
+                                ].into_iter().any(|key| input.key_pressed(key))
+                            }) {
+                                // Keep focus on the grip even on the first key
+                                // frame after a click. Tab still traverses widgets.
+                                ctx.memory_mut(|memory| memory.move_focus(egui::FocusDirection::None));
+                                let earlier = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft));
+                                let later = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight));
+                                if can_reorder && let Some(at) = strip.effects.iter().position(|entry| *entry == effect) {
+                                    if earlier && at > 0 {
+                                        move_effect = Some((effect, Some(strip.effects[at - 1])));
+                                    } else if later && at + 1 < strip.effects.len() {
+                                        move_effect = Some((effect, strip.effects.get(at + 2).copied()));
+                                    }
+                                }
+                            }
+                        } else {
+                            column.allocate_space(Vec2::new(26.0, 24.0));
+                        }
+                        if show_card {
+                            ui.scroll_to_rect(rect, None);
+                        }
+                        // A longer face can scroll inside its own column. Horizontal trackpad
+                        // input belongs to the outer chain unless this face itself overflows.
+                        column.style_mut().always_scroll_the_only_direction = false;
+                        let available = column.available_size().max(Vec2::ZERO);
+                        egui::ScrollArea::both()
+                            .id_salt("controls")
+                            .max_width(available.x)
+                            .max_height(available.y)
+                            .min_scrolled_width(0.0)
+                            .min_scrolled_height(0.0)
+                            .scroll_source(CHANNEL_SCROLL_SOURCE)
+                            .auto_shrink([false, false])
+                            .show(&mut column, |ui| self.draw_channel_card(ui, track_id, card, effect, has_instrument));
+                    }
+                    let gap = channel_gap(ui, height, true);
                     if let Some(item) = library_effect_drop_on(ui, gap) {
-                        drop = Some((before, item));
+                        drop = Some((None, item));
                     }
-                }
-                match card {
-                    ChannelCard::Input => self.channel_input_card(ui, track_id),
-                    ChannelCard::MidiEffect(_) => {
-                        while matches!(cards.peek(), Some((ChannelCard::MidiEffect(_), _))) {
-                            cards.next();
-                        }
-                        self.draw_midi_fx_chain(ui, zone.height());
+                    if can_reorder && let Some(source) = channel_move_target(ui, gap, track_id, None) {
+                        move_effect = Some((source, None));
                     }
-                    ChannelCard::Instrument => {
-                        if let Some(height) =
-                            channel_instrument_card_height(zone.height(), has_instrument, devices)
-                        {
-                            ui.allocate_ui(Vec2::new(ui.available_width(), height), |ui| {
-                                self.channel_instrument_card(ui, track_id, has_instrument);
-                            });
-                        } else {
-                            self.channel_instrument_card(ui, track_id, has_instrument);
-                        }
+                    if devices == 0 {
+                        eg_drop_slot(ui, "drop an effect or synth here");
                     }
-                    ChannelCard::Plugin(index) => self.channel_plugin_card(ui, track_id, index),
-                    ChannelCard::InstrumentRack(uid) => self.draw_native_rack_card(ui, track_id, uid),
-                    ChannelCard::PluginInstrument(index) => {
-                        self.channel_plugin_card(ui, track_id, index);
-                        let native_active = self.project.tracks.iter().find(|track| track.id == track_id)
-                            .and_then(|track| track.live_inserts.get(index)).is_none_or(|insert| {
-                                !insert.enabled || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
-                                    || self.live_plugin_errors.contains_key(&(track_id, index))
-                            });
-                        if native_active {
-                            self.channel_instrument_card(ui, track_id, has_instrument);
-                        } else {
-                            egui::CollapsingHeader::new("native fallback instrument")
-                                .id_salt(("channel_native_fallback", track_id)).show(ui, |ui| {
-                                    self.channel_instrument_card(ui, track_id, has_instrument);
-                                });
+                    // Let a dragged card or Library item reach gaps beyond the viewport.
+                    let clip = ui.clip_rect().intersect(zone);
+                    if (egui::DragAndDrop::has_payload_of_type::<LibraryItem>(&ctx)
+                        || egui::DragAndDrop::has_payload_of_type::<ChannelEffectDrag>(&ctx))
+                        && let Some(pointer) = ui.input(|input| input.pointer.hover_pos())
+                        && clip.contains(pointer)
+                    {
+                        let speed = 600.0 * ui.input(|input| input.stable_dt.min(0.05));
+                        let delta = if pointer.x < clip.left() + 22.0 && offset > 0.0 {
+                            speed
+                        } else if pointer.x > clip.right() - 22.0
+                            && ui.min_rect().right() > clip.right() + 1.0 {
+                            -speed
+                        } else { 0.0 };
+                        if delta != 0.0 {
+                            ui.scroll_with_delta_animation(Vec2::new(delta, 0.0), egui::style::ScrollAnimation::none());
                         }
                     }
-                    ChannelCard::Rack(_) => {
-                        if let Some(TrackEffectRef::Rack(uid)) = before {
-                            self.draw_native_rack_card(ui, track_id, uid);
-                        }
-                    }
-                    ChannelCard::Effect(index) => {
-                        let mut section = vec![index];
-                        while let Some((ChannelCard::Effect(index), _)) = cards.peek().copied() {
-                            section.push(index);
-                            cards.next();
-                        }
-                        if let Some(ordered) = self.draw_effect_cards(ui, track_id, &section, true) {
-                            drop = Some(ordered);
-                        }
-                    }
-                }
+                });
+            });
+        strip.max_offset = (scroll.content_size.x - scroll.inner_rect.width()).max(0.0);
+        if let Some((effect, before)) = move_effect
+            && self.move_channel_effect(track_id, effect, before)
+        {
+            // The source is now elsewhere. Resolve its screen rectangle in the next frame.
+            strip.selected = Some(effect);
+            strip.reveal = Some(effect);
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|data| data.insert_temp(strip_id, strip));
+        if let Some((before, result)) = drop {
+            match result {
+                Ok(item) => self.apply_library_drop_at(Some(track_id), item, DeviceInsertPosition::Effect(before)),
+                Err(message) => self.status = message.into(),
             }
-            if devices == 0 {
-                ui.add_space(6.0);
-                eg_drop_slot(ui, "drop an effect or synth here");
-            }
-        });
-        if let Some((before, item)) = drop {
-            self.apply_library_drop_before(Some(track_id), item, Some(before));
         } else if let Some(item) = library_drop_on(ui, zone, Some(kind)) {
             self.apply_library_drop(Some(track_id), item);
+        }
+    }
+
+    fn move_channel_effect(&mut self, track_id: u64, effect: TrackEffectRef, before: Option<TrackEffectRef>) -> bool {
+        if !self.plugin_graph_editable() || Some(effect) == before {
+            return false;
+        }
+        let Some(track) = self.project.track_mut(track_id) else { return false };
+        if self.view == View::Arrangement && track.frozen.is_some() {
+            return false;
+        }
+        let mut order = track.resolved_device_chain();
+        let Some(index) = order.effects.iter().position(|entry| *entry == effect) else { return false };
+        let destination = if let Some(before) = before {
+            let Some(index) = order.effects.iter().position(|entry| *entry == before) else { return false };
+            index
+        } else {
+            order.effects.len()
+        };
+        if destination == index + 1 {
+            return false;
+        }
+        order.effects.remove(index);
+        order.insert_effect(effect, before);
+        track.device_chain = Some(order);
+        self.dirty = true;
+        if !self.playing && self.driver.is_some() {
+            self.capture_live_plugin_states(Some(track_id));
+            self.park_driver();
+            self.start_monitor_driver();
+        } else {
+            self.restart_for_edit();
+        }
+        true
+    }
+
+    fn draw_channel_card(&mut self, ui: &mut egui::Ui, track_id: u64, card: ChannelCard, effect: Option<TrackEffectRef>, has_instrument: bool) {
+        match card {
+            ChannelCard::Input => self.channel_input_card(ui, track_id),
+            ChannelCard::MidiEffect(_) => self.draw_midi_fx_chain(ui, ui.available_height()),
+            ChannelCard::Instrument => self.channel_instrument_card(ui, track_id, has_instrument),
+            ChannelCard::Plugin(index) => self.channel_plugin_card(ui, track_id, index),
+            ChannelCard::InstrumentRack(uid) => self.draw_native_rack_card(ui, track_id, uid),
+            ChannelCard::PluginInstrument(index) => {
+                self.channel_plugin_card(ui, track_id, index);
+                let native_active = self.project.tracks.iter().find(|track| track.id == track_id)
+                    .and_then(|track| track.live_inserts.get(index)).is_none_or(|insert| {
+                        !insert.enabled || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
+                            || self.live_plugin_errors.contains_key(&(track_id, index))
+                    });
+                if native_active {
+                    self.channel_instrument_card(ui, track_id, has_instrument);
+                } else {
+                    egui::CollapsingHeader::new("native fallback instrument")
+                        .id_salt(("channel_native_fallback", track_id)).show(ui, |ui| {
+                            self.channel_instrument_card(ui, track_id, has_instrument);
+                        });
+                }
+            }
+            ChannelCard::Rack(_) => {
+                if let Some(TrackEffectRef::Rack(uid)) = effect {
+                    self.draw_native_rack_card(ui, track_id, uid);
+                }
+            }
+            ChannelCard::Effect(index) => self.draw_effect_cards(ui, track_id, &[index], true),
         }
     }
 
@@ -229,10 +440,10 @@ impl Studio {
                         .font(eg_mono(9.0))
                         .color(if armed { RECORDING_RED } else { EG_ASH }),
                 );
-                let (meter_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(180.0, 18.0), Sense::hover());
-                paint_input_meter(ui, meter_rect, track_id, input_meter.as_ref(), elapsed.as_deref());
             });
+            let (meter_rect, _) =
+                ui.allocate_exact_size(Vec2::new(180.0, 18.0), Sense::hover());
+            paint_input_meter(ui, meter_rect, track_id, input_meter.as_ref(), elapsed.as_deref());
         });
     }
 
@@ -345,14 +556,16 @@ impl Studio {
                     action = Some("toggle");
                 }
                 let name = saved.bundle.file_stem().unwrap_or_default().to_string_lossy();
+                let name_width = (ui.available_width() - 100.0).max(0.0);
                 let name_label = ui
-                    .add(
+                    .add_sized(
+                        Vec2::new(name_width, 22.0),
                         egui::Label::new(
                             egui::RichText::new(name.to_uppercase())
                                 .font(eg_display(13.0))
                                 .color(if saved.enabled { EG_PHOSPHOR } else { EG_SMOKE }),
                         )
-                        .sense(Sense::click()),
+                        .halign(egui::Align::Min).truncate().sense(Sense::click()),
                     )
                     .help(
                         "LIVE PLUG-IN",
@@ -368,11 +581,8 @@ impl Studio {
                 if name_label.double_clicked() && saved.enabled {
                     action = Some("editor");
                 }
-                ui.label(
-                    egui::RichText::new(if midi { "INSTRUMENT" } else { "PLUG-IN" })
-                        .font(eg_mono(9.0))
-                        .color(EG_ASH),
-                );
+                ui.label(egui::RichText::new(live_plugin_format(&saved.bundle).unwrap_or("PLUG-IN"))
+                    .font(eg_mono(9.0)).color(EG_ASH));
                 if ui
                     .button("remove")
                     .help("REMOVE", "remove the plug-in from this track.")
@@ -388,6 +598,9 @@ impl Studio {
                 self.apply_preset_action(preset_action);
             }
             ui.horizontal_wrapped(|ui| {
+                if midi {
+                    ui.label(egui::RichText::new("INSTRUMENT").font(eg_mono(9.0)).color(EG_ASH));
+                }
                 self.live_insert_status(ui, track_id, index, &saved, midi);
                 if failed && can_run && ui.button("reload")
                     .help("RELOAD", "restart this isolated worker with its last saved state.").clicked()
@@ -480,9 +693,6 @@ mod channel_tests {
 
     #[test]
     fn channel_shows_only_what_is_on_the_track() {
-        assert_eq!(channel_instrument_card_height(400.0, false, 1), None);
-        assert_eq!(channel_instrument_card_height(400.0, true, 1), Some(232.0));
-        assert_eq!(channel_instrument_card_height(400.0, true, 0), Some(378.0));
         assert_eq!(channel_device_count(&with_effects(TrackKind::Audio, 0, false)), 0);
         assert_eq!(channel_device_count(&with_effects(TrackKind::Audio, 1, false)), 1);
         assert_eq!(channel_device_count(&with_effects(TrackKind::Midi, 3, true)), 4);
@@ -509,21 +719,79 @@ mod channel_tests {
         for (kind, effects, plugin) in [
             (TrackKind::Audio, 0, false),
             (TrackKind::Audio, 1, false),
-            (TrackKind::Midi, 3, true),
+            (TrackKind::Audio, 3, true),
         ] {
             let mut track = with_effects(kind, effects, plugin);
             track.id = studio.next_id;
             studio.next_id += 1;
             studio.selected_track = Some(track.id);
             studio.project.tracks.push(track);
-            for _ in 0..3 {
-                let _ = ctx.run(
+            let mut frame = |width, events| {
+                ctx.run(
                     egui::RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 940.0))),
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 940.0))),
+                        events,
                         ..Default::default()
                     },
                     |ctx| studio.detail_panel(ctx),
-                );
+                )
+            };
+            for width in [1280.0, 1920.0] {
+                frame(width, Vec::new());
+                let output = frame(width, Vec::new());
+                let titles = |title| output.shapes.iter().filter_map(move |clipped| {
+                    if let egui::Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == title
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    } else {
+                        None
+                    }
+                });
+                let input = titles("INPUT").next().unwrap();
+                if effects > 0 {
+                    let eq = titles("EQ8").next().unwrap();
+                    assert!(input.x < eq.x, "input then effect at width {width}: {input:?} → {eq:?}");
+                    assert!((input.y - eq.y).abs() < 16.0, "input and effect must share a row at width {width}: {input:?} → {eq:?}");
+                }
+            }
+            if effects == 3 {
+                let compact = frame(1280.0, Vec::new());
+                let input = compact.shapes.iter().find_map(|clipped| {
+                    if let egui::Shape::Text(text) = &clipped.shape
+                        && text.galley.text() == "INPUT"
+                    {
+                        Some(text.visual_bounding_rect().center())
+                    } else {
+                        None
+                    }
+                }).unwrap();
+                // Exercise the chain strip rather than the independently scrolling face.
+                let viewport = Pos2::new(750.0, input.y - 35.0);
+                let wheel = |delta| vec![
+                    egui::Event::PointerMoved(viewport),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(delta, 0.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ];
+                for _ in 0..4 {
+                    frame(1280.0, wheel(-800.0));
+                }
+                let at_end = frame(1280.0, Vec::new());
+                assert!(at_end.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "X"
+                        && clipped.clip_rect.contains(text.visual_bounding_rect().center()))
+                }), "the last plug-in should be visible after horizontal trackpad input");
+                for _ in 0..4 {
+                    frame(1280.0, wheel(800.0));
+                }
+                let at_start = frame(1280.0, Vec::new());
+                assert!(at_start.shapes.iter().any(|clipped| {
+                    matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == "INPUT"
+                        && clipped.clip_rect.contains(text.visual_bounding_rect().center()))
+                }), "the first card should be reachable again");
             }
             let shown = studio
                 .project
@@ -533,6 +801,105 @@ mod channel_tests {
                 .map(channel_device_count)
                 .unwrap();
             assert_eq!(shown, effects + usize::from(plugin));
+        }
+    }
+
+    #[test]
+    fn focused_device_grip_reorders_without_moving_an_arrangement_clip_or_switching_views() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        studio.view = View::Arrangement;
+        studio.add_midi_track();
+        let track = studio.selected_track.unwrap();
+        let clip = studio.selected_clip.unwrap();
+        studio.add_midi_track();
+        studio.select_arrangement_clip(track, clip, false, false);
+        let first = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let second = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        let expected = [TrackEffectRef::Builtin(second.uid), TrackEffectRef::Builtin(first.uid)];
+        studio.project.track_mut(track).unwrap().effects.extend([first, second]);
+        studio.select_detail_tab(Detail::Channel, true);
+
+        let frame = |studio: &mut Studio, events| {
+            ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1490.0, 900.0))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                studio.editor_shortcuts(ctx);
+                studio.detail_panel(ctx);
+            })
+        };
+        frame(&mut studio, Vec::new());
+        let output = frame(&mut studio, Vec::new());
+        let grip = output.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text) = &clipped.shape
+                && text.galley.text() == "↔"
+            {
+                Some(text.visual_bounding_rect().center())
+            } else {
+                None
+            }
+        }).unwrap();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: grip, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![egui::Event::PointerMoved(grip), button(true)]);
+        frame(&mut studio, vec![button(false)]);
+        assert!(ctx.wants_keyboard_input());
+        let key = |key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut studio, vec![key(egui::Key::ArrowDown)]);
+        assert_eq!(studio.selected_clip_pair().map(|(track, clip)| (track.id, clip.id)), Some((track, clip)));
+        frame(&mut studio, vec![key(egui::Key::ArrowRight)]);
+        assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, expected);
+        frame(&mut studio, Vec::new());
+        assert!(ctx.wants_keyboard_input(), "reordering should retain the same grip's focus");
+        frame(&mut studio, vec![key(egui::Key::ArrowLeft)]);
+        assert_eq!(studio.project.track_mut(track).unwrap().resolved_device_chain().effects, [expected[1], expected[0]]);
+        frame(&mut studio, Vec::new());
+        frame(&mut studio, vec![key(egui::Key::Tab)]);
+        assert!(studio.view == View::Arrangement);
+    }
+
+    #[test]
+    fn effect_gap_rejects_instruments_and_preserves_track_drops() {
+        let ctx = eg_test_context();
+        let gap = Rect::from_min_size(Pos2::new(60.0, 40.0), Vec2::new(20.0, 200.0));
+        let drop_at = |position, kind, item: LibraryItem| {
+            let mut drop = None;
+            let mut draw = |events| {
+                let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        drop = library_effect_drop_on(ui, gap)
+                            .or_else(|| library_drop_on(ui, ui.max_rect(), Some(kind)).map(Ok));
+                    });
+                });
+            };
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            draw(vec![egui::Event::PointerMoved(position), button(true)]);
+            egui::DragAndDrop::set_payload(&ctx, item.clone());
+            draw(vec![button(false)]);
+            drop
+        };
+        let instrument = LibraryItem::Native(DRUM_RACK_BANK);
+        assert_eq!(drop_at(gap.center(), TrackKind::Midi, instrument.clone()),
+            Some(Err("drop an audio effect in the gap")));
+        assert_eq!(drop_at(Pos2::new(125.0, 100.0), TrackKind::Midi, instrument.clone()), Some(Ok(instrument)));
+
+        for (kind, item) in [
+            (TrackKind::Midi, LibraryItem::MidiEffect(MidiEffectKind::Pitch)),
+            (TrackKind::Midi, LibraryItem::Midi("notes.mid".into())),
+            (TrackKind::Audio, LibraryItem::Sample("kick.wav".into())),
+        ] {
+            assert_eq!(drop_at(gap.center(), kind, item.clone()), Some(Ok(item)));
         }
     }
 
@@ -573,11 +940,11 @@ mod ordered_channel_tests {
         let bundle = PathBuf::from("second.clap");
         studio.plugin_selected = Some(bundle.clone());
         studio.plugin_classes = vec![PluginClass::parse("format=clap\tid=fx\tname=FX\tfeatures=audio-effect").unwrap()];
-        studio.apply_library_drop_before(Some(1), LibraryItem::Plugin(bundle), Some(before));
+        studio.apply_library_drop_at(Some(1), LibraryItem::Plugin(bundle), DeviceInsertPosition::Effect(Some(before)));
         let inserted_uid = studio.project.tracks[0].live_inserts[1].uid;
         studio.history.observe(&mut studio.project, selection.clone(), false);
         // Now insert a built-in FILTER between the new plug-in and limiter.
-        studio.apply_library_drop_before(Some(1), LibraryItem::Effect(BuiltinEffectKind::Filter), Some(before));
+        studio.apply_library_drop_at(Some(1), LibraryItem::Effect(BuiltinEffectKind::Filter), DeviceInsertPosition::Effect(Some(before)));
         studio.history.observe(&mut studio.project, selection, false);
         let track = &studio.project.tracks[0];
         let sequence = [TrackEffectRef::Builtin(track.effects[0].uid), TrackEffectRef::Plugin(inserted_uid),
@@ -593,6 +960,63 @@ mod ordered_channel_tests {
             [sequence[0], sequence[1], sequence[3], sequence[4]]);
         studio.history_step(true);
         assert_eq!(studio.project.tracks[0].resolved_device_chain().effects, sequence);
+    }
+
+    #[test]
+    fn native_drop_on_end_gap_stays_after_a_legacy_external_effect() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let mut track = Track::new(1, "Channel", TrackKind::Audio);
+        let mut clap = super::plugin_param_tests::fixture_insert("fixture.clap".into());
+        clap.uid = 42;
+        track.live_inserts.push(clap);
+        studio.project.tracks = vec![track];
+        studio.history = ProjectHistory::new(&studio.project);
+
+        studio.apply_library_drop_at(Some(1), LibraryItem::Effect(BuiltinEffectKind::Utility), DeviceInsertPosition::Effect(None));
+        let track = &studio.project.tracks[0];
+        let expected = [TrackEffectRef::Plugin(42), TrackEffectRef::Builtin(track.effects[0].uid)];
+        assert_eq!(track.resolved_device_chain().effects, expected);
+        assert_eq!(channel_cards(track), [ChannelCard::Input, ChannelCard::Plugin(0), ChannelCard::Effect(0)]);
+
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        let reopened = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(reopened.project.tracks[0].resolved_device_chain().effects, expected);
+        studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].resolved_device_chain().effects, [TrackEffectRef::Plugin(42)]);
+    }
+
+    #[test]
+    fn moving_mixed_chain_cards_preserves_identity_and_undoes_in_one_step() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let mut track = Track::new(1, "Channel", TrackKind::Audio);
+        let effect = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let native = TrackEffectRef::Builtin(effect.uid);
+        track.effects.push(effect);
+        let mut clap = super::plugin_param_tests::fixture_insert("fixture.clap".into());
+        clap.uid = 42;
+        let mut lv2 = super::plugin_param_tests::fixture_insert("fixture.lv2".into());
+        lv2.uid = 43;
+        lv2.enabled = false;
+        track.live_inserts.extend([clap, lv2]);
+        studio.project.tracks = vec![track];
+        studio.history = ProjectHistory::new(&studio.project);
+        let clap = TrackEffectRef::Plugin(42);
+        let lv2 = TrackEffectRef::Plugin(43);
+        assert!(studio.move_channel_effect(1, lv2, Some(native)));
+        assert!(!studio.move_channel_effect(1, lv2, Some(native)));
+        assert!(!studio.move_channel_effect(1, clap, Some(TrackEffectRef::Builtin(0))));
+        studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+
+        let track = &studio.project.tracks[0];
+        assert_eq!(track.resolved_device_chain().effects, [lv2, native, clap]);
+        assert_eq!(channel_cards(track), [ChannelCard::Input, ChannelCard::Plugin(1), ChannelCard::Effect(0), ChannelCard::Plugin(0)]);
+        assert!(!track.live_inserts[1].enabled);
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        let reopened = daw_core::load_project_bytes(&bytes).unwrap();
+        assert_eq!(reopened.project.tracks[0].resolved_device_chain().effects, [lv2, native, clap]);
+        studio.history_step(false);
+        assert_eq!(studio.project.tracks[0].resolved_device_chain().effects, [native, clap, lv2]);
     }
 
     #[test]

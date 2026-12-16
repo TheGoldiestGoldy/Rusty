@@ -1,5 +1,7 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-16 H06 editor dashboard candidate.** Channel keeps the input or instrument and ordered effects on one horizontal strip. Drum Sequencer is next to Piano Roll / Clip and reuses the existing Steps editor. See the [H06 report](docs/agent-reports/2026-12-16-h06-dashboard.md) for the controls, verification and the remaining owner gates.
+
 **2026-12-15 H02 playback candidate.** Review repairs guard Session capture and distinguish unknown JACK output and failed fallback. Private ALSA and JACK fixtures exercised saved-rate startup, explicit conversion, missing links and peer recovery. Physical routes and listening remain open. See the [H02 report](docs/agent-reports/2026-12-14-launch-H02-playback.md).
 
 **2026-12-03 07A local checkpoint:** Inherited FILTER resonance and BITCRUSHER wet automation overlays plus device lane authoring are in the isolated 07A working tree. Workspace 713 passed / 16 ignored, strict Clippy and release allocation 40 passed; headless graph handover matched an uninterrupted render after the crossfade. A 64-lane CPU comparison missed 443/11,250 deadlines even in the manual baseline on a loaded host; realtime capacity and human listening remain unqualified. Shared Git metadata is read-only, blocking fetch/commit/push. Schema 5 remains unmerged and owner-gated. See `docs/agent-reports/2026-12-03-07a-native-implementation-report.md`.

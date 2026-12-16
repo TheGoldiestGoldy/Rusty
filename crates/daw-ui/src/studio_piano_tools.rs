@@ -775,8 +775,8 @@ impl Studio {
     }
 
     fn midi_detail_open(&self) -> bool {
-        self.detail == Detail::Clip
-            && self.selected_clip_pair().is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_)))
+        self.detail == Detail::DrumSequencer || (self.detail == Detail::Clip
+            && self.selected_clip_pair().is_some_and(|(_, clip)| matches!(clip.kind, ClipKind::Midi(_))))
     }
 
     fn piano_pointer_on_editor(&self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
@@ -810,7 +810,7 @@ impl Studio {
         }
         let (track, clip) = self.selected_clip_pair()?;
         if !matches!(clip.kind, ClipKind::Midi(_))
-            || self.clip_shows_steps(clip) && !self.piano_multi_clip()
+            || self.clip_detail_shows_steps()
         {
             return None;
         }
@@ -4047,6 +4047,19 @@ mod piano_tool_tests {
         select_phrase_notes(&mut studio, clip_id);
         studio.detail = Detail::Clip;
         studio.edit_focus = EditFocus::Clips;
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Tab, egui::Modifiers::SHIFT)],
+        );
+        assert_eq!(studio.detail, Detail::DrumSequencer);
+        let before = studio.project.clone();
+        let _ = editor_frame(
+            &mut studio,
+            &ctx,
+            vec![note_key(egui::Key::Delete, egui::Modifiers::NONE)],
+        );
+        assert_eq!(studio.project, before, "Drum Sequencer focus must keep the melodic clip");
         let _ = editor_frame(
             &mut studio,
             &ctx,

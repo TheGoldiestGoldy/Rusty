@@ -83,31 +83,42 @@ fn library_drop_on_target(
 ) -> Option<LibraryItem> {
     let ctx = ui.ctx();
     let item = egui::DragAndDrop::payload::<LibraryItem>(ctx)?;
+    let fits = library_item_accepts(&item, kind)
+        && (accepts_clip || !matches!(&*item,
+            LibraryItem::Sample(_) | LibraryItem::FactorySample(..) | LibraryItem::Midi(_)));
+    library_drop_payload_on(ui, rect, &item, fits)
+}
+
+fn library_drop_payload_on(ui: &egui::Ui, rect: Rect, item: &LibraryItem, fits: bool) -> Option<LibraryItem> {
+    let ctx = ui.ctx();
     let pointer = ctx.input(|input| input.pointer.latest_pos())?;
     if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
         return None;
     }
-    let fits = library_item_accepts(&item, kind)
-        && (accepts_clip || !matches!(&*item,
-            LibraryItem::Sample(_) | LibraryItem::FactorySample(..) | LibraryItem::Midi(_)));
     ui.painter().rect_stroke(rect.shrink(1.0), 2.0,
         Stroke::new(1.5_f32, if fits { EG_EMBER } else { EG_SMOKE }), egui::StrokeKind::Inside);
     if ctx.input(|input| input.pointer.any_released()) {
         egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
-        return Some((*item).clone());
+        return Some(item.clone());
     }
     None
 }
 
 /// A narrow slot between cards gets the drop before the whole channel does.
-fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<LibraryItem> {
+fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<Result<LibraryItem, &'static str>> {
     let item = egui::DragAndDrop::payload::<LibraryItem>(ui.ctx())?;
-    if !matches!(&*item, LibraryItem::Effect(_))
-        && !matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some())
+    // These items use the enclosing track target even when released over an audio effect gap.
+    if matches!(&*item,
+        LibraryItem::MidiEffect(_) | LibraryItem::Midi(_) | LibraryItem::Sample(_) | LibraryItem::FactorySample(..))
     {
         return None;
     }
-    library_drop_on(ui, rect, Some(TrackKind::Audio))
+    let fits = matches!(&*item, LibraryItem::Effect(_))
+        || matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some());
+    let item = library_drop_payload_on(ui, rect, &item, fits)?;
+    // A rejection belongs to the gap as well. Don't forward it to the
+    // broader channel target, where an instrument drop could replace a synth.
+    Some(if fits { Ok(item) } else { Err("drop an audio effect in the gap") })
 }
 
 /// Label that follows the pointer while a Library item is dragged.
@@ -128,10 +139,10 @@ impl Studio {
     /// Apply a dropped Library item to `target` (a track id), or to a new
     /// track when dropped on empty Arrangement space.
     fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
-        self.apply_library_drop_before(target, item, None);
+        self.apply_library_drop_at(target, item, DeviceInsertPosition::Auto);
     }
 
-    fn apply_library_drop_before(&mut self, target: Option<u64>, item: LibraryItem, before: Option<TrackEffectRef>) {
+    fn apply_library_drop_at(&mut self, target: Option<u64>, item: LibraryItem, position: DeviceInsertPosition) {
         if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
             return;
         }
@@ -193,12 +204,12 @@ impl Studio {
                 self.load_native_device(target, bank);
             }
             LibraryItem::Effect(kind) => {
-                self.add_builtin_effect_before(kind, before);
+                self.add_builtin_effect_at(kind, position);
             }
             LibraryItem::MidiEffect(kind) => {
                 self.add_midi_effect(kind);
             }
-            LibraryItem::Plugin(path) => self.request_plugin_insert_before(path, before),
+            LibraryItem::Plugin(path) => self.request_plugin_insert_at(path, position),
             LibraryItem::Sample(path) => {
                 if target.is_none() {
                     self.selected_track = None;
@@ -260,7 +271,7 @@ mod library_dnd_tests {
                     });
                 });
             }
-            assert_eq!(drops, [item]);
+            assert_eq!(drops, [Ok(item)]);
         }
         assert!(live_plugin_format(Path::new("offline.so")).is_none());
     }
