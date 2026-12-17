@@ -403,6 +403,8 @@ impl Studio {
     fn add_library_place(&mut self, folder: PathBuf) {
         self.reload_library_places();
         if self.library_roots().contains(&folder) {
+            // Another window may have added it; this one has yet to look.
+            self.rescan_library();
             return;
         }
         self.settings.library_places.push(folder);

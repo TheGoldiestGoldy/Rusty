@@ -5,7 +5,7 @@
 - Samples and MIDI files are indexed in the background, with no 2,400-file limit. Files you add, rename or delete show up without a restart, folders you add are remembered, and `~/Music/Rusty/User Library/` is created for you.
 - Search ranks name matches first and pages through large libraries. Filter by one-shot or loop, tempo and key. Tempo and key are read from file names; files without them stay in the results, listed last.
 - Right-click a row to favourite it, put it in one of six colour collections or tag it.
-- Space previews the selected sample while the pointer is over the Library.
+- With the song stopped, Space previews the selected sample while the pointer is over the Library.
 
 ## 17 December 2026 · Plug-ins no longer play dry with long audio buffers
 

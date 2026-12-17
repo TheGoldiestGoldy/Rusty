@@ -153,8 +153,9 @@ impl Studio {
                 .presets()
                 .iter()
                 .enumerate()
-                .filter(|(index, preset)| {
-                    let id = format!("native-preset:{}:{index}", kind.bank());
+                .filter(|(_, preset)| {
+                    // By name, so marks stay put if presets are reordered.
+                    let id = format!("native-preset:{}:{}", kind.bank(), preset.name);
                     self.library_shows(&id)
                         && (device_matches || self.library_text_matches(&id, preset.name, &query))
                 })
@@ -189,7 +190,7 @@ impl Studio {
             let fold = egui::Id::new(("native_presets", kind.bank()));
             if eg_disclosure_row(ui, fold, "presets", presets.len(), force_open) {
                 for (index, name) in presets {
-                    let preset_id = format!("native-preset:{}:{index}", kind.bank());
+                    let preset_id = format!("native-preset:{}:{name}", kind.bank());
                     let preset = eg_row(ui, EgRow {
                         glyph: EgGlyph::Dots,
                         name: &marked_name(&self.library.marks, &preset_id, name),
