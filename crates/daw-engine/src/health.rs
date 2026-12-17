@@ -67,23 +67,14 @@ impl StreamHealth {
     /// keeps running but outputs silence, so the process stays alive and
     /// the UI can offer a restart.
     pub fn guarded_process(&self, processor: &mut RenderEngine, data: &mut [f32], channels: usize) {
-        self.guarded_process_at(processor, data, channels, monotonic_ns());
-    }
-
-    #[cfg_attr(not(feature = "native-pipewire"), inline)]
-    pub(crate) fn guarded_process_at(
-        &self,
-        processor: &mut RenderEngine,
-        data: &mut [f32],
-        channels: usize,
-        now_ns: u64,
-    ) {
         if self.panicked.load(Ordering::Relaxed) {
             data.fill(0.0);
             return;
         }
         let result = catch_unwind(AssertUnwindSafe(|| {
-            processor.process_interleaved_at(data, channels, now_ns);
+            // Stamps the callback on the live clock, which capture and live
+            // MIDI share. `monotonic_ns` here has a different origin.
+            processor.process_interleaved(data, channels);
         }));
         if let Err(payload) = result {
             data.fill(0.0);
@@ -202,5 +193,25 @@ mod tests {
         health.reset_xruns();
         assert_eq!(health.xruns.load(Ordering::Relaxed), 0);
         assert_eq!(health.backend_xruns.load(Ordering::Relaxed), 0);
+    }
+
+    /// Capture and live MIDI are stamped with `live_clock_ns`, so the clock the
+    /// driver's render callback publishes has to be on that same timeline.
+    #[test]
+    fn the_rendered_clock_is_on_the_live_stamp_timeline() {
+        let (controller, mut processor) = crate::create_engine({
+            let mut graph = crate::GraphBuilder::new(48_000);
+            graph.add_node(crate::NodeSpec::master(1));
+            graph.build().unwrap()
+        });
+        let telemetry = controller.telemetry();
+        let health = &telemetry.health;
+        health.guarded_process(&mut processor, &mut [0.0; 128], 2);
+        let published = telemetry.live_clock().unwrap().clock.ref_ns;
+        let now = crate::live_clock_ns() as f64;
+        assert!(
+            (now - published).abs() < 1e9,
+            "published {published} but stamps are near {now}"
+        );
     }
 }

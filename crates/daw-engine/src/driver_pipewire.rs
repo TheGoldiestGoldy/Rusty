@@ -103,7 +103,7 @@ impl DuplexProcessor {
         health
             .last_buffer_frames
             .store(frames as u32, std::sync::atomic::Ordering::Relaxed);
-        health.guarded_process_at(&mut self.render, interleaved, 2, now_ns);
+        health.guarded_process(&mut self.render, interleaved, 2);
         if let Some(app) = &self.app_capture {
             if let Some(first) = captured_first
                 && !health.panicked.load(std::sync::atomic::Ordering::Relaxed)
