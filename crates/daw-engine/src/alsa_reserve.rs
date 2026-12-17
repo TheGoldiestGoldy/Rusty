@@ -17,8 +17,11 @@ use zbus::blocking::{Connection, connection::Builder};
 const INTERFACE: &str = "org.freedesktop.ReserveDevice1";
 /// Sound servers register at zero or below and only yield to a higher number.
 const PRIORITY: i32 = 10;
-/// `RequestName` flags: replace a holder that allows it, and never queue.
-const REPLACE_AND_DO_NOT_QUEUE: u32 = 0x2 | 0x4;
+/// `RequestName` flags. Replacing is only for a holder that agreed to release:
+/// sound servers allow replacement, so asking with it would take the card
+/// without asking them.
+const DO_NOT_QUEUE: u32 = 0x4;
+const REPLACE_EXISTING: u32 = 0x2;
 const PRIMARY_OWNER: u32 = 1;
 const ALREADY_OWNER: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -45,6 +48,46 @@ fn card_index(name: &str) -> Option<u32> {
     }
     let link = std::fs::read_link(format!("/proc/asound/{name}")).ok()?;
     link.to_str()?.strip_prefix("card")?.parse().ok()
+}
+
+/// Wait briefly for every PCM on the card to close.
+fn wait_until_closed(index: u32) {
+    let open = || {
+        let Ok(pcms) = std::fs::read_dir(format!("/proc/asound/card{index}")) else {
+            return false;
+        };
+        pcms.flatten()
+            .filter(|pcm| pcm.file_name().to_string_lossy().starts_with("pcm"))
+            .filter_map(|pcm| std::fs::read_dir(pcm.path()).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|sub| std::fs::read_to_string(sub.path().join("status")).ok())
+            .any(|status| status.trim() != "closed")
+    };
+    for _ in 0..50 {
+        if !open() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The capture channel count a USB card declares, read without opening it, so
+/// a card the sound server holds still lists all of its inputs.
+pub fn declared_capture_channels(id: &DeviceId) -> Option<usize> {
+    let index = card_name(id).and_then(card_index)?;
+    let stream = std::fs::read_to_string(format!("/proc/asound/card{index}/stream0")).ok()?;
+    capture_channels(&stream)
+}
+
+fn capture_channels(stream: &str) -> Option<usize> {
+    let (_, capture) = stream.split_once("\nCapture:")?;
+    capture
+        .lines()
+        .take_while(|line| !line.starts_with("Playback:"))
+        .filter_map(|line| line.trim().strip_prefix("Channels:"))
+        .filter_map(|count| count.trim().parse().ok())
+        .max()
 }
 
 /// Reserve the card behind a direct ALSA device. Software routes such as
@@ -75,18 +118,18 @@ pub fn reserve(id: &DeviceId) -> Result<Option<Arc<CardReservation>>, String> {
 fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
     let name = format!("{INTERFACE}.Audio{index}");
     let path = format!("/org/freedesktop/ReserveDevice1/Audio{index}");
-    let request = || -> Result<u32, String> {
+    let request = |flags: u32| -> Result<u32, String> {
         bus.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "RequestName",
-            &(name.as_str(), REPLACE_AND_DO_NOT_QUEUE),
+            &(name.as_str(), flags),
         )
         .and_then(|reply| reply.body().deserialize())
         .map_err(|error| format!("reserve sound card {index}: {error}"))
     };
-    if matches!(request()?, PRIMARY_OWNER | ALREADY_OWNER) {
+    if matches!(request(DO_NOT_QUEUE)?, PRIMARY_OWNER | ALREADY_OWNER) {
         return Ok(());
     }
     let released: bool = bus
@@ -99,7 +142,14 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
         )
         .and_then(|reply| reply.body().deserialize())
         .map_err(|error| format!("ask for sound card {index}: {error}"))?;
-    if released && matches!(request()?, PRIMARY_OWNER | ALREADY_OWNER) {
+    if released
+        && matches!(
+            request(REPLACE_EXISTING | DO_NOT_QUEUE)?,
+            PRIMARY_OWNER | ALREADY_OWNER
+        )
+    {
+        // The holder can answer before its handle has finished closing.
+        wait_until_closed(index);
         return Ok(());
     }
     Err(format!("another program is keeping sound card {index}"))
@@ -126,6 +176,14 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capture_width_comes_from_the_usb_stream_description() {
+        let stream = "Interface : USB Audio\n\nPlayback:\n  Interface 1\n    Channels: 8\n\n\
+                      Capture:\n  Interface 2\n    Channels: 4\n  Interface 2\n    Channels: 6\n";
+        assert_eq!(capture_channels(stream), Some(6));
+        assert_eq!(capture_channels("x\n\nPlayback:\n    Channels: 2\n"), None);
+    }
+
     /// Run against a private bus holding `tools/reserve-holder.py`.
     #[test]
     #[ignore = "requires a private session bus with a reservation holder"]
@@ -140,5 +198,10 @@ mod tests {
                 .contains("keeping sound card 91")
         );
         take_name(&bus, 92).expect("an unheld card needs no request");
+        assert!(
+            take_name(&bus, 93)
+                .expect_err("a replaceable holder is still asked first")
+                .contains("keeping sound card 93")
+        );
     }
 }

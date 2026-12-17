@@ -1166,7 +1166,9 @@ fn jack_capture_source(physical_channels: usize) -> CaptureSource {
 fn alsa_capture_source(device: daw_engine::driver::DeviceChoice, rate: u32) -> CaptureSource {
     CaptureSource {
         label: format!("ALSA · {}", device.label),
-        channels: daw_engine::driver::alsa_input_channels(&device.id, rate).unwrap_or(2),
+        channels: daw_engine::driver::alsa_input_channels(&device.id, rate)
+            .or_else(|| daw_engine::alsa_reserve::declared_capture_channels(&device.id))
+            .unwrap_or(2),
         id: device.id,
     }
 }

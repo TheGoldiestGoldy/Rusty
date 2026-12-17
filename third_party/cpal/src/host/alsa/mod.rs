@@ -1121,7 +1121,7 @@ fn poll_for_period(
             "Device disconnected",
         ));
     }
-    // POLLERR signals an xrun or suspend; avail_delay() below returns an error accordingly.
+    // POLLERR signals an xrun or suspend; avail_update() below returns an error accordingly.
     // POLLIN/POLLOUT: data is ready, fall through to process it.
     // RUSTY PATCH (see RUSTY-PATCH.md): use `snd_pcm_avail_update`, not
     // `snd_pcm_avail_delay`. The latter caused continuous underruns through `plughw` on an

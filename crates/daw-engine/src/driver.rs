@@ -651,18 +651,7 @@ fn select_device(
             continue;
         }
         let selected_id = device.id().ok().and_then(|id| device_key(&id));
-        let mut ranges = device.supported_output_configs();
-        // A sound server can answer before its own handle has finished closing.
-        for _ in 0..20 {
-            if card.is_none()
-                || !matches!(&ranges, Err(e) if e.kind() == cpal::ErrorKind::DeviceBusy)
-            {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-            ranges = device.supported_output_configs();
-        }
-        let ranges = match ranges {
+        let ranges = match device.supported_output_configs() {
             Ok(ranges) => ranges,
             Err(e) => {
                 last_error = if backend == Backend::Alsa && e.kind() == cpal::ErrorKind::DeviceBusy
