@@ -29,6 +29,6 @@ Base: `origin/main` 0180719. Branch: `fix/alsa-device-reservation`.
 
 ## Known limits
 
-- Rusty does not offer a card back when another program asks for it.
+- Rusty refuses when another program asks for a card while a stream has it open.
 - A multichannel card that is not USB lists two inputs while the sound server holds it. The USB fallback reads only the card's first stream description.
 - The reservation calls run on the UI thread and can take a few seconds if the holder does not answer.

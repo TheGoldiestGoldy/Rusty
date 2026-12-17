@@ -26,6 +26,28 @@ const PRIMARY_OWNER: u32 = 1;
 const ALREADY_OWNER: u32 = 4;
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Answers other programs while a card is ours. The sound server asks for it
+/// back straight away and only takes it again later if it gets an answer.
+struct Held;
+
+#[zbus::interface(name = "org.freedesktop.ReserveDevice1")]
+impl Held {
+    /// The card stays with the open stream.
+    fn request_release(&self, _priority: i32) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn priority(&self) -> i32 {
+        PRIORITY
+    }
+
+    #[zbus(property)]
+    fn application_name(&self) -> &str {
+        "Rusty"
+    }
+}
+
 /// Holds one card for direct access. Dropping the last handle returns it.
 pub struct CardReservation {
     // Closing the connection releases the bus name.
@@ -129,7 +151,13 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
         .and_then(|reply| reply.body().deserialize())
         .map_err(|error| format!("reserve sound card {index}: {error}"))
     };
-    if matches!(request(DO_NOT_QUEUE)?, PRIMARY_OWNER | ALREADY_OWNER) {
+    bus.object_server()
+        .at(path.as_str(), Held)
+        .map_err(|error| format!("reserve sound card {index}: {error}"))?;
+    // Queue for the name, so that releasing it hands it straight to us.
+    // WirePlumber asks for it again at once, and never reclaims the card if it
+    // wins and is then replaced.
+    if matches!(request(0)?, PRIMARY_OWNER | ALREADY_OWNER) {
         return Ok(());
     }
     let released: bool = bus
@@ -142,6 +170,7 @@ fn take_name(bus: &Connection, index: u32) -> Result<(), String> {
         )
         .and_then(|reply| reply.body().deserialize())
         .map_err(|error| format!("ask for sound card {index}: {error}"))?;
+    // Already ours through the queue, or replace a holder that waits for that.
     if released
         && matches!(
             request(REPLACE_EXISTING | DO_NOT_QUEUE)?,
@@ -203,5 +232,40 @@ mod tests {
                 .expect_err("a replaceable holder is still asked first")
                 .contains("keeping sound card 93")
         );
+    }
+
+    /// A holder that asks for the name again the moment it lets go must still
+    /// get the card back afterwards.
+    #[test]
+    #[ignore = "requires a private session bus with a reservation holder"]
+    fn an_eager_holder_gets_the_card_back() {
+        let connect = || {
+            Builder::session()
+                .and_then(|b| b.method_timeout(CALL_TIMEOUT).build())
+                .unwrap()
+        };
+        let bus = connect();
+        take_name(&bus, 94).expect("the eager holder releases card 94");
+        // It asks for the card back while we still hold it.
+        std::thread::sleep(Duration::from_millis(300));
+        drop(bus);
+        let watcher = connect();
+        let owned = || -> bool {
+            watcher
+                .call_method(
+                    Some("org.freedesktop.DBus"),
+                    "/org/freedesktop/DBus",
+                    Some("org.freedesktop.DBus"),
+                    "NameHasOwner",
+                    &(format!("{INTERFACE}.Audio94").as_str()),
+                )
+                .unwrap()
+                .body()
+                .deserialize()
+                .unwrap()
+        };
+        // Both the disconnect and the reclaim happen on the bus's own time.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(owned(), "the holder did not take the card back");
     }
 }
