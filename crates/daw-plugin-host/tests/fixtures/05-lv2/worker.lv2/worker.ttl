@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
+@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 @prefix doap: <http://usefulinc.com/ns/doap#> .
 @prefix lv2: <http://lv2plug.in/ns/lv2core#> .
 
@@ -12,4 +13,8 @@
     ], [
         a lv2:OutputPort, lv2:AudioPort ;
         lv2:index 1 ; lv2:symbol "out" ; lv2:name "Output"
+    ], [
+        a lv2:OutputPort, atom:AtomPort ;
+        atom:bufferType atom:Sequence ;
+        lv2:index 2 ; lv2:symbol "notify" ; lv2:name "Notify"
     ] .

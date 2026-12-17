@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Plug-in that asks the host worker thread for a response in run().
+#include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
 #include <lv2/worker/worker.h>
 #include <stdatomic.h>
@@ -9,11 +10,12 @@
 
 #define WORKER_URI "urn:rusty:test:lv2:worker"
 
-enum { IN, OUT };
+enum { IN, OUT, NOTIFY };
 
 typedef struct {
     const float* input;
     float* output;
+    LV2_Atom_Sequence* notify;
     const LV2_Worker_Schedule* schedule;
     atomic_int state;
 } WorkerTest;
@@ -84,6 +86,7 @@ static void connect_port(LV2_Handle handle, uint32_t port, void* data)
     switch (port) {
     case IN: worker->input = data; break;
     case OUT: worker->output = data; break;
+    case NOTIFY: worker->notify = data; break;
     }
 }
 
@@ -97,7 +100,13 @@ static void run(LV2_Handle handle, uint32_t frames)
         worker->schedule->schedule_work(worker->schedule->handle, 4, ping);
         state = 1;
     }
-    const float value = state == 2 ? 0.5f : 0.0f;
+    float value = state == 2 ? 0.5f : 0.0f;
+    // The host states the free space of an output atom port in atom.size
+    // before every run(). Report a host that does not as -1.
+    if (worker->notify->atom.size < 1024) {
+        value = -1.0f;
+    }
+    worker->notify->atom.size = sizeof(LV2_Atom_Sequence_Body);
     for (uint32_t frame = 0; frame < frames; ++frame) {
         worker->output[frame] = value;
     }

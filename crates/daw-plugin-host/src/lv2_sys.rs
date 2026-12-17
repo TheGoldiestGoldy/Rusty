@@ -405,6 +405,7 @@ pub const LV2_WORKER__INTERFACE: &str = "http://lv2plug.in/ns/ext/worker#interfa
 pub const LV2_LOG__LOG: &str = "http://lv2plug.in/ns/ext/log#log";
 pub const LV2_STATE__INTERFACE: &str = "http://lv2plug.in/ns/ext/state#interface";
 pub const LV2_PARAMETERS__SAMPLE_RATE: &str = "http://lv2plug.in/ns/ext/parameters#sampleRate";
+pub const LV2_ATOM__CHUNK: &str = "http://lv2plug.in/ns/ext/atom#Chunk";
 pub const LV2_ATOM__SEQUENCE: &str = "http://lv2plug.in/ns/ext/atom#Sequence";
 pub const LV2_ATOM__OBJECT: &str = "http://lv2plug.in/ns/ext/atom#Object";
 pub const LV2_ATOM__FLOAT: &str = "http://lv2plug.in/ns/ext/atom#Float";
