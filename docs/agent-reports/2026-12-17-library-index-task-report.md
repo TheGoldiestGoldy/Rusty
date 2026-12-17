@@ -18,7 +18,7 @@ Surface: menu (Library). [Running debug build, private display, seven generated 
 
 Design rubric, rows that apply to a menu: 1:2, 2:2, 3:2, 6:2, 8:2, 9:2, 10:2, 11:1 = 15/16. Rows 4, 5, 7 and 12 are not applied (no device face or metaphor). Row 11 scores 1 because paint time was measured only as a whole debug frame. The five-second test is owner acceptance.
 
-Measured with 20,000 generated files in a debug build: first index 162 ms, rescan 114 ms, worst query 79 ms on the worker thread, worst UI frame 3.9 ms.
+Measured with 20,000 generated files in a debug build: first index 162 ms, rescan 114 ms, worst query 79 ms on the worker thread, worst UI frame 3.9 ms. These were taken before the review fixes and not re-measured.
 
 ## 3. Verification
 

@@ -282,7 +282,6 @@ struct Boot {
     /// Sample rate chosen by the audio stage, once known.
     rate: Option<u32>,
     audio_rx: Option<mpsc::Receiver<AudioBootMessage>>,
-    library_rx: Option<mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
     plugin_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_requested: Option<Vec<String>>,
@@ -338,7 +337,6 @@ impl Boot {
             frames: 0,
             rate: None,
             audio_rx: None,
-            library_rx: None,
             plugin_rx: None,
             soundfont_rx: None,
             soundfont_requested: None,
@@ -529,9 +527,10 @@ impl Boot {
             return;
         }
         if self.studio.library.index_revision > 0 {
-            let detail = match self.studio.library.samples_indexed {
-                0 => "INDEXING IN THE BACKGROUND".to_string(),
-                count => format!("{count} SAMPLES"),
+            let detail = if self.studio.library_indexing() {
+                "INDEXING IN THE BACKGROUND".to_string()
+            } else {
+                format!("{} SAMPLES", self.studio.library.samples_indexed)
             };
             self.detail(stage, detail);
             self.seq.finish(stage);
@@ -752,10 +751,7 @@ impl Boot {
                     sentence(&message)
                 ));
             }
-            BootStage::Library => {
-                self.library_rx = None;
-                self.mark_browser_ready();
-            }
+            BootStage::Library => self.mark_browser_ready(),
             BootStage::PluginScan => {
                 self.plugin_rx = None;
                 self.mark_browser_ready();
@@ -793,7 +789,7 @@ impl Boot {
                 self.audio_rx = None;
                 self.studio.parked_driver = None;
             }
-            BootStage::Library => self.library_rx = None,
+            BootStage::Library => {}
             BootStage::PluginScan => self.plugin_rx = None,
             BootStage::Project => {
                 self.project_rx = None;

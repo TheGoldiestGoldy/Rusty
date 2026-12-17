@@ -61,7 +61,6 @@ const AUTOMATION_RECORD_MODE_CHOICES: [(AutomationRecordMode, &str, &str); 2] = 
     (AutomationRecordMode::Latch, "LATCH", "keep writing the last knob value after release until the transport stops."),
 ];
 
-/// The saved Library side. A missing, unreadable or unknown file means LEFT.
 /// A preference holding one path a line.
 fn read_path_list(dir: Option<&Path>, name: &str) -> Vec<PathBuf> {
     read_pref(dir, name)
@@ -75,6 +74,7 @@ fn read_path_list(dir: Option<&Path>, name: &str) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// The saved Library side. A missing, unreadable or unknown file means LEFT.
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
     match read_pref(dir, "library-side").as_deref().map(str::trim) {
         Some("right") => LibrarySide::Right,
