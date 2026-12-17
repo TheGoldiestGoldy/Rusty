@@ -857,7 +857,7 @@ mod library_index_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(250.0, 600.0));
         studio.library_selected = Some("sample:/nowhere/kick.wav".into());
-        let mut press = |studio: &mut Studio, at: Pos2| {
+        let press = |studio: &mut Studio, at: Pos2| {
             let mut taken = false;
             let input = egui::RawInput {
                 events: vec![egui::Event::PointerMoved(at)],
@@ -931,7 +931,7 @@ mod library_index_ui_tests {
         let ctx = eg_test_context();
         studio.browser_ready = true;
         studio.browser_section = BrowserSection::Samples;
-        let mut frame = |studio: &mut Studio| {
+        let frame = |studio: &mut Studio| {
             let started = Instant::now();
             let _ = ctx.run(
                 egui::RawInput {
