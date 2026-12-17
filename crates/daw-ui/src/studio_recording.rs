@@ -393,7 +393,11 @@ const INPUT_DISCOVERY_INTERVAL: Duration = Duration::from_secs(2);
 // A take owns its input until the last callback has finished.
 enum PinnedCaptureStream {
     Pulse { _stream: PulseCaptureStream },
-    Alsa { _stream: cpal::Stream },
+    Alsa {
+        _stream: cpal::Stream,
+        // Declared after the stream so the PCM closes before the card goes back.
+        _card: Option<Arc<daw_engine::alsa_reserve::CardReservation>>,
+    },
     Jack { _stream: cpal::Stream, route: Option<daw_engine::driver::JackRoute> },
 }
 
@@ -752,6 +756,9 @@ fn open_cpal_capture(
     let graph = jack.then(daw_engine::driver::JackGraph::open).flatten();
     let before = graph.as_ref().map(|graph| graph.stream_clients(true));
     let expected_ports = graph.as_ref().and_then(|graph| graph.system_ports(true));
+    // Before the width queries below, which open the PCM.
+    let card = daw_engine::alsa_reserve::reserve(id)
+        .map_err(|error| format!("the input {id} is busy: {error}"))?;
     let device = daw_engine::driver::direct_input_device(id)
         .ok_or_else(|| format!("the selected input {id} is unavailable"))?;
     let opened = device.id().map_err(|error| error.to_string())?;
@@ -818,7 +825,7 @@ fn open_cpal_capture(
         }
         PinnedCaptureStream::Jack { _stream: stream, route }
     } else {
-        PinnedCaptureStream::Alsa { _stream: stream }
+        PinnedCaptureStream::Alsa { _stream: stream, _card: card }
     })
 }
 
@@ -1159,7 +1166,9 @@ fn jack_capture_source(physical_channels: usize) -> CaptureSource {
 fn alsa_capture_source(device: daw_engine::driver::DeviceChoice, rate: u32) -> CaptureSource {
     CaptureSource {
         label: format!("ALSA · {}", device.label),
-        channels: daw_engine::driver::alsa_input_channels(&device.id, rate).unwrap_or(2),
+        channels: daw_engine::driver::alsa_input_channels(&device.id, rate)
+            .or_else(|| daw_engine::alsa_reserve::declared_capture_channels(&device.id))
+            .unwrap_or(2),
         id: device.id,
     }
 }

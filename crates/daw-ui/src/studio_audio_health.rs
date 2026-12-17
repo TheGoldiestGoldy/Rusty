@@ -94,6 +94,19 @@ fn sound_server_default() -> Option<String> {
     default_sink_description(&String::from_utf8_lossy(&info.stdout), &String::from_utf8_lossy(&sinks.stdout))
 }
 
+/// True for PulseAudio itself. PipeWire's emulation reports
+/// `PulseAudio (on PipeWire x.y.z)`.
+fn is_real_pulseaudio(info: &str) -> bool {
+    info.lines().any(|line| line.trim() == "Server Name: pulseaudio")
+}
+
+fn pulseaudio_holds_the_cards() -> bool {
+    command_output_within(Command::new("pactl").env("LC_ALL", "C").arg("info"), Duration::from_secs(2))
+        .is_some_and(|info| is_real_pulseaudio(&String::from_utf8_lossy(&info.stdout)))
+}
+
+const JACK_WITHOUT_CARDS: &str = "PulseAudio is holding the sound cards, so JACK has nowhere to play. choose the PulseAudio driver, or replace PulseAudio with pipewire-pulse.";
+
 /// The named ALSA card an exact PCM identity belongs to, from `CARD=<name>`.
 /// Virtual PCMs such as `default` have no card.
 fn alsa_card(id: &cpal::DeviceId) -> Option<&str> {
@@ -310,6 +323,7 @@ fn output_channel_layout(channels: u16) -> String {
 #[derive(Default)]
 struct DeviceProbe {
     jack_destination: Option<String>,
+    jack_without_cards: bool,
     jack_capture_channels: Option<usize>,
     outputs: Option<(Backend, Vec<daw_engine::driver::DeviceChoice>)>,
     /// The sound server's rate (PulseAudio/PipeWire), when it could be read.
@@ -336,6 +350,8 @@ struct LostOutput {
 #[derive(Default)]
 struct AudioHealthState {
     jack_destination: Option<String>,
+    /// The JACK graph has no playback ports because PulseAudio holds the cards.
+    jack_without_cards: bool,
     /// Xruns already logged for the current stream.
     logged_xruns: u64,
     logged_gaps: u64,
@@ -526,6 +542,7 @@ impl Studio {
         self.audio_health.missing_jack_capture = None;
         self.audio_health.jack_capture_to_restore.clear();
         self.audio_health.jack_destination = None;
+        self.audio_health.jack_without_cards = false;
         self.audio_health.outputs.clear();
         self.audio_health.probed_at = None;
         self.audio_health.probe = None;
@@ -708,7 +725,11 @@ impl Studio {
                         }
                     }
                 } else if missing > 0 {
-                    ui.colored_label(EG_AMBER, "connect the missing JACK outputs to playback ports in your patchbay.");
+                    ui.colored_label(EG_AMBER, if self.audio_health.jack_without_cards {
+                        JACK_WITHOUT_CARDS
+                    } else {
+                        "connect the missing JACK outputs to playback ports in your patchbay."
+                    });
                 }
             }
         }
@@ -929,6 +950,8 @@ impl Studio {
             });
             let probe = DeviceProbe {
                 jack_destination: graph.as_ref().and_then(|graph| graph.stereo_destination.clone()),
+                jack_without_cards: graph.as_ref().is_some_and(|graph| !graph.has_playback_ports())
+                    && pulseaudio_holds_the_cards(),
                 jack_capture_channels: graph.as_ref().map(|graph| graph.system_ports(true).map_or(0, |ports| ports.len())),
                 outputs,
                 server_rate: read_rate.then(Studio::negotiate_sample_rate),
@@ -957,6 +980,7 @@ impl Studio {
             self.audio_health.pipewire_reachable = reachable;
         }
         self.audio_health.jack_destination = probe.jack_destination;
+        self.audio_health.jack_without_cards = probe.jack_without_cards;
         if self.backend == Backend::Jack && let Some(channels) = probe.jack_capture_channels {
             self.capture_devices = Some((Instant::now(), Ok(vec![jack_capture_source(channels)])));
         }
@@ -1291,6 +1315,13 @@ mod audio_health_tests {
         let menu = build_output_menu(&outputs, None, None, None);
         assert!(menu.primary.is_empty(), "nothing proves a headphone-only card is the main output");
         assert_eq!(menu.all.len(), 2, "both headphone identities stay reachable");
+    }
+
+    #[test]
+    fn only_pulseaudio_itself_counts_as_holding_the_cards() {
+        assert!(is_real_pulseaudio("Server Name: pulseaudio\nServer Version: 17.0\n"));
+        assert!(!is_real_pulseaudio("Server Name: PulseAudio (on PipeWire 1.6.12)\n"));
+        assert!(!is_real_pulseaudio(""));
     }
 
     #[test]

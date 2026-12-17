@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 17 December 2026 · ALSA and JACK playback
+
+- Direct ALSA no longer underruns continuously at 128 and 256 frame buffers on the tested HD Audio card, and direct ALSA capture now keeps running past its first period. The fix is a one-call patch to CPAL, described in `third_party/cpal/RUSTY-PATCH.md`.
+- Choosing an ALSA card that PulseAudio is holding now asks for it over the desktop's device reservation protocol and gives it back on close. If the holder refuses, Rusty says so.
+- When PulseAudio holds the cards, the JACK driver on PipeWire has no outputs. Settings now says that and names the two ways out.
+- 64 frame buffers still underrun on the tested card; `aplay` does too. The patch was not tested on a USB interface.
+
 ## 17 December 2026 · LV2 plug-in replies
 
 - Rusty now tells an LV2 plug-in how much room its output event port has before every block. It reported 8 bytes before, so plug-ins that send data back (Spectra, for one) logged "comm-buffersize is insufficient" and sent nothing.

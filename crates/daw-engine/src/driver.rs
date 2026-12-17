@@ -21,6 +21,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 
+use crate::alsa_reserve::CardReservation;
 use crate::{
     engine::{Controller, create_engine},
     graph::AudioGraph,
@@ -143,6 +144,8 @@ impl std::error::Error for DriverError {}
 pub struct AudioDriver {
     // Dropped on the owning control thread when AudioDriver is dropped.
     _cpal: Option<Stream>,
+    // Declared after the stream so the PCM closes before the card goes back.
+    _card: Option<Arc<CardReservation>>,
     #[cfg(feature = "native-pipewire")]
     _native: Option<crate::driver_pipewire::PipeWireStream>,
     controller: Controller,
@@ -232,6 +235,7 @@ impl AudioDriver {
                 Ok((stream, controller, info, startup)) => {
                     return Ok(Self {
                         _cpal: None,
+                        _card: None,
                         _native: Some(stream),
                         controller,
                         info,
@@ -298,7 +302,7 @@ impl AudioDriver {
             ),
             None => message,
         };
-        let (device, stream_config, mut info) = selected.ok_or_else(|| {
+        let (device, stream_config, mut info, card) = selected.ok_or_else(|| {
             DriverError::NoDevice(failure(format!("no supported audio output: {last_error}")))
         })?;
         let workload = graph.spatial_workload_frames();
@@ -435,6 +439,7 @@ impl AudioDriver {
         info.render_workers = render_workers;
         let mut driver = Self {
             _cpal: Some(stream),
+            _card: card,
             #[cfg(feature = "native-pipewire")]
             _native: None,
             controller,
@@ -574,12 +579,20 @@ fn alsa_busy(id: &str) -> String {
     format!("ALSA output {id} is busy. Free it in the other app, then retry.")
 }
 
+/// An opened route's settings, plus the card held for direct ALSA.
+type Selected = (
+    Device,
+    StreamConfig,
+    DriverInfo,
+    Option<Arc<CardReservation>>,
+);
+
 fn select_device(
     backend: Backend,
     desired: &DriverConfig,
     minimum_channels: usize,
     jack_ports: Option<&[String]>,
-) -> Result<(Device, StreamConfig, DriverInfo), DriverError> {
+) -> Result<Selected, DriverError> {
     let host_id = host_id(backend);
     if !cpal::available_hosts().contains(&host_id) {
         return Err(DriverError::NoDevice(format!(
@@ -588,12 +601,17 @@ fn select_device(
     }
     let host = cpal::host_from_id(host_id)
         .map_err(|e| DriverError::NoDevice(format!("{backend:?}: {e}")))?;
+    let mut card = None;
     let devices = if let Some(wanted) = &desired.device_id {
         if wanted.host() != host_id {
             return Err(DriverError::NoDevice(format!(
                 "The selected output {wanted} belongs to another driver"
             )));
         }
+        // Ask the sound server for the card before anything opens its PCM.
+        card = crate::alsa_reserve::reserve(wanted).map_err(|error| {
+            DriverError::NoDevice(format!("{}: {error}", alsa_busy(wanted.id())))
+        })?;
         let device = match (host_id, wanted.id()) {
             (cpal::HostId::Alsa, "default") | (cpal::HostId::Jack, "output") => {
                 host.default_output_device()
@@ -751,7 +769,7 @@ fn select_device(
             rt_scheduling: PriorityStatus::Unavailable,
             render_workers: 0,
         };
-        return Ok((device, config, info));
+        return Ok((device, config, info, card));
     }
     Err(DriverError::UnsupportedConfig(last_error))
 }
