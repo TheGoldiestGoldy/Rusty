@@ -907,6 +907,9 @@ impl LivePluginControl {
 
 pub struct LivePluginEffect {
     bridge_delay: usize,
+    /// Padding chosen for the worker transport, before any extra that long
+    /// device callbacks need.
+    base_bridge_delay: usize,
     to_worker: Producer<LiveAudioBlock>,
     from_worker: Consumer<LiveAudioBlock>,
     pending_input: [StereoFrame; LIVE_BLOCK],
@@ -1378,7 +1381,23 @@ impl LivePluginEffect {
     pub fn set_bridge_delay_blocks(&mut self, blocks: usize) {
         assert_eq!(self.position, 0);
         assert!((1..=4).contains(&blocks));
-        self.bridge_delay = blocks * LIVE_BLOCK;
+        self.base_bridge_delay = blocks * LIVE_BLOCK;
+        self.bridge_delay = self.base_bridge_delay;
+    }
+
+    /// Pad far enough that a reply is never needed by the same device
+    /// callback that sent its input. `largest` is the longest callback seen
+    /// and `granularity` the common divisor of all of them and `LIVE_BLOCK`.
+    /// Delay compensation follows the new value from the next span. An
+    /// export waits for its worker, so it keeps the transport's padding.
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        if self.offline_wait {
+            return;
+        }
+        let needed = (largest + LIVE_BLOCK - granularity)
+            .div_ceil(LIVE_BLOCK)
+            .min(LIVE_QUEUE_BLOCKS / 2);
+        self.bridge_delay = self.base_bridge_delay.max(needed * LIVE_BLOCK);
     }
 
     /// Combine the worker padding with the intrinsic latency of its selected reply.
@@ -1601,6 +1620,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         prepared_output: false,
         audible_latency: None,
         bridge_delay: LIVE_DELAY,
+        base_bridge_delay: LIVE_DELAY,
         dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,

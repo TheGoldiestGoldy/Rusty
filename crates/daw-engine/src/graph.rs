@@ -1856,6 +1856,15 @@ impl AudioGraph {
         );
     }
 
+    /// Give every live bridge enough padding for the device's callbacks.
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        for &index in &self.live_nodes {
+            self.nodes[index]
+                .effects
+                .cover_callback(largest, granularity);
+        }
+    }
+
     fn prepare_live_latency(&mut self, len: usize) {
         if self.live_nodes.is_empty() {
             return;

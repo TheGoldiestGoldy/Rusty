@@ -335,6 +335,14 @@ impl EffectRack {
             })
     }
 
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(effect) = &mut unit.unit {
+                effect.cover_callback(largest, granularity);
+            }
+        }
+    }
+
     /// The selected worker reply's intrinsic delay, before the next span.
     pub(crate) fn prepare_live_latency(&mut self, index: usize) -> usize {
         let EffectUnit::Live(effect) = &mut self.units[index].unit else {

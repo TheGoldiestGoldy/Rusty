@@ -860,6 +860,10 @@ fn put_stereo_pair(frame: &mut [f32], first: usize, sample: StereoFrame) {
 
 pub struct RenderEngine {
     graph: Box<AudioGraph>,
+    /// Longest device callback seen on this stream, 0 away from a device.
+    largest_callback: usize,
+    /// Common divisor of `LIVE_BLOCK` and every device callback seen.
+    callback_granularity: usize,
     commands: Consumer<(u64, QueuedCommand)>,
     epoch: u64,
     sessions: Consumer<crate::session::SessionLaunch>,
@@ -977,6 +981,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     };
     let engine = RenderEngine {
         graph: Box::new(graph),
+        largest_callback: 0,
+        callback_granularity: crate::live_plugin::LIVE_BLOCK,
         commands,
         sessions,
         scene_clocks,
@@ -2345,6 +2351,21 @@ impl RenderEngine {
         self.process_interleaved_at(data, channels, live_clock_ns());
     }
 
+    /// Record the length of a device callback before rendering it, so that
+    /// plug-in bridges get enough padding. Only the audio driver calls this:
+    /// offline renders wait for their workers instead.
+    pub fn note_device_callback(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        self.largest_callback = self.largest_callback.max(frames);
+        let (mut a, mut b) = (frames, self.callback_granularity);
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        self.callback_granularity = a;
+    }
+
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
@@ -2383,6 +2404,11 @@ impl RenderEngine {
             return;
         }
         self.drain_inbox();
+        // After the inbox, so a graph swapped in just now is covered too.
+        if self.largest_callback != 0 {
+            self.graph
+                .cover_callback(self.largest_callback, self.callback_granularity);
+        }
         if self
             .telemetry
             .session_trace_stop_request
@@ -2834,6 +2860,120 @@ mod tests {
             assert_eq!(engine.project_frame(), target + 4);
             assert!(engine.playing());
         }
+    }
+
+    /// A tone through an identity plug-in worker beside the same tone played
+    /// directly, rendered in callbacks of `frames`. The worker only runs
+    /// between callbacks, as it does against a real device. Returns the
+    /// output and the missed blocks.
+    /// With `swap_at`, the same project is rebuilt and swapped in live before
+    /// that callback, as after an edit.
+    fn render_bridged(
+        frames: usize,
+        callbacks: usize,
+        device: bool,
+        swap_at: Option<usize>,
+    ) -> (Vec<f32>, u64) {
+        use crate::live_plugin::live_plugin_pair;
+        let build = || {
+            let (mut effect, worker) = live_plugin_pair();
+            effect.set_bridge_delay_blocks(crate::live_plugin::SHARED_LIVE_DELAY_BLOCKS);
+            effect.set_runtime_key(7);
+            let missed = effect.missed_counter();
+            let tone = || Source::Tone {
+                frequency_hz: 441.0,
+                phase: 0.0,
+            };
+            let mut bridged = NodeSpec::audio(1, tone());
+            bridged.latency_samples = effect.declared_latency_samples();
+            bridged.effects.add_live(effect);
+            let mut builder = GraphBuilder::new(48_000);
+            builder
+                .add_node(bridged)
+                .add_node(NodeSpec::audio(2, tone()))
+                .add_node(NodeSpec::master(10))
+                .route(1, 10, 0.25)
+                .route(2, 10, 0.25);
+            (builder.build().unwrap(), worker, missed)
+        };
+        let (graph, mut worker, missed) = build();
+        let (mut ui, mut engine) = create_engine(graph);
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut output = Vec::new();
+        let mut data = vec![0.0; frames * 2];
+        for callback in 0..callbacks {
+            if swap_at == Some(callback) {
+                // The running worker is adopted, so the new pair is unused.
+                let (next, _, _) = build();
+                assert!(ui.replace_graph_live(next, 1).is_ok());
+            }
+            if device {
+                engine.note_device_callback(frames);
+            }
+            engine.process_interleaved(&mut data, 2);
+            output.extend(data.chunks_exact(2).map(|frame| frame[0]));
+            while let Some(block) = worker.recv() {
+                assert!(worker.send(block));
+            }
+        }
+        (output, missed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    #[test]
+    fn long_device_callbacks_do_not_miss_plugin_replies_and_stay_aligned() {
+        use crate::live_plugin::LIVE_BLOCK;
+        let (reference, missed) = render_bridged(128, 40 * 2048 / 128, true, None);
+        assert_eq!(missed, 0);
+        assert!(reference.iter().any(|sample| sample.abs() > 0.01));
+        // Callback sizes measured on PulseAudio and PipeWire, and common
+        // ALSA and JACK periods, with the padding blocks each needs.
+        for (frames, blocks) in [
+            (85, 2),
+            (128, 2),
+            (170, 3),
+            (256, 2),
+            (341, 4),
+            (512, 4),
+            (682, 7),
+            (1024, 8),
+            (1365, 12),
+            (2048, 16),
+        ] {
+            let (output, missed) = render_bridged(frames, 40, true, None);
+            assert_eq!(missed, 0, "{frames}-frame callbacks");
+            // Both paths still land together, only later: the same output
+            // as 128-frame callbacks, shifted by the extra padding.
+            let shift = (blocks - 2) * LIVE_BLOCK;
+            for (n, &sample) in output.iter().enumerate().skip(blocks * LIVE_BLOCK) {
+                assert!(
+                    (sample - reference[n - shift]).abs() < 1e-6,
+                    "{frames}-frame callbacks, frame {n}: {sample} != {}",
+                    reference[n - shift]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_graph_swap_keeps_the_longer_padding_without_misses() {
+        let (unswapped, _) = render_bridged(682, 40, true, None);
+        let (swapped, missed) = render_bridged(682, 40, true, Some(20));
+        assert_eq!(missed, 0);
+        // A swap itself changes 256 frames at any callback length. The
+        // bridge must be unchanged on both sides of that.
+        let swap = 20 * 682;
+        for (n, (a, b)) in unswapped.iter().zip(&swapped).enumerate() {
+            if (swap..swap + 256).contains(&n) {
+                continue;
+            }
+            assert!((a - b).abs() < 1e-6, "frame {n}: {a} != {b}");
+        }
+    }
+
+    #[test]
+    fn offline_render_keeps_the_transport_padding_for_long_buffers() {
+        let (_, missed) = render_bridged(1024, 4, false, None);
+        assert!(missed > 0, "without a device the padding does not grow");
     }
 
     #[test]
