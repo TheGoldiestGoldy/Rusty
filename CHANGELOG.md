@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 17 December 2026 · CLAP effects on PulseAudio
+
+- Sandboxed CLAP effects process audio again on the PulseAudio driver (including PipeWire's Pulse server). The previous build asked for periods of 512 frames or more, which made these effects play dry. The minimum is now 256 frames.
+- Still open: a chosen buffer of 512 frames or more makes these effects play dry on any build.
+
 ## 17 December 2026 · ALSA and JACK playback
 
 - Direct ALSA no longer underruns continuously at 128 and 256 frame buffers on the tested HD Audio card, and direct ALSA capture now keeps running past its first period. The fix is a one-call patch to CPAL, described in `third_party/cpal/RUSTY-PATCH.md`.
