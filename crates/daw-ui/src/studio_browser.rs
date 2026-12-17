@@ -478,7 +478,7 @@ impl Studio {
                                     let row = eg_row(ui, EgRow {
                                         glyph: EgGlyph::Folder,
                                         name: &name,
-                                        tag: if unreadable { "NO ACCESS" } else { "" },
+                                        tag: if unreadable { "no access" } else { "" },
                                         selected: false,
                                         enabled: true,
                                         nested: false,
