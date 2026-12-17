@@ -745,7 +745,7 @@ fn select_device(
             continue;
         };
         let buffer_frames = if backend == Backend::PulseAudio {
-            pulse_output_period(desired.buffer_frames)
+            pulse_output_period(desired.buffer_frames, desired.sample_rate)
         } else {
             desired.buffer_frames
         };
@@ -800,13 +800,19 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
-/// Lengthen very short playback requests: CPAL negotiates a two-period
-/// PulseAudio queue, and shorter periods underflowed during edits and seeks.
-/// The minimum must not exceed the shortest plug-in bridge delay. A longer
-/// callback asks for a sandboxed effect's reply in the same callback that sent
-/// its input, so the effect plays dry.
-fn pulse_output_period(requested: u32) -> u32 {
-    requested.max(PULSE_MINIMUM_PERIOD)
+/// Lengthen very short playback requests at 48 kHz: CPAL negotiates a
+/// two-period PulseAudio queue, and shorter periods underflowed during edits
+/// and seeks. A callback longer than a sandboxed plug-in's bridge delay asks
+/// for the reply in the same callback that sent the input, so the plug-in is
+/// missed. On PipeWire's Pulse server a 256-frame request at 48 kHz is
+/// delivered as 256-frame callbacks. At other rates the server rounds requests
+/// up further, so they are passed through unchanged.
+fn pulse_output_period(requested: u32, rate: u32) -> u32 {
+    if rate == 48_000 {
+        requested.max(PULSE_MINIMUM_PERIOD)
+    } else {
+        requested
+    }
 }
 
 const PULSE_MINIMUM_PERIOD: u32 = 256;
@@ -897,10 +903,13 @@ mod tests {
     }
 
     #[test]
-    fn pulse_output_period_keeps_headroom_without_lowering_larger_requests() {
-        assert_eq!(pulse_output_period(32), 256);
-        assert_eq!(pulse_output_period(128), 256);
-        assert_eq!(pulse_output_period(1024), 1024);
+    fn pulse_output_period_raises_short_requests_only_at_48_khz() {
+        assert_eq!(pulse_output_period(32, 48_000), 256);
+        assert_eq!(pulse_output_period(128, 48_000), 256);
+        assert_eq!(pulse_output_period(1024, 48_000), 1024);
+        for rate in [44_100, 88_200, 96_000] {
+            assert_eq!(pulse_output_period(128, rate), 128);
+        }
     }
 
     #[test]

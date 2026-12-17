@@ -1,9 +1,9 @@
 # Rusty changelog
 
-## 17 December 2026 · CLAP effects on PulseAudio
+## 17 December 2026 · CLAP and VST3 plug-ins on PulseAudio
 
-- Sandboxed CLAP effects process audio again on the PulseAudio driver (including PipeWire's Pulse server). The previous build asked for periods of 512 frames or more, which made these effects play dry. The minimum is now 256 frames.
-- Still open: a chosen buffer of 512 frames or more makes these effects play dry on any build.
+- At 48 kHz, sandboxed CLAP and VST3 plug-ins process audio again on the PulseAudio driver with PipeWire's Pulse server. The previous build asked for periods of 512 frames or more, so effects played dry and instruments could drop out. Rusty now asks for at least 256 frames at 48 kHz and passes other rates through unchanged.
+- Still open: these plug-ins can still be missed at 44.1, 88.2 and 96 kHz, and with a chosen buffer of 512 frames or more.
 
 ## 17 December 2026 · ALSA and JACK playback
 
