@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 17 December 2026 · LV2 plug-in replies
+
+- Rusty now tells an LV2 plug-in how much room its output event port has before every block. It reported 8 bytes before, so plug-ins that send data back (Spectra, for one) logged "comm-buffersize is insufficient" and sent nothing.
+
 ## 16 December 2026 · H09 toolbar display
 
 - A small drawing follows the bar when the toolbar has space. The display yields to recording and stays still with reduced motion.
