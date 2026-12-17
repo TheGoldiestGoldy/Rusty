@@ -371,6 +371,12 @@ impl JackGraph {
         jack_control(&JackRequest::Snapshot(std::process::id())).ok()?
     }
 
+    /// Whether anything in the graph can receive audio playback. PipeWire has
+    /// none while another sound server holds every card.
+    pub fn has_playback_ports(&self) -> bool {
+        self.ports.keys().any(|name| name.contains(":playback_"))
+    }
+
     /// The exact ordered numeric endpoints behind CPAL's automatic route.
     /// A sparse or ambiguous list cannot define physical channel numbers.
     pub fn system_ports(&self, capture: bool) -> Option<Vec<String>> {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Phase 2 native Linux audio engine. No WINE or proprietary plugin code.
 //! Graph is compiled off-thread; one RT thread exclusively owns the render state.
+pub mod alsa_reserve;
 pub mod analysis;
 pub mod arrangement_schedule;
 pub mod audio_file;

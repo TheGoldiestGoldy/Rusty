@@ -4,6 +4,7 @@
 //!   cargo run -p daw-engine --bin daw-audio-probe
 //!   cargo run -p daw-engine --bin daw-audio-probe -- --silent 44100
 //!   cargo run -p daw-engine --bin daw-audio-probe -- --tone 48000 pulse
+//!   cargo run -p daw-engine --bin daw-audio-probe -- --silent 48000 alsa alsa:plughw:CARD=PCH,DEV=0 256
 use std::{env, sync::atomic::Ordering, thread, time::Duration};
 
 use daw_engine::{
@@ -62,6 +63,16 @@ fn main() {
     let config = DriverConfig {
         sample_rate,
         backend_preference,
+        device_id: args.get(4).map(|id| {
+            id.parse().unwrap_or_else(|err| {
+                eprintln!("Invalid device id {id}: {err}");
+                std::process::exit(2);
+            })
+        }),
+        buffer_frames: args
+            .get(5)
+            .and_then(|frames| frames.parse().ok())
+            .unwrap_or_else(|| DriverConfig::default().buffer_frames),
         ..DriverConfig::default()
     };
     let mut driver = AudioDriver::start(graph, &config).unwrap_or_else(|err| {

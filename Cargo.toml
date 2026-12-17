@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["third_party/vst3-host"]
+exclude = ["third_party/cpal", "third_party/vst3-host"]
 members = [
     "crates/daw-core",
     "crates/daw-engine",
@@ -21,4 +21,5 @@ serde = { version = "1", features = ["derive"] }
 daw-core = { path = "crates/daw-core" }
 
 [patch.crates-io]
+cpal = { path = "third_party/cpal" }
 vst3-host = { path = "third_party/vst3-host" }
