@@ -248,15 +248,16 @@ mod tests {
         take_name(&bus, 94).expect("the eager holder releases card 94");
         // It asks for the card back while we still hold it.
         std::thread::sleep(Duration::from_millis(300));
+        let ours = bus.inner().unique_name().unwrap().to_string();
         drop(bus);
         let watcher = connect();
-        let owned = || -> bool {
+        let owner = || -> String {
             watcher
                 .call_method(
                     Some("org.freedesktop.DBus"),
                     "/org/freedesktop/DBus",
                     Some("org.freedesktop.DBus"),
-                    "NameHasOwner",
+                    "GetNameOwner",
                     &(format!("{INTERFACE}.Audio94").as_str()),
                 )
                 .unwrap()
@@ -266,6 +267,6 @@ mod tests {
         };
         // Both the disconnect and the reclaim happen on the bus's own time.
         std::thread::sleep(Duration::from_millis(500));
-        assert!(owned(), "the holder did not take the card back");
+        assert_ne!(owner(), ours, "the card was never released");
     }
 }
