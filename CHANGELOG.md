@@ -1,5 +1,12 @@
 # Rusty changelog
 
+## 17 December 2026 · The Library indexes your folders and searches them
+
+- Samples and MIDI files are indexed in the background, with no 2,400-file limit. Files you add, rename or delete show up without a restart, folders you add are remembered, and `~/Music/Rusty/User Library/` is created for you.
+- Search ranks name matches first and pages through large libraries. Filter by one-shot or loop, tempo and key. Tempo and key are read from file names; files without them stay in the results, listed last.
+- Right-click a row to favourite it, put it in one of six colour collections or tag it.
+- Space previews the selected sample while the pointer is over the Library.
+
 ## 17 December 2026 · Plug-ins no longer play dry with long audio buffers
 
 - Sandboxed CLAP, VST3 and LV2 plug-ins now keep processing when the audio system asks for more audio at once than the plug-in bridge's delay, at any sample rate, with device callbacks up to 4096 frames. Rusty lengthens that delay to suit the device and compensates the other tracks to match. With long buffers, plug-in paths are a little later than before.

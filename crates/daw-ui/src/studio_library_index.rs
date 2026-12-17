@@ -60,6 +60,7 @@ struct LibraryWorkers {
     latest: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     searcher: Option<std::thread::JoinHandle<()>>,
+    scanner: std::thread::JoinHandle<()>,
     wake: LibraryWake,
 }
 
@@ -75,7 +76,7 @@ impl LibraryWorkers {
         let wake = LibraryWake::default();
 
         let (scan_stop, scan_wake, scan_failures) = (stop.clone(), wake.clone(), failure_tx.clone());
-        std::thread::Builder::new()
+        let scanner = std::thread::Builder::new()
             .name("rusty-library-scan".into())
             .spawn(move || {
                 library_scan_loop(
@@ -103,6 +104,7 @@ impl LibraryWorkers {
             latest,
             stop,
             searcher: Some(searcher),
+            scanner,
             wake,
         })
     }
@@ -823,6 +825,51 @@ mod library_index_ui_tests {
         Arc::make_mut(&mut studio.library.marks).set_tags("fx:EQ3", "vocal chain");
         studio.save_marks();
         assert!(studio.library_matches("fx:EQ3", "EQ3", "vocal"));
+    }
+
+    #[test]
+    fn a_cold_restart_restores_added_folders_and_tags() {
+        let place = Place::new("restart");
+        place.file("dusty.wav");
+        let config = Place::new("restart-config");
+        let marks_path = config.0.join("library.json");
+        let id = format!("sample:{}", place.0.join("dusty.wav").display());
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings.config_dir = Some(config.0.clone());
+        studio.sample_roots.clear();
+        studio.add_library_place(place.0.clone());
+        studio.library.marks_path = Some(marks_path.clone());
+        Arc::make_mut(&mut studio.library.marks).set_tags(&id, "lofi");
+        studio.save_marks();
+        // Closing the app waits for the save.
+        drop(studio);
+
+        let settings = AppSettings::load(Some(config.0.clone()));
+        assert_eq!(settings.library_places, std::slice::from_ref(&place.0));
+        let (marks, warning) = Marks::load(&marks_path);
+        assert!(warning.is_none());
+        assert_eq!(marks.tags[&id], ["lofi"]);
+    }
+
+    #[test]
+    fn space_previews_only_with_the_pointer_over_the_library() {
+        let ctx = egui::Context::default();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(250.0, 600.0));
+        studio.library_selected = Some("sample:/nowhere/kick.wav".into());
+        let mut press = |studio: &mut Studio, at: Pos2| {
+            let mut taken = false;
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(at)],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| taken = studio.library_space_preview(ctx));
+            taken
+        };
+        assert!(!press(&mut studio, Pos2::new(600.0, 100.0)));
+        assert!(press(&mut studio, Pos2::new(100.0, 100.0)));
+        studio.library_selected = Some("fx:EQ3".into());
+        assert!(!press(&mut studio, Pos2::new(100.0, 100.0)));
     }
 
     #[test]

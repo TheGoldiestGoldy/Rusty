@@ -523,6 +523,11 @@ impl Boot {
             return;
         }
         self.studio.pump_library_index();
+        let died = self.studio.library.workers.as_ref().is_some_and(|w| w.scanner.is_finished());
+        if died && self.studio.library.index_revision == 0 {
+            self.seq.fail(stage, "library index stopped");
+            return;
+        }
         if self.studio.library.index_revision > 0 {
             self.detail(stage, format!("{} SAMPLES", self.studio.library.samples_indexed));
             self.seq.finish(stage);
