@@ -1221,6 +1221,8 @@ impl Studio {
                 }
             }
         }
+        let mut mark: Option<MarkAction> = None;
+        favourite_rows.retain(|(_, id, _)| self.library_shows_colour(id));
         for (preset, id, path) in favourite_rows {
             let row = eg_list_row(
                 ui,
@@ -1230,11 +1232,23 @@ impl Studio {
                 false,
                 true,
             );
+            paint_row_marks(ui, &row, &self.library.marks, &id);
+            row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, false, &mut mark); });
             if row.clicked() {
                 chosen = Some((preset, id, path));
             }
         }
         ui.add_space(8.0);
+        // ★ already lists every favourite preset above.
+        if self.library.filter.favourites {
+            if let Some((preset, id, path)) = chosen {
+                self.apply_preset_from_library(&preset, id, path);
+            }
+            if let Some(action) = mark {
+                self.apply_mark(action);
+            }
+            return;
+        }
 
         eg_group_row(ui, "factory effect presets", Some(daw_core::factory_effect_preset_count()));
         for kind in effect_kinds {
@@ -1242,9 +1256,10 @@ impl Studio {
             let presets: Vec<_> = daw_core::factory_effect_presets(kind)
                 .iter()
                 .filter(|factory| {
-                    query.is_empty()
+                    (query.is_empty()
                         || factory.name.to_lowercase().contains(&query)
-                        || kind.label().to_lowercase().contains(&query)
+                        || kind.label().to_lowercase().contains(&query))
+                        && self.library_shows_colour(&daw_core::factory_preset_id(&device_kind, factory.name))
                 })
                 .collect();
             if presets.is_empty() {
@@ -1269,6 +1284,8 @@ impl Studio {
                         false,
                         true,
                     );
+                    paint_row_marks(ui, &row, &self.library.marks, &id);
+                    row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, false, &mut mark); });
                     if row.clicked() {
                         chosen = Some((preset, id, None));
                     }
@@ -1287,6 +1304,9 @@ impl Studio {
                 continue;
             }
             let id = store.as_ref().map(|store| store.id_for(&stored.path));
+            if id.as_ref().is_some_and(|id| !self.library_shows_colour(id)) {
+                continue;
+            }
             let star = if id.as_ref().is_some_and(|id| favourite_ids.contains(id)) {
                 "★ "
             } else {
@@ -1314,6 +1334,10 @@ impl Studio {
                 stored.preset.device_kind,
                 stored.path.display()
             ));
+            if let Some(id) = &id {
+                paint_row_marks(ui, &row, &self.library.marks, id);
+                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, id, false, &mut mark); });
+            }
             if row.clicked() {
                 chosen = Some((
                     stored.preset.clone(),
@@ -1345,6 +1369,9 @@ impl Studio {
                 .color(EG_EMBER_HI),
             )
             .on_hover_text(self.presets.errors.join("\n"));
+        }
+        if let Some(action) = mark {
+            self.apply_mark(action);
         }
         if let Some((preset, id, path)) = chosen {
             self.apply_preset_from_library(&preset, id, path);

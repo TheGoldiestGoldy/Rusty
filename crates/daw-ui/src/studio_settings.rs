@@ -119,6 +119,8 @@ struct AppSettings {
     templates_loaded: bool,
     /// Plug-in folders the user added, scanned after the standard ones.
     plugin_folders: Vec<PathBuf>,
+    /// Folders the user added to the Library.
+    library_places: Vec<PathBuf>,
     /// Window edge the Library panel is pinned to.
     library_side: LibrarySide,
     /// How armed automation follows a knob (190): touch or latch.
@@ -147,6 +149,7 @@ impl Default for AppSettings {
             default_template: String::new(),
             templates_loaded: false,
             plugin_folders: Vec::new(),
+            library_places: Vec::new(),
             library_side: LibrarySide::default(),
             automation_record_mode: AutomationRecordMode::default(),
             query: String::new(),
@@ -214,15 +217,19 @@ impl AppSettings {
             .map(|text| text.trim().to_string())
             .filter(|slug| !slug.is_empty() && *slug == template_slug(slug))
             .unwrap_or_default();
-        let plugin_folders = read_pref(dir, "plugin-folders")
-            .map(|text| {
-                text.lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let folders = |name| -> Vec<PathBuf> {
+            read_pref(dir, name)
+                .map(|text| {
+                    text.lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let plugin_folders = folders("plugin-folders");
+        let library_places = folders("library-places");
         let library_side = load_library_side(dir);
         let automation_record_mode = match read_pref(dir, "automation-record-mode")
             .as_deref()
@@ -234,7 +241,7 @@ impl AppSettings {
         let input_calibrations = load_input_calibrations(dir);
         let alsa_output = read_pref(dir, "alsa-output").and_then(|text| text.trim().parse::<cpal::DeviceId>().ok())
             .filter(|id| id.host() == cpal::HostId::Alsa && !id.id().is_empty());
-        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, default_template, plugin_folders, library_side, automation_record_mode, ..Self::default() }
+        Self { config_dir, input_calibrations, alsa_output, preferred_sample_rate, media_streaming, media_budget_mb, autosave_keep, default_template, plugin_folders, library_places, library_side, automation_record_mode, ..Self::default() }
     }
 
     fn save(&self, name: &str, contents: &str) -> Result<(), String> {
@@ -388,6 +395,33 @@ impl Studio {
         if let Err(error) = self.settings.save("default-template", &format!("{slug}\n")) {
             self.error = Some(format!("Could not save the default template: {error}"));
         }
+    }
+
+    /// Add a folder to the Library, remember it and scan it.
+    fn add_library_place(&mut self, folder: PathBuf) {
+        if self.library_roots().contains(&folder) {
+            return;
+        }
+        self.settings.library_places.push(folder);
+        self.save_library_places();
+    }
+
+    fn remove_library_place(&mut self, folder: &Path) {
+        self.settings.library_places.retain(|known| known != folder);
+        self.save_library_places();
+    }
+
+    fn save_library_places(&mut self) {
+        let text: String = self
+            .settings
+            .library_places
+            .iter()
+            .map(|folder| format!("{}\n", folder.display()))
+            .collect();
+        if let Err(error) = self.settings.save("library-places", &text) {
+            self.error = Some(format!("could not save the library folders: {error}"));
+        }
+        self.rescan_library();
     }
 
     fn save_plugin_folders(&mut self) {
