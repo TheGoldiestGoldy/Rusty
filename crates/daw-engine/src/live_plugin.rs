@@ -1411,7 +1411,14 @@ impl LivePluginEffect {
             let added = (delay - self.bridge_delay) as u64;
             self.resume_at = self.resume_at.max(self.position) + added;
         } else if delay < self.bridge_delay {
-            self.resume_at = 0;
+            // Only the second callback of a stream shortens it, before any
+            // reply has played. Start on a whole reply, not partway into one.
+            let delay = delay as u64;
+            self.resume_at = if self.position > delay {
+                delay + (self.position - delay).next_multiple_of(LIVE_BLOCK as u64)
+            } else {
+                0
+            };
         }
         self.bridge_delay = delay;
     }
@@ -2087,6 +2094,39 @@ mod padding_growth_tests {
             .take(output.len())
             .collect();
         assert_eq!(output, expected);
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn dropping_a_long_first_callback_starts_on_a_whole_reply() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_bridge_delay_blocks(SHARED_LIVE_DELAY_BLOCKS);
+        let missed = effect.missed_counter();
+        let mut output = Vec::new();
+        effect.cover_callback(500, 4);
+        for frame in 0..2_000 {
+            if frame == 500 {
+                // 640 frames of padding drop to 384, partway into a reply.
+                effect.cover_callback(264, 8);
+            }
+            let value = (frame + 1) as f32;
+            output.push(
+                effect
+                    .process(StereoFrame {
+                        left: value,
+                        right: value,
+                    })
+                    .left,
+            );
+            while let Some(block) = worker.recv() {
+                assert!(worker.send(block));
+            }
+        }
+        let start = 384 + LIVE_BLOCK;
+        assert!(output[..start].iter().all(|&value| value == 0.0));
+        for (index, &value) in output[start..].iter().enumerate() {
+            assert_eq!(value, (LIVE_BLOCK + index + 1) as f32);
+        }
         assert_eq!(missed.load(Ordering::Relaxed), 0);
     }
 }
