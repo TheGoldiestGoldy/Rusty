@@ -48,49 +48,19 @@ fn discover_plugin_bundles(root: &Path, extension: &str, found: &mut Vec<PathBuf
     }
 }
 
-/// Bounded sample discovery: a giant Downloads folder must not freeze the GUI.
-/// Pure file-system work, so the loading window runs it on a worker thread.
-/// Bounded discovery of audio samples and .mid files under the Library roots.
-fn scan_sample_files(roots: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut found = Vec::new();
-    let mut midi = Vec::new();
-    let mut pending = roots.iter().cloned().map(|path| (path, 0_usize)).collect::<Vec<_>>();
-    let mut visited = 0_usize;
-    while let Some((dir, depth)) = pending.pop() {
-        if visited >= 180 || found.len() >= 2400 {
-            break;
-        }
-        visited += 1;
-        let Ok(entries) = fs::read_dir(&dir) else { continue };
-        for entry in entries.flatten().take(800) {
-            let path = entry.path();
-            let Ok(kind) = entry.file_type() else { continue };
-            if kind.is_symlink() { continue; }
-            if kind.is_dir() && depth < 3 {
-                if !entry.file_name().to_string_lossy().starts_with('.') {
-                    pending.push((path, depth + 1));
-                }
-            } else if kind.is_file() && path.extension().and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(),
-                    "wav" | "aif" | "aiff" | "flac" | "mp3" | "ogg" | "m4a"))
-            {
-                found.push(path);
-                if found.len() >= 2400 { break; }
-            } else if kind.is_file() && is_midi_path(&path) && midi.len() < 600 {
-                midi.push(path);
-            }
-        }
+/// Take up a list row's space without building it when it is scrolled away.
+fn skip_hidden_row(ui: &mut egui::Ui) -> bool {
+    let row = Vec2::new(ui.available_width(), 28.0);
+    let hidden = !ui.is_rect_visible(Rect::from_min_size(ui.next_widget_position(), row));
+    if hidden {
+        ui.allocate_exact_size(row, Sense::hover());
     }
-    found.sort();
-    found.dedup();
-    midi.sort();
-    midi.dedup();
-    (found, midi)
+    hidden
 }
 
 impl Studio {
     fn refresh_library(&mut self) {
-        (self.sample_paths, self.midi_paths) = scan_sample_files(&self.sample_roots);
+        self.rescan_library();
         self.plugin_paths = scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders));
         self.browser_ready = true;
     }
@@ -106,6 +76,13 @@ impl Studio {
     fn studio_browser(&mut self, ctx: &egui::Context) {
         if !self.browser_ready { self.refresh_library(); }
         self.ensure_presets_loaded();
+        if let Some(workers) = &self.library.workers {
+            workers.wake.get_or_init(|| ctx.clone());
+        }
+        self.pump_library_index();
+        let mut mark: Option<MarkAction> = None;
+        let mut more = false;
+        let mut remove_place: Option<PathBuf> = None;
         let mut import: Option<PathBuf> = None;
         let mut add_folder = false;
         let mut preview_builtin: Option<(daw_engine::NativeKind, usize)> = None;
@@ -127,7 +104,7 @@ impl Studio {
         } else {
             egui::SidePanel::right("studio_browser")
         };
-        panel
+        let shown = panel
             .frame(egui::Frame::default()
                 .fill(EG_VOID)
                 .stroke(Stroke::new(1.0_f32, EG_LINE2))
@@ -177,8 +154,8 @@ impl Studio {
                     Some(MIDI_FX_DEVICES.len()),
                     Some(self.plugin_paths.len()),
                     Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
-                    Some(self.sample_paths.len()),
-                    Some(self.sample_roots.len()),
+                    Some(self.sample_count()),
+                    Some(self.library_roots().len()),
                     None,
                 ];
                 // Nine category keys on a 3 x 3 grid: glyph, name, real count.
@@ -220,6 +197,11 @@ impl Studio {
                 ui.add_space(10.0);
 
                 let section = self.browser_section;
+                if !matches!(section, BrowserSection::Factory | BrowserSection::Places) {
+                    let samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
+                    self.library_filter_controls(ui, samples);
+                    ui.add_space(6.0);
+                }
                 if section == BrowserSection::Factory {
                     self.factory_browser(ui, &query);
                     if self.factory.previewer.track().is_some() {
@@ -235,6 +217,7 @@ impl Studio {
                     }
                     return;
                 }
+                let marks_only = self.library.filter.marks_only();
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
@@ -257,9 +240,9 @@ impl Studio {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
-                            eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
+                            eg_group_row(ui, "built-in instruments", (!marks_only).then_some(daw_engine::NativeKind::ALL.len()));
                             let selected = self.library_selected.as_deref();
-                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin);
+                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
@@ -271,18 +254,20 @@ impl Studio {
                                 {
                                     continue;
                                 }
-                                if !format!("{} {}", device.name, device.summary).to_lowercase().contains(&query) {
+                                let id = format!("native:{}", device.bank);
+                                if !self.library_matches(&id, &format!("{} {}", device.name, device.summary), &query) {
                                     continue;
                                 }
-                                let id = format!("native:{}", device.bank);
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
-                                let row = eg_list_row(ui, EgGlyph::Keys, device.name, "DRAG", is_selected, idle)
+                                let row = eg_list_row(ui, EgGlyph::Keys, &marked_name(&self.library.marks, &id, device.name), "DRAG", is_selected, idle)
                                     .on_hover_text(format!("{} select it, then drag it onto a midi track or empty space to load it.", device.summary))
                                     .on_disabled_hover_text("finish the active take to change instruments.");
+                                paint_row_marks(ui, &row, &self.library.marks, &id);
+                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
                                 if row.clicked() {
-                                    selected_row = Some(id);
+                                    selected_row = Some(id.clone());
                                 }
                             }
                             let selected = self.library_selected.as_deref();
@@ -292,51 +277,57 @@ impl Studio {
                                 selected,
                                 &mut selected_row,
                                 &mut rescan_soundfonts,
+                                &mut mark,
                             );
                             ui.add_space(10.0);
                         }
                         if show_fx {
                             eg_group_row(ui, "effects", None);
                             for kind in BUILTIN_EFFECTS {
-                                if !format!("{} {}", kind.label(), effect_description(kind)).to_lowercase().contains(&query) {
+                                let id = format!("fx:{}", kind.label());
+                                if !self.library_matches(&id, &format!("{} {}", kind.label(), effect_description(kind)), &query) {
                                     continue;
                                 }
-                                let id = format!("fx:{}", kind.label());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
-                                let row = eg_list_row(ui, EgGlyph::Circle, kind.label(), "DRAG", is_selected, idle)
+                                let row = eg_list_row(ui, EgGlyph::Circle, &marked_name(&self.library.marks, &id, kind.label()), "DRAG", is_selected, idle)
                                     .help(kind.label(), format!("{} select it, then drag it onto a track, the fx chain or a mixer strip.", effect_description(kind)))
                                     .on_disabled_hover_text("finish the active take to add effects.");
+                                paint_row_marks(ui, &row, &self.library.marks, &id);
+                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
                                 if row.clicked() {
-                                    selected_row = Some(id);
+                                    selected_row = Some(id.clone());
                                 }
                             }
                             ui.add_space(10.0);
                         }
                         if show_midi_fx {
-                            let matching = MIDI_FX_DEVICES.into_iter()
-                                .filter(|kind| kind.label().to_lowercase().contains(&query));
-                            eg_group_row(ui, "midi fx", Some(matching.clone().count()));
+                            let matching: Vec<_> = MIDI_FX_DEVICES.into_iter()
+                                .filter(|kind| self.library_matches(&format!("midi-fx:{}", kind.label()), kind.label(), &query))
+                                .collect();
+                            eg_group_row(ui, "midi fx", Some(matching.len()));
                             for kind in matching {
                                 let id = format!("midi-fx:{}", kind.label());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let idle = self.recorder.is_none() && self.midi_take.is_none();
-                                let row = eg_list_row(ui, EgGlyph::Dots, kind.label(), "DRAG", is_selected, idle)
+                                let row = eg_list_row(ui, EgGlyph::Dots, &marked_name(&self.library.marks, &id, kind.label()), "DRAG", is_selected, idle)
                                     .help(kind.label(), "midi processor. drag it before a midi instrument.")
                                     .on_disabled_hover_text("finish the active take to add midi effects.");
+                                paint_row_marks(ui, &row, &self.library.marks, &id);
+                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
                                 if row.clicked() {
-                                    selected_row = Some(id);
+                                    selected_row = Some(id.clone());
                                 }
                             }
                             ui.add_space(10.0);
                         }
                         if show_plugins {
                             eg_group_row(ui, "plug-ins", Some(self.plugin_paths.len()));
-                            let mut matches = self.plugin_paths.iter().filter(|p| p.file_name()
-                                .unwrap_or_default().to_string_lossy()
-                                .to_lowercase().contains(&query));
+                            let mut matches = self.plugin_paths.iter().filter(|p| self.library_matches(
+                                &format!("plugin:{}", p.display()),
+                                &p.file_name().unwrap_or_default().to_string_lossy(), &query));
                             for path in matches.by_ref().take(200) {
                                 let label = path.file_stem().unwrap_or_default().to_string_lossy();
                                 let (format, hint, usable) = match plugin_format(path) {
@@ -346,14 +337,16 @@ impl Studio {
                                 };
                                 let id = format!("plugin:{}", path.display());
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                let row = eg_list_row(ui, EgGlyph::Plug, &label, format, is_selected, usable)
+                                let row = eg_list_row(ui, EgGlyph::Plug, &marked_name(&self.library.marks, &id, &label), format, is_selected, usable)
                                     .help("PLUG-IN", format!("{hint}."))
                                     .on_disabled_hover_text(hint);
+                                paint_row_marks(ui, &row, &self.library.marks, &id);
+                                row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 if usable {
                                     row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
                                 }
                                 if row.clicked() {
-                                    selected_row = Some(id);
+                                    selected_row = Some(id.clone());
                                 }
                             }
                             if matches.next().is_some() {
@@ -370,9 +363,14 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_samples {
-                            eg_group_row(ui, "samples", Some(self.sample_paths.len()));
-                            for path in self.sample_paths.iter().filter(|p| p.display()
-                                .to_string().to_lowercase().contains(&query)).take(500) {
+                            let total = if self.library.workers.is_some() { self.library.sample_total } else { self.sample_paths.len() };
+                            eg_group_row(ui, "samples", Some(total));
+                            for path in &self.sample_paths {
+                                // Rows out of view cost their height and nothing else.
+                                if skip_hidden_row(ui) {
+                                    continue;
+                                }
+                                ui.push_id(path, |ui| {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
                                 let id = format!("sample:{}", path.display());
@@ -380,20 +378,23 @@ impl Studio {
                                 let playing = self.factory.previewer.track().is_some_and(|track| track.id == id);
                                 let row = eg_row(ui, EgRow {
                                     glyph: EgGlyph::Wave,
-                                    name: &name,
+                                    name: &marked_name(&self.library.marks, &id, &name),
                                     tag: &tag,
                                     selected: is_selected,
                                     enabled: true,
                                     nested: false,
                                     progress: playing.then(|| self.factory.previewer.progress_fraction()).flatten(),
                                 })
-                                    .help("SAMPLE", format!("{}. click to audition it; drag it onto an audio track or a drum pad to place it. right-click: open in sampler.", path.display()));
+                                    .help("SAMPLE", format!("{}. click to audition it; drag it onto an audio track or a drum pad to place it. space previews it again. right-click: favourite, tag or open in sampler.", path.display()));
+                                paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
                                 if row.clicked() {
                                     audition_sample = Some(path.clone());
-                                    selected_row = Some(id);
+                                    selected_row = Some(id.clone());
                                 }
                                 row.context_menu(|ui| { eg_menu_body(ui);
+                                    mark_menu(ui, &self.library.marks, &id, true, &mut mark);
+                                    ui.separator();
                                     if ui.button("open in sampler")
                                         .on_hover_text("make a new midi track with a SAMPLER playing this file.")
                                         .clicked()
@@ -416,8 +417,24 @@ impl Studio {
                                         ui.close();
                                     }
                                 });
+                                });
                             }
-                            if self.sample_paths.is_empty()
+                            if self.library.index.truncated {
+                                ui.label(egui::RichText::new(format!("only the first {} files are indexed. remove a folder to see the rest.", index::MAX_ENTRIES))
+                                    .font(eg_ui(11.0)).color(EG_ASH));
+                            }
+                            if total > self.sample_paths.len() {
+                                ui.label(egui::RichText::new(format!("{} of {total} shown", self.sample_paths.len()))
+                                    .font(eg_ui(11.0)).color(EG_ASH));
+                                more |= eg_key(ui, "library-more", Vec2::new(72.0, 24.0), "more", false, EgKeyStyle::Toggle)
+                                    .help("MORE", "show more matches.").clicked();
+                            }
+                            if self.sample_count() > 0 && total == 0 {
+                                eg_empty_state(ui, EgGlyph::Wave, "no samples match.", None);
+                            }
+                            if self.library_indexing() {
+                                eg_empty_state(ui, EgGlyph::Wave, "indexing your folders…", None);
+                            } else if self.sample_count() == 0
                                 && eg_empty_state(ui, EgGlyph::Wave, "no samples yet. add a folder of audio.", Some("+ folder"))
                                     .is_some_and(|key| key.clicked())
                             {
@@ -425,36 +442,57 @@ impl Studio {
                             }
                             ui.add_space(10.0);
                             if !self.midi_paths.is_empty() {
-                                eg_group_row(ui, "midi files", Some(self.midi_paths.len()));
-                                for path in self.midi_paths.iter().filter(|p| p.display()
-                                    .to_string().to_lowercase().contains(&query)).take(300) {
+                                let total = if self.library.workers.is_some() { self.library.midi_total } else { self.midi_paths.len() };
+                                eg_group_row(ui, "midi files", Some(total));
+                                for path in &self.midi_paths {
+                                    if skip_hidden_row(ui) {
+                                        continue;
+                                    }
+                                    ui.push_id(path, |ui| {
                                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                                     let id = format!("midi:{}", path.display());
                                     let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-                                    let row = eg_list_row(ui, EgGlyph::Note, &name, "MID", is_selected, true)
+                                    let row = eg_list_row(ui, EgGlyph::Note, &marked_name(&self.library.marks, &id, &name), "MID", is_selected, true)
                                         .on_hover_text(format!("select it, then drag {} onto a midi track or empty space to import it.", path.display()));
+                                    paint_row_marks(ui, &row, &self.library.marks, &id);
+                                    row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
                                     if row.clicked() { selected_row = Some(id); }
+                                    });
+                                }
+                                if total > self.midi_paths.len() {
+                                    more |= eg_key(ui, "library-more-midi", Vec2::new(72.0, 24.0), "more", false, EgKeyStyle::Toggle)
+                                        .help("MORE", "show more matches.").clicked();
                                 }
                                 ui.add_space(10.0);
                             }
                         }
                         if show_places {
                             eg_group_row(ui, "places", None);
-                            for path in &self.sample_roots {
+                            for path in &self.library_roots() {
                                 if query.is_empty() || path.display().to_string()
                                     .to_lowercase().contains(&query) {
                                     let name = path.file_name().unwrap_or_default().to_string_lossy();
-                                    eg_row(ui, EgRow {
+                                    let added = self.settings.library_places.contains(path);
+                                    let unreadable = self.library.index.unreadable.contains(path);
+                                    let row = eg_row(ui, EgRow {
                                         glyph: EgGlyph::Folder,
                                         name: &name,
-                                        tag: "",
+                                        tag: if unreadable { "no access" } else { "" },
                                         selected: false,
                                         enabled: true,
                                         nested: false,
                                         progress: None,
                                     })
                                     .help("FOLDER", format!("indexed folder: {}.", path.display()));
+                                    if added {
+                                        row.context_menu(|ui| { eg_menu_body(ui);
+                                            if ui.button("remove from library").clicked() {
+                                                remove_place = Some(path.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                 }
                             }
                             ui.add_space(5.0);
@@ -480,6 +518,17 @@ impl Studio {
                     });
             }
             });
+        self.library.panel = shown.response.rect;
+        self.library_tag_editor(ctx);
+        if let Some(action) = mark {
+            self.apply_mark(action);
+        }
+        if more {
+            self.library.limit += LIBRARY_PAGE;
+        }
+        if let Some(folder) = remove_place {
+            self.remove_library_place(&folder);
+        }
 
         if add_folder
             && let Ok(output) = Command::new("zenity")
@@ -488,19 +537,15 @@ impl Studio {
                 && output.status.success()
             {
                 let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-                if path.is_dir() && !self.sample_roots.contains(&path) {
-                    self.sample_roots.push(path);
-                    refresh = true;
+                if path.is_dir() {
+                    self.add_library_place(path);
                 }
         }
         if refresh { self.refresh_library(); self.refresh_presets(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
         let auditioning = audition_sample.is_some();
         if let Some(path) = audition_sample {
-            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            let id = format!("sample:{}", path.display());
-            self.factory.previewer.set_volume(self.factory.volume);
-            self.factory.previewer.play_track(path, id, name);
+            self.audition_library_sample(path);
         }
         if let Some(id) = selected_row {
             self.select_library_row(id);

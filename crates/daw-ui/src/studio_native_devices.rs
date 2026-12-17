@@ -137,32 +137,37 @@ impl Studio {
         selected: Option<&str>,
         select: &mut Option<String>,
         preview: &mut Option<(BuiltinKind, usize)>,
+        mark: &mut Option<MarkAction>,
     ) {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
         for kind in BuiltinKind::ALL {
             let Some(device) = daw_core::native_device(kind.bank()) else { continue };
-            let device_matches = query.is_empty()
-                || format!("{} {} {}", device.name, kind.role(), device.summary)
-                    .to_lowercase()
-                    .contains(&query);
+            let device_id = format!("native-device:{}", kind.bank());
+            let device_matches = self.library_text_matches(
+                &device_id,
+                &format!("{} {} {}", device.name, kind.role(), device.summary),
+                &query,
+            );
             let presets: Vec<(usize, &str)> = kind
                 .presets()
                 .iter()
                 .enumerate()
                 .filter(|(_, preset)| {
-                    device_matches || preset.name.to_lowercase().contains(&query)
+                    // By name, so marks stay put if presets are reordered.
+                    let id = format!("native-preset:{}:{}", kind.bank(), preset.name);
+                    self.library_shows(&id)
+                        && (device_matches || self.library_text_matches(&id, preset.name, &query))
                 })
                 .map(|(index, preset)| (index, preset.name))
                 .collect();
-            if presets.is_empty() {
+            if presets.is_empty() && !(device_matches && self.library_shows(&device_id)) {
                 continue;
             }
-            let device_id = format!("native-device:{}", kind.bank());
             let row = eg_list_row(
                 ui,
                 EgGlyph::Keys,
-                &format!("{}  {}", device.name, kind.role().to_lowercase()),
+                &marked_name(&self.library.marks, &device_id, &format!("{}  {}", device.name, kind.role().to_lowercase())),
                 "DRAG",
                 selected == Some(device_id.as_str()),
                 idle,
@@ -174,19 +179,21 @@ impl Studio {
             ))
             .on_disabled_hover_text("finish the active take to change instruments.");
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
+            paint_row_marks(ui, &row, &self.library.marks, &device_id);
+            row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &device_id, true, mark); });
             if row.clicked() {
                 *select = Some(device_id);
                 *preview = Some((kind, 0));
             }
             // Searching opens the preset list so matching patches show.
-            let force_open = (!query.is_empty()).then_some(true);
+            let force_open = (!query.is_empty() || self.library.filter.marks_only()).then_some(true);
             let fold = egui::Id::new(("native_presets", kind.bank()));
             if eg_disclosure_row(ui, fold, "presets", presets.len(), force_open) {
                 for (index, name) in presets {
-                    let preset_id = format!("native-preset:{}:{index}", kind.bank());
+                    let preset_id = format!("native-preset:{}:{name}", kind.bank());
                     let preset = eg_row(ui, EgRow {
                         glyph: EgGlyph::Dots,
-                        name,
+                        name: &marked_name(&self.library.marks, &preset_id, name),
                         tag: "",
                         selected: selected == Some(preset_id.as_str()),
                         enabled: idle,
@@ -195,6 +202,8 @@ impl Studio {
                     })
                     .on_hover_text(format!("preview {} {name}; drag onto a midi track to load it", device.name));
                     preset.dnd_set_drag_payload(LibraryItem::Device(kind, index));
+                    paint_row_marks(ui, &preset, &self.library.marks, &preset_id);
+                    preset.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
                     if preset.clicked() {
                         *select = Some(preset_id);
                         *preview = Some((kind, index));

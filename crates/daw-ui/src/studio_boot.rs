@@ -282,7 +282,6 @@ struct Boot {
     /// Sample rate chosen by the audio stage, once known.
     rate: Option<u32>,
     audio_rx: Option<mpsc::Receiver<AudioBootMessage>>,
-    library_rx: Option<mpsc::Receiver<(Vec<PathBuf>, Vec<PathBuf>)>>,
     plugin_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_requested: Option<Vec<String>>,
@@ -338,7 +337,6 @@ impl Boot {
             frames: 0,
             rate: None,
             audio_rx: None,
-            library_rx: None,
             plugin_rx: None,
             soundfont_rx: None,
             soundfont_requested: None,
@@ -509,28 +507,34 @@ impl Boot {
         );
     }
 
+    /// The cached index arrives at once; the walk of the folders carries on
+    /// behind the finished loading window.
     fn pump_library(&mut self, now: Instant) {
         let stage = BootStage::Library;
         if self.seq.is_pending(stage) {
             self.seq.start(stage, now);
-            self.detail(stage, "INDEXING SAMPLE FOLDERS");
-            let roots = self.studio.sample_roots.clone();
-            match spawn_boot_worker("library", move || scan_sample_files(&roots)) {
-                Ok(receiver) => self.library_rx = Some(receiver),
-                Err(error) => self.seq.fail(stage, error),
+            self.detail(stage, "LOADING THE LIBRARY INDEX");
+            self.studio.rescan_library();
+            if self.studio.library.workers.is_none() {
+                self.seq.fail(stage, "library index did not start");
             }
             return;
         }
-        match poll_boot_worker(&mut self.library_rx) {
-            Ok(Some((paths, midi))) => {
-                self.detail(stage, format!("{} SAMPLES", paths.len()));
-                self.studio.sample_paths = paths;
-                self.studio.midi_paths = midi;
-                self.seq.finish(stage);
-                self.mark_browser_ready();
-            }
-            Ok(None) => {}
-            Err(error) => self.seq.fail(stage, format!("library index: {error}")),
+        self.studio.pump_library_index();
+        let died = self.studio.library.workers.as_ref().is_some_and(|w| w.scanner.is_finished());
+        if died && self.studio.library.index_revision == 0 {
+            self.seq.fail(stage, "library index stopped");
+            return;
+        }
+        if self.studio.library.index_revision > 0 {
+            let detail = if self.studio.library_indexing() {
+                "INDEXING IN THE BACKGROUND".to_string()
+            } else {
+                format!("{} SAMPLES", self.studio.library.samples_indexed)
+            };
+            self.detail(stage, detail);
+            self.seq.finish(stage);
+            self.mark_browser_ready();
         }
     }
 
@@ -747,10 +751,7 @@ impl Boot {
                     sentence(&message)
                 ));
             }
-            BootStage::Library => {
-                self.library_rx = None;
-                self.mark_browser_ready();
-            }
+            BootStage::Library => self.mark_browser_ready(),
             BootStage::PluginScan => {
                 self.plugin_rx = None;
                 self.mark_browser_ready();
@@ -788,7 +789,7 @@ impl Boot {
                 self.audio_rx = None;
                 self.studio.parked_driver = None;
             }
-            BootStage::Library => self.library_rx = None,
+            BootStage::Library => {}
             BootStage::PluginScan => self.plugin_rx = None,
             BootStage::Project => {
                 self.project_rx = None;

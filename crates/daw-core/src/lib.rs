@@ -11,6 +11,7 @@ pub mod device_rack;
 pub mod drum_rack;
 pub mod groove;
 pub mod instruments;
+pub mod library_index;
 pub mod lnf1_params;
 pub mod meter;
 pub mod midi_file;

@@ -502,6 +502,7 @@ pub struct Studio {
     /// The Library row selected by a single click. UI-only state: selecting
     /// never mutates the project; dropping the row does.
     library_selected: Option<String>,
+    library: LibraryState,
     /// Bottom editor height chosen by dragging its grip.
     detail_height: f32,
     midi_fx_editor: MidiFxEditor,
@@ -1350,13 +1351,18 @@ impl Studio {
             browser_ready: false,
             browser_width: 252.0,
             library_selected: None,
+            library: LibraryState::default(),
             detail_height: DETAIL_DEFAULT_HEIGHT,
             midi_fx_editor: MidiFxEditor::default(),
-            sample_roots: vec![
-                home.join("Music"),
-                home.join("Samples"),
-                home.join("Downloads"),
-            ],
+            sample_roots: [
+                Some(home.join("Music")),
+                Some(home.join("Samples")),
+                Some(home.join("Downloads")),
+                user_library_root(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
@@ -4930,6 +4936,8 @@ impl Studio {
                 input.key_pressed(egui::Key::F),
             )
         });
+        let library_preview =
+            shortcuts.0 && !ctx.wants_keyboard_input() && self.library_space_preview(ctx);
         let piano_shortcut = self.handle_piano_shortcut(ctx);
         let clipboard = self.handle_editor_clipboard_shortcut(ctx);
         if let Some(text) = self.editor_clipboard_text.take() {
@@ -5118,7 +5126,7 @@ impl Studio {
                 self.change_view(next);
             }
         }
-        if !tool_modal && shortcuts.0 && !ctx.wants_keyboard_input() {
+        if !tool_modal && shortcuts.0 && !library_preview && !ctx.wants_keyboard_input() {
             if self.playing {
                 self.stop_playback();
             } else {
@@ -5571,6 +5579,7 @@ include!("studio_missing_media.rs");
 include!("studio_views.rs");
 include!("studio_oled.rs");
 include!("studio_browser.rs");
+include!("studio_library_index.rs");
 include!("studio_piano.rs");
 include!("studio_piano_tools.rs");
 include!("studio_midi_lanes.rs");
