@@ -37,7 +37,7 @@ Measured with 20,000 generated files in a debug build: first index 162 ms, resca
 
 - Presets and projects dropped into the User Library are indexed but not listed.
 - The fix that stops a row menu moving to another file during a live update has no automated test.
-- Two windows saving marks at exactly the same moment can still race; there is no file lock.
+- Folder lists saved by two windows at exactly the same moment can still race. Mark saves are locked.
 - A mark that fails to save is reported and not retried.
 - The 4 ms frame budget is asserted only in release builds.
 - Network folders and very large home folders were not measured.

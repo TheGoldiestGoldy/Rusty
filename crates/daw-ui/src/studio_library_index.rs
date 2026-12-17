@@ -212,7 +212,9 @@ fn library_search_loop(
     for job in jobs {
         match job {
             SearchJob::SaveMarks(change, mine, path) => {
-                // Another window may have written since this one loaded.
+                // Another window may have written since this one loaded, or
+                // be writing now.
+                let _lock = lock_beside(&path);
                 let (mut marks, warning) = Marks::load(&path);
                 match warning {
                     Some(warning) => {
@@ -322,6 +324,15 @@ impl MarkChange {
             Self::Tags(id, text) => marks.set_tags(id, text),
         }
     }
+}
+
+/// Hold the lock file next to `path` until the result is dropped. A disk that
+/// cannot lock still saves.
+fn lock_beside(path: &Path) -> Option<std::fs::File> {
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::File::create(path.with_extension("lock")).ok()?;
+    file.lock().ok()?;
+    Some(file)
 }
 
 /// A change to the marks, chosen in a row menu.
