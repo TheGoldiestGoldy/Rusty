@@ -17,8 +17,7 @@ pub struct StreamHealth {
     pub xruns: AtomicU64,
     /// XRUN events explicitly reported by the backend, excluding timing inference.
     pub backend_xruns: AtomicU64,
-    /// Callbacks that arrived much later than one buffer after the previous
-    /// one (the device ran dry in between).
+    /// Estimated missed periods from callback timing.
     pub timing_gaps: AtomicU64,
     /// Errors cpal reported for the stream (ALSA -EPIPE, JACK xruns, ...).
     pub stream_errors: AtomicU64,
@@ -96,19 +95,37 @@ impl StreamHealth {
     }
 }
 
-/// Detects callbacks that arrive late enough that the device must have run
-/// out of samples. Pure arithmetic on nanosecond timestamps, so it can be
-/// tested without a sound card.
+/// Estimates missed periods from callback timestamps. Backends can buffer
+/// audio independently of callback delivery, so this is separate from XRUN
+/// events reported by the backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XrunDetector {
     last_ns: Option<u64>,
     last_frames: u32,
+    minimum_frames: u32,
+    pulse_prefill_pending: bool,
 }
 
 impl XrunDetector {
+    pub(crate) fn for_pulse(fixed_frames: Option<u32>) -> Self {
+        Self {
+            minimum_frames: fixed_frames.unwrap_or(0),
+            pulse_prefill_pending: true,
+            ..Self::default()
+        }
+    }
+
     /// A callback for `frames` frames started at `now_ns`. Returns how many
     /// buffers were missed since the previous callback (0 when on time).
     pub fn on_callback(&mut self, now_ns: u64, frames: u32, sample_rate: u32) -> u64 {
+        if frames == 0 {
+            return 0;
+        }
+        // CPAL fills the initial PulseAudio request while the stream is
+        // corked. That write precedes playback and cannot anchor its cadence.
+        if std::mem::take(&mut self.pulse_prefill_pending) {
+            return 0;
+        }
         let missed = match self.last_ns {
             Some(last) if self.last_frames > 0 && sample_rate > 0 => {
                 let buffer_ns =
@@ -126,13 +143,16 @@ impl XrunDetector {
             _ => 0,
         };
         self.last_ns = Some(now_ns);
-        self.last_frames = frames;
+        // Pulse may issue a tiny supplemental request after a rewind. Its
+        // size is not a new stream period.
+        self.last_frames = frames.max(self.minimum_frames);
         missed
     }
 
     /// Forget the previous callback (stream restarted or paused).
     pub fn reset(&mut self) {
-        *self = Self::default();
+        self.last_ns = None;
+        self.last_frames = 0;
     }
 }
 
@@ -186,6 +206,20 @@ mod tests {
             0,
             "after a restart"
         );
+    }
+
+    #[test]
+    fn pulse_prefill_and_short_requests_do_not_inflate_playback_gaps() {
+        let mut detector = XrunDetector::for_pulse(Some(256));
+        let rate = 48_000;
+        let period = 256 * 1_000_000_000 / u64::from(rate);
+        assert_eq!(detector.on_callback(0, 0, rate), 0);
+        assert_eq!(detector.on_callback(1, 512, rate), 0);
+        let started = 1_600_000_000;
+        assert_eq!(detector.on_callback(started, 272, rate), 0);
+        assert_eq!(detector.on_callback(started + period, 1, rate), 0);
+        assert_eq!(detector.on_callback(started + 2 * period, 272, rate), 0);
+        assert_eq!(detector.on_callback(started + 5 * period, 272, rate), 1);
     }
 
     #[test]

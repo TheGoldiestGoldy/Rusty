@@ -321,7 +321,11 @@ impl AudioDriver {
         let audio_telemetry = Arc::clone(controller.telemetry());
         let error_telemetry = Arc::clone(controller.telemetry());
         let sample_rate = info.sample_rate;
-        let mut xruns = crate::health::XrunDetector::default();
+        let mut xruns = if info.backend == "PulseAudio" {
+            crate::health::XrunDetector::for_pulse(info.requested_fixed_buffer_frames)
+        } else {
+            crate::health::XrunDetector::default()
+        };
         let callback_tid = Arc::new(AtomicI32::new(0));
         let tid_in_callback = Arc::clone(&callback_tid);
         let startup = Arc::new(StartupTiming::new(opened_ns));
@@ -705,6 +709,11 @@ fn select_device(
             );
             continue;
         };
+        let buffer_frames = if backend == Backend::PulseAudio {
+            pulse_output_period(desired.buffer_frames, desired.sample_rate)
+        } else {
+            desired.buffer_frames
+        };
         let fixed = match (backend, selected.buffer_size()) {
             // Diagnostic only. Some PulseAudio servers stall after the very
             // first write when using short fixed-period adjust_latency.
@@ -718,9 +727,9 @@ fn select_device(
             // and produced ~2 seconds of audible delay on the initial Linux test workstation.
             (Backend::Jack, _) => None,
             (_, SupportedBufferSize::Range { min, max })
-                if desired.buffer_frames >= *min && desired.buffer_frames <= *max =>
+                if buffer_frames >= *min && buffer_frames <= *max =>
             {
-                Some(desired.buffer_frames)
+                Some(buffer_frames)
             }
             _ => None,
         };
@@ -754,6 +763,13 @@ fn select_device(
         return Ok((device, config, info));
     }
     Err(DriverError::UnsupportedConfig(last_error))
+}
+
+/// Preserve at least ~5 ms per PulseAudio playback request. CPAL negotiates
+/// a two-period queue, which underflows at smaller periods when the server or
+/// its client reactor is briefly descheduled.
+fn pulse_output_period(requested: u32, rate: u32) -> u32 {
+    requested.max(if rate > 48_000 { 512 } else { 256 })
 }
 
 fn host_id(backend: Backend) -> cpal::HostId {
@@ -835,6 +851,15 @@ mod tests {
             "{error}"
         );
         assert!(error.contains("Alsa"), "{error}");
+    }
+
+    #[test]
+    fn pulse_output_period_keeps_headroom_without_lowering_larger_requests() {
+        assert_eq!(pulse_output_period(32, 44_100), 256);
+        assert_eq!(pulse_output_period(128, 48_000), 256);
+        assert_eq!(pulse_output_period(256, 88_200), 512);
+        assert_eq!(pulse_output_period(256, 96_000), 512);
+        assert_eq!(pulse_output_period(1024, 48_000), 1024);
     }
 
     #[test]
