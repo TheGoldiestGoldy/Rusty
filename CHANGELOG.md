@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 17 December 2026 · Plug-ins no longer play dry with long audio buffers
+
+- Sandboxed CLAP, VST3 and LV2 plug-ins now keep processing when the audio system asks for more audio at once than the plug-in bridge's delay, at any sample rate, with device callbacks up to 4096 frames. Rusty lengthens that delay to suit the device and compensates the other tracks to match. With long buffers, plug-in paths are a little later than before.
+
 ## 17 December 2026 · CLAP and VST3 plug-ins on PulseAudio
 
 - At 48 kHz, sandboxed CLAP and VST3 plug-ins process audio again on the PulseAudio driver with PipeWire's Pulse server. The previous build asked for periods of 512 frames or more, so effects played dry and instruments could drop out. Rusty now asks for at least 256 frames at 48 kHz and passes other rates through unchanged.

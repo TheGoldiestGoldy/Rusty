@@ -73,6 +73,7 @@ impl StreamHealth {
         let result = catch_unwind(AssertUnwindSafe(|| {
             // Stamps the callback on the live clock, which capture and live
             // MIDI share. `monotonic_ns` here has a different origin.
+            processor.note_device_callback(data.len() / channels.max(1));
             processor.process_interleaved(data, channels);
         }));
         if let Err(payload) = result {

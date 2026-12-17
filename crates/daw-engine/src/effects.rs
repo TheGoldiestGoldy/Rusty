@@ -335,6 +335,14 @@ impl EffectRack {
             })
     }
 
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        for unit in &mut self.units {
+            if let EffectUnit::Live(effect) = &mut unit.unit {
+                effect.cover_callback(largest, granularity);
+            }
+        }
+    }
+
     /// The selected worker reply's intrinsic delay, before the next span.
     pub(crate) fn prepare_live_latency(&mut self, index: usize) -> usize {
         let EffectUnit::Live(effect) = &mut self.units[index].unit else {
@@ -633,6 +641,14 @@ impl EffectRack {
         self.units
             .iter()
             .any(|unit| matches!(unit.unit, EffectUnit::Live(_)))
+    }
+
+    /// Live plug-in bridges in this rack.
+    pub(crate) fn live_count(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| matches!(unit.unit, EffectUnit::Live(_)))
+            .count()
     }
 
     /// Runtime effect state is needed to reproduce a take after audio has

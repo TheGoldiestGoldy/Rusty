@@ -1856,6 +1856,15 @@ impl AudioGraph {
         );
     }
 
+    /// Give every live bridge enough padding for the device's callbacks.
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        for &index in &self.live_nodes {
+            self.nodes[index]
+                .effects
+                .cover_callback(largest, granularity);
+        }
+    }
+
     fn prepare_live_latency(&mut self, len: usize) {
         if self.live_nodes.is_empty() {
             return;
@@ -4238,7 +4247,15 @@ impl GraphBuilder {
             .collect();
         let mut timings = Vec::new();
         if !live_nodes.is_empty() {
-            let history = pdc::history_capacity(arrival.iter().copied().max().unwrap_or(0));
+            // Long device callbacks can lengthen every bridge after this
+            // build, and bridges in series add up.
+            let growth: usize = live_nodes
+                .iter()
+                .map(|&index| self.nodes[index].effects.live_count())
+                .sum::<usize>()
+                * crate::live_plugin::MAX_BRIDGE_PADDING;
+            let history =
+                pdc::history_capacity(arrival.iter().copied().max().unwrap_or(0) + growth);
             let mut variable_input = vec![false; count];
             let mut variable_output = vec![false; count];
             let mut variable_pre_fx = vec![false; count];

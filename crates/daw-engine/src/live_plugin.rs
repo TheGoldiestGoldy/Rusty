@@ -345,6 +345,9 @@ pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
 /// Measured padding for a live worker using the shared-memory transport.
 pub const SHARED_LIVE_DELAY_BLOCKS: usize = 2;
 const LIVE_QUEUE_BLOCKS: usize = 64;
+/// The most a bridge is padded for long device callbacks, leaving half the
+/// queue spare. Callbacks beyond about this long still miss.
+pub(crate) const MAX_BRIDGE_PADDING: usize = LIVE_QUEUE_BLOCKS / 2 * LIVE_BLOCK;
 /// A non-realtime bounce may wait for its fresh isolated worker instead of
 /// taking the realtime dry fallback. The deadline is deliberately finite: a
 /// hung third-party process fails the export rather than hanging Rusty.
@@ -907,6 +910,11 @@ impl LivePluginControl {
 
 pub struct LivePluginEffect {
     bridge_delay: usize,
+    /// Padding chosen for the worker transport, before any extra that long
+    /// device callbacks need.
+    base_bridge_delay: usize,
+    /// Silent until this position while longer padding takes effect.
+    resume_at: u64,
     to_worker: Producer<LiveAudioBlock>,
     from_worker: Consumer<LiveAudioBlock>,
     pending_input: [StereoFrame; LIVE_BLOCK],
@@ -1328,6 +1336,7 @@ impl LivePluginEffect {
     pub(crate) fn prepare_output(&mut self) {
         if self.prepared_output
             || self.position < self.bridge_delay as u64
+            || self.position < self.resume_at
             || !self.position.is_multiple_of(LIVE_BLOCK as u64)
         {
             return;
@@ -1378,7 +1387,40 @@ impl LivePluginEffect {
     pub fn set_bridge_delay_blocks(&mut self, blocks: usize) {
         assert_eq!(self.position, 0);
         assert!((1..=4).contains(&blocks));
-        self.bridge_delay = blocks * LIVE_BLOCK;
+        self.base_bridge_delay = blocks * LIVE_BLOCK;
+        self.bridge_delay = self.base_bridge_delay;
+    }
+
+    /// Pad far enough that a reply is never needed by the same device
+    /// callback that sent its input. `largest` is the longest callback seen
+    /// and `granularity` the common divisor of all of them and `LIVE_BLOCK`.
+    /// Delay compensation follows the new value from the next span. An
+    /// export waits for its worker, so it keeps the transport's padding.
+    pub(crate) fn cover_callback(&mut self, largest: usize, granularity: usize) {
+        if self.offline_wait {
+            return;
+        }
+        let needed = (largest + LIVE_BLOCK - granularity).div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
+        let delay = self.base_bridge_delay.max(needed.min(MAX_BRIDGE_PADDING));
+        // Longer padding would read replies that have already played, and
+        // fill the hole with repeated dry input. Stay silent for the added
+        // frames, then carry on from the next unplayed one.
+        if delay > self.bridge_delay
+            && (self.position >= self.bridge_delay as u64 || self.position < self.resume_at)
+        {
+            let added = (delay - self.bridge_delay) as u64;
+            self.resume_at = self.resume_at.max(self.position) + added;
+        } else if delay < self.bridge_delay {
+            // Only the second callback of a stream shortens it, before any
+            // reply has played. Start on a whole reply, not partway into one.
+            let delay = delay as u64;
+            self.resume_at = if self.position > delay {
+                delay + (self.position - delay).next_multiple_of(LIVE_BLOCK as u64)
+            } else {
+                0
+            };
+        }
+        self.bridge_delay = delay;
     }
 
     /// Combine the worker padding with the intrinsic latency of its selected reply.
@@ -1452,7 +1494,8 @@ impl LivePluginEffect {
             }
         }
         let dry_index = self.position as usize % self.dry.len();
-        let result = if self.position >= self.bridge_delay as u64 {
+        let result = if self.position >= self.bridge_delay as u64 && self.position >= self.resume_at
+        {
             let output_frame = self.position - self.bridge_delay as u64;
             let index = output_frame as usize % LIVE_BLOCK;
             if index == 0 {
@@ -1506,6 +1549,7 @@ impl LivePluginEffect {
             event.offset = 0;
         }
         self.position = 0;
+        self.resume_at = 0;
         self.prepared_output = false;
         self.all_notes_off();
         self.selected_output = None;
@@ -1601,6 +1645,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         prepared_output: false,
         audible_latency: None,
         bridge_delay: LIVE_DELAY,
+        base_bridge_delay: LIVE_DELAY,
+        resume_at: 0,
         dry: vec![StereoFrame::ZERO; LIVE_DELAY].into(),
         position: 0,
         sequence_base: 0,
@@ -2007,6 +2053,81 @@ mod offline_wait_tests {
         assert_eq!(missed.load(Ordering::Relaxed), 0);
         drop(effect);
         bridge.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod padding_growth_tests {
+    use super::*;
+
+    #[test]
+    fn growing_padding_mid_stream_inserts_silence_without_repeating_or_skipping() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_bridge_delay_blocks(SHARED_LIVE_DELAY_BLOCKS);
+        let missed = effect.missed_counter();
+        let old = SHARED_LIVE_DELAY_BLOCKS * LIVE_BLOCK;
+        // Mid-block, so the reply being played has to survive the gap.
+        let grown_at = 1_000;
+        let added = 512 - old;
+        let mut output = Vec::new();
+        for frame in 0..3_000 {
+            if frame == grown_at {
+                effect.cover_callback(512, LIVE_BLOCK);
+            }
+            let value = (frame + 1) as f32;
+            output.push(
+                effect
+                    .process(StereoFrame {
+                        left: value,
+                        right: value,
+                    })
+                    .left,
+            );
+            while let Some(block) = worker.recv() {
+                assert!(worker.send(block));
+            }
+        }
+        let expected: Vec<f32> = std::iter::repeat_n(0.0, old)
+            .chain((1..=grown_at - old).map(|value| value as f32))
+            .chain(std::iter::repeat_n(0.0, added))
+            .chain((grown_at - old + 1..).map(|value| value as f32))
+            .take(output.len())
+            .collect();
+        assert_eq!(output, expected);
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn dropping_a_long_first_callback_starts_on_a_whole_reply() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.set_bridge_delay_blocks(SHARED_LIVE_DELAY_BLOCKS);
+        let missed = effect.missed_counter();
+        let mut output = Vec::new();
+        effect.cover_callback(500, 4);
+        for frame in 0..2_000 {
+            if frame == 500 {
+                // 640 frames of padding drop to 384, partway into a reply.
+                effect.cover_callback(264, 8);
+            }
+            let value = (frame + 1) as f32;
+            output.push(
+                effect
+                    .process(StereoFrame {
+                        left: value,
+                        right: value,
+                    })
+                    .left,
+            );
+            while let Some(block) = worker.recv() {
+                assert!(worker.send(block));
+            }
+        }
+        let start = 384 + LIVE_BLOCK;
+        assert!(output[..start].iter().all(|&value| value == 0.0));
+        for (index, &value) in output[start..].iter().enumerate() {
+            assert_eq!(value, (LIVE_BLOCK + index + 1) as f32);
+        }
+        assert_eq!(missed.load(Ordering::Relaxed), 0);
     }
 }
 
