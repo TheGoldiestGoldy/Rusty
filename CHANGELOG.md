@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 17 December 2026 · CLAP and VST3 plug-ins on PulseAudio
+
+- At 48 kHz, sandboxed CLAP and VST3 plug-ins process audio again on the PulseAudio driver with PipeWire's Pulse server. The previous build asked for periods of 512 frames or more, so effects played dry and instruments could drop out. Rusty now asks for at least 256 frames at 48 kHz and passes other rates through unchanged.
+- Still open: these plug-ins can still be missed at 44.1, 88.2 and 96 kHz, and with a chosen buffer of 512 frames or more.
+
 ## 17 December 2026 · ALSA and JACK playback
 
 - Direct ALSA no longer underruns continuously at 128 and 256 frame buffers on the tested HD Audio card, and direct ALSA capture now keeps running past its first period. The fix is a one-call patch to CPAL, described in `third_party/cpal/RUSTY-PATCH.md`.

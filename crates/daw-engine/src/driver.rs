@@ -800,12 +800,26 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
-/// Keep a playback request at least about 10 ms long. CPAL negotiates a
-/// two-period PulseAudio queue. Shorter periods underflowed during ordinary
-/// edits and seeks when the server or the client reactor was descheduled.
+/// Lengthen very short playback requests at 48 kHz: CPAL negotiates a
+/// two-period PulseAudio queue, and shorter periods underflowed during edits
+/// and seeks. A callback longer than a sandboxed plug-in's bridge delay asks
+/// for the reply in the same callback that sent the input, so the plug-in is
+/// missed. On PipeWire's Pulse server a 256-frame request at 48 kHz is
+/// delivered as 256-frame callbacks. At other rates the server rounds requests
+/// up further, so they are passed through unchanged.
 fn pulse_output_period(requested: u32, rate: u32) -> u32 {
-    requested.max(if rate > 48_000 { 1024 } else { 512 })
+    if rate == 48_000 {
+        requested.max(PULSE_MINIMUM_PERIOD)
+    } else {
+        requested
+    }
 }
+
+const PULSE_MINIMUM_PERIOD: u32 = 256;
+const _: () = assert!(
+    PULSE_MINIMUM_PERIOD as usize
+        <= crate::live_plugin::SHARED_LIVE_DELAY_BLOCKS * crate::live_plugin::LIVE_BLOCK
+);
 
 fn host_id(backend: Backend) -> cpal::HostId {
     match backend {
@@ -889,12 +903,13 @@ mod tests {
     }
 
     #[test]
-    fn pulse_output_period_keeps_headroom_without_lowering_larger_requests() {
-        assert_eq!(pulse_output_period(32, 44_100), 512);
-        assert_eq!(pulse_output_period(128, 48_000), 512);
-        assert_eq!(pulse_output_period(256, 88_200), 1024);
-        assert_eq!(pulse_output_period(256, 96_000), 1024);
+    fn pulse_output_period_raises_short_requests_only_at_48_khz() {
+        assert_eq!(pulse_output_period(32, 48_000), 256);
+        assert_eq!(pulse_output_period(128, 48_000), 256);
         assert_eq!(pulse_output_period(1024, 48_000), 1024);
+        for rate in [44_100, 88_200, 96_000] {
+            assert_eq!(pulse_output_period(128, rate), 128);
+        }
     }
 
     #[test]
