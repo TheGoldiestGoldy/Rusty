@@ -772,6 +772,15 @@ impl AtomPort {
         sequence.body.pad = 0;
     }
 
+    /// Before `run`, an output port must state how much the plug-in may
+    /// write: an `atom:Chunk` as large as the space after the atom header.
+    fn offer_capacity(&mut self, chunk_type: u32) {
+        // SAFETY: storage starts with an aligned LV2_Atom header.
+        let atom = unsafe { &mut *self.storage.0.as_mut_ptr().cast::<sys::LV2_Atom>() };
+        atom.size = (ATOM_BYTES - std::mem::size_of::<sys::LV2_Atom>()) as u32;
+        atom.type_ = chunk_type;
+    }
+
     fn push_event(&mut self, frames: i64, body_type: u32, body: &[u8]) -> bool {
         // SAFETY: the sequence header is initialised by `clear`.
         let sequence =
@@ -905,6 +914,7 @@ pub struct Lv2Instance {
 
 #[derive(Clone, Copy)]
 struct AtomUris {
+    chunk: u32,
     sequence: u32,
     object: u32,
     float: u32,
@@ -965,6 +975,7 @@ impl Lv2Instance {
             &urid.unmap as *const sys::LV2_URID_Unmap as *mut c_void,
         );
         let uris = AtomUris {
+            chunk: urid.map_uri(sys::LV2_ATOM__CHUNK),
             sequence: urid.map_uri(sys::LV2_ATOM__SEQUENCE),
             object: urid.map_uri(sys::LV2_ATOM__OBJECT),
             float: urid.map_uri(sys::LV2_ATOM__FLOAT),
@@ -1485,6 +1496,9 @@ impl Lv2Instance {
             buffer.fill(0.0);
         }
         self.build_atom_sequence(transport, midi);
+        for port in &mut self.atom_outputs {
+            port.offer_capacity(self.uris.chunk);
+        }
         if let Some(worker) = &mut self.worker {
             worker.drain_responses(self.handle, self.worker_interface);
         }
