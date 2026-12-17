@@ -2945,7 +2945,7 @@ mod tests {
     #[test]
     fn long_device_callbacks_do_not_miss_plugin_replies_and_stay_aligned() {
         use crate::live_plugin::LIVE_BLOCK;
-        let (reference, missed) = render_bridged(128, 40 * 2048 / 128, true, None, 1);
+        let (reference, missed) = render_bridged(128, 40 * 4096 / 128, true, None, 1);
         assert_eq!(missed, 0);
         assert!(reference.iter().any(|sample| sample.abs() > 0.01));
         // Callback sizes measured on PulseAudio and PipeWire, and common
@@ -2961,6 +2961,8 @@ mod tests {
             (1024, 8),
             (1365, 12),
             (2048, 16),
+            // The padding limit: the longest callback that is covered.
+            (4096, 32),
         ] {
             let (output, missed) = render_bridged(frames, 40, true, None, 1);
             assert_eq!(missed, 0, "{frames}-frame callbacks");
