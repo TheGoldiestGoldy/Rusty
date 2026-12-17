@@ -213,6 +213,7 @@ fn search_ranks_name_hits_over_folder_and_fuzzy_hits() {
         ["kick 808", "kick808long", "clap"]
     );
     assert_eq!(find(&index, &marks, &text("snr")), ["snare"]);
+    assert_eq!(find(&index, &marks, &text("x/snare.wav")), ["snare"]);
     assert!(find(&index, &marks, &text("zzz")).is_empty());
 }
 
@@ -237,6 +238,12 @@ fn filters_keep_unknown_tempo_and_key_and_rank_them_last() {
         ..Query::default()
     };
     assert_eq!(find(&index, &marks, &short), ["d hit"]);
+    folder.file("0 compressed.mp3", b"");
+    folder.file("groove.mid", b"");
+    let index = folder.scan(&index);
+    assert_eq!(find(&index, &marks, &short), ["d hit", "0 compressed"]);
+    let midi = search(&index, &marks, FileKind::Midi, &short, &|| false).unwrap();
+    assert_eq!(names(&index, &midi), ["groove"]);
 }
 
 #[test]

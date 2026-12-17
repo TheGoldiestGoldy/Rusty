@@ -240,12 +240,10 @@ impl Studio {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         if show_instruments {
                             // Rusty built-in instruments: always available, no files needed.
-                            if !marks_only {
-                                eg_group_row(ui, "built-in instruments", Some(daw_engine::NativeKind::ALL.len()));
-                                let selected = self.library_selected.as_deref();
-                                self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin);
-                                ui.add_space(10.0);
-                            }
+                            eg_group_row(ui, "built-in instruments", (!marks_only).then_some(daw_engine::NativeKind::ALL.len()));
+                            let selected = self.library_selected.as_deref();
+                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark);
+                            ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
                             for device in daw_core::NATIVE_DEVICES {
@@ -272,16 +270,15 @@ impl Studio {
                                     selected_row = Some(id.clone());
                                 }
                             }
-                            if !marks_only {
-                                let selected = self.library_selected.as_deref();
-                                self.instrument_rack_browser(
-                                    ui,
-                                    &query,
-                                    selected,
-                                    &mut selected_row,
-                                    &mut rescan_soundfonts,
-                                );
-                            }
+                            let selected = self.library_selected.as_deref();
+                            self.instrument_rack_browser(
+                                ui,
+                                &query,
+                                selected,
+                                &mut selected_row,
+                                &mut rescan_soundfonts,
+                                &mut mark,
+                            );
                             ui.add_space(10.0);
                         }
                         if show_fx {
@@ -373,6 +370,7 @@ impl Studio {
                                 if skip_hidden_row(ui) {
                                     continue;
                                 }
+                                ui.push_id(path, |ui| {
                                 let name = path.file_name().unwrap_or_default().to_string_lossy();
                                 let tag = path.extension().map(|ext| ext.to_string_lossy().to_uppercase()).unwrap_or_default();
                                 let id = format!("sample:{}", path.display());
@@ -419,6 +417,11 @@ impl Studio {
                                         ui.close();
                                     }
                                 });
+                                });
+                            }
+                            if self.library.index.truncated {
+                                ui.label(egui::RichText::new(format!("only the first {} files are indexed. remove a folder to see the rest.", index::MAX_ENTRIES))
+                                    .font(eg_ui(11.0)).color(EG_ASH));
                             }
                             if total > self.sample_paths.len() {
                                 ui.label(egui::RichText::new(format!("{} of {total} shown", self.sample_paths.len()))
@@ -429,7 +432,9 @@ impl Studio {
                             if self.sample_count() > 0 && total == 0 {
                                 eg_empty_state(ui, EgGlyph::Wave, "no samples match.", None);
                             }
-                            if self.sample_count() == 0
+                            if self.library_indexing() {
+                                eg_empty_state(ui, EgGlyph::Wave, "indexing your folders…", None);
+                            } else if self.sample_count() == 0
                                 && eg_empty_state(ui, EgGlyph::Wave, "no samples yet. add a folder of audio.", Some("+ folder"))
                                     .is_some_and(|key| key.clicked())
                             {
@@ -443,6 +448,7 @@ impl Studio {
                                     if skip_hidden_row(ui) {
                                         continue;
                                     }
+                                    ui.push_id(path, |ui| {
                                     let name = path.file_name().unwrap_or_default().to_string_lossy();
                                     let id = format!("midi:{}", path.display());
                                     let is_selected = self.library_selected.as_deref() == Some(id.as_str());
@@ -452,6 +458,7 @@ impl Studio {
                                     row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
                                     if row.clicked() { selected_row = Some(id); }
+                                    });
                                 }
                                 if total > self.midi_paths.len() {
                                     more |= eg_key(ui, "library-more-midi", Vec2::new(72.0, 24.0), "more", false, EgKeyStyle::Toggle)

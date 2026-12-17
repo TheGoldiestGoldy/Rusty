@@ -38,7 +38,9 @@ struct SearchRequest {
 
 enum SearchJob {
     Search(SearchRequest),
-    SaveMarks(Arc<Marks>, PathBuf),
+    /// The change, and the whole of this window's marks in case the file
+    /// cannot be read.
+    SaveMarks(MarkChange, Arc<Marks>, PathBuf),
 }
 
 struct SearchResult {
@@ -209,7 +211,16 @@ fn library_search_loop(
 ) {
     for job in jobs {
         match job {
-            SearchJob::SaveMarks(marks, path) => {
+            SearchJob::SaveMarks(change, mine, path) => {
+                // Another window may have written since this one loaded.
+                let (mut marks, warning) = Marks::load(&path);
+                match warning {
+                    Some(warning) => {
+                        let _ = failures.send(warning);
+                        marks = (*mine).clone();
+                    }
+                    None => change.apply(&mut marks),
+                }
                 if let Err(error) = marks.save(&path) {
                     let _ = failures.send(format!("could not save favourites and tags: {error}"));
                 }
@@ -288,6 +299,28 @@ fn parse_bpm_range(text: &str) -> Option<(f32, f32)> {
             Some((low.min(high), low.max(high)))
         }
         None => number(text).map(|bpm| (bpm - 0.5, bpm + 0.5)),
+    }
+}
+
+/// One edit of the marks, safe to apply twice.
+#[derive(Clone)]
+enum MarkChange {
+    Favourite(String, bool),
+    Colour(String, Option<u8>),
+    Tags(String, String),
+}
+
+impl MarkChange {
+    fn apply(&self, marks: &mut Marks) {
+        match self {
+            Self::Favourite(id, on) => {
+                if marks.favourites.contains(id) != *on {
+                    marks.toggle_favourite(id);
+                }
+            }
+            Self::Colour(id, colour) => marks.set_colour(id, *colour),
+            Self::Tags(id, text) => marks.set_tags(id, text),
+        }
     }
 }
 
@@ -538,6 +571,13 @@ impl Studio {
         self.library.searched = Some((key.0, key.1, self.library.limit, key.3, key.4));
     }
 
+    /// Nothing is known yet because the first walk is still running.
+    fn library_indexing(&self) -> bool {
+        self.library.workers.is_some()
+            && self.library.scan_answered == 0
+            && self.library.samples_indexed == 0
+    }
+
     fn sample_count(&self) -> usize {
         if self.library.workers.is_some() {
             self.library.samples_indexed
@@ -558,38 +598,45 @@ impl Studio {
     }
 
     /// Whether `text` or one of the row's tags contains the search.
+    fn library_text_matches(&self, id: &str, text: &str, query: &str) -> bool {
+        text.to_lowercase().contains(query)
+            || self
+                .library
+                .marks
+                .tags
+                .get(id)
+                .is_some_and(|tags| tags.iter().any(|tag| tag.contains(query)))
+    }
+
+    /// The search and the ★ and colour filters together.
     fn library_matches(&self, id: &str, text: &str, query: &str) -> bool {
-        self.library_shows(id)
-            && (text.to_lowercase().contains(query)
-                || self
-                    .library
-                    .marks
-                    .tags
-                    .get(id)
-                    .is_some_and(|tags| tags.iter().any(|tag| tag.contains(query))))
+        self.library_shows(id) && self.library_text_matches(id, text, query)
     }
 
     fn apply_mark(&mut self, action: MarkAction) {
-        match action {
+        let change = match action {
             MarkAction::EditTags(id) => {
                 let text = self.library.marks.tags.get(&id).map(|t| t.join(", ")).unwrap_or_default();
                 self.library.tag_edit = Some((id, text));
                 return;
             }
-            MarkAction::Favourite(id) => Arc::make_mut(&mut self.library.marks).toggle_favourite(&id),
-            MarkAction::Colour(id, colour) => {
-                Arc::make_mut(&mut self.library.marks).set_colour(&id, colour);
+            MarkAction::Favourite(id) => {
+                let on = !self.library.marks.favourites.contains(&id);
+                MarkChange::Favourite(id, on)
             }
-        }
-        self.save_marks();
+            MarkAction::Colour(id, colour) => MarkChange::Colour(id, colour),
+        };
+        self.change_marks(change);
     }
 
-    fn save_marks(&mut self) {
+    fn change_marks(&mut self, change: MarkChange) {
+        change.apply(Arc::make_mut(&mut self.library.marks));
         self.library.marks_revision += 1;
         if let (Some(workers), Some(path)) = (&self.library.workers, &self.library.marks_path)
             && let Some(jobs) = &workers.jobs
         {
-            let _ = jobs.send(SearchJob::SaveMarks(self.library.marks.clone(), path.clone()));
+            let job = SearchJob::SaveMarks(change, self.library.marks.clone(), path.clone());
+            let _ = jobs.send(job);
         }
     }
 
@@ -616,8 +663,7 @@ impl Studio {
                     || ui.button("save").clicked();
             });
         if save {
-            Arc::make_mut(&mut self.library.marks).set_tags(&id, &text);
-            self.save_marks();
+            self.change_marks(MarkChange::Tags(id, text));
         } else if open && !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.library.tag_edit = Some((id, text));
         }
@@ -670,7 +716,8 @@ impl Studio {
     }
 
     /// Space auditions the selected sample while the pointer is over the
-    /// Library. Anywhere else it stays the transport key.
+    /// Library and that sample is listed. Anywhere else, and whenever the song
+    /// is playing or a take is running, it stays the transport key.
     fn library_space_preview(&mut self, ctx: &egui::Context) -> bool {
         let over = ctx
             .input(|input| input.pointer.hover_pos())
@@ -680,7 +727,13 @@ impl Studio {
             .as_deref()
             .and_then(|id| id.strip_prefix("sample:"))
             .map(PathBuf::from)
-            .filter(|_| over)
+            .filter(|path| {
+                over && !self.playing
+                    && self.recorder.is_none()
+                    && self.midi_take.is_none()
+                    && matches!(self.browser_section, BrowserSection::All | BrowserSection::Samples)
+                    && self.sample_paths.contains(path)
+            })
         else {
             return false;
         };
@@ -822,8 +875,7 @@ mod library_index_ui_tests {
         assert_eq!(names(&studio.sample_paths), ["snare two"]);
         assert!(studio.library_shows(&id) && !studio.library_shows("fx:EQ3"));
         studio.library.filter.favourites = false;
-        Arc::make_mut(&mut studio.library.marks).set_tags("fx:EQ3", "vocal chain");
-        studio.save_marks();
+        studio.change_marks(MarkChange::Tags("fx:EQ3".into(), "vocal chain".into()));
         assert!(studio.library_matches("fx:EQ3", "EQ3", "vocal"));
     }
 
@@ -831,32 +883,45 @@ mod library_index_ui_tests {
     fn a_cold_restart_restores_added_folders_and_tags() {
         let place = Place::new("restart");
         place.file("dusty.wav");
+        place.file("other.wav");
         let config = Place::new("restart-config");
         let marks_path = config.0.join("library.json");
         let id = format!("sample:{}", place.0.join("dusty.wav").display());
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.settings.config_dir = Some(config.0.clone());
-        studio.sample_roots.clear();
+        let open = || {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.settings = AppSettings::load(Some(config.0.clone()));
+            studio.sample_roots.clear();
+            studio.rescan_library();
+            studio.library.marks = Arc::new(Marks::load(&marks_path).0);
+            studio.library.marks_path = Some(marks_path.clone());
+            studio
+        };
+        let mut studio = open();
         studio.add_library_place(place.0.clone());
-        studio.library.marks_path = Some(marks_path.clone());
-        Arc::make_mut(&mut studio.library.marks).set_tags(&id, "lofi");
-        studio.save_marks();
+        studio.change_marks(MarkChange::Tags(id.clone(), "lofi".into()));
+        // A second window that loaded before the tag was written.
+        let mut other = open();
+        other.library.marks = Arc::default();
+        other.change_marks(MarkChange::Favourite("fx:EQ3".into(), true));
         // Closing the app waits for the save.
         drop(studio);
+        drop(other);
 
-        let settings = AppSettings::load(Some(config.0.clone()));
-        assert_eq!(settings.library_places, std::slice::from_ref(&place.0));
-        let (marks, warning) = Marks::load(&marks_path);
-        assert!(warning.is_none());
-        assert_eq!(marks.tags[&id], ["lofi"]);
+        let mut fresh = open();
+        fresh.library_settle();
+        assert_eq!(fresh.settings.library_places, std::slice::from_ref(&place.0));
+        assert_eq!(search_for(&mut fresh, "lofi"), ["dusty"]);
+        assert!(fresh.library.marks.favourites.contains("fx:EQ3"));
     }
 
     #[test]
-    fn space_previews_only_with_the_pointer_over_the_library() {
+    fn space_previews_only_a_listed_sample_under_the_pointer_while_stopped() {
         let ctx = egui::Context::default();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(250.0, 600.0));
         studio.library_selected = Some("sample:/nowhere/kick.wav".into());
+        studio.sample_paths = vec![PathBuf::from("/nowhere/kick.wav")];
+        studio.browser_section = BrowserSection::Samples;
         let press = |studio: &mut Studio, at: Pos2| {
             let mut taken = false;
             let input = egui::RawInput {
@@ -866,10 +931,17 @@ mod library_index_ui_tests {
             let _ = ctx.run(input, |ctx| taken = studio.library_space_preview(ctx));
             taken
         };
+        let inside = Pos2::new(100.0, 100.0);
         assert!(!press(&mut studio, Pos2::new(600.0, 100.0)));
-        assert!(press(&mut studio, Pos2::new(100.0, 100.0)));
-        studio.library_selected = Some("fx:EQ3".into());
-        assert!(!press(&mut studio, Pos2::new(100.0, 100.0)));
+        assert!(press(&mut studio, inside));
+        studio.playing = true;
+        assert!(!press(&mut studio, inside), "transport keeps the key while playing");
+        studio.playing = false;
+        studio.browser_section = BrowserSection::Effects;
+        assert!(!press(&mut studio, inside), "the sample is not on screen");
+        studio.browser_section = BrowserSection::All;
+        studio.sample_paths.clear();
+        assert!(!press(&mut studio, inside), "the sample is filtered out");
     }
 
     #[test]
@@ -956,6 +1028,13 @@ mod library_index_ui_tests {
             queries.push(started.elapsed());
             frames.push(frame(&mut studio));
         }
+        // The frame that takes a changed 20,000-file index.
+        place.file("pack 000/late.wav");
+        studio.rescan_library();
+        std::thread::sleep(Duration::from_secs(1));
+        frames.push(frame(&mut studio));
+        studio.library_settle();
+        assert_eq!(studio.sample_count(), 20_001);
         let worst_frame = frames.iter().max().copied().unwrap_or_default();
         let worst_query = queries.iter().max().copied().unwrap_or_default();
         println!(

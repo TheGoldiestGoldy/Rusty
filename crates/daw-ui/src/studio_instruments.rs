@@ -650,6 +650,7 @@ impl Studio {
         selected: Option<&str>,
         select: &mut Option<String>,
         rescan: &mut bool,
+        mark: &mut Option<MarkAction>,
     ) {
         if self.soundfont_banks.is_empty() {
             // Not an error: SoundFonts are optional. A quiet object, one line.
@@ -667,9 +668,8 @@ impl Studio {
                 .copied()
                 .filter(|preset| preset.category == category)
                 .filter(|preset| {
-                    query.is_empty()
-                        || preset.name.to_lowercase().contains(&query)
-                        || category.label().to_lowercase().contains(&query)
+                    let id = format!("soundfont:{}:{}", category.label(), preset.name);
+                    self.library_matches(&id, &format!("{} {}", preset.name, category.label()), &query)
                 })
                 .collect();
             if presets.is_empty() {
@@ -677,7 +677,7 @@ impl Studio {
             }
             let fold = egui::Id::new(("sf_category", category as usize));
             let category_name = category.label().to_lowercase();
-            if eg_disclosure_row(ui, fold, &category_name, presets.len(), (!query.is_empty()).then_some(true)) {
+            if eg_disclosure_row(ui, fold, &category_name, presets.len(), (!query.is_empty() || self.library.filter.marks_only()).then_some(true)) {
                 for preset in presets {
                     let label = if preset.is_drum() {
                         format!("{}  drum kit", preset.name)
@@ -687,7 +687,7 @@ impl Studio {
                     let preset_id = format!("soundfont:{}:{}", category.label(), preset.name);
                     let button = eg_row(ui, EgRow {
                         glyph: if preset.is_drum() { EgGlyph::Dots } else { EgGlyph::Keys },
-                        name: &label,
+                        name: &marked_name(&self.library.marks, &preset_id, &label),
                         tag: "SF2",
                         selected: selected == Some(preset_id.as_str()),
                         enabled: true,
@@ -699,6 +699,8 @@ impl Studio {
                         preset.name, preset.program
                     ));
                     button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
+                    paint_row_marks(ui, &button, &self.library.marks, &preset_id);
+                    button.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
                     if button.clicked() {
                         *select = Some(preset_id);
                     }

@@ -577,7 +577,7 @@ fn word_score(word: &str, name: &str, tags: &[String], folder: &str) -> Option<u
 }
 
 /// Positions in `index.entries` of the files of `kind` that match, best
-/// first. A file whose tempo or key is unknown is not ruled out by that
+/// first. A file whose length, tempo or key is unknown is not ruled out by that
 /// filter; it ranks below the files known to match. `None` when cancelled.
 pub fn search(
     index: &Index,
@@ -620,16 +620,16 @@ pub fn search(
         {
             continue;
         }
-        let length_ok = match (query.length, entry.seconds) {
-            (Length::Any, _) => true,
-            (Length::OneShot, Some(s)) => s < ONE_SHOT_SECONDS,
-            (Length::Loop, Some(s)) => s >= ONE_SHOT_SECONDS,
-            (_, None) => false,
-        };
-        if !length_ok {
-            continue;
-        }
         let mut unknown = 0;
+        // MIDI files have no audio length, so the length keys leave them be.
+        if kind != FileKind::Midi {
+            match (query.length, entry.seconds) {
+                (Length::OneShot, Some(s)) if s >= ONE_SHOT_SECONDS => continue,
+                (Length::Loop, Some(s)) if s < ONE_SHOT_SECONDS => continue,
+                (Length::OneShot | Length::Loop, None) => unknown += 1,
+                _ => {}
+            }
+        }
         match (query.bpm, entry.bpm) {
             (Some((low, high)), Some(bpm)) if bpm < low || bpm > high => continue,
             (Some(_), None) => unknown += 1,
@@ -648,11 +648,8 @@ pub fn search(
             .to_lowercase();
         let mut score = 0;
         if !words.is_empty() {
-            let folder = entry
-                .path
-                .parent()
-                .map(|p| p.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
+            // The whole path, so `drums/kick` and `.flac` still match.
+            let folder = entry.path.to_string_lossy().to_lowercase();
             let tags = marks.tags.get(&id).map_or(&[][..], Vec::as_slice);
             let total: Option<u32> = words
                 .iter()

@@ -62,6 +62,19 @@ const AUTOMATION_RECORD_MODE_CHOICES: [(AutomationRecordMode, &str, &str); 2] = 
 ];
 
 /// The saved Library side. A missing, unreadable or unknown file means LEFT.
+/// A preference holding one path a line.
+fn read_path_list(dir: Option<&Path>, name: &str) -> Vec<PathBuf> {
+    read_pref(dir, name)
+        .map(|text| {
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn load_library_side(dir: Option<&Path>) -> LibrarySide {
     match read_pref(dir, "library-side").as_deref().map(str::trim) {
         Some("right") => LibrarySide::Right,
@@ -217,19 +230,8 @@ impl AppSettings {
             .map(|text| text.trim().to_string())
             .filter(|slug| !slug.is_empty() && *slug == template_slug(slug))
             .unwrap_or_default();
-        let folders = |name| -> Vec<PathBuf> {
-            read_pref(dir, name)
-                .map(|text| {
-                    text.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(PathBuf::from)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        let plugin_folders = folders("plugin-folders");
-        let library_places = folders("library-places");
+        let plugin_folders = read_path_list(dir, "plugin-folders");
+        let library_places = read_path_list(dir, "library-places");
         let library_side = load_library_side(dir);
         let automation_record_mode = match read_pref(dir, "automation-record-mode")
             .as_deref()
@@ -399,6 +401,7 @@ impl Studio {
 
     /// Add a folder to the Library, remember it and scan it.
     fn add_library_place(&mut self, folder: PathBuf) {
+        self.reload_library_places();
         if self.library_roots().contains(&folder) {
             return;
         }
@@ -406,7 +409,14 @@ impl Studio {
         self.save_library_places();
     }
 
+    fn reload_library_places(&mut self) {
+        if let Some(dir) = &self.settings.config_dir {
+            self.settings.library_places = read_path_list(Some(dir), "library-places");
+        }
+    }
+
     fn remove_library_place(&mut self, folder: &Path) {
+        self.reload_library_places();
         self.settings.library_places.retain(|known| known != folder);
         self.save_library_places();
     }

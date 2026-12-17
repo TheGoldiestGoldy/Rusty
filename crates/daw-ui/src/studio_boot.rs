@@ -529,7 +529,11 @@ impl Boot {
             return;
         }
         if self.studio.library.index_revision > 0 {
-            self.detail(stage, format!("{} SAMPLES", self.studio.library.samples_indexed));
+            let detail = match self.studio.library.samples_indexed {
+                0 => "INDEXING IN THE BACKGROUND".to_string(),
+                count => format!("{count} SAMPLES"),
+            };
+            self.detail(stage, detail);
             self.seq.finish(stage);
             self.mark_browser_ready();
         }
