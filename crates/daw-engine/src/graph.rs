@@ -4247,7 +4247,15 @@ impl GraphBuilder {
             .collect();
         let mut timings = Vec::new();
         if !live_nodes.is_empty() {
-            let history = pdc::history_capacity(arrival.iter().copied().max().unwrap_or(0));
+            // Long device callbacks can lengthen every bridge after this
+            // build, and bridges in series add up.
+            let growth: usize = live_nodes
+                .iter()
+                .map(|&index| self.nodes[index].effects.live_count())
+                .sum::<usize>()
+                * crate::live_plugin::MAX_BRIDGE_PADDING;
+            let history =
+                pdc::history_capacity(arrival.iter().copied().max().unwrap_or(0) + growth);
             let mut variable_input = vec![false; count];
             let mut variable_output = vec![false; count];
             let mut variable_pre_fx = vec![false; count];

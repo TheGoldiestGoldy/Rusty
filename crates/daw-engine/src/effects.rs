@@ -643,6 +643,14 @@ impl EffectRack {
             .any(|unit| matches!(unit.unit, EffectUnit::Live(_)))
     }
 
+    /// Live plug-in bridges in this rack.
+    pub(crate) fn live_count(&self) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| matches!(unit.unit, EffectUnit::Live(_)))
+            .count()
+    }
+
     /// Runtime effect state is needed to reproduce a take after audio has
     /// already passed through this rack.
     pub(crate) fn needs_performance_preroll(&self) -> bool {

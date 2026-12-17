@@ -345,6 +345,9 @@ pub const LIVE_DELAY: usize = LIVE_BLOCK * 4;
 /// Measured padding for a live worker using the shared-memory transport.
 pub const SHARED_LIVE_DELAY_BLOCKS: usize = 2;
 const LIVE_QUEUE_BLOCKS: usize = 64;
+/// The most a bridge is padded for long device callbacks, leaving half the
+/// queue spare. Callbacks beyond about this long still miss.
+pub(crate) const MAX_BRIDGE_PADDING: usize = LIVE_QUEUE_BLOCKS / 2 * LIVE_BLOCK;
 /// A non-realtime bounce may wait for its fresh isolated worker instead of
 /// taking the realtime dry fallback. The deadline is deliberately finite: a
 /// hung third-party process fails the export rather than hanging Rusty.
@@ -1394,10 +1397,8 @@ impl LivePluginEffect {
         if self.offline_wait {
             return;
         }
-        let needed = (largest + LIVE_BLOCK - granularity)
-            .div_ceil(LIVE_BLOCK)
-            .min(LIVE_QUEUE_BLOCKS / 2);
-        self.bridge_delay = self.base_bridge_delay.max(needed * LIVE_BLOCK);
+        let needed = (largest + LIVE_BLOCK - granularity).div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
+        self.bridge_delay = self.base_bridge_delay.max(needed.min(MAX_BRIDGE_PADDING));
     }
 
     /// Combine the worker padding with the intrinsic latency of its selected reply.
