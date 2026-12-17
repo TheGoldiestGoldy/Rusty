@@ -86,7 +86,7 @@ fn default_sink_description(info: &str, sinks: &str) -> Option<String> {
 /// only, bounded like the sample-rate probe.
 fn sound_server_default() -> Option<String> {
     let limit = Duration::from_secs(2);
-    let info = command_output_within(Command::new("pactl").env("LC_ALL", "C").arg("info"), limit)?;
+    let info = command_output_within(Command::new("pactl").arg("info"), limit)?;
     let sinks = command_output_within(Command::new("pactl").args(["list", "sinks"]), limit)?;
     if !info.status.success() || !sinks.status.success() {
         return None;
@@ -101,7 +101,7 @@ fn is_real_pulseaudio(info: &str) -> bool {
 }
 
 fn pulseaudio_holds_the_cards() -> bool {
-    command_output_within(Command::new("pactl").arg("info"), Duration::from_secs(2))
+    command_output_within(Command::new("pactl").env("LC_ALL", "C").arg("info"), Duration::from_secs(2))
         .is_some_and(|info| is_real_pulseaudio(&String::from_utf8_lossy(&info.stdout)))
 }
 

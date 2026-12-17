@@ -26,3 +26,9 @@ Base: `origin/main` 0180719. Branch: `fix/alsa-device-reservation`.
 - AIR 192 6 (in use by other programs during the work).
 - Listening. All streams were silent.
 - A full UI recording take over direct ALSA.
+
+## Known limits
+
+- Rusty does not offer a card back when another program asks for it.
+- A multichannel card that is not USB lists two inputs while the sound server holds it. The USB fallback reads only the card's first stream description.
+- The reservation calls run on the UI thread and can take a few seconds if the holder does not answer.

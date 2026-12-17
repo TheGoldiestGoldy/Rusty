@@ -7,6 +7,6 @@ exec dbus-run-session -- bash -c '
   ready=$(mktemp)
   python3 tools/reserve-holder.py >"$ready" & holder=$!
   trap "kill $holder; rm -f $ready" EXIT
-  for _ in $(seq 50); do [[ $(grep -c ready "$ready") == 2 ]] && break; sleep 0.1; done
+  for _ in $(seq 50); do [[ $(grep -c ready "$ready") == 3 ]] && break; sleep 0.1; done
   cargo test --locked -p daw-engine --lib alsa_reserve -- --include-ignored
 '
