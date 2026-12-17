@@ -107,12 +107,15 @@ pub struct XrunDetector {
 }
 
 impl XrunDetector {
-    pub(crate) fn for_pulse(fixed_frames: Option<u32>) -> Self {
+    pub(crate) fn for_pulse() -> Self {
         Self {
-            minimum_frames: fixed_frames.unwrap_or(0),
             pulse_prefill_pending: true,
             ..Self::default()
         }
+    }
+
+    pub(crate) fn set_minimum_frames(&mut self, frames: u32) {
+        self.minimum_frames = frames;
     }
 
     /// A callback for `frames` frames started at `now_ns`. Returns how many
@@ -210,11 +213,12 @@ mod tests {
 
     #[test]
     fn pulse_prefill_and_short_requests_do_not_inflate_playback_gaps() {
-        let mut detector = XrunDetector::for_pulse(Some(256));
+        let mut detector = XrunDetector::for_pulse();
         let rate = 48_000;
-        let period = 256 * 1_000_000_000 / u64::from(rate);
+        let period = 264 * 1_000_000_000 / u64::from(rate);
         assert_eq!(detector.on_callback(0, 0, rate), 0);
         assert_eq!(detector.on_callback(1, 512, rate), 0);
+        detector.set_minimum_frames(264);
         let started = 1_600_000_000;
         assert_eq!(detector.on_callback(started, 272, rate), 0);
         assert_eq!(detector.on_callback(started + period, 1, rate), 0);

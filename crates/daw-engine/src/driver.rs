@@ -10,7 +10,7 @@ use std::{
     fmt,
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::Duration,
@@ -321,8 +321,14 @@ impl AudioDriver {
         let audio_telemetry = Arc::clone(controller.telemetry());
         let error_telemetry = Arc::clone(controller.telemetry());
         let sample_rate = info.sample_rate;
-        let mut xruns = if info.backend == "PulseAudio" {
-            crate::health::XrunDetector::for_pulse(info.requested_fixed_buffer_frames)
+        let pulse_period = (info.backend == "PulseAudio").then(|| {
+            Arc::new(AtomicU32::new(
+                info.requested_fixed_buffer_frames.unwrap_or(0),
+            ))
+        });
+        let pulse_period_in_callback = pulse_period.clone();
+        let mut xruns = if pulse_period.is_some() {
+            crate::health::XrunDetector::for_pulse()
         } else {
             crate::health::XrunDetector::default()
         };
@@ -354,6 +360,9 @@ impl AudioDriver {
                     health.last_buffer_frames.store(frames, Ordering::Relaxed);
                     let now_ns = crate::health::monotonic_ns();
                     startup_in_callback.on_callback(&mut first_callback, now_ns);
+                    if let Some(period) = &pulse_period_in_callback {
+                        xruns.set_minimum_frames(period.load(Ordering::Relaxed));
+                    }
                     let missed = xruns.on_callback(now_ns, frames, sample_rate);
                     if missed > 0 {
                         health.timing_gaps.fetch_add(missed, Ordering::Relaxed);
@@ -383,8 +392,16 @@ impl AudioDriver {
                     info.backend, info.device_id, info.sample_rate
                 )))
             })?;
+        let negotiated_period = if pulse_period.is_some() || workload > 0 {
+            stream.buffer_size().ok().filter(|frames| *frames > 0)
+        } else {
+            None
+        };
+        if let (Some(period), Some(frames)) = (&pulse_period, negotiated_period) {
+            period.store(frames, Ordering::Relaxed);
+        }
         if workload > 0 {
-            let frames = info.spatial_buffer_frames(stream.buffer_size().ok(), 0);
+            let frames = info.spatial_buffer_frames(negotiated_period, 0);
             info.check_spatial_workload(workload, frames)
                 .map_err(|error| DriverError::UnsupportedConfig(failure(error.to_string())))?;
         }
@@ -765,11 +782,11 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
-/// Preserve at least ~5 ms per PulseAudio playback request. CPAL negotiates
-/// a two-period queue, which underflows at smaller periods when the server or
-/// its client reactor is briefly descheduled.
+/// Keep a playback request at least about 10 ms long. CPAL negotiates a
+/// two-period PulseAudio queue. Shorter periods underflowed during ordinary
+/// edits and seeks when the server or the client reactor was descheduled.
 fn pulse_output_period(requested: u32, rate: u32) -> u32 {
-    requested.max(if rate > 48_000 { 512 } else { 256 })
+    requested.max(if rate > 48_000 { 1024 } else { 512 })
 }
 
 fn host_id(backend: Backend) -> cpal::HostId {
@@ -855,10 +872,10 @@ mod tests {
 
     #[test]
     fn pulse_output_period_keeps_headroom_without_lowering_larger_requests() {
-        assert_eq!(pulse_output_period(32, 44_100), 256);
-        assert_eq!(pulse_output_period(128, 48_000), 256);
-        assert_eq!(pulse_output_period(256, 88_200), 512);
-        assert_eq!(pulse_output_period(256, 96_000), 512);
+        assert_eq!(pulse_output_period(32, 44_100), 512);
+        assert_eq!(pulse_output_period(128, 48_000), 512);
+        assert_eq!(pulse_output_period(256, 88_200), 1024);
+        assert_eq!(pulse_output_period(256, 96_000), 1024);
         assert_eq!(pulse_output_period(1024, 48_000), 1024);
     }
 
