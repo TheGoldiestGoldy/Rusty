@@ -436,10 +436,10 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
-    /// Playhead before the first click of a possible double-click on an
-    /// empty MIDI lane. A double-click restores it instead of keeping the
-    /// seek the first click made.
-    empty_lane_seek_origin: Option<u64>,
+    /// A MIDI lane click waits for egui's double-click window before sending
+    /// its single-click seek. A second click creates a clip without transport
+    /// side effects.
+    pending_empty_lane_seek: Option<(u64, f64)>,
     /// A live graph swap was sent and not yet adopted; the playhead display
     /// rebases at its swap point once it is.
     live_swap_pending: bool,
@@ -1338,7 +1338,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             pending_arrangement_seek: None,
-            empty_lane_seek_origin: None,
+            pending_empty_lane_seek: None,
             live_swap_pending: false,
             arrangement_plain_press: false,
             playing: false,
@@ -4640,6 +4640,7 @@ impl Studio {
         self.piano_note_owned = false;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
+        self.selected_tracks.clear();
         // Multi-clip destinations refer to tracks in the previous project.
         if self.clip_clipboard.len() > 1 {
             self.clip_clipboard.clear();
@@ -5198,7 +5199,7 @@ impl Studio {
                 }
             }
         }
-        if shortcuts.3 && shortcuts.4 {
+        if shortcuts.3 && shortcuts.4 && self.new_project_prompt.is_none() {
             self.save_project(false);
         }
         if shortcuts.3 && shortcuts.5 {

@@ -15,6 +15,9 @@ const BG_HEADER: Color32 = INK_0;
 const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
+/// Match egui's default double-click window so a single MIDI-lane click can
+/// be delayed without changing when egui recognizes the second click.
+const MIDI_LANE_DOUBLE_CLICK_DELAY: f64 = 0.3;
 
 #[derive(Clone, Copy)]
 enum TempoLaneEdit {
@@ -1637,8 +1640,6 @@ impl Studio {
         let mut clicked_empty_lane = false;
         // Double-click on empty MIDI lane space: (track, x in the lane).
         let mut midi_clip_request: Option<(u64, f32)> = None;
-        // Playhead to put back when a double-click follows its first seek.
-        let mut restore_seek: Option<u64> = None;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
@@ -1697,6 +1698,15 @@ impl Studio {
         let can_paste = self.channel_clipboard.is_some();
         let mut open_channel = None;
         let mut seek_to = None;
+        if let Some((frame, deadline)) = self.pending_empty_lane_seek {
+            let now = ui.ctx().input(|input| input.time);
+            if now >= deadline {
+                self.pending_empty_lane_seek = None;
+                self.seek_to_frame(frame);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
+            }
+        }
         let mut automation_edit = None;
         let mut automation_target = None;
         let automation_returns: Vec<_> = self.project.returns().map(|track| (track.id, track.name.clone())).collect();
@@ -1943,11 +1953,11 @@ impl Studio {
                                                     .into(),
                                             );
                                         } else {
-                                            // The first click already seeked:
-                                            // put the playhead back so the
-                                            // double-click creates without
-                                            // retiming.
-                                            restore_seek = self.empty_lane_seek_origin.take();
+                                            // The first click is still pending.
+                                            // Cancel that single-click seek so
+                                            // the clip gesture emits no
+                                            // transport command.
+                                            self.pending_empty_lane_seek = None;
                                             midi_clip_request = Some((
                                                 id,
                                                 pos.x - (canvas.left() + TRACK_HEADER_W),
@@ -1955,12 +1965,20 @@ impl Studio {
                                         }
                                     }
                                 } else if plain_click {
-                                    self.empty_lane_seek_origin =
-                                        (kind == TrackKind::Midi).then_some(self.playhead_frame);
-                                    seek_to = Some(timeline_seek_frame(
+                                    let frame = timeline_seek_frame(
                                         pos.x, canvas.left(), self.zoom,
                                         tempo_map, self.sample_rate,
-                                    ));
+                                    );
+                                    if kind == TrackKind::Midi {
+                                        let deadline = ui.ctx().input(|input| input.time)
+                                            + MIDI_LANE_DOUBLE_CLICK_DELAY;
+                                        self.pending_empty_lane_seek = Some((frame, deadline));
+                                        ui.ctx().request_repaint_after(
+                                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
+                                        );
+                                    } else {
+                                        seek_to = Some(frame);
+                                    }
                                 }
                             }
                         }
@@ -3018,16 +3036,11 @@ impl Studio {
             self.selected_track = Some(track_id);
             ui.ctx().request_repaint();
         }
-        if let Some(origin) = restore_seek {
-            self.seek_to_frame(origin);
-        }
         if let Some((track, x)) = midi_clip_request {
             self.create_empty_midi_clip_at(track, x);
         } else if let Some((track, clip, toggle)) = clip_click {
-            self.empty_lane_seek_origin = None;
             self.select_arrangement_clip(track, clip, toggle, false);
         } else if let Some((track, clip, keep_group)) = drag_selection {
-            self.empty_lane_seek_origin = None;
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
@@ -3061,7 +3074,6 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
-            self.empty_lane_seek_origin = None;
             self.click_track_header(id, add);
         }
         if let Some(id) = open_channel {
@@ -3741,6 +3753,9 @@ mod track_lane_context_tests {
         render(&mut studio, vec![egui::Event::PointerMoved(empty)], plain);
         render(&mut studio, vec![click(empty, true, plain)], plain);
         render(&mut studio, vec![click(empty, false, plain)], plain);
+        // Empty MIDI lanes wait through egui's double-click window before
+        // committing their single-click seek.
+        render(&mut studio, vec![], plain);
         assert!(studio.selected_clip.is_none());
         assert!(studio.playhead_frame > 0);
     }

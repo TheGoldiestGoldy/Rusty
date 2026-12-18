@@ -165,6 +165,7 @@ mod first_song_tests {
         studio.project_path = Some(PathBuf::from("/tmp/previous.rusty"));
         studio.selected_clip = Some(2);
         studio.arrangement_selection = vec![2];
+        studio.selected_tracks = vec![1, 2];
         studio.piano_keyboard_focus = true;
         studio.piano_note_owned = true;
         studio.track_meters.insert(1, EgMeter::default());
@@ -182,6 +183,20 @@ mod first_song_tests {
         assert_eq!(studio.selected_clip, None);
         assert_eq!(studio.selected_track, None);
         assert!(studio.arrangement_selection.is_empty());
+        assert!(
+            studio.selected_tracks.is_empty(),
+            "track selection must not survive a project transition"
+        );
+        studio
+            .project
+            .tracks
+            .extend([Track::new(1, "New Keys", TrackKind::Midi), Track::new(2, "New Drums", TrackKind::Midi)]);
+        assert!(
+            studio.selected_tracks.is_empty(),
+            "new tracks may reuse old IDs without inheriting their selection"
+        );
+        studio.click_track_header(1, false);
+        assert_eq!(studio.selected_tracks, vec![1]);
         assert!(!studio.piano_keyboard_focus);
         assert!(!studio.piano_note_owned);
         assert!(studio.track_meters.is_empty());
@@ -239,6 +254,43 @@ mod first_song_tests {
         assert_eq!(studio.pending_after_save, None);
         assert_eq!(studio.project.tracks.len(), 3);
         assert_eq!(studio.error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn a_disconnected_save_drops_the_pending_new_project() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("disconnected-save"));
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        let (tx, rx) = std::sync::mpsc::channel();
+        drop(tx);
+        studio.save_job = Some(SaveJob {
+            path: PathBuf::from("/tmp/disconnected.rusty"),
+            revision: studio.history.revision(),
+            started: std::time::Instant::now(),
+            rx,
+        });
+
+        studio.poll_save(&eg_test_context());
+
+        assert!(studio.save_job.is_none());
+        assert!(studio.pending_after_save.is_none());
+        assert_eq!(studio.project.tracks.len(), 3);
+        assert!(studio.error.is_some());
+    }
+
+    #[test]
+    fn a_take_started_while_saving_keeps_the_pending_project() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("take-during-save"));
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        studio.dirty = false;
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+
+        studio.complete_pending_new_project();
+
+        assert_eq!(studio.project.tracks.len(), 3);
+        assert!(studio.pending_after_save.is_none());
+        assert!(studio.error.is_some());
     }
 
     #[test]
@@ -388,6 +440,7 @@ mod first_song_tests {
         studio.selected_track = Some(1);
         studio.zoom = 56.0;
         studio.snap = false;
+        studio.playing = true;
         studio.next_id = 2;
         studio.history = ProjectHistory::new(&studio.project);
         timed_frame(&ctx, &mut studio, vec![], 0.0);
@@ -409,6 +462,14 @@ mod first_song_tests {
             0.10,
         );
         timed_frame(&ctx, &mut studio, vec![click(false)], 0.15);
+        assert_eq!(
+            studio.arrangement_seek_revision, 0,
+            "the first click must not emit a seek before double-click recognition"
+        );
+        assert!(
+            studio.pending_empty_lane_seek.is_some(),
+            "a possible single-click seek is held behind the double-click window"
+        );
         timed_frame(&ctx, &mut studio, vec![click(true)], 0.20);
         timed_frame(&ctx, &mut studio, vec![click(false)], 0.25);
         let clips = &studio.project.tracks[0].clips;
@@ -423,7 +484,19 @@ mod first_song_tests {
         assert!(studio.dirty, "creating a clip is an unsaved edit");
         assert_eq!(
             studio.playhead_frame, 0,
-            "the first click's seek is put back by the double-click"
+            "the double-click creates without moving the playhead"
+        );
+        assert_eq!(
+            studio.arrangement_seek_revision, 0,
+            "double-click creation emits no arrangement seek"
+        );
+        assert!(
+            studio.pending_empty_lane_seek.is_none(),
+            "double-click consumes the held single-click seek"
+        );
+        assert!(
+            studio.error.is_none(),
+            "double-click creation must not attempt a live transport seek"
         );
 
         let selection = studio.editor_selection();
@@ -435,6 +508,51 @@ mod first_song_tests {
         let selection = studio.editor_selection();
         studio.history.redo(&mut studio.project, selection);
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn single_click_on_an_empty_midi_lane_seeks_once_after_double_click_window() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("single-click-seek", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![click(false)], 0.15);
+        assert!(
+            studio
+                .pending_empty_lane_seek
+                .is_some_and(|(frame, _)| frame > 0),
+            "pending seek should target the clicked timeline position: {:?}",
+            studio.pending_empty_lane_seek
+        );
+        assert_eq!(studio.playhead_frame, 0);
+        assert_eq!(studio.arrangement_seek_revision, 0);
+        timed_frame(&ctx, &mut studio, vec![], 0.50);
+        assert!(
+            studio.playhead_frame > 0,
+            "a completed single click still seeks the timeline: frame={} revision={} pending={:?}",
+            studio.playhead_frame,
+            studio.arrangement_seek_revision,
+            studio.pending_empty_lane_seek
+        );
+        assert_eq!(studio.arrangement_seek_revision, 0);
+        assert!(studio.pending_arrangement_seek.is_none());
+        assert!(studio.pending_empty_lane_seek.is_none());
     }
 
     fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {

@@ -682,6 +682,11 @@ impl Studio {
             );
             return;
         }
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        {
+            self.error = Some("finish the active take before starting a new project.".into());
+            return;
+        }
         self.perform_new_project(target);
     }
 
@@ -722,7 +727,7 @@ impl Studio {
         self.time_selection = None;
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;
-        self.empty_lane_seek_origin = None;
+        self.pending_empty_lane_seek = None;
         self.track_delete = None;
         self.clip_delete = None;
         self.slice_dialog = None;
@@ -1275,6 +1280,7 @@ impl Studio {
             Err(autosave_mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
+                self.pending_after_save = None;
                 self.error = Some("save stopped unexpectedly; the previous file is unchanged".into());
             }
         }
