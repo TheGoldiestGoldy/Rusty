@@ -1069,7 +1069,11 @@ impl Studio {
             Err(()) => self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into()),
         }
         match BootCatalogJob::poll(&mut self.boot_soundfont_catalog, BootStage::SoundFonts, ctx) {
-            Ok(Some(banks)) => self.install_soundfont_banks(banks),
+            Ok(Some(banks)) => {
+                self.install_soundfont_banks(banks);
+                // A different project can open while discovery is running.
+                self.load_project_soundfonts();
+            }
             Ok(None) => {}
             Err(()) => self.soundfont_error = Some("SoundFont search did not finish. use instrument rescan to retry.".into()),
         }

@@ -723,6 +723,14 @@ mod first_song_tests {
         studio.poll_boot_catalogs(&ctx);
         assert!(studio.plugin_paths.is_empty());
         assert!(studio.boot_plugin_catalog.is_some());
+        let mut project = Studio::empty_project();
+        let mut track = Track::new(1, "Keys from saved project", TrackKind::Midi);
+        track.instrument = Some(daw_core::BuiltinInstrument::new("fixture.sf2", "Piano"));
+        project.tracks.push(track);
+        studio.install_project(
+            PathBuf::from("fixture.rusty"), project, HashMap::new(), Vec::new(),
+        );
+        assert!(studio.soundfont_loads.is_empty());
         let path = PathBuf::from("fixture.clap");
         sender.send(vec![path.clone()]).unwrap();
         bank_sender.send(vec![PathBuf::from("fixture.sf2")]).unwrap();
@@ -732,6 +740,7 @@ mod first_song_tests {
         assert!(studio.soundfont_ready);
         assert_eq!(studio.soundfont_banks, vec![PathBuf::from("fixture.sf2")]);
         assert!(studio.boot_soundfont_catalog.is_none());
+        assert!(studio.soundfont_loads.contains_key("fixture.sf2"));
     }
 
     #[test]
