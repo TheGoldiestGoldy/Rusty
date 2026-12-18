@@ -416,10 +416,11 @@ impl Studio {
             self.rescan_library();
         }
         let Some(dir) = &self.settings.config_dir else {
+            self.library.save_failed = true;
             self.error = Some("can't save library folders. check your home directory.".into());
             return;
         };
-        self.queue_library_save(SearchJob::SavePlace(change, dir.join("library-places")));
+        self.queue_library_save(LibrarySave::SavePlace(change, dir.join("library-places")));
     }
 
     fn save_plugin_folders(&mut self) {

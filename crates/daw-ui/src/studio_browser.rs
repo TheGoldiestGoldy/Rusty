@@ -541,6 +541,7 @@ impl Studio {
                     self.add_library_place(path);
                 }
         }
+        self.finish_library_close(ctx);
         if refresh { self.refresh_library(); self.refresh_presets(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
         let auditioning = audition_sample.is_some();
