@@ -41,6 +41,7 @@ Rusty is a free digital audio workstation written in Rust for Linux. It is avail
 
 - **Hear the workstation.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the film soundtrack](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). Unzip the folder and open `Afterburn.rusty` in the Linux development preview.
 - **Play the drum sounds.** Pick a kit, press Play and switch steps on or off to build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play).
+- **Test a Linux audio trade-off.** On an AIR 192|6 at 44.1 kHz with 32 frames selected, raising the output request to 256 frames brought the first 100 ms of playback from zero exact matches in six starts to six in six. Median time from pressing Play to signal on the PulseAudio stream monitor rose from 16.95 to 22.27 ms. [Repeat the test on another interface](https://github.com/TheGoldiestGoldy/Rusty/pull/202). The measurement ends at the stream monitor. Physical output latency remains unmeasured.
 - **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png) and [drum rack](site/media/closeup-drumrack.png) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
 
 ## A closer look
