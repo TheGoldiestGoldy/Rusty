@@ -459,7 +459,6 @@ impl Boot {
                     let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
                     self.studio.parked_driver = Some(ParkedDriver {
                         driver: *driver,
-                        backend: self.studio.backend,
                         parked_at: Instant::now(),
                         callbacks_at_park,
                         buffer_frames: self.studio.buffer_frames,
@@ -516,7 +515,7 @@ impl Boot {
                 } else if info.backend == "Jack" && info.jack_route.is_none() {
                     "OUTPUT UNKNOWN"
                 } else {
-                    "RUNNING"
+                    "CALLBACKS RUNNING"
                 },
             );
             self.detail(stage, text);

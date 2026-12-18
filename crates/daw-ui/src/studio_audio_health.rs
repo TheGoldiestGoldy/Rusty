@@ -333,9 +333,14 @@ fn buffer_report(
     let negotiated = info.negotiated_buffer_frames;
     let mut parts = Vec::new();
     match info.buffer_selection {
-        BufferSelection::Unsupported { requested: wanted, min, max } => parts.push(format!(
-            "set {wanted} not offered ({min}-{max}), using the backend default"
-        )),
+        BufferSelection::Unsupported { requested: wanted, min, max } => {
+            parts.push(match configured {
+                Some(configured) if configured != wanted => format!(
+                    "set {configured}, asked {wanted}: neither offered ({min}-{max}), using the backend default"
+                ),
+                _ => format!("set {wanted} not offered ({min}-{max}), using the backend default"),
+            });
+        }
         BufferSelection::Unknown => parts.push(match negotiated {
             Some(negotiated) => format!("period unknown, backend reports {negotiated}"),
             None => "period unknown".to_owned(),
@@ -1551,11 +1556,35 @@ mod audio_health_tests {
             ),
             "set 32 not offered (64-1024), using the backend default · callback pending"
         );
+        // Pulse transforms the request before selection: the saved value must
+        // survive even when the transformed request is the one refused.
+        assert_eq!(
+            buffer_report(
+                &buffer_info(BufferSelection::Unsupported { requested: 256, min: 512, max: 4096 }, None, None),
+                Some(32),
+                None,
+                false
+            ),
+            "set 32, asked 256: neither offered (512-4096), using the backend default · callback pending"
+        );
         // A historical range is labelled when the stream has stopped.
         assert_eq!(
             buffer_report(&fixed(256, Some(256)), Some(32), Some((512, 512)), true),
             "set 32, asked 256 · backend 256 · callback 512 (stalled)"
         );
+    }
+
+    #[test]
+    fn ux18_a_parked_fallback_is_never_adopted_as_the_requested_route() {
+        assert!(parked_route_matches(Backend::PulseAudio, "PulseAudio", None));
+        assert!(parked_route_matches(Backend::Jack, "Jack", None));
+        // Requested PulseAudio fell back to ALSA: the cause is kept and the
+        // route is retried rather than reused.
+        assert!(!parked_route_matches(Backend::PulseAudio, "Alsa", Some("PulseAudio: no server")));
+        // The actual backend alone is not enough without the cause.
+        assert!(!parked_route_matches(Backend::PulseAudio, "Alsa", None));
+        // A cause on the requested backend name is still a fallback.
+        assert!(!parked_route_matches(Backend::Alsa, "Alsa", Some("Alsa: busy")));
     }
 
     #[test]

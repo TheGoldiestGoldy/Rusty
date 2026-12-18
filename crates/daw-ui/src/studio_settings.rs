@@ -759,7 +759,7 @@ impl Studio {
         eg_lcd_backdrop(&painter, rect);
         painter.galley(rect.left_top() + Vec2::new(10.0, 4.0), galley, color);
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. the buffer line separates your setting, the request, the backend's period and the callbacks measured. xrun reports come from the backend; gaps counts inferred missed callback periods.");
+        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. the buffer line separates your setting, the request, the backend's period and the callbacks measured. xrun reports come from the backend; gaps counts inferred missed callback periods. callbacks running does not prove audible signal.");
         self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);
