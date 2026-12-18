@@ -28,6 +28,10 @@ pub struct StreamHealth {
     pub panicked: AtomicBool,
     /// Frames in the most recent callback, for the xrun log.
     pub last_buffer_frames: AtomicU32,
+    /// Smallest callback frames seen on this stream; zero = none yet.
+    pub callback_frames_min: AtomicU32,
+    /// Largest callback frames seen on this stream; zero = none yet.
+    pub callback_frames_max: AtomicU32,
 }
 
 impl StreamHealth {
@@ -62,10 +66,35 @@ impl StreamHealth {
         self.timing_gaps.store(0, Ordering::Relaxed);
     }
 
+    /// Record one callback's frame count. Atomics only: this runs inside the
+    /// render callback. The range is a measurement, not a request.
+    pub fn observe_callback_frames(&self, frames: u32) {
+        if frames == 0 {
+            return;
+        }
+        self.callback_frames_max
+            .fetch_max(frames, Ordering::Relaxed);
+        let mut min = self.callback_frames_min.load(Ordering::Relaxed);
+        while min == 0 || frames < min {
+            match self.callback_frames_min.compare_exchange_weak(
+                min,
+                frames,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => min = actual,
+            }
+        }
+    }
+
     /// Render one callback, catching any panic. After a panic the stream
     /// keeps running but outputs silence, so the process stays alive and
     /// the UI can offer a restart.
     pub fn guarded_process(&self, processor: &mut RenderEngine, data: &mut [f32], channels: usize) {
+        let frames = (data.len() / channels.max(1)) as u32;
+        self.last_buffer_frames.store(frames, Ordering::Relaxed);
+        self.observe_callback_frames(frames);
         if self.panicked.load(Ordering::Relaxed) {
             data.fill(0.0);
             return;
@@ -216,6 +245,22 @@ mod tests {
         assert_eq!(detector.on_callback(started + period, 1, rate), 0);
         assert_eq!(detector.on_callback(started + 2 * period, 272, rate), 0);
         assert_eq!(detector.on_callback(started + 5 * period, 272, rate), 1);
+    }
+
+    #[test]
+    fn callback_frame_range_is_measured_independently_of_the_request() {
+        let health = StreamHealth::default();
+        assert_eq!(
+            health.callback_frames_min.load(Ordering::Relaxed),
+            0,
+            "none yet"
+        );
+        assert_eq!(health.callback_frames_max.load(Ordering::Relaxed), 0);
+        for frames in [128, 64, 256, 64, 0] {
+            health.observe_callback_frames(frames);
+        }
+        assert_eq!(health.callback_frames_min.load(Ordering::Relaxed), 64);
+        assert_eq!(health.callback_frames_max.load(Ordering::Relaxed), 256);
     }
 
     #[test]
