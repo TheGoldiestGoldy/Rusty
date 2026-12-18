@@ -50,10 +50,10 @@ pub(super) fn output_priority(host: HostId, id: Option<&DeviceId>, label: &str) 
         || label.contains("pch"))
         && !digital
         && !label.contains("headphone");
-    let rank = if recognizable_analog {
-        1
-    } else if virtual_route {
+    let rank = if virtual_route {
         4
+    } else if recognizable_analog {
+        1
     } else if digital || label.contains("headphone") {
         3
     } else {
@@ -847,6 +847,20 @@ mod tests {
         assert_eq!(
             output_priority(HostId::Alsa, Some(&explicit), "AIR 192 6").0,
             1
+        );
+    }
+
+    #[test]
+    fn virtual_monitor_is_not_promoted_by_a_hardware_name() {
+        let id = DeviceId::new(HostId::Alsa, "monitor:A6");
+        assert_eq!(
+            output_priority(
+                HostId::Alsa,
+                Some(&id),
+                "Monitor of AIR 192 6 Analog Stereo"
+            )
+            .0,
+            4
         );
     }
 }
