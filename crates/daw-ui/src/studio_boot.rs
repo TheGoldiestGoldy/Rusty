@@ -598,7 +598,7 @@ impl Boot {
             let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
             match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
                 Ok(receiver) if self.launching_blank() => {
-                    self.studio.boot_plugin_catalog = Some((now, receiver));
+                    self.studio.boot_plugin_catalog = Some(BootCatalogJob { started: now, receiver });
                     self.detail(stage, "INDEXING IN THE BACKGROUND");
                     self.seq.finish(stage);
                     self.mark_browser_ready();
@@ -645,9 +645,21 @@ impl Boot {
             }
             self.detail(stage, "FINDING .SF2 BANKS");
             match spawn_boot_worker("soundfonts", Studio::find_soundfont_banks) {
+                Ok(receiver) if self.launching_blank() => {
+                    self.studio.boot_soundfont_catalog = Some(BootCatalogJob { started: now, receiver });
+                    self.detail(stage, "FINDING BANKS IN THE BACKGROUND");
+                    self.seq.finish(stage);
+                }
                 Ok(receiver) => self.soundfont_rx = Some(receiver),
+                Err(error) if self.launching_blank() => {
+                    self.studio.soundfont_error = Some(error);
+                    self.seq.finish(stage);
+                }
                 Err(error) => self.seq.fail(stage, error),
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         match poll_boot_worker(&mut self.soundfont_rx) {
@@ -1023,21 +1035,43 @@ impl Boot {
     }
 }
 
-impl Studio {
-    fn poll_boot_plugin_catalog(&mut self, ctx: &egui::Context) {
-        let Some((started, receiver)) = self.boot_plugin_catalog.as_ref() else { return };
-        match receiver.try_recv() {
-            Ok(paths) => {
-                self.boot_plugin_catalog = None;
-                self.plugin_paths = paths;
-            }
-            Err(TryRecvError::Empty) if started.elapsed() < BootStage::PluginScan.timeout() => {
+/// A catalog worker that can finish after the blank editor opens.
+struct BootCatalogJob {
+    started: Instant,
+    receiver: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+impl BootCatalogJob {
+    fn poll(
+        slot: &mut Option<Self>,
+        stage: BootStage,
+        ctx: &egui::Context,
+    ) -> Result<Option<Vec<PathBuf>>, ()> {
+        let Some(job) = slot.as_ref() else { return Ok(None) };
+        let result = match job.receiver.try_recv() {
+            Ok(paths) => Ok(Some(paths)),
+            Err(TryRecvError::Empty) if job.started.elapsed() < stage.timeout() => {
                 ctx.request_repaint_after(Duration::from_millis(100));
+                return Ok(None);
             }
-            Err(_) => {
-                self.boot_plugin_catalog = None;
-                self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into());
-            }
+            Err(_) => Err(()),
+        };
+        *slot = None;
+        result
+    }
+}
+
+impl Studio {
+    fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
+        match BootCatalogJob::poll(&mut self.boot_plugin_catalog, BootStage::PluginScan, ctx) {
+            Ok(Some(paths)) => self.plugin_paths = paths,
+            Ok(None) => {}
+            Err(()) => self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into()),
+        }
+        match BootCatalogJob::poll(&mut self.boot_soundfont_catalog, BootStage::SoundFonts, ctx) {
+            Ok(Some(banks)) => self.install_soundfont_banks(banks),
+            Ok(None) => {}
+            Err(()) => self.soundfont_error = Some("SoundFont search did not finish. use instrument rescan to retry.".into()),
         }
     }
 }

@@ -535,7 +535,8 @@ pub struct Studio {
     /// .mid / .midi files found in the Library folders.
     midi_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
-    boot_plugin_catalog: Option<(Instant, mpsc::Receiver<Vec<PathBuf>>)>,
+    boot_plugin_catalog: Option<BootCatalogJob>,
+    boot_soundfont_catalog: Option<BootCatalogJob>,
     plugin_selected: Option<PathBuf>,
     plugin_classes: Vec<PluginClass>,
     selected_class_id: Option<String>,
@@ -1432,6 +1433,7 @@ impl Studio {
             midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
             boot_plugin_catalog: None,
+            boot_soundfont_catalog: None,
             plugin_selected: None,
             plugin_classes: Vec::new(),
             selected_class_id: None,
@@ -5309,7 +5311,7 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
-        self.poll_boot_plugin_catalog(ctx);
+        self.poll_boot_catalogs(ctx);
         self.update_plugin_manager(ctx);
         self.poll_arrangement_export();
         self.arrangement_export_window(ctx);

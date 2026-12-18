@@ -590,8 +590,6 @@ fn paint_recording_waveform(painter: &egui::Painter, rect: Rect, take: &Recordin
     }
 }
 
-/// Maps a click in an arrangement lane or ruler to an absolute project frame.
-/// The track-control column is excluded by the caller.
 /// Hover may retarget the channel only when no edit owns the pointer or
 /// keyboard: no drag, take, text entry, pop-up, floating window or modal.
 fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool {
@@ -627,6 +625,8 @@ fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool
         || studio.crossfade_drag.is_some())
 }
 
+/// Maps a click in an arrangement lane or ruler to an absolute project frame.
+/// The track-control column is excluded by the caller.
 fn timeline_seek_frame(
     pointer_x: f32,
     canvas_left: f32,
