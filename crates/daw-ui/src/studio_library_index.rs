@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Library's background index, its search and the user's marks. The index
-// itself lives in daw-core; this file owns the two worker threads and the
+// itself lives in daw-core; this file owns the worker threads and the
 // controls. Nothing here walks a folder on the UI thread, and nothing touches
 // the audio thread.
 
@@ -36,11 +36,11 @@ struct SearchRequest {
     limit: usize,
 }
 
-enum SearchJob {
-    Search(SearchRequest),
-    /// The change, and the whole of this window's marks in case the file
-    /// cannot be read.
-    SaveMarks(MarkChange, Arc<Marks>, PathBuf),
+enum LibrarySave {
+    #[cfg(test)]
+    Fence(mpsc::SyncSender<()>),
+    SaveMarks(MarkChange, PathBuf),
+    SavePlace(PlaceChange, PathBuf),
 }
 
 struct SearchResult {
@@ -51,14 +51,21 @@ struct SearchResult {
     midi_total: usize,
 }
 
-/// The two worker threads: one keeps the index current, one answers searches
-/// and writes the marks, so a long walk never delays typing.
+enum SaveReply {
+    Marks(Result<Marks, String>),
+    Places(Result<Vec<PathBuf>, String>),
+}
+
+/// Keep lock waits off both the UI and search threads.
 struct LibraryWorkers {
     scan: mpsc::Sender<ScanRequest>,
     scanned: mpsc::Receiver<ScanResult>,
-    jobs: Option<mpsc::Sender<SearchJob>>,
+    jobs: Option<mpsc::Sender<SearchRequest>>,
     found: mpsc::Receiver<SearchResult>,
     failures: mpsc::Receiver<String>,
+    saves: Option<mpsc::Sender<LibrarySave>>,
+    replies: mpsc::Receiver<SaveReply>,
+    saver: Option<std::thread::JoinHandle<()>>,
     latest: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     searcher: Option<std::thread::JoinHandle<()>>,
@@ -70,14 +77,16 @@ impl LibraryWorkers {
     fn spawn(cache: Option<PathBuf>, user_library: Option<PathBuf>) -> io::Result<Self> {
         let (scan, scan_requests) = mpsc::channel::<ScanRequest>();
         let (scanned_tx, scanned) = mpsc::channel();
-        let (jobs, job_requests) = mpsc::channel::<SearchJob>();
+        let (jobs, job_requests) = mpsc::channel::<SearchRequest>();
         let (found_tx, found) = mpsc::channel();
+        let (saves, edits) = mpsc::channel();
+        let (saved, replies) = mpsc::channel();
         let (failure_tx, failures) = mpsc::channel::<String>();
         let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let wake = LibraryWake::default();
 
-        let (scan_stop, scan_wake, scan_failures) = (stop.clone(), wake.clone(), failure_tx.clone());
+        let (scan_stop, scan_wake, scan_failures) = (stop.clone(), wake.clone(), failure_tx);
         let scanner = std::thread::Builder::new()
             .name("rusty-library-scan".into())
             .spawn(move || {
@@ -95,13 +104,40 @@ impl LibraryWorkers {
         let searcher = std::thread::Builder::new()
             .name("rusty-library-search".into())
             .spawn(move || {
-                library_search_loop(job_requests, found_tx, failure_tx, &search_latest, &search_wake);
+                library_search_loop(job_requests, found_tx, &search_latest, &search_wake);
+            })?;
+        let save_wake = wake.clone();
+        let saver = std::thread::Builder::new()
+            .name("rusty-library-save".into())
+            .spawn(move || {
+                for edit in edits {
+                    let reply = match edit {
+                        #[cfg(test)]
+                        LibrarySave::Fence(ready) => {
+                            let _ = ready.send(());
+                            continue;
+                        }
+                        LibrarySave::SaveMarks(change, path) => SaveReply::Marks(
+                            save_mark_change(&path, change).map_err(|e| e.to_string())
+                        ),
+                        LibrarySave::SavePlace(change, path) => SaveReply::Places(save_place_change(&path, change)),
+                    };
+                    if saved.send(reply).is_err() {
+                        return;
+                    }
+                    if let Some(ctx) = save_wake.get() {
+                        ctx.request_repaint();
+                    }
+                }
             })?;
         Ok(Self {
             scan,
             scanned,
             jobs: Some(jobs),
             found,
+            saves: Some(saves),
+            replies,
+            saver: Some(saver),
             failures,
             latest,
             stop,
@@ -119,6 +155,10 @@ impl Drop for LibraryWorkers {
         // scanner is not waited for: it stops at its next file.
         self.latest.store(u64::MAX, Ordering::Relaxed);
         self.jobs = None;
+        self.saves = None;
+        if let Some(saver) = self.saver.take() {
+            let _ = saver.join();
+        }
         if let Some(searcher) = self.searcher.take() {
             let _ = searcher.join();
         }
@@ -203,63 +243,42 @@ fn library_scan_loop(
 }
 
 fn library_search_loop(
-    jobs: mpsc::Receiver<SearchJob>,
+    jobs: mpsc::Receiver<SearchRequest>,
     found: mpsc::Sender<SearchResult>,
-    failures: mpsc::Sender<String>,
     latest: &std::sync::atomic::AtomicU64,
     wake: &LibraryWake,
 ) {
-    for job in jobs {
-        match job {
-            SearchJob::SaveMarks(change, mine, path) => {
-                // Another window may have written since this one loaded, or
-                // be writing now.
-                let _lock = lock_beside(&path);
-                let (mut marks, warning) = Marks::load(&path);
-                match warning {
-                    Some(warning) => {
-                        let _ = failures.send(warning);
-                        marks = (*mine).clone();
-                    }
-                    None => change.apply(&mut marks),
-                }
-                if let Err(error) = marks.save(&path) {
-                    let _ = failures.send(format!("could not save favourites and tags: {error}"));
-                }
-            }
-            SearchJob::Search(request) => {
-                let cancelled = || latest.load(Ordering::Relaxed) != request.generation;
-                if cancelled() {
-                    continue;
-                }
-                let page = |kind| {
-                    let hits = index::search(&request.index, &request.marks, kind, &request.query, &cancelled)?;
-                    let paths: Vec<PathBuf> = hits
-                        .iter()
-                        .take(request.limit)
-                        .map(|at| request.index.entries[*at as usize].path.clone())
-                        .collect();
-                    Some((paths, hits.len()))
-                };
-                let (Some((samples, sample_total)), Some((midi, midi_total))) =
-                    (page(FileKind::Sample), page(FileKind::Midi))
-                else {
-                    continue;
-                };
-                let result = SearchResult {
-                    generation: request.generation,
-                    samples,
-                    sample_total,
-                    midi,
-                    midi_total,
-                };
-                if found.send(result).is_err() {
-                    return;
-                }
-                if let Some(ctx) = wake.get() {
-                    ctx.request_repaint();
-                }
-            }
+    for request in jobs {
+        let cancelled = || latest.load(Ordering::Relaxed) != request.generation;
+        if cancelled() {
+            continue;
+        }
+        let page = |kind| {
+            let hits = index::search(&request.index, &request.marks, kind, &request.query, &cancelled)?;
+            let paths: Vec<PathBuf> = hits
+                .iter()
+                .take(request.limit)
+                .map(|at| request.index.entries[*at as usize].path.clone())
+                .collect();
+            Some((paths, hits.len()))
+        };
+        let (Some((samples, sample_total)), Some((midi, midi_total))) =
+            (page(FileKind::Sample), page(FileKind::Midi))
+        else {
+            continue;
+        };
+        let result = SearchResult {
+            generation: request.generation,
+            samples,
+            sample_total,
+            midi,
+            midi_total,
+        };
+        if found.send(result).is_err() {
+            return;
+        }
+        if let Some(ctx) = wake.get() {
+            ctx.request_repaint();
         }
     }
 }
@@ -326,13 +345,59 @@ impl MarkChange {
     }
 }
 
-/// Hold the lock file next to `path` until the result is dropped. A disk that
-/// cannot lock still saves.
-fn lock_beside(path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let file = std::fs::File::create(path.with_extension("lock")).ok()?;
-    file.lock().ok()?;
-    Some(file)
+/// The sidecar stays put across atomic replacements. Bound contention because
+/// closing a window drains this worker before exit.
+fn lock_beside(path: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(path.parent().ok_or_else(|| io::Error::other("missing directory"))?)?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn save_mark_change(path: &Path, change: MarkChange) -> io::Result<Marks> {
+    let _lock = lock_beside(path)?;
+    let mut marks = Marks::read(path)?;
+    change.apply(&mut marks);
+    marks.save(path)?;
+    Ok(marks)
+}
+
+enum PlaceChange {
+    Add(PathBuf),
+    Remove(PathBuf),
+}
+
+fn save_place_change(path: &Path, change: PlaceChange) -> Result<Vec<PathBuf>, String> {
+    let _lock = lock_beside(path).map_err(|e| e.to_string())?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut places: Vec<_> = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+    match change {
+        PlaceChange::Add(folder) => {
+            if places.contains(&folder) {
+                return Ok(places);
+            }
+            if folder.to_str().is_none_or(|s| s.contains(['\n', '\r']) || s.trim() != s) {
+                return Err("unsupported folder name".into());
+            }
+            places.push(folder);
+        }
+        PlaceChange::Remove(folder) => places.retain(|p| p != &folder),
+    }
+    let contents: String = places.iter().map(|p| format!("{}\n", p.display())).collect();
+    atomic_save_project(path, contents.as_bytes())?;
+    Ok(places)
 }
 
 /// A change to the marks, chosen in a row menu.
@@ -347,6 +412,12 @@ struct LibraryState {
     index: Arc<Index>,
     marks: Arc<Marks>,
     marks_path: Option<PathBuf>,
+    pending_saves: usize,
+    pending_marks: std::collections::VecDeque<MarkChange>,
+    confirmed_marks: Option<Arc<Marks>>,
+    close_after_save: bool,
+    save_failed: bool,
+    save_errors: Vec<String>,
     /// Counts of the whole index, for the category tiles.
     samples_indexed: usize,
     /// Matches of the current search, of which `sample_paths` is one page.
@@ -375,6 +446,12 @@ impl Default for LibraryState {
             index: Arc::default(),
             marks: Arc::default(),
             marks_path: None,
+            pending_saves: 0,
+            pending_marks: Default::default(),
+            confirmed_marks: None,
+            close_after_save: false,
+            save_failed: false,
+            save_errors: Vec::new(),
             samples_indexed: 0,
             sample_total: 0,
             midi_total: 0,
@@ -488,12 +565,11 @@ impl Studio {
         if self.library.workers.is_none() {
             let marks_path = library_marks_path();
             if let Some(path) = &marks_path {
-                let (marks, warning) = Marks::load(path);
-                self.library.marks = Arc::new(marks);
-                self.library.marks_path = marks_path;
-                if warning.is_some() {
-                    self.error = warning;
+                match Marks::read(path) {
+                    Ok(marks) => self.library.marks = Arc::new(marks),
+                    Err(error) => self.error = Some(format!("can't read library marks ({error}). check library.json.")),
                 }
+                self.library.marks_path = marks_path;
             }
             match LibraryWorkers::spawn(library_cache_path(), user_library_root()) {
                 Ok(workers) => self.library.workers = Some(workers),
@@ -513,12 +589,70 @@ impl Studio {
     /// Take what the workers have sent, then ask again if the search, the
     /// filters, the marks or the index changed. Cheap enough for every frame.
     fn pump_library_index(&mut self) {
-        let Some(workers) = &self.library.workers else {
-            return;
-        };
-        if let Ok(failure) = workers.failures.try_recv() {
-            self.error = Some(failure);
+        let Some(workers) = &self.library.workers else { return };
+        let mut places = None;
+        let mut marks_changed = false;
+        let failures = &mut self.library.save_errors;
+        while self.library.pending_saves != 0 {
+            let reply = match workers.replies.try_recv() {
+                Ok(reply) => reply,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.library.pending_saves = 0;
+                    self.library.pending_marks.clear();
+                    if let Some(marks) = self.library.confirmed_marks.take() {
+                        self.library.marks = marks;
+                        self.library.marks_revision += 1;
+                    }
+                    self.library.save_failed = true;
+                    failures.push("can't confirm library saves. restart rusty and check your changes.".into());
+                    break;
+                }
+            };
+            self.library.pending_saves -= 1;
+            match reply {
+                SaveReply::Places(Ok(saved)) => places = Some(saved),
+                SaveReply::Places(Err(error)) => {
+                    self.library.save_failed = true;
+                    failures.push(format!("can't save library folders ({error}). check library-places and retry."));
+                }
+                SaveReply::Marks(result) => {
+                    self.library.pending_marks.pop_front();
+                    match result {
+                        Ok(marks) => self.library.confirmed_marks = Some(Arc::new(marks)),
+                        Err(error) => {
+                            self.library.save_failed = true;
+                            failures.push(format!("can't save library marks ({error}). check library.json and retry."));
+                        }
+                    }
+                    marks_changed = true;
+                }
+            }
         }
+        if self.library.save_failed && !failures.is_empty() {
+            // Keep both kinds of error even when one batch spans multiple frames.
+            failures.sort_unstable();
+            failures.dedup();
+            self.error = Some(failures.join(" · "));
+        } else if let Ok(error) = workers.failures.try_recv() {
+            self.error = Some(error);
+        }
+        // Rebase newer menu edits just once per batch of save replies.
+        if marks_changed && let Some(mut marks) = self.library.confirmed_marks.clone() {
+            for edit in &self.library.pending_marks {
+                edit.apply(Arc::make_mut(&mut marks));
+            }
+            self.library.marks = marks;
+            self.library.marks_revision += 1;
+            if self.library.pending_marks.is_empty() {
+                self.library.confirmed_marks = None;
+            }
+        }
+        if let Some(places) = places {
+            self.settings.library_places = places;
+            self.rescan_library();
+        }
+        let Some(workers) = &self.library.workers else { return };
         let mut newest = None;
         while let Ok(result) = workers.scanned.try_recv() {
             newest = Some(result);
@@ -577,7 +711,7 @@ impl Studio {
             limit: self.library.limit,
         };
         if let Some(jobs) = &workers.jobs {
-            let _ = jobs.send(SearchJob::Search(request));
+            let _ = jobs.send(request);
         }
         self.library.searched = Some((key.0, key.1, self.library.limit, key.3, key.4));
     }
@@ -641,13 +775,49 @@ impl Studio {
     }
 
     fn change_marks(&mut self, change: MarkChange) {
+        if let Some(path) = self.library.marks_path.clone() {
+            if !self.queue_library_save(LibrarySave::SaveMarks(change.clone(), path)) {
+                return;
+            }
+            if self.library.pending_marks.is_empty() {
+                self.library.confirmed_marks = Some(self.library.marks.clone());
+            }
+            self.library.pending_marks.push_back(change.clone());
+        } else {
+            self.library.save_failed = true;
+            self.error = Some("can't save library marks. check your data directory.".into());
+            return;
+        }
         change.apply(Arc::make_mut(&mut self.library.marks));
         self.library.marks_revision += 1;
-        if let (Some(workers), Some(path)) = (&self.library.workers, &self.library.marks_path)
-            && let Some(jobs) = &workers.jobs
-        {
-            let job = SearchJob::SaveMarks(change, self.library.marks.clone(), path.clone());
-            let _ = jobs.send(job);
+    }
+
+    fn queue_library_save(&mut self, job: LibrarySave) -> bool {
+        let saves = self.library.workers.as_ref().and_then(|workers| workers.saves.as_ref());
+        if saves.is_none_or(|tx| tx.send(job).is_err()) {
+            self.library.save_failed = true;
+            self.error = Some("can't save library changes. restart rusty and retry.".into());
+            return false;
+        }
+        if self.library.pending_saves == 0 {
+            self.library.save_errors.clear();
+        }
+        self.library.pending_saves += 1;
+        true
+    }
+
+    fn finish_library_close(&mut self, ctx: &egui::Context) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing && (self.library.pending_saves != 0 || self.library.save_failed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.library.close_after_save = true;
+        }
+        if std::mem::take(&mut self.library.save_failed) {
+            self.library.close_after_save = false;
+            ctx.request_repaint();
+        } else if self.library.close_after_save && self.library.pending_saves == 0 {
+            self.library.close_after_save = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -880,6 +1050,7 @@ mod library_index_ui_tests {
         }
         let mut studio = studio_on(&place);
         let id = format!("sample:{}", place.0.join("snare two.wav").display());
+        studio.library.marks_path = Some(place.0.join("library.json"));
         studio.apply_mark(MarkAction::Favourite(id.clone()));
         studio.library.filter.favourites = true;
         studio.library_settle();
@@ -888,6 +1059,186 @@ mod library_index_ui_tests {
         studio.library.filter.favourites = false;
         studio.change_marks(MarkChange::Tags("fx:EQ3".into(), "vocal chain".into()));
         assert!(studio.library_matches("fx:EQ3", "EQ3", "vocal"));
+    }
+
+    fn save_window(config: &Place) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings = AppSettings::load(Some(config.0.clone()));
+        studio.sample_roots.clear();
+        studio.rescan_library();
+        studio.library.marks_path = Some(config.0.join("library.json"));
+        studio
+    }
+
+    #[test]
+    fn concurrent_folder_add_add_and_add_remove_survive_restart() {
+        let config = Place::new("concurrent-places");
+        let path = config.0.join("library-places");
+        let first = config.0.join("first");
+        let second = config.0.join("second");
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        // Keep both requests outstanding. Neither UI call may wait on the lock.
+        let guard = lock_beside(&path).unwrap();
+        a.add_library_place(first.clone());
+        b.add_library_place(second.clone());
+        assert!(!path.exists());
+        drop(guard);
+        drop((a, b));
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        let mut saved = a.settings.library_places.clone();
+        saved.sort();
+        assert_eq!(saved, [first.clone(), second.clone()]);
+
+        let guard = lock_beside(&path).unwrap();
+        a.remove_library_place(&first);
+        b.add_library_place(config.0.join("third"));
+        drop(guard);
+        drop((a, b));
+        assert_eq!(save_window(&config).settings.library_places, [second, config.0.join("third")]);
+    }
+
+    #[test]
+    fn concurrent_marks_merge_fields_after_lock_release() {
+        let config = Place::new("concurrent-marks");
+        let path = config.0.join("library.json");
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        let guard = lock_beside(&path).unwrap();
+        a.change_marks(MarkChange::Tags("item".into(), "kick".into()));
+        b.change_marks(MarkChange::Colour("item".into(), Some(2)));
+        let mut earlier = Marks::default();
+        earlier.toggle_favourite("item");
+        earlier.save(&path).unwrap();
+        drop(guard);
+        drop((a, b));
+        let marks = Marks::read(&path).unwrap();
+        assert!(marks.favourites.contains("item"));
+        assert_eq!(marks.tags["item"], ["kick"]);
+        assert_eq!(marks.colours["item"], 2);
+    }
+
+    fn expect_save_error(studio: &mut Studio, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.pump_library_index();
+            if let Some(error) = studio.error.take() {
+                assert!(error.contains(what), "{error}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing save error");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn failed_lock_or_read_preserves_data_and_reports_both_errors() {
+        for failed_lock in [true, false] {
+            let config = Place::new("save-failure");
+            let path = config.0.join("library.json");
+            let places = config.0.join("library-places");
+            let mut studio = save_window(&config);
+            if failed_lock {
+                fs::create_dir(path.with_extension("lock")).unwrap();
+                fs::create_dir(places.with_extension("lock")).unwrap();
+                Marks::default().save(&path).unwrap();
+                fs::write(&places, "original\n").unwrap();
+            } else {
+                fs::write(&path, "invalid json").unwrap();
+                fs::write(&places, [0xff]).unwrap();
+            }
+            let before = (fs::read(&path).unwrap(), fs::read(&places).unwrap());
+            for _ in 0..2 {
+                studio.change_marks(MarkChange::Favourite("item".into(), true));
+                expect_save_error(&mut studio, "save library marks");
+                studio.add_library_place(config.0.join("new"));
+                expect_save_error(&mut studio, "save library folders");
+            }
+            assert_eq!(before, (fs::read(path).unwrap(), fs::read(places).unwrap()));
+        }
+    }
+
+    #[test]
+    fn failed_favourite_can_be_retried_from_the_menu() {
+        let config = Place::new("retry-star");
+        let mut studio = save_window(&config);
+        let path = config.0.join("library.json");
+        let lock = path.with_extension("lock");
+        fs::create_dir(&lock).unwrap();
+        studio.apply_mark(MarkAction::Favourite("item".into()));
+        expect_save_error(&mut studio, "save library marks");
+        fs::remove_dir(lock).unwrap();
+        studio.apply_mark(MarkAction::Favourite("item".into()));
+        drop(studio);
+        assert!(Marks::read(&path).unwrap().favourites.contains("item"));
+    }
+
+    // A rendezvous holds the worker between edits without relying on lock timing.
+    fn save_fence(studio: &Studio) -> mpsc::Receiver<()> {
+        let (ready, wait) = mpsc::sync_channel(0);
+        let workers = studio.library.workers.as_ref().unwrap();
+        workers.saves.as_ref().unwrap().send(LibrarySave::Fence(ready)).unwrap();
+        wait
+    }
+
+    #[test]
+    fn mixed_save_failures_reach_the_same_frame_in_either_order() {
+        for folder_first in [true, false] {
+            let config = Place::new("mixed-failure");
+            let mut studio = save_window(&config);
+            fs::create_dir(config.0.join("library.lock")).unwrap();
+            fs::create_dir(config.0.join("library-places.lock")).unwrap();
+            for folder in [folder_first, !folder_first] {
+                if folder {
+                    studio.add_library_place(config.0.join("new"));
+                } else {
+                    studio.apply_mark(MarkAction::Favourite("item".into()));
+                }
+            }
+            save_fence(&studio).recv_timeout(Duration::from_secs(5)).unwrap();
+            studio.pump_library_index();
+            assert_eq!(studio.library.pending_saves, 0);
+            let error = studio.error.as_deref().unwrap();
+            assert!(error.contains("library folders") && error.contains("marks"), "{error}");
+        }
+    }
+
+    #[test]
+    fn immediate_close_waits_for_folder_save_without_blocking_search() {
+        for fail in [true, false] {
+            let config = Place::new("close-save");
+            let mut studio = save_window(&config);
+            let path = config.0.join("library-places");
+            if fail {
+                fs::create_dir(path.with_extension("lock")).unwrap();
+            }
+            // Drop this receiver before Studio even if an assertion fails.
+            let release = save_fence(&studio);
+            studio.add_library_place(config.0.join("new"));
+            let ctx = eg_test_context();
+            let mut input = egui::RawInput::default();
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+            let output = ctx.run(input, |ctx| studio.studio_browser(ctx));
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
+            studio.search = "kick".into();
+            studio.library_settle();
+            assert!(studio.error.is_none());
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            save_fence(&studio).recv_timeout(Duration::from_secs(5)).unwrap();
+            let output = ctx.run(Default::default(), |ctx| studio.studio_browser(ctx));
+            let closed = output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close));
+            assert_eq!(closed, !fail);
+            assert_eq!(path.exists(), !fail);
+            if fail {
+                assert!(studio.error.as_deref().unwrap().contains("save library folders"));
+                let next = ctx.run(Default::default(), |ctx| studio.studio_browser(ctx));
+                assert!(!next.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+            }
+        }
     }
 
     #[test]

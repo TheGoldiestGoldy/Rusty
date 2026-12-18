@@ -434,21 +434,26 @@ impl Marks {
     /// Read the marks. A file that exists but cannot be read is moved aside,
     /// so the next save cannot destroy it, and the reason is returned.
     pub fn load(path: &Path) -> (Self, Option<String>) {
-        let text = match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return (Self::default(), None);
-            }
-            Err(error) => return (Self::default(), Some(set_aside(path, &error.to_string()))),
-        };
-        match serde_json::from_str::<Self>(&text) {
-            Ok(marks) if marks.format <= MARKS_FORMAT => (marks, None),
-            Ok(_) => (
-                Self::default(),
-                Some(set_aside(path, "written by a newer rusty")),
-            ),
+        match Self::read(path) {
+            Ok(marks) => (marks, None),
             Err(error) => (Self::default(), Some(set_aside(path, &error.to_string()))),
         }
+    }
+
+    /// Non-destructive read for concurrent windows. Only absence starts a new library.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+                return Ok(Self::default());
+            }
+            Err(error) => return Err(error),
+        };
+        let marks: Self = serde_json::from_str(&text)?;
+        if marks.format > MARKS_FORMAT {
+            return Err(io::Error::other("written by a newer rusty"));
+        }
+        Ok(marks)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

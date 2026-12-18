@@ -399,41 +399,28 @@ impl Studio {
         }
     }
 
-    /// Add a folder to the Library, remember it and scan it.
     fn add_library_place(&mut self, folder: PathBuf) {
-        self.reload_library_places();
-        if self.library_roots().contains(&folder) {
-            // Another window may have added it; this one has yet to look.
+        if self.sample_roots.contains(&folder) {
             self.rescan_library();
             return;
         }
-        self.settings.library_places.push(folder);
-        self.save_library_places();
-    }
-
-    fn reload_library_places(&mut self) {
-        if let Some(dir) = &self.settings.config_dir {
-            self.settings.library_places = read_path_list(Some(dir), "library-places");
-        }
+        self.queue_place_change(PlaceChange::Add(folder));
     }
 
     fn remove_library_place(&mut self, folder: &Path) {
-        self.reload_library_places();
-        self.settings.library_places.retain(|known| known != folder);
-        self.save_library_places();
+        self.queue_place_change(PlaceChange::Remove(folder.to_owned()));
     }
 
-    fn save_library_places(&mut self) {
-        let text: String = self
-            .settings
-            .library_places
-            .iter()
-            .map(|folder| format!("{}\n", folder.display()))
-            .collect();
-        if let Err(error) = self.settings.save("library-places", &text) {
-            self.error = Some(format!("could not save the library folders: {error}"));
+    fn queue_place_change(&mut self, change: PlaceChange) {
+        if self.library.workers.is_none() {
+            self.rescan_library();
         }
-        self.rescan_library();
+        let Some(dir) = &self.settings.config_dir else {
+            self.library.save_failed = true;
+            self.error = Some("can't save library folders. check your home directory.".into());
+            return;
+        };
+        self.queue_library_save(LibrarySave::SavePlace(change, dir.join("library-places")));
     }
 
     fn save_plugin_folders(&mut self) {
