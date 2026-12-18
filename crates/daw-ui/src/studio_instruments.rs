@@ -614,6 +614,7 @@ impl Studio {
     }
 
     fn rescan_soundfonts(&mut self) {
+        self.boot_soundfont_catalog = None;
         self.soundfont_ready = false;
         self.soundfont_banks.clear();
         self.discover_soundfonts();

@@ -4,6 +4,8 @@
 
 - Settings search is English-only. It indexes authored hover explanations, not live project paths, hardware or plug-in names, meter readings, or error messages.
 
+- First launch and New Project (UX18-02): startup uses the configured default template if present. Otherwise it starts empty. The demo requires an explicit choice. Save from the unsaved-work prompt uses the native file picker and then waits for the background save; a cancelled picker or failed save changes nothing. Double-click clip creation refuses an occupied bar instead of moving the neighbouring clip, and looks up to 256 bars ahead for an available bar. Hover selection applies to Arrangement lanes only, and is suppressed while a drag, resize, take, menu, text field or floating window owns the pointer. Startup timings are measured from process start to splash and handoff and to the first delivered input; they are not a latency measurement of audio output. The startup log is only written when `HOME` is writable.
+
 **22 November 2026: development preview; Beta 1 remains NO-GO.**
 
 - PulseAudio startup sometimes failed to advance in one-second probes. Longer baseline retries first advanced after roughly 0.85–2.0 seconds. New seek behavior must not be described as fixing initial device startup without a specific retest.

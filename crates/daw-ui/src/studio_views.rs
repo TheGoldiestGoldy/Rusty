@@ -15,6 +15,10 @@ const BG_HEADER: Color32 = INK_0;
 const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
+/// Match egui's default double-click window so a single MIDI-lane click can
+/// be delayed without changing when egui recognizes the second click.
+const MIDI_LANE_DOUBLE_CLICK_DELAY: f64 = 0.3;
+const MIDI_LANE_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 
 #[derive(Clone, Copy)]
 enum TempoLaneEdit {
@@ -586,6 +590,41 @@ fn paint_recording_waveform(painter: &egui::Painter, rect: Rect, take: &Recordin
     }
 }
 
+/// Hover may retarget the channel only when no edit owns the pointer or
+/// keyboard: no drag, take, text entry, pop-up, floating window or modal.
+fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool {
+    if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    if ctx.input(|input| input.pointer.any_down()) {
+        return false;
+    }
+    if studio.recorder.is_some()
+        || studio.midi_take.is_some()
+        || studio.session_performance.is_some()
+        || studio.settings.open
+        || studio.show_devices
+        || studio.piano_tool_dialog.is_some()
+        || studio.template_ui.is_some()
+        || studio.new_project_prompt.is_some()
+        || studio.show_sessions
+        || studio.recover_list.is_some()
+        || studio.show_missing_media
+        || studio.track_rename.is_some()
+        || studio.marker_rename.is_some()
+    {
+        return false;
+    }
+    !(studio.arrange_gesture.is_some()
+        || studio.ruler_gesture.is_some()
+        || studio.clip_drag_preview.is_some()
+        || studio.clip_resize_drag.is_some()
+        || studio.clip_gesture_snap.is_some()
+        || studio.piano_note_drag.is_some()
+        || studio.automation_drag.is_some()
+        || studio.crossfade_drag.is_some())
+}
+
 /// Maps a click in an arrangement lane or ruler to an absolute project frame.
 /// The track-control column is excluded by the caller.
 fn timeline_seek_frame(
@@ -966,6 +1005,11 @@ impl Studio {
                     // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
                     ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_body(ui);
+                        if ui.add(egui::Button::new("new project").shortcut_text("ctrl+n"))
+                            .help("NEW PROJECT", "start an empty project. unsaved work is saved, discarded or kept first.")
+                            .clicked() {
+                            action = Some("new_project"); ui.close();
+                        }
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -987,6 +1031,9 @@ impl Studio {
                         if ui.button("new from template…")
                             .help("NEW FROM TEMPLATE", "start an unsaved project from a template.")
                             .clicked() { action = Some("new_template"); ui.close(); }
+                        if ui.button("open demo song")
+                            .help("DEMO SONG", "open the built-in example song as an unsaved project.")
+                            .clicked() { action = Some("demo_song"); ui.close(); }
                         if ui.button("export…")
                             .help("EXPORT", "render the arrangement mix, tracks, stems or midi.").clicked() {
                             action = Some("export"); ui.close();
@@ -1164,6 +1211,8 @@ impl Studio {
     /// through the same piano commands as the keyboard.
     fn menu_action(&mut self, action: Option<&str>) {
         match action {
+            Some("new_project") => self.new_project_request(NewProjectTarget::Blank),
+            Some("demo_song") => self.new_project_request(NewProjectTarget::Demo),
             Some("back_to_arrangement") => self.back_to_arrangement(),
             Some("play") => self.start_playback(),
             Some("pause") => self.pause_playback(),
@@ -1179,7 +1228,7 @@ impl Studio {
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
             }
-            Some("midi") => self.add_midi_track(),
+            Some("midi") => self.add_midi_track_from_ui(),
             Some("import_midi") => {
                 if let Some(path) = Self::pick_midi_path(false, "") { self.import_midi_file(&path, None); }
             }
@@ -1543,7 +1592,7 @@ impl Studio {
             self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
         });
         ui.add_space(4.0);
-        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let recording = self.audio_take_active();
         if recording {
             ui.colored_label(RECORDING_RED,
                 "seeking is disabled during a take. stop recording before moving the playhead.");
@@ -1590,6 +1639,8 @@ impl Studio {
         let mut clip_click = None;
         let mut drag_selection = None;
         let mut clicked_empty_lane = false;
+        // Double-click on empty MIDI lane space: (track, x in the lane).
+        let mut midi_clip_request: Option<(u64, f32)> = None;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
@@ -1707,6 +1758,7 @@ impl Studio {
                     Vec2::new(width, height), Sense::click_and_drag()
                 );
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
+                    self.pending_empty_lane_seek = None;
                     band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
@@ -1824,6 +1876,7 @@ impl Studio {
                         open_channel = Some(track.id);
                     }
                     if head_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         header_drag = Some(track.id);
                     }
                     painter.line_segment(
@@ -1846,6 +1899,7 @@ impl Studio {
                     let lane_response = ui.interact(lane,
                         egui::Id::new(("arrangement_track_lane", track.id)), Sense::click_and_drag());
                     if lane_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         band_start = ui.input(|input| input.pointer.press_origin());
                     }
                     let id = track.id;
@@ -1886,11 +1940,49 @@ impl Studio {
                             });
                             if !over_clip {
                                 clicked_empty_lane = true;
-                                if plain_click {
-                                    seek_to = Some(timeline_seek_frame(
+                                let now = ui.ctx().input(|input| input.time);
+                                // egui counts releases globally. The first
+                                // click must also belong to this same lane
+                                // and be near the second click.
+                                let create_clip = kind == TrackKind::Midi
+                                    && lane_response.double_clicked()
+                                    && self.pending_empty_lane_seek.is_some_and(|pending| {
+                                        pending.track == id && now <= pending.deadline
+                                            && pending.position.distance(pos)
+                                                <= MIDI_LANE_DOUBLE_CLICK_DISTANCE
+                                    });
+                                if !plain_click {
+                                    self.pending_empty_lane_seek = None;
+                                } else if create_clip {
+                                    self.pending_empty_lane_seek = None;
+                                    if recording {
+                                        self.error = Some(
+                                            "stop the current take before adding a midi clip.".into(),
+                                        );
+                                    } else {
+                                        midi_clip_request = Some((
+                                            id,
+                                            pos.x - (canvas.left() + TRACK_HEADER_W),
+                                        ));
+                                    }
+                                } else if kind == TrackKind::Midi || !lane_response.double_clicked() {
+                                    let frame = timeline_seek_frame(
                                         pos.x, canvas.left(), self.zoom,
                                         tempo_map, self.sample_rate,
-                                    ));
+                                    );
+                                    if kind == TrackKind::Midi {
+                                        self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+                                            frame,
+                                            deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
+                                            track: id,
+                                            position: pos,
+                                        });
+                                        ui.ctx().request_repaint_after(
+                                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
+                                        );
+                                    } else {
+                                        seek_to = Some(frame);
+                                    }
                                 }
                             }
                         }
@@ -2930,9 +3022,31 @@ impl Studio {
             self.selected_tracks.retain(|track| *track == id);
             self.edit_focus = EditFocus::Clips;
         }
-        if let Some((track, clip, toggle)) = clip_click {
+        // Moving onto a lane selects that channel, but never while a gesture,
+        // take, menu, text field or floating window owns the pointer. The row
+        // (not each control) is the target, so crossing its widgets cannot
+        // flicker the selection.
+        if let Some(pointer) = ui.ctx().input(|input| input.pointer.hover_pos())
+            && ui.max_rect().contains(pointer)
+            && hover_channel_selection_allowed(self, ui.ctx())
+            && ui.ctx().layer_id_at(pointer)
+                .is_none_or(|layer| layer.order == egui::Order::Background)
+            && let Some((track_id, _, _)) = row_spans
+                .iter()
+                .find(|(_, top, bottom)| pointer.y >= *top && pointer.y < *bottom)
+                .copied()
+            && self.selected_track != Some(track_id)
+        {
+            self.selected_track = Some(track_id);
+            ui.ctx().request_repaint();
+        }
+        if let Some((track, x)) = midi_clip_request {
+            self.create_empty_midi_clip_at(track, x);
+        } else if let Some((track, clip, toggle)) = clip_click {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, toggle, false);
         } else if let Some((track, clip, keep_group)) = drag_selection {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
@@ -2966,6 +3080,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
+            self.pending_empty_lane_seek = None;
             self.click_track_header(id, add);
         }
         if let Some(id) = open_channel {
@@ -3052,7 +3167,10 @@ impl Studio {
         if gesture_done {
             self.clip_gesture_snap = None;
         }
-        if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
+        if let Some(frame) = seek_to {
+            self.seek_to_frame(frame);
+            ui.ctx().request_repaint();
+        }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some((track, take, start, end)) = take_comp
             && let Err(error) = self.comp_select(track, take, start, end)
@@ -3060,6 +3178,25 @@ impl Studio {
             self.error = Some(error);
         }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
+        // Resolve an expired click only after this frame's other gestures
+        // have had a chance to cancel it. A held press may still become a
+        // competing click or drag on a later frame.
+        if self.audio_take_active()
+            || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
+        {
+            self.pending_empty_lane_seek = None;
+        }
+        if let Some(PendingEmptyLaneSeek { frame, deadline, .. }) = self.pending_empty_lane_seek {
+            let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
+            if now < deadline {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
+            } else if !primary_down {
+                self.seek_to_frame(frame);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
@@ -3596,9 +3733,14 @@ mod track_lane_context_tests {
     fn arrangement_shift_click_and_drag_outside_moves_selection_without_seeking() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(44_100);
+        // A real clock keeps separate clicks from reading as one double
+        // click (egui counts clicks under 300 ms apart as a double click).
+        let frame_time = std::cell::Cell::new(0.0_f64);
         let render = |studio: &mut Studio, events, modifiers| {
+            frame_time.set(frame_time.get() + 0.5);
             let _ = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                time: Some(frame_time.get()),
                 modifiers,
                 events,
                 ..Default::default()
@@ -3640,6 +3782,9 @@ mod track_lane_context_tests {
         render(&mut studio, vec![egui::Event::PointerMoved(empty)], plain);
         render(&mut studio, vec![click(empty, true, plain)], plain);
         render(&mut studio, vec![click(empty, false, plain)], plain);
+        // Empty MIDI lanes wait through egui's double-click window before
+        // committing their single-click seek.
+        render(&mut studio, vec![], plain);
         assert!(studio.selected_clip.is_none());
         assert!(studio.playhead_frame > 0);
     }

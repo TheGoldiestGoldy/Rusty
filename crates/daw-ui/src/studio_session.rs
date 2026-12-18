@@ -90,6 +90,7 @@ impl Studio {
         if self.view == next {
             return;
         }
+        self.pending_empty_lane_seek = None;
         if self.recorder.is_some() || self.session_record_target.is_some() {
             self.error = Some("finish the take before switching views.".into());
             return;

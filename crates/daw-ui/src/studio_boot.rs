@@ -277,6 +277,10 @@ struct Boot {
     seq: BootSequence,
     studio: Box<Studio>,
     initial_project: Option<PathBuf>,
+    /// Open the explicit example song instead of the ordinary empty project.
+    initial_demo: bool,
+    /// The owner chose SETTINGS on a failed audio stage.
+    open_audio_settings_on_handoff: bool,
     details: Vec<String>,
     frames: u64,
     /// Sample rate chosen by the audio stage, once known.
@@ -329,12 +333,18 @@ fn poll_boot_worker<T>(slot: &mut Option<mpsc::Receiver<T>>) -> Result<Option<T>
 }
 
 impl Boot {
-    fn new(cc: &eframe::CreationContext<'_>, initial_project: Option<PathBuf>) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_project: Option<PathBuf>,
+        initial_demo: bool,
+    ) -> Self {
         let studio = Box::new(Studio::new_deferred(cc));
         let mut boot = Self {
             seq: BootSequence::new(),
             studio,
             initial_project,
+            initial_demo,
+            open_audio_settings_on_handoff: false,
             details: vec![String::new(); BootStage::ALL.len()],
             frames: 0,
             rate: None,
@@ -352,6 +362,12 @@ impl Boot {
         boot.seq.start(BootStage::Fonts, Instant::now());
         boot.details[BootStage::Fonts.index()] = "FAMILJEN · DOTO · RED HAT MONO".into();
         boot
+    }
+
+    fn launching_blank(&self) -> bool {
+        self.initial_project.is_none()
+            && !self.initial_demo
+            && self.studio.settings.default_template.is_empty()
     }
 
     fn detail(&mut self, stage: BootStage, text: impl Into<String>) {
@@ -546,7 +562,14 @@ impl Boot {
             self.studio.rescan_library();
             if self.studio.library.workers.is_none() {
                 self.seq.fail(stage, "library index did not start");
+            } else if self.launching_blank() {
+                self.detail(stage, "INDEXING IN THE BACKGROUND");
+                self.seq.finish(stage);
+                self.mark_browser_ready();
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         self.studio.pump_library_index();
@@ -574,9 +597,23 @@ impl Boot {
             self.detail(stage, "CLAP · VST3 · LV2 FOLDERS");
             let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
             match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
+                Ok(receiver) if self.launching_blank() => {
+                    self.studio.boot_plugin_catalog = Some(BootCatalogJob { started: now, receiver });
+                    self.detail(stage, "INDEXING IN THE BACKGROUND");
+                    self.seq.finish(stage);
+                    self.mark_browser_ready();
+                }
                 Ok(receiver) => self.plugin_rx = Some(receiver),
+                Err(error) if self.launching_blank() => {
+                    self.studio.error = Some(format!("plug-in catalog did not start: {error}"));
+                    self.seq.finish(stage);
+                    self.mark_browser_ready();
+                }
                 Err(error) => self.seq.fail(stage, error),
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         match poll_boot_worker(&mut self.plugin_rx) {
@@ -608,9 +645,21 @@ impl Boot {
             }
             self.detail(stage, "FINDING .SF2 BANKS");
             match spawn_boot_worker("soundfonts", Studio::find_soundfont_banks) {
+                Ok(receiver) if self.launching_blank() => {
+                    self.studio.boot_soundfont_catalog = Some(BootCatalogJob { started: now, receiver });
+                    self.detail(stage, "FINDING BANKS IN THE BACKGROUND");
+                    self.seq.finish(stage);
+                }
                 Ok(receiver) => self.soundfont_rx = Some(receiver),
+                Err(error) if self.launching_blank() => {
+                    self.studio.soundfont_error = Some(error);
+                    self.seq.finish(stage);
+                }
                 Err(error) => self.seq.fail(stage, error),
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         match poll_boot_worker(&mut self.soundfont_rx) {
@@ -630,7 +679,10 @@ impl Boot {
         if self.seq.is_pending(stage) && rate_known {
             self.seq.start(stage, now);
             let Some(path) = self.initial_project.clone() else {
-                self.detail(stage, "STARTER SESSION");
+                self.detail(
+                    stage,
+                    if self.initial_demo { "DEMO SONG" } else { "NEW PROJECT" },
+                );
                 self.seq.finish(stage);
                 return;
             };
@@ -710,10 +762,10 @@ impl Boot {
             return;
         }
         if self.soundfont_requested.is_none() {
-            // The project's banks, plus the default bank so the Library's
-            // instruments play on the first click.
+            // Project banks gate handoff. On a blank launch the optional
+            // default bank loads on demand when an instrument uses it.
             let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
-            if let Some(default) = self.studio.default_bank_name()
+            if !self.launching_blank() && let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)
                 })
@@ -789,7 +841,7 @@ impl Boot {
                 self.project_rx = None;
                 self.project_waiting = None;
                 self.studio.error = Some(format!(
-                    "{} the starter session is open instead.",
+                    "{} the empty project is open instead.",
                     sentence(&message)
                 ));
             }
@@ -835,6 +887,12 @@ impl Boot {
 
     /// Paint the loading window. Returns true once the app may open.
     fn ui(&mut self, ctx: &egui::Context) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum BootAction {
+            Retry,
+            Continue,
+            Settings,
+        }
         let now = Instant::now();
         let shown_at = *self.shown_at.get_or_insert(now);
         if self.frames >= 1 {
@@ -887,18 +945,39 @@ impl Boot {
                             eg_key(ui, "boot_continue", key, "CONTINUE", false, EgKeyStyle::Toggle)
                         })
                         .on_hover_text("open rusty without this step; you can fix it later.");
+                    // A device that will not open gets a direct way to its
+                    // settings instead of only retry or an endless wait.
+                    if failure.as_ref().is_some_and(|(stage, _)| *stage == BootStage::AudioEngine) {
+                        let settings_rect =
+                            retry_rect.translate(Vec2::new(-key.x - 8.0, 0.0));
+                        let settings = ui
+                            .put(settings_rect, |ui: &mut egui::Ui| {
+                                eg_key(ui, "boot_settings", key, "SETTINGS", false,
+                                    EgKeyStyle::Toggle)
+                            })
+                            .on_hover_text("open rusty with audio settings, without waiting for this device.");
+                        if settings.clicked() {
+                            action = Some(BootAction::Settings);
+                        }
+                    }
                     if retry.clicked() {
-                        action = Some(true);
+                        action = Some(BootAction::Retry);
                     } else if skip.clicked() {
-                        action = Some(false);
+                        action = Some(BootAction::Continue);
                     }
                 }
             });
         match action {
-            Some(true) => self.retry(),
-            Some(false) => {
+            Some(BootAction::Retry) => self.retry(),
+            Some(BootAction::Continue) => {
                 if let Some((stage, message)) = self.seq.skip() {
                     self.continue_without(stage, message);
+                }
+            }
+            Some(BootAction::Settings) => {
+                if let Some((stage, message)) = self.seq.skip() {
+                    self.continue_without(stage, message);
+                    self.open_audio_settings_on_handoff = true;
                 }
             }
             None => {}
@@ -924,7 +1003,7 @@ impl Boot {
     fn into_studio(self) -> Studio {
         let mut studio = *self.studio;
         if studio.status == "soundfont bank loaded" {
-            studio.status = "ready · press ▶ to hear the built-in demo".into();
+            studio.status = "ready".into();
         }
         // The banks loaded during boot need no extra graph rebuild.
         studio.soundfont_rebuild_pending = false;
@@ -941,9 +1020,63 @@ impl Boot {
                 .collect();
             sweep_stale_template_instances(&root, &keep);
         }
-        studio.open_default_template_if_set();
+        if self.initial_demo {
+            // The explicit example path: a fresh unsaved demo song.
+            studio.install_unsaved_project(Studio::demo_project());
+            studio.status = "demo song · save as to keep your changes".into();
+        } else {
+            studio.open_default_template_if_set();
+        }
+        if self.open_audio_settings_on_handoff {
+            studio.open_settings(SettingsSection::Devices);
+        }
         studio.write_own_lock();
         studio
+    }
+}
+
+/// A catalog worker that can finish after the blank editor opens.
+struct BootCatalogJob {
+    started: Instant,
+    receiver: mpsc::Receiver<Vec<PathBuf>>,
+}
+
+impl BootCatalogJob {
+    fn poll(
+        slot: &mut Option<Self>,
+        stage: BootStage,
+        ctx: &egui::Context,
+    ) -> Result<Option<Vec<PathBuf>>, ()> {
+        let Some(job) = slot.as_ref() else { return Ok(None) };
+        let result = match job.receiver.try_recv() {
+            Ok(paths) => Ok(Some(paths)),
+            Err(TryRecvError::Empty) if job.started.elapsed() < stage.timeout() => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return Ok(None);
+            }
+            Err(_) => Err(()),
+        };
+        *slot = None;
+        result
+    }
+}
+
+impl Studio {
+    fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
+        match BootCatalogJob::poll(&mut self.boot_plugin_catalog, BootStage::PluginScan, ctx) {
+            Ok(Some(paths)) => self.plugin_paths = paths,
+            Ok(None) => {}
+            Err(()) => self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into()),
+        }
+        match BootCatalogJob::poll(&mut self.boot_soundfont_catalog, BootStage::SoundFonts, ctx) {
+            Ok(Some(banks)) => {
+                self.install_soundfont_banks(banks);
+                // A different project can open while discovery is running.
+                self.load_project_soundfonts();
+            }
+            Ok(None) => {}
+            Err(()) => self.soundfont_error = Some("SoundFont search did not finish. use instrument rescan to retry.".into()),
+        }
     }
 }
 
@@ -1107,15 +1240,16 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
     // Detail or error text.
     let text_top = bar.bottom() + 14.0;
     if let Some(message) = view.failure {
-        let width = right - left - 2.0 * 92.0 - 8.0 - 12.0;
+        let keys = if view.stage == BootStage::AudioEngine { 3.0 } else { 2.0 };
+        let width = (right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0).max(1.0);
         let galley = painter.layout(
             message.to_string(),
             eg_mono(9.5),
             EG_BONE,
-            width.max(120.0),
+            width,
         );
         // Two lines at most; the full text is in the main window's error bar.
-        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width.max(120.0), 26.0));
+        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width, 26.0));
         painter
             .with_clip_rect(clip)
             .galley(clip.min, galley, EG_BONE);
@@ -1198,17 +1332,139 @@ enum AppPhase {
     Switching,
 }
 
+/// One-shot startup timings, appended to `~/.cache/rusty/startup.log`.
+/// `cold` means this profile had no saved window size yet, so it is the
+/// first launch; a later launch is warm. Times are measured, never assumed.
+struct StartupTrace {
+    process_start: Instant,
+    splash_at: Option<Instant>,
+    handoff_at: Option<Instant>,
+    first_input_at: Option<Instant>,
+    boot_logged: bool,
+    cold: bool,
+}
+
+fn startup_log_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|home| home.join(".cache/rusty/startup.log"))
+}
+
+fn append_startup_log(line: &str) {
+    let Some(path) = startup_log_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent()
+        && std::fs::create_dir_all(dir).is_err()
+    {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+impl StartupTrace {
+    fn new(process_start: Instant) -> Self {
+        Self {
+            process_start,
+            splash_at: None,
+            handoff_at: None,
+            first_input_at: None,
+            boot_logged: false,
+            // A saved window size, or any earlier startup log, proves this
+            // profile has launched before.
+            cold: !window_size_path().exists()
+                && !startup_log_path().is_some_and(|path| path.exists()),
+        }
+    }
+
+    fn mark_splash(&mut self) {
+        self.splash_at.get_or_insert_with(Instant::now);
+    }
+
+    fn mark_handoff(&mut self) {
+        self.handoff_at = Some(Instant::now());
+    }
+
+    fn mark_input(&mut self, ctx: &egui::Context) {
+        if self.first_input_at.is_some() {
+            return;
+        }
+        let kind = ctx.input(|input| {
+            if input.pointer.any_click() {
+                Some("click")
+            } else if input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }))
+            {
+                Some("key")
+            } else {
+                None
+            }
+        });
+        let Some(kind) = kind else { return };
+        let now = Instant::now();
+        self.first_input_at = Some(now);
+        if let Some(handoff) = self.handoff_at {
+            append_startup_log(&format!(
+                "unix={} first_raw_input={kind} after_handoff_ms={:.1}",
+                unix_seconds(),
+                now.saturating_duration_since(handoff).as_secs_f64() * 1000.0
+            ));
+        }
+    }
+
+    fn log_boot(&mut self) {
+        if self.boot_logged {
+            return;
+        }
+        let Some(handoff) = self.handoff_at else {
+            return;
+        };
+        self.boot_logged = true;
+        let splash = self.splash_at.unwrap_or(handoff);
+        append_startup_log(&format!(
+            "unix={} boot profile={} process_to_splash_ms={:.1} splash_to_handoff_ms={:.1} process_to_handoff_ms={:.1}",
+            unix_seconds(),
+            if self.cold { "cold" } else { "warm" },
+            splash.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0,
+            handoff.saturating_duration_since(splash).as_secs_f64() * 1000.0,
+            handoff.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0,
+        ));
+    }
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
 /// The eframe app: the loading window first, then the Studio.
 pub struct RustyApp {
     phase: AppPhase,
     last_size: Option<Vec2>,
+    startup: StartupTrace,
 }
 
 impl RustyApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_project: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_project: Option<PathBuf>,
+        initial_demo: bool,
+        process_start: Instant,
+    ) -> Self {
         Self {
-            phase: AppPhase::Loading(Box::new(Boot::new(cc, initial_project))),
+            phase: AppPhase::Loading(Box::new(Boot::new(cc, initial_project, initial_demo))),
             last_size: None,
+            startup: StartupTrace::new(process_start),
         }
     }
 
@@ -1225,15 +1481,24 @@ impl RustyApp {
 
 impl eframe::App for RustyApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let AppPhase::Loading(boot) = &mut self.phase
-            && boot.ui(ctx)
-            && let AppPhase::Loading(boot) = std::mem::replace(&mut self.phase, AppPhase::Switching)
-        {
-            open_main_window(ctx);
-            self.phase = AppPhase::Running(Box::new(boot.into_studio()));
-            return;
+        if let AppPhase::Loading(boot) = &mut self.phase {
+            self.startup.mark_splash();
+            if boot.ui(ctx)
+                && let AppPhase::Loading(boot) =
+                    std::mem::replace(&mut self.phase, AppPhase::Switching)
+            {
+                // Build the Studio first: a default template can still load
+                // media synchronously, so handoff must include that work.
+                let studio = boot.into_studio();
+                open_main_window(ctx);
+                self.startup.mark_handoff();
+                self.startup.log_boot();
+                self.phase = AppPhase::Running(Box::new(studio));
+                return;
+            }
         }
         if let AppPhase::Running(studio) = &mut self.phase {
+            self.startup.mark_input(ctx);
             studio.update(ctx, frame);
             let (size, maximized) = ctx.input(|i| {
                 let viewport = i.viewport();
@@ -1252,6 +1517,8 @@ impl eframe::App for RustyApp {
         // A Save still running on its thread finishes before the app quits.
         if let AppPhase::Running(studio) = &mut self.phase {
             studio.midi_close_outputs();
+            // A New Project waiting on a save must not start while quitting.
+            studio.pending_after_save = None;
             studio.wait_for_save();
             // A clean exit releases this window's lock and its template media
             // copies; a crash leaves both for the next start to sweep.

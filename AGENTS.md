@@ -1,5 +1,7 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-18 UX18-02 first song.** With no chosen template, startup opens an empty Arrangement. File → New Project always starts empty. New, demo and template actions protect pending edits and active takes. Double-click empty space on an editable MIDI lane for a one-bar clip in Piano Roll. See the [first-song report](docs/agent-reports/2026-12-18-launch-ux18-02-first-song.md) for scoped checks. Physical listening and desktop cursor timing remain open.
+
 **2026-12-18 H02.** [AIR PulseAudio checks](docs/agent-reports/2026-12-18-h02-air-pulse.md) cover the 44.1 kHz output period and the limits of stream monitoring. Physical listening remains open.
 
 **2026-12-16 H09 toolbar candidate.** A passive 64 × 24 OLED uses the space left by the existing controls and help. See the [H09 report](docs/agent-reports/2026-12-16-h09-oled.md) for reproduction and limits.

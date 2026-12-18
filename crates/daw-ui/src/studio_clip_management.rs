@@ -710,6 +710,118 @@ impl Studio {
         self.automation_selected.clear();
     }
 
+    /// Double-click on empty MIDI lane space: one empty one-bar clip at the
+    /// snapped point, selected and opened in the Piano Roll. Existing content
+    /// is never overwritten or truncated; when the bar is occupied the status
+    /// names the conflict and the next free bar.
+    fn create_empty_midi_clip_at(&mut self, track_id: u64, x_offset: f32) {
+        if self.read_only.is_some() {
+            self.error = Some("this project is open read-only".into());
+            return;
+        }
+        if !self.arrangement_tracks_unfrozen([track_id]) || !self.can_add_arrangement_clips(1) {
+            return;
+        }
+        let Some(track_index) = self
+            .project
+            .tracks
+            .iter()
+            .position(|track| track.id == track_id && track.kind == TrackKind::Midi)
+        else {
+            return;
+        };
+        let raw_tick = (f64::from(x_offset.max(0.0)) / f64::from(self.zoom) * PPQ as f64)
+            .round() as i64;
+        let signature = self.project.time_signature;
+        let meters = self.project.meter_changes.clone();
+        let grid = self.effective_arrange_grid();
+        let start = snap_timeline_tick(signature, &meters, grid, self.snap, raw_tick).max(0);
+        let (bar, _) = daw_core::meter::bar_and_offset_of_tick(&meters, signature, start);
+        let length = daw_core::meter::bar_ticks(daw_core::meter::meter_at(
+            &meters,
+            signature,
+            bar,
+        ))
+        .max(1);
+        let end = start.saturating_add(length);
+        // Existing clips on this track own their time range. Refuse rather
+        // than overlap or trim them, and say where there is room.
+        let conflict = {
+            let clips = &self.project.tracks[track_index].clips;
+            clips.iter().find(|clip| {
+                clip.start.ticks() < end && clip.start.ticks() + clip.duration.ticks() > start
+            })
+        };
+        if let Some(conflict) = conflict {
+            let conflict_bar =
+                daw_core::meter::bar_and_offset_of_tick(&meters, signature, conflict.start.ticks())
+                    .0
+                + 1;
+            let clips = &self.project.tracks[track_index].clips;
+            let mut free = None;
+            for offset in 1..=256 {
+                let next = bar + offset;
+                let at = daw_core::meter::bar_start_tick(&meters, signature, next);
+                let len = daw_core::meter::bar_ticks(daw_core::meter::meter_at(
+                    &meters,
+                    signature,
+                    next,
+                ));
+                let blocked = clips.iter().any(|clip| {
+                    clip.start.ticks() < at + len
+                        && clip.start.ticks() + clip.duration.ticks() > at
+                });
+                if !blocked {
+                    free = Some(next);
+                    break;
+                }
+            }
+            self.error = Some(match free {
+                Some(free) => format!(
+                    "a one-bar midi clip does not fit here: clip {} occupies bar {}. the next free bar is bar {}.",
+                    conflict.id,
+                    conflict_bar,
+                    free + 1
+                ),
+                None => "a one-bar midi clip does not fit here and no free bar was found nearby."
+                    .into(),
+            });
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        let clip = Clip {
+            id,
+            start: MusicalTime::from_ticks(start),
+            duration: MusicalTime::from_ticks(length),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        {
+            let track = &mut self.project.tracks[track_index];
+            let at = track
+                .clips
+                .partition_point(|clip| clip.start.ticks() <= start);
+            track.clips.insert(at, clip);
+        }
+        self.selected_track = Some(track_id);
+        self.select_arrangement_clip(track_id, id, false, false);
+        // Reveal the Piano Roll immediately; the clip is empty and editable.
+        self.select_detail_tab(Detail::Clip, false);
+        // History records the edit, but only the edit path marks the
+        // document dirty, and New Project must see it before discarding.
+        self.dirty = true;
+        if self.error.as_deref().is_some_and(|message| message.starts_with("a one-bar midi clip does not fit here")) {
+            self.error = None;
+        }
+        self.status = format!("new midi clip · bar {}", bar + 1);
+    }
+
     fn copy_selected_clip(&mut self) -> bool {
         if self.view == View::Session {
             let Some((track, clip)) = self.selected_clip_pair() else { return false };

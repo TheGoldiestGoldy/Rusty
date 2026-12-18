@@ -116,6 +116,15 @@ enum Detail {
     Mixer,
 }
 
+/// What File → New Project (or the demo entry) installs once unsaved work
+/// is protected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NewProjectTarget {
+    Blank,
+    Demo,
+    Template(TemplateEntry),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserSection {
     Factory,
@@ -198,6 +207,14 @@ fn bar_ticks_for(signature: TimeSignature) -> i64 {
     i64::from(signature.numerator).saturating_mul(PPQ * 4) / denominator
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingEmptyLaneSeek {
+    frame: u64,
+    deadline: f64,
+    track: u64,
+    position: Pos2,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -235,6 +252,10 @@ pub struct Studio {
     /// Media copies made when a template was instantiated. A collected save
     /// folds them into the new project folder.
     template_instance: Option<PathBuf>,
+    /// New Project target waiting on the save / discard / cancel prompt.
+    new_project_prompt: Option<NewProjectTarget>,
+    /// New Project that starts only after an in-flight save succeeds.
+    pending_after_save: Option<NewProjectTarget>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
     media_transport: Option<(u32, MediaTransport)>,
@@ -424,6 +445,10 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
+    /// A MIDI lane click waits for egui's double-click window before sending
+    /// its single-click seek. A second click creates a clip without transport
+    /// side effects.
+    pending_empty_lane_seek: Option<PendingEmptyLaneSeek>,
     /// A live graph swap was sent and not yet adopted; the playhead display
     /// rebases at its swap point once it is.
     live_swap_pending: bool,
@@ -511,6 +536,8 @@ pub struct Studio {
     /// .mid / .midi files found in the Library folders.
     midi_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
+    boot_plugin_catalog: Option<BootCatalogJob>,
+    boot_soundfont_catalog: Option<BootCatalogJob>,
     plugin_selected: Option<PathBuf>,
     plugin_classes: Vec<PluginClass>,
     selected_class_id: Option<String>,
@@ -940,6 +967,7 @@ impl Studio {
     }
 
     fn seek_to_frame(&mut self, frame: u64) {
+        self.pending_empty_lane_seek = None;
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some(
                 "stop the current take before seeking: moving the transport while armed would misalign the recording."
@@ -1019,21 +1047,35 @@ impl Studio {
         install_midnight_ember_theme(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        let mut studio = Self::with_sample_rate(48_000);
+        // An ordinary launch starts on an empty project. A deliberately
+        // selected default template is applied at handoff, and the demo song
+        // only opens through its explicit menu entry or --demo.
+        let mut studio = Self::with_project(48_000, Self::empty_project());
         studio.plugin_autoload = true;
         studio
     }
 
+    /// Populated fixture for tests that exercise editing on real clips. The
+    /// app itself starts empty through `new_deferred`.
+    #[cfg(test)]
     fn with_sample_rate(sample_rate: u32) -> Self {
-        let settings = AppSettings::load(default_config_dir());
-        let grid = load_arrange_grid();
-        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
-            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
-        let (duration, step_pref_result) = StepDivision::load(&settings, grid);
-        let automation_record_mode = settings.automation_record_mode;
-        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
-        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
-        let mut project = Project::new("Untitled Session", Tempo::default());
+        Self::with_project(sample_rate, Self::demo_project())
+    }
+
+    /// The ordinary empty project: no tracks, clips or notes. The Master
+    /// channel belongs to the model, so it is always available.
+    fn empty_project() -> Project {
+        let mut project = Project::new("Untitled", Tempo::default());
+        project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
+        project.session = None;
+        project.prepare_session().expect("valid empty Session");
+        project
+    }
+
+    /// The built-in example song. Only an explicit choice (the demo menu
+    /// entry, --demo, or a test exercising populated editing) builds it.
+    fn demo_project() -> Project {
+        let mut project = Project::new("Demo Song", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
         let pitches = [60, 64, 67, 72, 67, 64, 62, 60];
@@ -1127,14 +1169,34 @@ impl Studio {
         });
         project.tracks.push(chords);
 
+        project.session = None;
+        project.prepare_session().expect("valid demo Session");
+        project
+    }
+
+    fn with_project(sample_rate: u32, project: Project) -> Self {
+        let settings = AppSettings::load(default_config_dir());
+        let grid = load_arrange_grid();
+        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
+            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
+        let (duration, step_pref_result) = StepDivision::load(&settings, grid);
+        let automation_record_mode = settings.automation_record_mode;
+        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
+        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
-        project.session = None;
-        project.prepare_session().expect("valid starter Session");
         let next_id = project.next_object_id().unwrap();
         let midi_ports = load_midi_ports(settings.config_dir.as_deref());
         let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
+        // An empty project selects nothing; a populated one starts on its
+        // first track and clip.
+        let selected_track = project.tracks.first().map(|track| track.id);
+        let selected_clip = project
+            .tracks
+            .first()
+            .and_then(|track| track.clips.first())
+            .map(|clip| clip.id);
         let mut studio = Self {
             history: ProjectHistory::new(&project),
             autosaved_revision: 0,
@@ -1154,6 +1216,8 @@ impl Studio {
             current_lock_dir: None,
             template_ui: None,
             template_instance: None,
+            new_project_prompt: None,
+            pending_after_save: None,
             project,
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
@@ -1286,13 +1350,14 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             pending_arrangement_seek: None,
+            pending_empty_lane_seek: None,
             live_swap_pending: false,
             arrangement_plain_press: false,
             playing: false,
             watchdog_last_callbacks: 0,
             watchdog_last_change: Instant::now(),
-            selected_track: Some(1),
-            selected_clip: Some(2),
+            selected_track,
+            selected_clip,
             arrangement_selection: Vec::new(),
             next_id,
             view: if std::env::args().any(|arg| arg == "--session") {
@@ -1368,6 +1433,8 @@ impl Studio {
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
+            boot_plugin_catalog: None,
+            boot_soundfont_catalog: None,
             plugin_selected: None,
             plugin_classes: Vec::new(),
             selected_class_id: None,
@@ -1400,7 +1467,7 @@ impl Studio {
             error: step_pref_result
                 .err()
                 .map(|error| format!("could not remember step size: {error}")),
-            status: "ready · press ▶ to hear the built-in demo".into(),
+            status: "ready".into(),
             zoom: 56.0,
             snap: true,
             grid,
@@ -1456,11 +1523,13 @@ impl Studio {
             dirty: false,
         };
         if studio.view == View::Session {
-            studio.selected_clip = studio.project.tracks[0]
-                .session_slots
-                .values()
-                .next()
-                .map(|c| c.id);
+            studio.selected_clip = studio
+                .project
+                .tracks
+                .first()
+                .and_then(|track| track.session_slots.values().next())
+                .map(|clip| clip.id);
+            studio.selected_track = studio.project.tracks.first().map(|track| track.id);
         }
         studio
     }
@@ -1746,7 +1815,15 @@ impl Studio {
     }
 
     fn add_midi_track(&mut self) {
-        if self.visible_clip_count() >= self.visible_clip_limit()
+        self.add_midi_track_with_clip(true);
+    }
+
+    fn add_midi_track_from_ui(&mut self) {
+        self.add_midi_track_with_clip(self.view == View::Session);
+    }
+
+    fn add_midi_track_with_clip(&mut self, seed_clip: bool) {
+        if (seed_clip && self.visible_clip_count() >= self.visible_clip_limit())
             || self.project.tracks.len() >= MAX_TRACKS
         {
             self.error = Some(format!(
@@ -1757,32 +1834,37 @@ impl Studio {
         }
         let track_id = self.next_id;
         self.next_id += 1;
-        let clip_id = self.next_id;
-        self.next_id += 1;
         let mut track = Track::new(track_id, format!("MIDI {track_id}"), TrackKind::Midi);
-        let clip = Clip {
-            id: clip_id,
-            start: MusicalTime::ZERO,
-            duration: MusicalTime::from_ticks(16 * PPQ),
-            kind: ClipKind::Midi(MidiClip::default()),
-            scale_override: None,
-            envelopes: Vec::new(),
-            session_capture: None,
-            take_id: None,
-            groove: None,
-            color: None,
-        };
-        if self.view == View::Session {
-            track
-                .session_slots
-                .insert(self.project.session.as_ref().unwrap().scenes[0], clip);
+        let selected_clip = if seed_clip {
+            let clip_id = self.next_id;
+            self.next_id += 1;
+            let clip = Clip {
+                id: clip_id,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(16 * PPQ),
+                kind: ClipKind::Midi(MidiClip::default()),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            };
+            if self.view == View::Session {
+                track
+                    .session_slots
+                    .insert(self.project.session.as_ref().unwrap().scenes[0], clip);
+            } else {
+                track.clips.push(clip);
+            }
+            Some(clip_id)
         } else {
-            track.clips.push(clip);
-        }
+            None
+        };
 
         self.project.tracks.push(track);
         self.selected_track = Some(track_id);
-        self.selected_clip = Some(clip_id);
+        self.selected_clip = selected_clip;
         self.dirty = true;
         self.restart_for_edit();
     }
@@ -3688,6 +3770,7 @@ impl Studio {
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
         record_performance: bool,
     ) {
+        self.pending_empty_lane_seek = None;
         if self.session_performance.is_some() {
             self.error = Some("finish the arrangement recording before starting playback".into());
             return;
@@ -3852,6 +3935,7 @@ impl Studio {
     }
 
     fn pause_playback(&mut self) {
+        self.pending_empty_lane_seek = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -3877,6 +3961,7 @@ impl Studio {
     }
 
     fn stop_playback(&mut self) {
+        self.pending_empty_lane_seek = None;
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4310,13 +4395,11 @@ impl Studio {
     }
 
     fn open_project(&mut self) {
-        if self.session_performance.is_some() {
-            self.error =
-                Some("finish the arrangement recording before opening another project".into());
+        if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return;
         }
-        if self.recorder.is_some() {
-            self.error = Some("finish the wav take before opening a different project.".into());
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if let Some(path) = Self::pick_path(false, false) {
@@ -4329,17 +4412,14 @@ impl Studio {
     /// Return whether the project opened writable.
     /// Nonfatal repair warnings still go to the footer.
     fn load_project_path(&mut self, path: PathBuf) -> bool {
-        if self.session_performance.is_some() {
-            self.error =
-                Some("finish the arrangement recording before opening another project".into());
+        if self.new_project_prompt.is_some() || self.project_save_in_progress() {
+            return false;
+        }
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before opening another project.".into());
             return false;
         }
         self.midi_close_outputs();
-        if self.recorder.is_some() {
-            self.error =
-                Some("finish and save the current wav take before opening another project.".into());
-            return false;
-        }
         let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -4485,11 +4565,25 @@ impl Studio {
         sources
     }
 
-    /// Make a validated project current. `media` holds its decoded audio at
-    /// the Studio's sample rate; `missing` lists files that failed to decode.
+    /// Make a validated saved project current. `media` holds its decoded
+    /// audio at the Studio's sample rate; `missing` lists files that failed
+    /// to decode.
     fn install_project(
         &mut self,
         path: PathBuf,
+        project: Project,
+        media: HashMap<PathBuf, PreparedAudio>,
+        missing: Vec<crate::project_media::MissingMedia>,
+    ) {
+        self.install_project_at(Some(path), project, media, missing);
+    }
+
+    /// Make a validated project current. `path` is None for a new unsaved
+    /// project, which keeps no file identity; its autosaves are keyed by the
+    /// project name so recovery still works before the first save.
+    fn install_project_at(
+        &mut self,
+        path: Option<PathBuf>,
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
@@ -4500,7 +4594,9 @@ impl Studio {
         self.discard_template_instance();
         // A crash during an earlier collect leaves owned staging files in this
         // project's media folder; remove them as the project becomes current.
-        let _ = crate::project_media::sweep_orphaned_temporaries(&path);
+        if let Some(path) = &path {
+            let _ = crate::project_media::sweep_orphaned_temporaries(path);
+        }
         // A parked graph can keep the old workers alive until the next start.
         for runtime in self.live_plugin_runtimes.values() {
             if matches!(
@@ -4513,7 +4609,50 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        self.new_project_prompt = None;
+        self.pending_after_save = None;
+        self.arrange_gesture = None;
+        self.ruler_gesture = None;
+        self.loop_drag = None;
+        self.punch_drag = None;
+        self.clip_drag_preview = None;
+        self.clip_drag_origin_x = None;
+        self.clip_gesture_snap = None;
+        self.clip_resize_drag = None;
+        self.clip_resize_preview = None;
+        self.queued_arrange_zoom = None;
+        // Release can arrive in the replacement project, where a new clip
+        // may have the same ID as the one that owned the gesture.
+        self.piano_note_drag = None;
+        self.piano_lane_gesture = None;
+        self.piano_rubber = None;
+        self.piano_ghost_tracks = None;
+        self.warp_marker_selected = None;
+        self.warp_marker_drag = None;
+        self.arrangement_plain_press = false;
+        self.crossfade_drag = None;
+        self.time_selection = None;
+        self.pending_arrangement_seek = None;
+        self.seek_preview_frame = None;
+        self.pending_empty_lane_seek = None;
+        self.track_delete = None;
+        self.slice_dialog = None;
+        self.piano_tool_dialog = None;
+        // A finished plug-in render would call add_audio on whatever project
+        // is current, so the old job is dropped with its receiver. Its WAV
+        // stays in Music/Rusty Plugin Renders; it is never added here.
+        self.plugin_job = None;
+        self.track_meters.clear();
+        self.track_rms_meters.clear();
+        self.track_clips.clear();
+        self.master_meter_left = EgMeter::default();
+        self.master_meter_right = EgMeter::default();
+        self.master_clip = false;
+        self.scope_samples.clear();
+        self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
+        self.track_rename = None;
+        self.marker_rename = None;
         self.automation_armed = false;
         self.automation_gesture = None;
         self.automation_drag = None;
@@ -4569,13 +4708,20 @@ impl Studio {
         self.piano_note_owned = false;
         self.piano_scroll_clip = None;
         self.arrangement_selection.clear();
+        self.selected_tracks.clear();
         // Multi-clip destinations refer to tracks in the previous project.
         if self.clip_clipboard.len() > 1 {
             self.clip_clipboard.clear();
         }
         self.clip_delete = None;
-        self.project_path = Some(path);
-        self.step_ui.editor_choice = None;
+        self.project_path = path;
+        // stop_playback reset live notes. Discard old strokes without
+        // committing them or restarting playback on the new project.
+        self.step_ui = StepUi {
+            duration: self.step_ui.duration,
+            page_bars: self.step_ui.page_bars,
+            ..StepUi::default()
+        };
         self.next_id = self.project.next_object_id().unwrap();
         self.selected_track = self.project.tracks.first().map(|t| t.id);
         self.selected_clip = self
@@ -4933,6 +5079,9 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.new_project_prompt.is_some() {
+            return;
+        }
         // Note IDs contain vector indices. A cut, paste or history step must
         // never change the owner of the handle under a held pointer.
         if self.piano_note_drag.is_some() {
@@ -4964,6 +5113,13 @@ impl Studio {
             ctx.copy_text(text);
         }
         let tool_modal = self.piano_tool_dialog.is_some();
+        // Ctrl+N works in every editor mode, including the computer MIDI
+        // keyboard, but never steals the key from a text field or a modal.
+        let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
+        if command_n && !tool_modal && !ctx.wants_keyboard_input() {
+            self.new_project_request(NewProjectTarget::Blank);
+            return;
+        }
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
         if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
@@ -5170,6 +5326,8 @@ impl eframe::App for Studio {
         if self.meters_need_repaint {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        // Apply queued hardware Record commands before any New/Discard guard.
+        self.poll_midi_events();
         self.editor_shortcuts(ctx);
         self.computer_keyboard(ctx);
 
@@ -5194,18 +5352,18 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
+        self.poll_boot_catalogs(ctx);
         self.update_plugin_manager(ctx);
         self.poll_arrangement_export();
         self.arrangement_export_window(ctx);
         self.poll_track_print();
-        self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.sessions_window(ctx);
         self.template_window(ctx);
+        self.new_project_window(ctx);
         self.history_panel(ctx);
         self.missing_media_window(ctx);
-        self.poll_midi_events();
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
         self.poll_session_recording();
@@ -5520,6 +5678,13 @@ impl eframe::App for Studio {
             self.piano_rubber = None;
             self.piano_note_drag = None;
         }
+        // Apply save results after the visible project's input and history.
+        // An edit or Record action delivered on this frame belongs to it.
+        if self.pending_after_save.is_some() && gesture_active {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            self.poll_save(ctx);
+        }
     }
 }
 
@@ -5591,6 +5756,7 @@ include!("studio_rack_editor.rs");
 include!("studio_rack_plugins.rs");
 include!("studio_durability_tests.rs");
 include!("studio_backup_tests.rs");
+include!("studio_first_song_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");

@@ -248,7 +248,7 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
 /// One user template: a project file plus copies of the media it uses.
 /// Templates are ordinary project folders under the User Library, so a user
 /// can inspect, back up or delete one with a file manager.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TemplateEntry {
     /// Folder name, also the stable value stored in preferences.
     slug: String,
@@ -650,7 +650,161 @@ impl Studio {
             .unwrap_or_default();
     }
 
-    /// Startup: a configured default template replaces the demo project when
+    fn project_save_in_progress(&mut self) -> bool {
+        if self.save_job.is_none() {
+            return false;
+        }
+        self.error = Some("still saving the project; try again when the save finishes.".into());
+        true
+    }
+
+    /// File → New Project and the explicit demo entry. A running take blocks
+    /// the transition; unsaved work gets a save / discard / cancel prompt
+    /// instead of being thrown away.
+    fn new_project_request(&mut self, target: NewProjectTarget) {
+        if self.new_project_prompt.is_some() {
+            return;
+        }
+        self.pending_empty_lane_seek = None;
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before starting a new project.".into());
+            return;
+        }
+        if self.project_save_in_progress() {
+            return;
+        }
+        if self.dirty {
+            self.new_project_prompt = Some(target);
+        } else {
+            self.perform_new_project(target);
+        }
+    }
+
+    /// After a successful save: start the New Project that was waiting, but
+    /// only if no edit arrived while the save was writing.
+    fn complete_pending_new_project(&mut self) {
+        let Some(target) = self.pending_after_save.take() else {
+            return;
+        };
+        if self.dirty {
+            self.error = Some(
+                "new project cancelled: edits arrived while saving and are still unsaved.".into(),
+            );
+            return;
+        }
+        self.perform_new_project(target);
+    }
+
+    fn perform_new_project(&mut self, target: NewProjectTarget) {
+        // A mapped record control can start a take while the modal is open.
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before starting a new project.".into());
+            return;
+        }
+        if self.project_save_in_progress() {
+            return;
+        }
+        match target {
+            NewProjectTarget::Blank => {
+                self.install_unsaved_project(Self::empty_project());
+                self.status = "new project · add a midi track to start".into();
+            }
+            NewProjectTarget::Demo => {
+                self.install_unsaved_project(Self::demo_project());
+                self.status = "demo song · save as to keep your changes".into();
+            }
+            NewProjectTarget::Template(template) => {
+                if let Err(error) = self.instantiate_template(&template) {
+                    self.error = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Install a fresh unsaved project through the same path as a saved one,
+    /// then drop every gesture, job and meter that belonged to the project it
+    /// replaced. Configuration (devices, settings, templates) is untouched.
+    fn install_unsaved_project(&mut self, project: Project) {
+        self.install_project_at(None, project, HashMap::new(), Vec::new());
+        self.write_own_lock();
+    }
+
+    /// The unsaved-work prompt for New Project. Save waits for the real save
+    /// result, so a failed or cancelled save keeps every edit and autosave.
+    fn new_project_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.new_project_prompt.as_ref() else {
+            return;
+        };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("new_project_prompt")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.label(
+                egui::RichText::new("unsaved changes")
+                    .font(eg_display(15.0))
+                    .color(EG_BONE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "save \"{}\" before opening {}?",
+                    self.project.name,
+                    match target {
+                        NewProjectTarget::Blank => "a new project",
+                        NewProjectTarget::Demo => "the demo song",
+                        NewProjectTarget::Template(template) => &template.name,
+                    }
+                ))
+                .font(eg_mono(10.5))
+                .color(EG_ASH),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("save"))
+                    .help("SAVE", "save this project, then start the new one.")
+                    .clicked()
+                {
+                    choice = Some("save");
+                }
+                if ui
+                    .add(egui::Button::new("discard"))
+                    .help("DISCARD", "leave these edits unsaved. the recovery autosave stays on disk.")
+                    .clicked()
+                {
+                    choice = Some("discard");
+                }
+                if ui
+                    .add(egui::Button::new("cancel"))
+                    .help("CANCEL", "keep this project and every edit.")
+                    .clicked()
+                {
+                    choice = Some("cancel");
+                }
+            });
+        });
+        if choice.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            choice = Some("cancel");
+        }
+        match choice {
+            Some("save") => {
+                self.pending_after_save = self.new_project_prompt.take();
+                self.save_project(false);
+                if self.save_job.is_none() {
+                    // The picker was cancelled or the save was refused.
+                    self.pending_after_save = None;
+                }
+            }
+            Some("discard") => {
+                if let Some(target) = self.new_project_prompt.take() {
+                    self.perform_new_project(target);
+                }
+            }
+            Some("cancel") => self.new_project_prompt = None,
+            _ => {}
+        }
+    }
+
+    /// Startup: a configured default template replaces the empty project when
     /// no project was opened from the command line.
     fn open_default_template_if_set(&mut self) {
         if self.project_path.is_some() || self.settings.default_template.is_empty() {
@@ -740,6 +894,15 @@ impl Studio {
     /// File → New from Template: a fresh unsaved project with its own media
     /// copies and its own object IDs. The template itself is only read.
     fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        if self.audio_take_active() {
+            return Err("finish the active take before opening a template.".into());
+        }
+        if self.new_project_prompt.is_some() {
+            return Err("finish the new project prompt before opening a template.".into());
+        }
+        if self.save_job.is_some() {
+            return Err("still saving the project; try again when the save finishes.".into());
+        }
         let (mut project, read_only, warnings) = Self::read_project_file(&template.project)?;
         if let Some(reason) = read_only {
             return Err(reason);
@@ -1087,8 +1250,10 @@ impl Studio {
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
+                self.complete_pending_new_project();
             }
             Err(error) => {
+                self.pending_after_save = None;
                 self.status = "operation failed".into();
                 self.error = Some(error);
             }
@@ -1106,6 +1271,7 @@ impl Studio {
             Err(autosave_mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(30)),
             Err(autosave_mpsc::TryRecvError::Disconnected) => {
                 self.save_job = None;
+                self.pending_after_save = None;
                 self.error = Some("save stopped unexpectedly; the previous file is unchanged".into());
             }
         }
@@ -1513,13 +1679,8 @@ impl Studio {
                     if let Some(index) = ui_state.selected
                         && let Some(template) = ui_state.entries.get(index).cloned()
                     {
-                        match self.instantiate_template(&template) {
-                            Ok(()) => self.template_ui = None,
-                            Err(error) => {
-                                ui_state.error = Some(error);
-                                self.template_ui = Some(ui_state);
-                            }
-                        }
+                        self.template_ui = None;
+                        self.new_project_request(NewProjectTarget::Template(template));
                     } else {
                         self.template_ui = None;
                     }

@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 18 December 2026 · A first song from an empty start
+
+- Without a configured default template, launch opens an empty project: no demo tracks, clips or notes, with Master ready. The demo song is an explicit choice (File → open demo song, or `--demo`), and a default template selected in Settings → General still opens at launch.
+- File → New Project is the first File entry and has Ctrl+N, including while the computer MIDI keyboard is on. It always starts empty. Unsaved work gets Save / Discard / Cancel; a failed or cancelled save keeps everything, and a running take blocks the switch.
+- Double-clicking empty space on a MIDI lane creates one empty one-bar MIDI clip in the local meter, selects it and opens the Piano Roll. It never overlaps existing clips: when a clip blocks the gesture, Rusty checks the next 256 bars and suggests the first available one if found. One undo removes it.
+- The loading window offers SETTINGS next to RETRY and CONTINUE when the audio device will not open, and records startup timings in `~/.cache/rusty/startup.log`.
+- Moving the pointer over an Arrangement lane selects that channel, but never during a drag, resize, take, menu, text entry or floating window.
+
 ## 18 December 2026 · PulseAudio playback at 44.1 kHz
 
 - Rusty requests at least 256 frames for PulseAudio playback at 44.1 kHz to reduce dropouts during playback and seeks. If you selected 32, 64 or 128 frames, your preference stays saved and the larger request can add a few milliseconds of latency. If you calibrated recording at one of these smaller sizes, measure or set the offset again for the new period. Your earlier offset remains stored.
