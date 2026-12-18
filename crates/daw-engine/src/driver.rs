@@ -711,6 +711,7 @@ fn select_device(
                     .map_err(|e| DriverError::Cpal(format!("enumerate devices: {e}")))?,
             );
         }
+        devices::sort_output_devices(host_id, &mut devices);
         devices
     };
 
@@ -909,13 +910,16 @@ fn host_id(backend: Backend) -> cpal::HostId {
 }
 
 pub fn output_devices(backend: Backend) -> Vec<DeviceChoice> {
-    let Ok(host) = cpal::host_from_id(host_id(backend)) else {
+    let host_id = host_id(backend);
+    let Ok(host) = cpal::host_from_id(host_id) else {
         return Vec::new();
     };
-    devices_for_direction(&host, false)
+    let mut choices: Vec<_> = devices_for_direction(&host, false)
         .into_iter()
         .map(|(choice, _)| choice)
-        .collect()
+        .collect();
+    devices::sort_output_choices(host_id, &mut choices);
+    choices
 }
 
 pub fn enumerate_device_names() -> Vec<(String, String)> {

@@ -18,6 +18,61 @@ pub struct DeviceChoice {
     pub label: String,
 }
 
+/// Put safe, recognizable output routes before aliases and virtual endpoints.
+///
+/// This is only a deterministic discovery order. A successful open is still
+/// the evidence that a route works, and an explicit device choice is never
+/// reordered or replaced by this helper.
+pub(super) fn output_priority(host: HostId, id: Option<&DeviceId>, label: &str) -> (u8, String) {
+    let id_text = id.map_or("", DeviceId::id).to_ascii_lowercase();
+    let label = label.to_ascii_lowercase();
+    let is_default = match host {
+        HostId::Alsa | HostId::PulseAudio => id_text == "default",
+        HostId::Jack => id_text == "output",
+    };
+    if is_default {
+        return (0, id_text);
+    }
+
+    let digital = ["hdmi", "iec958", "s/pdif", "digital"]
+        .iter()
+        .any(|part| label.contains(part) || id_text.contains(part));
+    let virtual_route = [
+        "null", "loopback", "monitor", "surround", "dmix", "pulse", "pipewire",
+    ]
+    .iter()
+    .any(|part| label.contains(part) || id_text.contains(part));
+    let recognizable_analog = (label.contains("air 192")
+        || label.contains("air192")
+        || label.contains("hda intel")
+        || label.contains("built-in")
+        || label.contains("sof-hda")
+        || label.contains("pch"))
+        && !digital
+        && !label.contains("headphone");
+    let rank = if recognizable_analog {
+        1
+    } else if virtual_route {
+        4
+    } else if digital || label.contains("headphone") {
+        3
+    } else {
+        2
+    };
+    (rank, id_text)
+}
+
+pub(super) fn sort_output_choices(host: HostId, choices: &mut [DeviceChoice]) {
+    choices.sort_by_key(|choice| output_priority(host, Some(&choice.id), &choice.label));
+}
+
+pub(super) fn sort_output_devices(host: HostId, devices: &mut [Device]) {
+    devices.sort_by_key(|device| {
+        let label = device.to_string();
+        output_priority(host, device.id().ok().as_ref(), &label)
+    });
+}
+
 fn alsa_card_id(index: u32) -> Option<String> {
     let path = Path::new("/proc/asound").join(format!("card{index}/id"));
     let value = std::fs::read_to_string(path).ok()?;
@@ -737,5 +792,61 @@ mod tests {
         );
         assert_ne!(stable_alsa_pcm_id("hw:2,0", |_| Some("Webcam".into())), key);
         assert_eq!(stable_alsa_pcm_id("hw:2,0", |_| None), None);
+    }
+
+    #[test]
+    fn output_ranking_prefers_default_then_analog_then_other_routes() {
+        let choice = |id: &str, label: &str| DeviceChoice {
+            id: DeviceId::new(HostId::Alsa, id),
+            label: label.into(),
+        };
+        let mut choices = vec![
+            choice("null", "Null Output"),
+            choice("hdmi:CARD=PCH,DEV=3", "HDA Intel HDMI"),
+            choice("hw:CARD=PCH,DEV=0", "HDA Intel PCH Analog"),
+            choice("default", "Default ALSA Output"),
+            choice("hw:CARD=A6,DEV=0", "AIR 192 6 USB Audio"),
+        ];
+        sort_output_choices(HostId::Alsa, &mut choices);
+        assert_eq!(
+            choices
+                .iter()
+                .map(|choice| choice.id.id())
+                .collect::<Vec<_>>(),
+            vec![
+                "default",
+                "hw:CARD=A6,DEV=0",
+                "hw:CARD=PCH,DEV=0",
+                "hdmi:CARD=PCH,DEV=3",
+                "null",
+            ]
+        );
+    }
+
+    #[test]
+    fn backend_default_ids_are_ranked_without_reordering_explicit_choices() {
+        assert_eq!(
+            output_priority(
+                HostId::Jack,
+                Some(&DeviceId::new(HostId::Jack, "output")),
+                "JACK Output"
+            )
+            .0,
+            0
+        );
+        assert_eq!(
+            output_priority(
+                HostId::PulseAudio,
+                Some(&DeviceId::new(HostId::PulseAudio, "default")),
+                "PulseAudio Default",
+            )
+            .0,
+            0
+        );
+        let explicit = DeviceId::new(HostId::Alsa, "hw:CARD=A6,DEV=0");
+        assert_eq!(
+            output_priority(HostId::Alsa, Some(&explicit), "AIR 192 6").0,
+            1
+        );
     }
 }

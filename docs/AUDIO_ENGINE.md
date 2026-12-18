@@ -374,11 +374,17 @@ On the originally tested PC, an M-Audio AIR 192|6 was at one point configured to
 cargo run -p daw-engine --bin daw-audio-probe
 cargo run -p daw-engine --bin daw-audio-probe -- --silent 48000 pulse
 cargo run -p daw-engine --bin daw-audio-probe -- --tone 48000 pulse
+cargo run -p daw-engine --bin daw-audio-probe -- --lr-test 44100 alsa
 cargo run -p daw-engine --bin daw-audio-probe -- --silent 48000 alsa
 PIPEWIRE_LATENCY=128/48000 cargo run -p daw-engine --bin daw-audio-probe -- --silent 48000 jack
 ```
 
-The tone is intentionally low-volume. Disable/stop other sound sources if you need isolation and monitor speaker volume sensibly.
+The tone is intentionally low-volume. `--lr-test` is opt-in and emits a
+two-second generated signal with left-only 440 Hz for the first half and
+right-only 440 Hz for the second half, then stops. Its reported peaks prove
+generated channel separation and callback delivery, not physical speaker
+routing. Disable/stop other sound sources if you need isolation and monitor
+speaker volume sensibly.
 
 ## Required next diagnostic experiments
 
