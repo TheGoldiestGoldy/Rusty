@@ -2,6 +2,8 @@
 
 **2026-12-16 H09 toolbar candidate.** A passive 64 × 24 OLED uses the space left by the existing controls and help. See the [H09 report](docs/agent-reports/2026-12-16-h09-oled.md) for reproduction and limits.
 
+**2026-12-18 UX18-01 follow-up candidate.** Source commit `1316c43f201f` ranks unpinned outputs per backend while preserving explicit IDs and adds the opt-in `daw-audio-probe --lr-test` generated left/right stop test. Final local gates passed 1,834 workspace tests, strict Clippy, release `rt_no_alloc` 78, scripts, license, notices and diff. Private ALSA null passed generated L/R; private Pulse fixed-period mode stalled before the right half while server-managed mode carried both channels with larger nominal buffering. Physical AIR playback/listening remains open. See `docs/agent-reports/2026-12-18-ux18-01-audio-followup.md` and the UX18 evidence folder.
+
 **2026-12-16 H07 toolbar candidate.** Arrangement Loop sits next to Fit and Follow. The clock and menu legends have new alignment and the Arrangement and Session headers show generated track names in uppercase. See the [H07 report](docs/agent-reports/2026-12-16-h07-toolbar.md) for desktop verification and the measured toolbar geometry.
 
 **2026-12-16 H06 editor dashboard candidate.** Channel keeps the input or instrument and ordered effects on one horizontal strip. Drum Sequencer is next to Piano Roll / Clip and reuses the existing Steps editor. See the [H06 report](docs/agent-reports/2026-12-16-h06-dashboard.md) for the controls, verification and the remaining owner gates.
