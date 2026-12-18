@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 18 December 2026 · A first song from an empty start
+
+- A normal launch now opens an empty project: no demo tracks, clips or notes, with Master ready. The demo song is an explicit choice (File → open demo song, or `--demo`), and a default template selected in Settings → General still opens at launch.
+- File → New Project is the first File entry and has Ctrl+N, including while the computer MIDI keyboard is on. It always starts empty. Unsaved work gets Save / Discard / Cancel; a failed or cancelled save keeps everything, and a running take blocks the switch.
+- Double-clicking empty space on a MIDI lane creates one empty one-bar MIDI clip in the local meter, selects it and opens the Piano Roll. It never overlaps existing clips: when the bar is full, the message names the next free bar. One undo removes it.
+- The loading window offers SETTINGS next to RETRY and CONTINUE when the audio device will not open, and records startup timings in `~/.cache/rusty/startup.log`.
+- Moving the pointer over an Arrangement lane selects that channel, but never during a drag, resize, take, menu, text entry or floating window.
+
 ## 18 December 2026 · Audio routes and buffer sizes report the truth
 
 - A failed audio start now leads with the reason from the driver you chose. The other drivers are listed as fallbacks, so an ALSA request no longer ends with a JACK remedy.
