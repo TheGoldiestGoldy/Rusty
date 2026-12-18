@@ -457,6 +457,8 @@ struct StaleSession {
     lock: SessionLock,
     /// Newest autosave that still loads, if any.
     newest: Option<AutosaveEntry>,
+    /// An older valid copy was selected because a newer file did not load.
+    newer_damaged: bool,
     /// True when the writing process is still running.
     live: bool,
 }
@@ -473,6 +475,96 @@ impl StaleSession {
 
     fn can_save_as(&self) -> bool {
         self.can_recover()
+    }
+
+    fn recovery_status(&self) -> (&'static str, Color32) {
+        if self.live {
+            ("still open", EG_BONE)
+        } else if self.newest.is_none() {
+            ("no valid copy", EG_AMBER)
+        } else if self.newer_damaged {
+            ("newest damaged", EG_AMBER)
+        } else {
+            ("interrupted", EG_EMBER_HI)
+        }
+    }
+
+    fn recovery_detail(&self, now: u64) -> (String, &'static str) {
+        if self.live {
+            return ("open in another window".into(), if self.can_open_saved() {
+                "open the saved project read-only. the other window keeps its session."
+            } else {
+                "the other window keeps its session. there is no saved file to open."
+            });
+        }
+        let Some((entry, preview)) = self.newest.as_ref().and_then(|e| Some((e, e.preview.as_ref()?))) else {
+            return ("no autosave can be opened".into(), "the files stay on disk. dismiss this offer or discard the closed session.");
+        };
+        let counts = format!("{} tracks · {} clips", preview.tracks, preview.clips);
+        if self.newer_damaged {
+            (format!("earlier valid autosave · {} · {counts}", age_label(entry.written, now)),
+             "recover opens the earlier copy. the damaged file stays on disk.")
+        } else {
+            (format!("{counts} · newest valid autosave"),
+             "recover opens an unsaved copy. the original project stays untouched.")
+        }
+    }
+
+    fn recovery_row(&self, ui: &mut egui::Ui, now: u64, selected: bool) -> egui::Response {
+        let path = self.lock.path.as_ref().map_or_else(
+            || "no saved project".to_string(), |p| p.display().to_string());
+        let short_path = std::env::var_os("HOME").and_then(|home| {
+            let tail = self.lock.path.as_ref()?.strip_prefix(home).ok()?;
+            Some(format!("~/{}", tail.display()))
+        });
+        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 62.0), Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(&self.lock.project);
+                ui.label(&path);
+                if let Some(preview) = self.newest.as_ref().and_then(|entry| entry.preview.as_ref()) {
+                    ui.label(format!("autosave · {} · {} tracks · {} clips", preview.name, preview.tracks, preview.clips));
+                }
+            });
+        if response.gained_focus() {
+            response.scroll_to_me(None);
+        }
+        if !ui.is_rect_visible(rect) {
+            return response;
+        }
+        let painter = ui.painter_at(rect);
+        if response.hovered() || response.has_focus() && !selected {
+            painter.rect_filled(rect, 0, EG_COBALT_LO);
+        }
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0_f32, EG_LINE));
+        if selected || response.has_focus() {
+            let ink = if response.has_focus() && !selected { EG_BONE } else { EG_COBALT };
+            painter.rect_stroke(rect, 0, Stroke::new(2.0_f32, ink), egui::StrokeKind::Inside);
+        }
+        let y = rect.center().y;
+        let x = rect.left() + 14.0;
+        painter.text(Pos2::new(x, y), egui::Align2::LEFT_CENTER, if selected { "▶" } else { "○" },
+            eg_ui(13.0), if selected { EG_COBALT } else { EG_ASH });
+        let (status, ink) = self.recovery_status();
+        let narrow = rect.width() < 540.0;
+        let status_x = rect.right() - if narrow { 126.0 } else { 262.0 };
+        let left = x + if narrow { 16.0 } else { 34.0 };
+        let line = |text, y, font, color| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
+            job.wrap.max_width = (status_x - left - 12.0).max(1.0);
+            job.wrap.max_rows = 1;
+            job.wrap.break_anywhere = true;
+            let galley = painter.layout_job(job);
+            painter.galley(Pos2::new(left, y), galley, color);
+        };
+        line(self.lock.project.clone(), y - 20.0, eg_display(16.0), EG_BONE);
+        line(short_path.unwrap_or(path), y + 3.0, eg_mono(12.0), EG_ASH);
+        painter.text(Pos2::new(status_x, y - if narrow { 10.0 } else { 0.0 }),
+            egui::Align2::LEFT_CENTER, status, eg_mono(12.0), ink);
+        let written = self.newest.as_ref().map_or(self.lock.written, |entry| entry.written);
+        painter.text(Pos2::new(rect.right() - 12.0, y + if narrow { 10.0 } else { 0.0 }),
+            egui::Align2::RIGHT_CENTER, age_label(written, now), eg_mono(12.0), EG_BONE);
+        response
     }
 }
 
@@ -546,8 +638,10 @@ fn scan_sessions(root: &Path) -> Vec<StaleSession> {
         if live && lock.pid == std::process::id() {
             continue;
         }
-        let newest = newest_valid_autosave(&list_autosaves(&dir)).cloned();
+        let entries = list_autosaves(&dir);
+        let newest = newest_valid_autosave(&entries).cloned();
         sessions.push(StaleSession {
+            newer_damaged: newest.is_some() && entries.first().is_some_and(|e| e.preview.is_none()),
             dir,
             lock,
             newest,
@@ -1494,111 +1588,124 @@ impl Studio {
         if !self.show_sessions || self.pending_sessions.is_empty() {
             return;
         }
-        let mut open = true;
+        let id = egui::Id::new("recover session");
+        let saved = ctx.data(|d| d.get_temp::<(usize, Option<egui::Id>, bool)>(id));
+        let (mut index, previous, focus_row) = saved.unwrap_or_else(|| (0, ctx.memory(|m| m.focused()), true));
+        let count = self.pending_sessions.len();
+        index = index.min(count - 1);
         let now = unix_now();
         let mut action = None;
-        eg_window("recover session")
-            .open(&mut open)
-            .collapsible(false)
-            .default_width(460.0)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+        let mut close = false;
+        let screen = ctx.content_rect().size();
+        let width = (screen.x - 60.0).clamp(280.0, 734.0);
+        let stacked = width < 610.0;
+        let row_height = (screen.y - if stacked { 338.0 } else { 288.0 }).clamp(62.0, 248.0);
+        let frame = egui::Frame::new().inner_margin(20).fill(EG_VOID)
+            .stroke(Stroke::new(1.0_f32, EG_LINE2)).corner_radius(8);
+        let modal = egui::Modal::new(id).frame(frame).backdrop_color(Color32::from_black_alpha(165))
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "rusty found work that did not close cleanly. recovering opens the newest autosave as an unsaved project, so save as keeps it.",
-                    )
-                    .font(eg_mono(10.0))
-                    .color(EG_ASH),
-                );
-                ui.add_space(6.0);
-                for (index, session) in self.pending_sessions.iter().enumerate() {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        let state = if session.live {
-                            "still open in another window"
-                        } else {
-                            "closed unexpectedly"
-                        };
-                        ui.label(
-                            egui::RichText::new(format!("{}  ·  {state}", session.lock.project))
-                                .font(eg_mono(11.0))
-                                .color(EG_BONE),
-                        );
-                        if let Some(path) = &session.lock.path {
-                            ui.label(
-                                egui::RichText::new(path.display().to_string())
-                                    .font(eg_mono(9.5))
-                                    .color(EG_ASH),
-                            );
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                let heading = |ui: &mut egui::Ui, height, left: &str, right: &str| {
+                    let rect = ui.allocate_space(Vec2::new(width, height)).1;
+                    ui.painter().text(rect.left_center(), egui::Align2::LEFT_CENTER, left, eg_mono(11.0), EG_ASH);
+                    ui.painter().text(rect.right_center(), egui::Align2::RIGHT_CENTER, right, eg_mono(11.0), EG_ASH);
+                };
+                let title = ui.allocate_space(Vec2::new(width, 46.0)).1;
+                ui.painter().text(title.left_top(), egui::Align2::LEFT_TOP, "RECOVER SESSION", eg_display(28.0), EG_BONE);
+                ui.painter().hline(title.x_range(), title.bottom(), Stroke::new(1.0_f32, EG_LINE2));
+                let x = ui.place(Rect::from_min_size(title.right_top() - Vec2::new(30.0, 0.0), Vec2::splat(30.0)),
+                    egui::Button::new(egui::RichText::new("×").color(EG_EMBER)).fill(EG_CARBON))
+                    .on_hover_text("close for this run · Esc");
+                close = x.clicked();
+                let sessions = if count == 1 { "1 SESSION".into() } else { format!("{count} SESSIONS") };
+                heading(ui, 28.0, "PROJECT / AUTOSAVE", &sessions);
+                egui::ScrollArea::vertical().id_salt("startup sessions")
+                    .max_height(row_height).auto_shrink([false, true]).show(ui, |ui| {
+                        for (i, session) in self.pending_sessions.iter().enumerate() {
+                            let row = ui.push_id(&session.dir, |ui| session.recovery_row(ui, now, i == index)).inner;
+                            if row.clicked() {
+                                index = i;
+                            }
+                            if row.clicked() || i == index && focus_row {
+                                row.request_focus();
+                            }
                         }
-                        match &session.newest {
-                            Some(entry) => match &entry.preview {
-                                Some(preview) => ui.label(
-                                    egui::RichText::new(format!(
-                                        "autosave: {} · {} tracks · {} clips · {}",
-                                        preview.name,
-                                        preview.tracks,
-                                        preview.clips,
-                                        age_label(entry.written, now)
-                                    ))
-                                    .font(eg_mono(10.0))
-                                    .color(EG_ASH),
-                                ),
-                                None => ui.label(format!(
-                                    "autosave from {} does not load; kept on disk",
-                                    age_label(entry.written, now)
-                                )),
-                            },
-                            None => ui.label("no autosave loads; its files are untouched"),
-                        };
-                        ui.horizontal(|ui| {
-                            if session.can_recover()
-                                && ui.button("recover autosave").clicked()
-                            {
-                                action = Some((index, "recover"));
-                            }
-                            if session.can_save_as()
-                                && ui.button("recover and save as…").clicked()
-                            {
-                                action = Some((index, "save_as"));
-                            }
-                            if session.can_open_saved()
-                                && ui.button("open saved file read-only").clicked()
-                            {
-                                action = Some((index, "read_only"));
-                            }
-                            if !session.live
-                                && ui.button("discard")
-                                    .help("DISCARD", "forget this closed session so it is not offered again. its autosaves stay on disk and file > recover still lists them.")
-                                    .clicked()
-                            {
-                                action = Some((index, "discard"));
-                            }
-                            if ui.button("dismiss").clicked() {
-                                action = Some((index, "dismiss"));
-                            }
-                        });
                     });
+
+                let session = &self.pending_sessions[index];
+                ui.add_space(10.0);
+                let (summary, hint) = session.recovery_detail(now);
+                egui::Frame::new().inner_margin(11).stroke(Stroke::new(1.0_f32, EG_LINE)).show(ui, |ui| {
+                    ui.set_min_size(Vec2::new(width - 24.0, 44.0));
+                    ui.label(egui::RichText::new(summary).font(eg_display(15.0)).color(session.recovery_status().1));
                     ui.add_space(4.0);
-                }
+                    ui.label(egui::RichText::new(hint).font(eg_ui(14.0)).color(EG_BONE));
+                });
+                heading(ui, 38.0, "DISMISS · THIS RUN ONLY", if session.live { "" } else { "DISCARD · KEEPS AUTOSAVES" });
+                let mut key = |ui: &mut egui::Ui, label: &str, size, what| {
+                    let primary = what == "recover";
+                    let style = if primary { EgKeyStyle::Primary } else { EgKeyStyle::Toggle };
+                    let r = ui.push_id((&session.dir, what), |ui| {
+                        eg_key(ui, what, Vec2::new(size, 34.0), label, primary, style)
+                    }).inner;
+                    if r.has_focus() {
+                        ui.painter().rect_stroke(r.rect.expand(2.0), 4, Stroke::new(2.0_f32, EG_COBALT), egui::StrokeKind::Outside);
+                    }
+                    if r.clicked() {
+                        action = Some(what);
+                    }
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    if !session.live {
+                        key(ui, "DISCARD", 92.0, "discard");
+                    }
+                    key(ui, "DISMISS", 92.0, "dismiss");
+                    let read = session.can_open_saved();
+                    let recover = session.can_recover();
+                    let right = if read { 128.0 } else { 0.0 } + if recover { 250.0 } else { 0.0 };
+                    if stacked {
+                        ui.end_row();
+                    } else {
+                        ui.add_space((ui.available_size_before_wrap().x - right).max(0.0));
+                    }
+                    if read {
+                        key(ui, "OPEN READ-ONLY", 120.0, "read_only");
+                    }
+                    if session.can_save_as() {
+                        key(ui, "RECOVER & SAVE AS…", 150.0, "save_as");
+                    }
+                    if recover {
+                        key(ui, "RECOVER", 92.0, "recover");
+                    }
+                });
             });
-        if let Some((index, what)) = action
-            && let Some(session) = self.pending_sessions.get(index).cloned()
-        {
+        close |= modal.is_top_modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if !close && let Some(what) = action {
+            let session = self.pending_sessions.remove(index);
             match what {
                 "recover" => self.recover_session(&session),
                 "save_as" => self.recover_session_and_save_as(&session),
                 "read_only" => self.open_session_read_only(&session),
                 "discard" => self.release_stale_lock(&session),
-                // Dismissing hides the offer for this run and never touches
-                // the autosave or the lock, so the work stays recoverable.
+                // Dismiss hides this row for this run and keeps the lock.
                 _ => {}
             }
-            self.pending_sessions.remove(index);
-            if self.pending_sessions.is_empty() {
-                self.show_sessions = false;
-            }
-        } else if !open {
+            close = self.pending_sessions.is_empty();
+        }
+        if close {
             self.show_sessions = false;
+            ctx.data_mut(|d| d.remove::<(usize, Option<egui::Id>, bool)>(id));
+            ctx.memory_mut(|m| {
+                if let Some(target) = previous {
+                    m.request_focus(target);
+                } else if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        } else {
+            ctx.data_mut(|d| d.insert_temp(id, (index, previous, action.is_some())));
         }
     }
 

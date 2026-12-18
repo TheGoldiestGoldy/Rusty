@@ -156,6 +156,110 @@ mod backup_tests {
         fs::write(dir.join("session.lock"), serde_json::to_vec(&lock.to_json()).unwrap()).unwrap();
     }
 
+    fn recovery_frame(studio: &mut Studio, ctx: &egui::Context, key: Option<egui::Key>) -> Vec<String> {
+        let events = key.into_iter().map(|key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }).collect();
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, ..Default::default()
+        }, |ctx| studio.sessions_window(ctx));
+        output.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn recovery_dialog_reports_older_valid_copy_and_escape_preserves_both_files() {
+        let root = profile("recovery-damaged");
+        let mut studio = studio_in(&root);
+        let dir = studio.autosaves_root().join("broken");
+        write_lock_file(&dir, &lock(u32::MAX, 1, "Sketch", None));
+        let valid = bytes_of(&project_named("Sketch", 2));
+        let path = write_autosave(&dir, &valid, 100, 5).unwrap();
+        let broken = dir.join("autosave-200.rusty");
+        fs::write(&broken, b"partial").unwrap();
+        let original_lock = fs::read(dir.join("session.lock")).unwrap();
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        recovery_frame(&mut studio, &ctx, None);
+        let labels = recovery_frame(&mut studio, &ctx, None);
+        assert!(labels.iter().any(|s| s == "newest damaged"), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("earlier valid autosave")), "{labels:?}");
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
+        assert!(!studio.show_sessions);
+        assert_eq!(fs::read(path).unwrap(), valid);
+        assert_eq!(fs::read(broken).unwrap(), b"partial");
+        assert_eq!(fs::read(dir.join("session.lock")).unwrap(), original_lock);
+        studio.refresh_sessions();
+        assert!(studio.show_sessions);
+        assert_eq!(studio.pending_sessions[0].newest.as_ref().unwrap().written, 100);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
+        let root = profile("recovery-keyboard");
+        let mut studio = studio_in(&root);
+        let stale = studio.autosaves_root().join("closed");
+        let live = studio.autosaves_root().join("running");
+        let mut old = lock(u32::MAX, 1, "Closed", None);
+        old.written = 200;
+        write_lock_file(&stale, &old);
+        let backup = write_autosave(&stale, &bytes_of(&project_named("Closed", 1)), 200, 5).unwrap();
+        let parent = std::os::unix::process::parent_id();
+        let mut owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
+        owner.written = 100;
+        write_lock_file(&live, &owner);
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        let previous = egui::Id::new("workspace");
+        ctx.memory_mut(|m| m.request_focus(previous));
+        recovery_frame(&mut studio, &ctx, None);
+        recovery_frame(&mut studio, &ctx, None);
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first, previous);
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Tab));
+        assert_ne!(ctx.memory(|m| m.focused()), Some(first));
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Enter));
+        let labels = recovery_frame(&mut studio, &ctx, None);
+        assert!(labels.iter().any(|s| s == "open in another window"), "{labels:?}");
+        assert!(!labels.iter().any(|s| matches!(s.as_str(), "RECOVER" | "DISCARD" | "OPEN READ-ONLY")));
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
+        assert!(!studio.show_sessions);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(previous));
+        assert_eq!(read_session_lock(&stale), Some(old));
+        assert_eq!(read_session_lock(&live), Some(owner));
+        assert!(backup.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_dialog_keeps_focus_in_the_modal_and_enter_dismisses_only_its_row() {
+        let root = profile("recovery-key-dismiss");
+        let mut studio = studio_in(&root);
+        let parent = std::os::unix::process::parent_id();
+        let owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
+        let live = studio.autosaves_root().join("live");
+        write_lock_file(&live, &owner);
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        recovery_frame(&mut studio, &ctx, None);
+        recovery_frame(&mut studio, &ctx, None);
+        let row = ctx.memory(|m| m.focused()).unwrap();
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Tab));
+        let dismiss = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(dismiss, row);
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Enter));
+        assert!(!studio.show_sessions);
+        assert!(studio.pending_sessions.is_empty());
+        assert_eq!(read_session_lock(&live), Some(owner));
+        studio.refresh_sessions();
+        assert_eq!(studio.pending_sessions.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
         let root = profile("locks");
@@ -520,7 +624,7 @@ mod backup_tests {
         probe.project_path = Some(saved.clone());
         let dir = probe.autosave_dir();
         write_lock_file(&dir, &owner);
-        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
+        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, newer_damaged: false, live: true };
         studio.open_session_read_only(&session);
         assert!(studio.error.as_deref().unwrap().contains("key range 80..=72"));
         assert!(studio.error.as_deref().unwrap().contains("unavailable"));
