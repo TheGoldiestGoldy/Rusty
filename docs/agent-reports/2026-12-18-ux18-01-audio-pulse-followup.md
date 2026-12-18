@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | Probe facts | `crates/daw-engine/src/bin/daw-audio-probe.rs` | Print opened route, requested/selection/backend buffer facts, callback range, and explicit callback-only L/R guarantee. | Working |
 | L/R observation | `crates/daw-engine/src/engine.rs`, `crates/daw-engine/src/bin/daw-audio-probe.rs` | Add allocation-free lifetime per-channel peak atomics and use them in the opt-in probe, so fast software PCM cannot hide one half between polls. | Working |
+| Mono guard | `crates/daw-engine/src/bin/daw-audio-probe.rs` | Reject `--lr-test` when the opened output has fewer than two channels instead of treating folded mono telemetry as separated L/R. | Working |
 | Documentation | `docs/AUDIO_ENGINE.md` | Explain the lifetime-max observation and its limits. | Working |
 
 No automatic Pulse fallback, buffer increase, server/global audio change, project-format change, plugin change, or physical-device action was made.
@@ -28,7 +29,7 @@ Design rubric for the existing Audio Settings surface: honest data 2/2; route/re
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Focused telemetry | `rusty-cargo +1.97.0 test --locked -p daw-engine stereo_peaks_follow_each_channel` | 1 passed / 0 failed |
-| Focused probe | `rusty-cargo +1.97.0 test --locked -p daw-engine --bin daw-audio-probe lr_test_signal_has_exclusive_left_and_right_halves` | 1 passed / 0 failed |
+| Focused probe | `rusty-cargo +1.97.0 test --locked -p daw-engine --bin daw-audio-probe lr_test` | 2 passed / 0 failed, including mono rejection |
 | Private reference | Same-rate float32 `paplay` on private Pulse null sink at 44.1/48 kHz, including `--latency-msec` 5/20/50 | completed; no physical-audio claim |
 | Private fixed Pulse | Rusty `--lr-test` at 44.1/48 kHz | failed L/R right half; requested fixed mode; callback/backend facts recorded |
 | Private server-managed Pulse | `RUSTIE_PULSE_DEFAULT_BUFFER=1` at 44.1/48 kHz | both generated halves; backend buffer about 882/960 frames and ~5.92 s nominal output for 2 s wall run |
@@ -41,6 +42,7 @@ The probe proves callback-generated channel separation and callback delivery. It
 ## 4. Known issues and honest limitations
 
 - The private Pulse 17 fixed-buffer path still stalls or advances only the left half under CPAL 0.18 fixed-buffer parameters, while same-rate `paplay` completes and server-managed Rusty advances both halves with materially larger nominal buffering.
+- `--lr-test` requires an opened stereo output; mono outputs are rejected as unavailable for channel separation.
 - Evidence supports a CPAL/Pulse fixed-buffer interaction or private null-sink/server behavior. It does not prove a universal physical-device fault or a Rusty graph/channel fault.
 - Automatic server-managed fallback was rejected because it changes the requested latency policy and would mask the fixed-buffer failure.
 - Physical AIR 192|6 output, L/R speaker separation, clicks, audible onset, round-trip latency, standalone JACK, native PipeWire runtime and owner listening remain unverified.
@@ -54,8 +56,8 @@ The probe proves callback-generated channel separation and callback delivery. It
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `launch/ux18-01-audio`; source candidate `31cf34ce9755386d07ec645eb1f49a78a66fe105`, tree `284169d9f605a61afb748cd33cf0902a55a418e3`; report/docs commit follows this source commit.
-- Committed: Source yes (`31cf34c`). Pushed: not yet at report creation.
+- Branch and HEAD: `launch/ux18-01-audio`; combined base merge `0948a45cb5ed83c0a0495a2625d653060a9fbc40`, mono repair source `4caadef8315c4fa94fe342ad0b48c2c35aef3b4b`; report/docs commit follows this source commit.
+- Committed: Source yes (`4caadef`). Pushed: not yet at report creation.
 - Changed files: `AGENTS.md`, `crates/daw-engine/src/engine.rs`, `crates/daw-engine/src/bin/daw-audio-probe.rs`, `docs/AUDIO_ENGINE.md`, this report.
 - Evidence: `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/owner-sequence-2026-12-18/evidence/01/` including `pulse-followup-20261218T0758Z/`, `probe-output-0824/`, and GUI captures above.
 - No credentials, personal media, private recordings, or global-service logs were added.
