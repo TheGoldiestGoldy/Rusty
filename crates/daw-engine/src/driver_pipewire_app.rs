@@ -31,7 +31,7 @@ use pipewire::{
 use super::{MAX_DUPLEX_FRAMES, NativeDuplex, native::connect_remote};
 use crate::{
     AudioGraph, Controller, GraphBuilder, NodeSpec, StereoFrame,
-    driver::{DriverConfig, DriverInfo, StartupTiming},
+    driver::{BufferSelection, DriverConfig, DriverInfo, StartupTiming},
     health::monotonic_ns,
     monitor::RecordingMonitor,
     realtime::PriorityStatus,
