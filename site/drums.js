@@ -88,6 +88,7 @@
   let playing = false;
   let starting = false;
   let startToken = 0;
+  let auditionGeneration = 0;
   let frame = 0;
   let scan = null;
   const visual = [];
@@ -391,11 +392,16 @@
   }
 
   function audition(voice) {
+    document.dispatchEvent(new Event("rusty-sequencer-start"));
     selectPad(voice);
     if (ctx?.state === "running" && activeKit === kit) {
+      kitStatus.textContent = "";
       trigger(voice, ctx.currentTime);
     } else {
-      prepareKit().then((ready) => { if (ready) trigger(voice, ctx.currentTime); });
+      const generation = auditionGeneration;
+      prepareKit().then((ready) => {
+        if (ready && generation === auditionGeneration) trigger(voice, ctx.currentTime);
+      });
     }
   }
 
@@ -450,8 +456,12 @@
       pad.setAttribute("aria-label", name + " pad");
     });
     rowEls.forEach((_, voice) => labelRow(voice));
-    selectPad(selected);
-    prepareKit().then((ready) => { if (ready && !playing && !starting) trigger(selected, ctx.currentTime); });
+    if (playing || starting) {
+      selectPad(selected);
+      prepareKit();
+    } else {
+      audition(selected);
+    }
   });
   kitStatus.textContent = "play a pad to load";
   selectPad(0);
@@ -821,11 +831,11 @@
     if (playing || scan) requestDraw();
   }
 
-  function resetClock() {
+  function resetClock(includeAuditions = false) {
     visual.length = 0;
     showStep(-1);
     for (const hit of voices) {
-      if (!hit.sequenced) continue;
+      if (!hit.sequenced && !includeAuditions) continue;
       clearTimeout(hit.flash);
       choke(hit, ctx.currentTime);
       hatHits.delete(hit);
@@ -848,6 +858,8 @@
 
   async function start() {
     document.dispatchEvent(new Event("rusty-sequencer-start"));
+    // Drop any preview requested before the pattern took over the kit.
+    ++auditionGeneration;
     starting = true;
     const token = ++startToken;
     playBtn.textContent = "■ cancel";
@@ -871,17 +883,21 @@
     playBtn.classList.add("down");
   }
 
-  function stop() {
+  function stop(includeAuditions = false) {
     ++startToken;
     starting = false;
     playing = false;
     clearInterval(timer);
-    resetClock();
+    resetClock(includeAuditions);
     playBtn.textContent = "▶ play";
     playBtn.classList.remove("down");
   }
 
-  document.addEventListener("rusty-preview-start", () => { if (playing || starting) stop(); });
+  document.addEventListener("rusty-preview-start", () => {
+    // Invalidate all pending pad hits together, even with the transport idle.
+    ++auditionGeneration;
+    if (playing || starting || voices.size) stop(true);
+  });
   playBtn.addEventListener("click", () => (playing || starting ? stop() : start()));
   document.addEventListener("visibilitychange", () => { if (document.hidden && (playing || starting)) stop(); });
 })();
