@@ -4394,7 +4394,7 @@ impl Studio {
     }
 
     fn open_project(&mut self) {
-        if self.project_save_in_progress() {
+        if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return;
         }
         if self.session_performance.is_some() {
@@ -4416,7 +4416,7 @@ impl Studio {
     /// Return whether the project opened writable.
     /// Nonfatal repair warnings still go to the footer.
     fn load_project_path(&mut self, path: PathBuf) -> bool {
-        if self.project_save_in_progress() {
+        if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return false;
         }
         if self.session_performance.is_some() {
@@ -5040,6 +5040,9 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.new_project_prompt.is_some() {
+            return;
+        }
         // Note IDs contain vector indices. A cut, paste or history step must
         // never change the owner of the handle under a held pointer.
         if self.piano_note_drag.is_some() {
@@ -5074,12 +5077,9 @@ impl Studio {
         // Ctrl+N works in every editor mode, including the computer MIDI
         // keyboard, but never steals the key from a text field or a modal.
         let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
-        if command_n
-            && !tool_modal
-            && !ctx.wants_keyboard_input()
-            && self.new_project_prompt.is_none()
-        {
+        if command_n && !tool_modal && !ctx.wants_keyboard_input() {
             self.new_project_request(NewProjectTarget::Blank);
+            return;
         }
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
@@ -5234,7 +5234,7 @@ impl Studio {
                 }
             }
         }
-        if shortcuts.3 && shortcuts.4 && self.new_project_prompt.is_none() {
+        if shortcuts.3 && shortcuts.4 {
             self.save_project(false);
         }
         if shortcuts.3 && shortcuts.5 {

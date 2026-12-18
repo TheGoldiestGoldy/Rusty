@@ -615,7 +615,7 @@ mod session_performance_tests {
     use daw_core::{load_project_bytes, project_to_json};
     use daw_engine::session::{SessionLaunch, TrackLaunch};
 
-    fn h02_pending_session_capture() -> Studio {
+    pub(super) fn h02_pending_session_capture() -> Studio {
         h02_session_capture_with_renderer().0
     }
 

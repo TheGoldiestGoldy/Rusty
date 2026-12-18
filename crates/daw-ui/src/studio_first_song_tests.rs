@@ -315,6 +315,102 @@ mod first_song_tests {
     }
 
     #[test]
+    fn new_prompt_owns_the_project_until_the_user_chooses() {
+        let mut studio = midi_studio("prompt-owner", TimeSignature::default());
+        let path = studio.state_root.as_ref().unwrap().join("other.rusty");
+        atomic_save_project(&path, &daw_core::project_to_json(&Studio::empty_project(), false).unwrap()).unwrap();
+        studio.dirty = true;
+        studio.new_project_request(NewProjectTarget::Blank);
+        assert!(!studio.load_project_path(path));
+        assert_eq!(studio.new_project_prompt, Some(NewProjectTarget::Blank));
+        assert!(studio.dirty);
+        assert_eq!(studio.project.tracks[0].name, "Keys");
+    }
+
+    #[test]
+    fn session_capture_blocks_lane_seeks_and_clip_creation() {
+        let ctx = eg_test_context();
+        let mut studio = session_performance_tests::h02_pending_session_capture();
+        studio.view = View::Arrangement;
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx.read_response(egui::Id::new(("arrangement_track_lane", 1_u64))).unwrap().rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        for time in [0.1, 0.2] {
+            timed_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)], time);
+            timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], time + 0.05);
+        }
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.arrangement_seek_revision, 0);
+        assert!(studio.session_performance.is_some());
+    }
+
+    #[test]
+    fn discard_does_not_replace_a_take_started_while_the_prompt_was_open() {
+        let mut studio = midi_studio("late-take", TimeSignature::default());
+        studio.dirty = true;
+        studio.new_project_request(NewProjectTarget::Blank);
+        let target = studio.new_project_prompt.take().unwrap();
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+
+        studio.perform_new_project(target);
+
+        assert!(studio.midi_take.is_some());
+        assert_eq!(studio.project.tracks[0].name, "Keys");
+        assert!(studio.dirty);
+        assert!(studio.error.as_deref().unwrap().contains("active take"));
+    }
+
+    #[test]
+    fn double_click_cannot_edit_a_frozen_midi_lane() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("frozen", TimeSignature::default());
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: "frozen.wav".into(),
+            frames: 48_000,
+        });
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.dirty = false;
+        let original = studio.project.clone();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx.read_response(egui::Id::new(("arrangement_track_lane", 1_u64))).unwrap().rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        for time in [0.1, 0.2] {
+            timed_frame(&ctx, &mut studio, vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)], time);
+            timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], time + 0.05);
+        }
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert_eq!(studio.project, original);
+        assert_eq!(studio.next_id, 2);
+        assert!(!studio.dirty);
+        assert!(!studio.history.can_undo());
+        assert!(studio.error.as_deref().unwrap().contains("unfreeze"));
+    }
+
+    #[test]
+    fn one_bar_creation_rejects_exhausted_ids() {
+        let mut studio = midi_studio("max-id", TimeSignature::default());
+        studio.next_id = u64::MAX;
+        studio.create_empty_midi_clip_at(1, 0.0);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert!(studio.error.as_deref().unwrap().contains("no clip ids"));
+    }
+
+    #[test]
+    fn new_drum_lane_clip_opens_in_piano_roll_without_changing_saved_preference() {
+        let mut studio = midi_studio("first-drum-clip", TimeSignature::default());
+        studio.load_native_device(Some(1), DRUM_RACK_BANK);
+        let track_id = studio.selected_track.unwrap();
+        studio.create_empty_midi_clip_at(track_id, 0.0);
+        assert_eq!(studio.displayed_detail(), Detail::Clip);
+        let clip = studio.piano_editable_clip().unwrap();
+        assert_eq!(Some(clip.id), studio.selected_clip);
+        assert!(matches!(&clip.kind, ClipKind::Midi(midi) if midi.step_view.is_none()));
+    }
+
+    #[test]
     fn midi_lane_double_click_makes_one_bar_in_the_local_meter() {
         for (meter, expected) in [
             (TimeSignature::new(4, 4).unwrap(), 4 * PPQ),

@@ -663,8 +663,7 @@ impl Studio {
     /// instead of being thrown away.
     fn new_project_request(&mut self, target: NewProjectTarget) {
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
-        {
+        if self.audio_take_active() {
             self.error = Some("finish the active take before starting a new project.".into());
             return;
         }
@@ -690,15 +689,18 @@ impl Studio {
             );
             return;
         }
-        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
-        {
-            self.error = Some("finish the active take before starting a new project.".into());
-            return;
-        }
         self.perform_new_project(target);
     }
 
     fn perform_new_project(&mut self, target: NewProjectTarget) {
+        // A mapped record control can start a take while the modal is open.
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before starting a new project.".into());
+            return;
+        }
+        if self.project_save_in_progress() {
+            return;
+        }
         match target {
             NewProjectTarget::Blank => {
                 self.install_unsaved_project(Self::empty_project());
@@ -920,6 +922,9 @@ impl Studio {
     /// File → New from Template: a fresh unsaved project with its own media
     /// copies and its own object IDs. The template itself is only read.
     fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        if self.new_project_prompt.is_some() {
+            return Err("finish the new project prompt before opening a template.".into());
+        }
         if self.save_job.is_some() {
             return Err("still saving the project; try again when the save finishes.".into());
         }

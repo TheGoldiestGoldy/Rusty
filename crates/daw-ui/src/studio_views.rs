@@ -1592,7 +1592,7 @@ impl Studio {
             self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
         });
         ui.add_space(4.0);
-        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let recording = self.audio_take_active();
         if recording {
             ui.colored_label(RECORDING_RED,
                 "seeking is disabled during a take. stop recording before moving the playhead.");
@@ -3181,7 +3181,7 @@ impl Studio {
         // Resolve an expired click only after this frame's other gestures
         // have had a chance to cancel it. A held press may still become a
         // competing click or drag on a later frame.
-        if self.recorder.is_some() || self.midi_take.is_some()
+        if self.audio_take_active()
             || egui::Popup::is_any_open(ui.ctx())
             || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
         {

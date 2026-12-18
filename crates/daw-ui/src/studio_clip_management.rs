@@ -719,8 +719,7 @@ impl Studio {
             self.error = Some("this project is open read-only".into());
             return;
         }
-        if self.visible_clip_count() >= self.visible_clip_limit() {
-            self.error = Some(format!("limit: at most {} clips", self.visible_clip_limit()));
+        if !self.arrangement_tracks_unfrozen([track_id]) || !self.can_add_arrangement_clips(1) {
             return;
         }
         let Some(track_index) = self
@@ -790,7 +789,7 @@ impl Studio {
             return;
         }
         let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        self.next_id += 1;
         let clip = Clip {
             id,
             start: MusicalTime::from_ticks(start),
@@ -813,8 +812,7 @@ impl Studio {
         self.selected_track = Some(track_id);
         self.select_arrangement_clip(track_id, id, false, false);
         // Reveal the Piano Roll immediately; the clip is empty and editable.
-        self.detail = Detail::Clip;
-        self.focus_detail();
+        self.select_detail_tab(Detail::Clip, false);
         // History records the edit, but only the edit path marks the
         // document dirty, and New Project must see it before discarding.
         self.dirty = true;
