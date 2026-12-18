@@ -151,7 +151,7 @@ Rusty has no price, no tiers and no subscription, and it never will. The licence
 <br>
 
 Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
-- **Sponsor:** _GitHub Sponsors link coming soon_
+- **Sponsor:** [GitHub Sponsors](https://github.com/sponsors/TheGoldiestGoldy)
 - **One-off tip:** [Support Rusty on Ko-fi](https://ko-fi.com/rustydaw)
 - **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
 - **Spread the word:** a star helps more people find Rusty
