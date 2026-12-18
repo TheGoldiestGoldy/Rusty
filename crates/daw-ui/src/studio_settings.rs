@@ -948,14 +948,14 @@ impl Studio {
             self.refresh_templates();
             self.settings.templates_loaded = true;
         }
-        let choices: Vec<(String, String)> = std::iter::once((String::new(), "starter".to_string()))
+        let choices: Vec<(String, String)> = std::iter::once((String::new(), "blank".to_string()))
             .chain(self.templates.iter().map(|t| (t.slug.clone(), t.name.clone())))
             .collect();
         let template_row = ui.horizontal_wrapped(|ui| {
             for (slug, name) in &choices {
                 if eg_key(ui, ("settings-template", slug.as_str()), Vec2::new(110.0, 28.0), name,
                     self.settings.default_template == *slug, EgKeyStyle::Toggle)
-                    .help("DEFAULT TEMPLATE", "The project a fresh launch opens. Starter is the built-in demo; a template starts from your saved setup. Command-line projects always win.")
+                    .help("DEFAULT TEMPLATE", "The project a fresh launch opens. Blank starts empty; a template starts from your saved setup. File > new project always starts empty. Command-line projects always win.")
                     .clicked()
                 {
                     self.set_default_template(slug);

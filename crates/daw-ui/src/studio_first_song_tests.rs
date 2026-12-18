@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// UX18-02: empty ordinary launch, explicit demo, New Project transitions
+// and the first MIDI clip created from an empty Arrangement lane.
+
+#[cfg(test)]
+mod first_song_tests {
+    use super::*;
+
+    fn private_state_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-first-song-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn empty_studio(tag: &str) -> Studio {
+        let mut studio = Studio::with_project(48_000, Studio::empty_project());
+        studio.state_root = Some(private_state_root(tag));
+        studio.view = View::Arrangement;
+        studio
+    }
+
+    fn midi_studio(tag: &str, meter: TimeSignature) -> Studio {
+        let mut studio = empty_studio(tag);
+        studio.project.time_signature = meter;
+        studio.project.meter_changes.clear();
+        studio.project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.zoom = 56.0;
+        studio.grid = ArrangeGrid::Quarter;
+        studio.arrange_grid_mode = EditorGridMode::Fixed;
+        studio.snap = true;
+        studio.next_id = 2;
+        studio
+    }
+
+    #[test]
+    fn ordinary_launch_is_empty_with_master_available() {
+        let studio = empty_studio("launch");
+        assert!(studio.project.tracks.is_empty());
+        assert!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .flat_map(|track| track.all_clips())
+                .next()
+                .is_none()
+        );
+        assert_eq!(studio.selected_track, None);
+        assert_eq!(studio.selected_clip, None);
+        // Master is part of the model, not a track, and survives the empty
+        // project through a save and reopen.
+        assert_eq!(studio.project.master, daw_core::MasterChannel::default());
+        let saved = daw_core::project_to_json(&studio.project, false).unwrap();
+        let reopened: Project = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(reopened.master, studio.project.master);
+        assert!(reopened.tracks.is_empty());
+    }
+
+    #[test]
+    fn demo_is_an_explicit_fixture_with_unique_ids() {
+        let demo = Studio::demo_project();
+        assert_eq!(demo.name, "Demo Song");
+        assert_eq!(demo.tracks.len(), 3);
+        let mut ids = std::collections::HashSet::new();
+        for track in &demo.tracks {
+            assert!(ids.insert(track.id));
+            for clip in track.all_clips() {
+                assert!(ids.insert(clip.id));
+            }
+        }
+        assert!(Studio::empty_project().tracks.is_empty());
+    }
+
+    #[test]
+    fn empty_arrangement_and_session_render_one_frame() {
+        let ctx = eg_test_context();
+        let mut studio = empty_studio("render");
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        assert!(studio.project.tracks.is_empty());
+        studio.view = View::Session;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1100.0, 480.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_session(ui));
+            },
+        );
+        assert!(studio.project.tracks.is_empty());
+    }
+
+    #[test]
+    fn ctrl_n_starts_a_new_project_even_with_computer_midi_keys_on() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("ctrl-n"));
+        studio.computer_keyboard = true;
+        studio.dirty = true;
+        let command = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let key = egui::Event::Key {
+            key: egui::Key::N,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: command,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers: command,
+                events: vec![key],
+                ..Default::default()
+            },
+            |ctx| studio.editor_shortcuts(ctx),
+        );
+        // Dirty demo work opens the prompt; nothing is discarded yet.
+        assert_eq!(
+            studio.new_project_prompt,
+            Some(NewProjectTarget::Blank)
+        );
+        assert_eq!(studio.project.tracks.len(), 3);
+    }
+
+    #[test]
+    fn empty_project_saves_reopens_and_makes_a_template() {
+        let mut studio = empty_studio("roundtrip");
+        studio.templates_root = Some(private_state_root("roundtrip-templates"));
+        let path = studio.state_root.clone().unwrap().join("empty.rusty");
+        atomic_save_project(
+            &path,
+            &daw_core::project_to_json(&studio.project, false).unwrap(),
+        )
+        .unwrap();
+        let (reopened, read_only, warnings) = Studio::read_project_file(&path).unwrap();
+        assert!(reopened.tracks.is_empty());
+        assert!(read_only.is_none());
+        assert!(warnings.is_empty());
+
+        let template = studio.save_as_template("Empty Start").unwrap();
+        assert_eq!(template.name, "Empty Start");
+        studio.instantiate_template(&template).unwrap();
+        assert!(studio.project.tracks.is_empty());
+        assert_eq!(studio.project_path, None, "a template makes an unsaved project");
+    }
+
+    #[test]
+    fn new_project_discard_resets_identity_selection_and_history() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("discard"));
+        studio.dirty = true;
+        studio.project_path = Some(PathBuf::from("/tmp/previous.rusty"));
+        studio.selected_clip = Some(2);
+        studio.arrangement_selection = vec![2];
+        studio.piano_keyboard_focus = true;
+        studio.piano_note_owned = true;
+        studio.track_meters.insert(1, EgMeter::default());
+        studio.new_project_request(NewProjectTarget::Blank);
+        assert_eq!(
+            studio.new_project_prompt,
+            Some(NewProjectTarget::Blank),
+            "dirty work is never discarded without a choice"
+        );
+        studio.perform_new_project(NewProjectTarget::Blank);
+        assert!(studio.project.tracks.is_empty());
+        assert_eq!(studio.project_path, None);
+        assert_eq!(studio.selected_clip, None);
+        assert_eq!(studio.selected_track, None);
+        assert!(studio.arrangement_selection.is_empty());
+        assert!(!studio.piano_keyboard_focus);
+        assert!(!studio.piano_note_owned);
+        assert!(studio.track_meters.is_empty());
+        assert!(!studio.dirty);
+        assert!(!studio.history.can_undo());
+        assert!(!studio.history.can_redo());
+    }
+
+    #[test]
+    fn a_take_blocks_new_project() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("take"));
+        studio.dirty = true;
+        // A MIDI take marker is enough: the guard checks the take fields.
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        studio.new_project_request(NewProjectTarget::Blank);
+        assert_eq!(studio.new_project_prompt, None);
+        assert_eq!(studio.project.tracks.len(), 3, "project untouched");
+        assert!(studio.error.is_some());
+    }
+
+    #[test]
+    fn pending_new_project_waits_for_a_successful_save() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("pending"));
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        studio.dirty = true;
+        studio.complete_pending_new_project();
+        assert_eq!(studio.pending_after_save, None);
+        assert_eq!(studio.project.tracks.len(), 3, "edits kept");
+        assert!(studio.error.is_some());
+
+        studio.error = None;
+        studio.dirty = false;
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        studio.complete_pending_new_project();
+        assert!(studio.project.tracks.is_empty());
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_project_and_drops_the_pending_new() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("failed-save"));
+        studio.dirty = true;
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let job = SaveJob {
+            path: PathBuf::from("/tmp/nope.rusty"),
+            revision: studio.history.revision(),
+            started: std::time::Instant::now(),
+            rx,
+        };
+        studio.finish_save(job, Err("disk full".into()));
+        assert_eq!(studio.pending_after_save, None);
+        assert_eq!(studio.project.tracks.len(), 3);
+        assert_eq!(studio.error.as_deref(), Some("disk full"));
+    }
+
+    #[test]
+    fn midi_lane_double_click_makes_one_bar_in_the_local_meter() {
+        for (meter, expected) in [
+            (TimeSignature::new(4, 4).unwrap(), 4 * PPQ),
+            (TimeSignature::new(3, 4).unwrap(), 3 * PPQ),
+            (TimeSignature::new(7, 8).unwrap(), 7 * PPQ / 2),
+        ] {
+            let mut studio = midi_studio("meter", meter);
+            studio.create_empty_midi_clip_at(1, 0.0);
+            let clips = &studio.project.tracks[0].clips;
+            assert_eq!(clips.len(), 1);
+            assert_eq!(clips[0].start.ticks(), 0);
+            assert_eq!(clips[0].duration.ticks(), expected, "{meter:?}");
+            assert_eq!(studio.selected_clip, Some(clips[0].id));
+            assert_eq!(studio.detail, Detail::Clip);
+            assert!(studio.piano_note_owned, "piano roll owns the first edit");
+            let ClipKind::Midi(midi) = &clips[0].kind else {
+                panic!("a midi lane makes a midi clip");
+            };
+            assert!(midi.notes.is_empty());
+        }
+    }
+
+    #[test]
+    fn meter_change_at_the_clicked_bar_decides_the_length() {
+        let mut studio = midi_studio("boundary", TimeSignature::default());
+        studio
+            .project
+            .meter_changes
+            .push((2, TimeSignature::new(3, 4).unwrap()));
+        // Bar 2 starts after two 4/4 bars.
+        studio.create_empty_midi_clip_at(1, 8.0 * studio.zoom);
+        let clip = &studio.project.tracks[0].clips[0];
+        assert_eq!(clip.start.ticks(), 8 * PPQ);
+        assert_eq!(clip.duration.ticks(), 3 * PPQ);
+    }
+
+    #[test]
+    fn snap_moves_the_clip_start_and_off_keeps_the_exact_tick() {
+        let mut snapped = midi_studio("snap", TimeSignature::default());
+        snapped.create_empty_midi_clip_at(1, 100.0);
+        assert_eq!(snapped.project.tracks[0].clips[0].start.ticks(), 2 * PPQ);
+
+        let mut free = midi_studio("no-snap", TimeSignature::default());
+        free.snap = false;
+        free.create_empty_midi_clip_at(1, 100.0);
+        assert_eq!(
+            free.project.tracks[0].clips[0].start.ticks(),
+            (100.0_f32 / 56.0 * PPQ as f32).round() as i64
+        );
+    }
+
+    #[test]
+    fn a_full_bar_is_refused_without_overwriting_and_names_the_next_free_bar() {
+        let mut studio = midi_studio("collision", TimeSignature::default());
+        studio
+            .project
+            .tracks[0]
+            .clips
+            .push(Clip {
+                id: 2,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(4 * PPQ),
+                kind: ClipKind::Midi(MidiClip::default()),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+        studio.next_id = 3;
+        studio.create_empty_midi_clip_at(1, 0.0);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1, "nothing added");
+        assert_eq!(studio.project.tracks[0].clips[0].id, 2, "nothing replaced");
+        let error = studio.error.as_deref().unwrap_or_default();
+        assert!(error.contains("next free bar is bar 2"), "{error}");
+
+        // The next bar is free, so a click there creates a second clip.
+        studio.error = None;
+        studio.create_empty_midi_clip_at(1, 4.0 * studio.zoom);
+        assert_eq!(studio.project.tracks[0].clips.len(), 2);
+        assert_eq!(studio.project.tracks[0].clips[1].start.ticks(), 4 * PPQ);
+    }
+
+    #[test]
+    fn new_clip_survives_resize_delete_recreate_and_note_entry() {
+        let mut studio = midi_studio("lifecycle", TimeSignature::default());
+        studio.create_empty_midi_clip_at(1, 0.0);
+        let id = studio.project.tracks[0].clips[0].id;
+        studio.apply_clip_trim(id, ClipTrimEdge::Right, -PPQ);
+        assert_eq!(studio.project.tracks[0].clips[0].duration.ticks(), 3 * PPQ);
+        studio.selected_clip = Some(id);
+        studio.arrangement_selection = vec![id];
+        studio.delete_selected_clip();
+        assert!(studio.project.tracks[0].clips.is_empty());
+        studio.create_empty_midi_clip_at(1, 0.0);
+        let recreated = studio.project.tracks[0].clips[0].id;
+        assert_ne!(recreated, id);
+        let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
+            panic!("midi clip");
+        };
+        midi.notes.push(MidiNote {
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            velocity: 100,
+            muted: false,
+        });
+        assert_eq!(midi.notes.len(), 1);
+    }
+
+    fn timed_frame(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1100.0, 480.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .show(ctx, |ui| studio.studio_arrangement(ui));
+            },
+        );
+    }
+
+    #[test]
+    fn double_click_on_an_empty_midi_lane_creates_selects_and_opens_the_clip() {
+        let ctx = eg_test_context();
+        let mut studio = empty_studio("double-click");
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.zoom = 56.0;
+        studio.snap = false;
+        studio.next_id = 2;
+        studio.history = ProjectHistory::new(&studio.project);
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![click(false)], 0.15);
+        timed_frame(&ctx, &mut studio, vec![click(true)], 0.20);
+        timed_frame(&ctx, &mut studio, vec![click(false)], 0.25);
+        let clips = &studio.project.tracks[0].clips;
+        assert_eq!(clips.len(), 1, "one gesture, one clip");
+        assert_eq!(
+            clips[0].start.ticks(),
+            (120.0_f32 / 56.0 * PPQ as f32).round() as i64
+        );
+        assert_eq!(clips[0].duration.ticks(), 4 * PPQ);
+        assert_eq!(studio.selected_clip, Some(clips[0].id));
+        assert_eq!(studio.detail, Detail::Clip);
+
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        assert!(studio.history.can_undo());
+        let selection = studio.editor_selection();
+        studio.history.undo(&mut studio.project, selection);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        let selection = studio.editor_selection();
+        studio.history.redo(&mut studio.project, selection);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+    }
+
+    fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn hover_selects_the_lane_channel_but_a_drag_keeps_its_target() {
+        let ctx = eg_test_context();
+        let mut studio = empty_studio("hover");
+        studio.project.tracks.push(Track::new(1, "One", TrackKind::Midi));
+        studio.project.tracks.push(Track::new(3, "Two", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let second = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 3_u64)))
+            .unwrap()
+            .rect;
+        // The lane rect is as wide as the whole song; hover inside the
+        // visible viewport, at a point over the second row.
+        let second_point = Pos2::new(700.0, second.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(second_point)],
+            0.10,
+        );
+        assert_eq!(studio.selected_track, Some(3));
+        // Press on the second lane, then cross back over the first: the
+        // active gesture owns the channel until the button is released.
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![pointer_button(second_point, true)],
+            0.20,
+        );
+        let first = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let first_point = Pos2::new(700.0, first.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(first_point)],
+            0.30,
+        );
+        assert_eq!(studio.selected_track, Some(3), "drag keeps its channel");
+        timed_frame(&ctx, &mut studio, vec![pointer_button(first_point, false)], 0.40);
+        // After release, the lane under the pointer is selected again.
+        timed_frame(&ctx, &mut studio, vec![], 0.50);
+        assert_eq!(studio.selected_track, Some(1));
+    }
+}

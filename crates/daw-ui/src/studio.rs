@@ -116,6 +116,14 @@ enum Detail {
     Mixer,
 }
 
+/// What File → New Project (or the demo entry) installs once unsaved work
+/// is protected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewProjectTarget {
+    Blank,
+    Demo,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowserSection {
     Factory,
@@ -235,6 +243,10 @@ pub struct Studio {
     /// Media copies made when a template was instantiated. A collected save
     /// folds them into the new project folder.
     template_instance: Option<PathBuf>,
+    /// New Project target waiting on the save / discard / cancel prompt.
+    new_project_prompt: Option<NewProjectTarget>,
+    /// New Project that starts only after an in-flight save succeeds.
+    pending_after_save: Option<NewProjectTarget>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
     media_transport: Option<(u32, MediaTransport)>,
@@ -1019,21 +1031,35 @@ impl Studio {
         install_midnight_ember_theme(&cc.egui_ctx);
         cc.egui_ctx
             .options_mut(|options| options.zoom_with_keyboard = false);
-        let mut studio = Self::with_sample_rate(48_000);
+        // An ordinary launch starts on an empty project. A deliberately
+        // selected default template is applied at handoff, and the demo song
+        // only opens through its explicit menu entry or --demo.
+        let mut studio = Self::with_project(48_000, Self::empty_project());
         studio.plugin_autoload = true;
         studio
     }
 
+    /// Populated fixture for tests that exercise editing on real clips. The
+    /// app itself starts empty through `new_deferred`.
+    #[cfg(test)]
     fn with_sample_rate(sample_rate: u32) -> Self {
-        let settings = AppSettings::load(default_config_dir());
-        let grid = load_arrange_grid();
-        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
-            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
-        let (duration, step_pref_result) = StepDivision::load(&settings, grid);
-        let automation_record_mode = settings.automation_record_mode;
-        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
-        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
-        let mut project = Project::new("Untitled Session", Tempo::default());
+        Self::with_project(sample_rate, Self::demo_project())
+    }
+
+    /// The ordinary empty project: no tracks, clips or notes. The Master
+    /// channel belongs to the model, so it is always available.
+    fn empty_project() -> Project {
+        let mut project = Project::new("Untitled", Tempo::default());
+        project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
+        project.session = None;
+        project.prepare_session().expect("valid empty Session");
+        project
+    }
+
+    /// The built-in example song. Only an explicit choice (the demo menu
+    /// entry, --demo, or a test exercising populated editing) builds it.
+    fn demo_project() -> Project {
+        let mut project = Project::new("Demo Song", Tempo::default());
         project.global_scale = Some(ScaleDefinition::new(PitchClass::C, ScaleMode::Major));
         let mut track = Track::new(1, "Demo Sine Synth", TrackKind::Midi);
         let pitches = [60, 64, 67, 72, 67, 64, 62, 60];
@@ -1127,14 +1153,34 @@ impl Studio {
         });
         project.tracks.push(chords);
 
+        project.session = None;
+        project.prepare_session().expect("valid demo Session");
+        project
+    }
+
+    fn with_project(sample_rate: u32, project: Project) -> Self {
+        let settings = AppSettings::load(default_config_dir());
+        let grid = load_arrange_grid();
+        let arrange_grid_mode = read_pref(settings.config_dir.as_deref(), EditorGridMode::FILE)
+            .map_or_else(EditorGridMode::default, |text| EditorGridMode::parse(&text));
+        let (duration, step_pref_result) = StepDivision::load(&settings, grid);
+        let automation_record_mode = settings.automation_record_mode;
+        let piano_quantize = PianoQuantizePrefs::load(settings.config_dir.as_deref());
+        let plugin_manager = PluginManager::load(settings.config_dir.as_deref());
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
-        project.session = None;
-        project.prepare_session().expect("valid starter Session");
         let next_id = project.next_object_id().unwrap();
         let midi_ports = load_midi_ports(settings.config_dir.as_deref());
         let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
+        // An empty project selects nothing; a populated one starts on its
+        // first track and clip.
+        let selected_track = project.tracks.first().map(|track| track.id);
+        let selected_clip = project
+            .tracks
+            .first()
+            .and_then(|track| track.clips.first())
+            .map(|clip| clip.id);
         let mut studio = Self {
             history: ProjectHistory::new(&project),
             autosaved_revision: 0,
@@ -1154,6 +1200,8 @@ impl Studio {
             current_lock_dir: None,
             template_ui: None,
             template_instance: None,
+            new_project_prompt: None,
+            pending_after_save: None,
             project,
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
@@ -1291,8 +1339,8 @@ impl Studio {
             playing: false,
             watchdog_last_callbacks: 0,
             watchdog_last_change: Instant::now(),
-            selected_track: Some(1),
-            selected_clip: Some(2),
+            selected_track,
+            selected_clip,
             arrangement_selection: Vec::new(),
             next_id,
             view: if std::env::args().any(|arg| arg == "--session") {
@@ -1400,7 +1448,7 @@ impl Studio {
             error: step_pref_result
                 .err()
                 .map(|error| format!("could not remember step size: {error}")),
-            status: "ready · press ▶ to hear the built-in demo".into(),
+            status: "ready".into(),
             zoom: 56.0,
             snap: true,
             grid,
@@ -1456,11 +1504,13 @@ impl Studio {
             dirty: false,
         };
         if studio.view == View::Session {
-            studio.selected_clip = studio.project.tracks[0]
-                .session_slots
-                .values()
-                .next()
-                .map(|c| c.id);
+            studio.selected_clip = studio
+                .project
+                .tracks
+                .first()
+                .and_then(|track| track.session_slots.values().next())
+                .map(|clip| clip.id);
+            studio.selected_track = studio.project.tracks.first().map(|track| track.id);
         }
         studio
     }
@@ -4485,11 +4535,25 @@ impl Studio {
         sources
     }
 
-    /// Make a validated project current. `media` holds its decoded audio at
-    /// the Studio's sample rate; `missing` lists files that failed to decode.
+    /// Make a validated saved project current. `media` holds its decoded
+    /// audio at the Studio's sample rate; `missing` lists files that failed
+    /// to decode.
     fn install_project(
         &mut self,
         path: PathBuf,
+        project: Project,
+        media: HashMap<PathBuf, PreparedAudio>,
+        missing: Vec<crate::project_media::MissingMedia>,
+    ) {
+        self.install_project_at(Some(path), project, media, missing);
+    }
+
+    /// Make a validated project current. `path` is None for a new unsaved
+    /// project, which keeps no file identity; its autosaves are keyed by the
+    /// project name so recovery still works before the first save.
+    fn install_project_at(
+        &mut self,
+        path: Option<PathBuf>,
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
@@ -4500,7 +4564,9 @@ impl Studio {
         self.discard_template_instance();
         // A crash during an earlier collect leaves owned staging files in this
         // project's media folder; remove them as the project becomes current.
-        let _ = crate::project_media::sweep_orphaned_temporaries(&path);
+        if let Some(path) = &path {
+            let _ = crate::project_media::sweep_orphaned_temporaries(path);
+        }
         // A parked graph can keep the old workers alive until the next start.
         for runtime in self.live_plugin_runtimes.values() {
             if matches!(
@@ -4574,7 +4640,7 @@ impl Studio {
             self.clip_clipboard.clear();
         }
         self.clip_delete = None;
-        self.project_path = Some(path);
+        self.project_path = path;
         self.step_ui.editor_choice = None;
         self.next_id = self.project.next_object_id().unwrap();
         self.selected_track = self.project.tracks.first().map(|t| t.id);
@@ -4964,6 +5030,16 @@ impl Studio {
             ctx.copy_text(text);
         }
         let tool_modal = self.piano_tool_dialog.is_some();
+        // Ctrl+N works in every editor mode, including the computer MIDI
+        // keyboard, but never steals the key from a text field or a modal.
+        let command_n = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N));
+        if command_n
+            && !tool_modal
+            && !ctx.wants_keyboard_input()
+            && self.new_project_prompt.is_none()
+        {
+            self.new_project_request(NewProjectTarget::Blank);
+        }
         let command_z = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Z));
         let command_y = ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Y));
         if !tool_modal && !ctx.wants_keyboard_input() && (command_z || command_y) {
@@ -5203,6 +5279,7 @@ impl eframe::App for Studio {
         self.recover_window(ctx);
         self.sessions_window(ctx);
         self.template_window(ctx);
+        self.new_project_window(ctx);
         self.history_panel(ctx);
         self.missing_media_window(ctx);
         self.poll_midi_events();
@@ -5591,6 +5668,7 @@ include!("studio_rack_editor.rs");
 include!("studio_rack_plugins.rs");
 include!("studio_durability_tests.rs");
 include!("studio_backup_tests.rs");
+include!("studio_first_song_tests.rs");
 include!("studio_audio_health.rs");
 include!("studio_persistence.rs");
 include!("studio_missing_media.rs");

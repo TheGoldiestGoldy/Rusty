@@ -650,7 +650,169 @@ impl Studio {
             .unwrap_or_default();
     }
 
-    /// Startup: a configured default template replaces the demo project when
+    /// File → New Project and the explicit demo entry. A running take blocks
+    /// the transition; unsaved work gets a save / discard / cancel prompt
+    /// instead of being thrown away.
+    fn new_project_request(&mut self, target: NewProjectTarget) {
+        if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
+        {
+            self.error = Some("finish the active take before starting a new project.".into());
+            return;
+        }
+        if self.save_job.is_some() {
+            self.error = Some("still saving the project; try again when the save finishes.".into());
+            return;
+        }
+        if self.dirty {
+            self.new_project_prompt = Some(target);
+        } else {
+            self.perform_new_project(target);
+        }
+    }
+
+    /// After a successful save: start the New Project that was waiting, but
+    /// only if no edit arrived while the save was writing.
+    fn complete_pending_new_project(&mut self) {
+        let Some(target) = self.pending_after_save.take() else {
+            return;
+        };
+        if self.dirty {
+            self.error = Some(
+                "new project cancelled: edits arrived while saving and are still unsaved.".into(),
+            );
+            return;
+        }
+        self.perform_new_project(target);
+    }
+
+    fn perform_new_project(&mut self, target: NewProjectTarget) {
+        match target {
+            NewProjectTarget::Blank => {
+                self.install_unsaved_project(Self::empty_project());
+                self.status = "new project · add a midi track to start".into();
+            }
+            NewProjectTarget::Demo => {
+                self.install_unsaved_project(Self::demo_project());
+                self.status = "demo song · save as to keep your changes".into();
+            }
+        }
+    }
+
+    /// Install a fresh unsaved project through the same path as a saved one,
+    /// then drop every gesture, job and meter that belonged to the project it
+    /// replaced. Configuration (devices, settings, templates) is untouched.
+    fn install_unsaved_project(&mut self, project: Project) {
+        self.install_project_at(None, project, HashMap::new(), Vec::new());
+        self.new_project_prompt = None;
+        self.pending_after_save = None;
+        self.arrange_gesture = None;
+        self.ruler_gesture = None;
+        self.loop_drag = None;
+        self.punch_drag = None;
+        self.clip_drag_preview = None;
+        self.clip_drag_origin_x = None;
+        self.clip_gesture_snap = None;
+        self.clip_resize_drag = None;
+        self.clip_resize_preview = None;
+        self.queued_arrange_zoom = None;
+        self.piano_note_drag = None;
+        self.automation_drag = None;
+        self.automation_gesture = None;
+        self.crossfade_drag = None;
+        self.time_selection = None;
+        self.pending_arrangement_seek = None;
+        self.seek_preview_frame = None;
+        self.track_delete = None;
+        self.clip_delete = None;
+        self.slice_dialog = None;
+        self.piano_tool_dialog = None;
+        self.track_meters.clear();
+        self.track_rms_meters.clear();
+        self.track_clips.clear();
+        self.master_meter_left = EgMeter::default();
+        self.master_meter_right = EgMeter::default();
+        self.master_clip = false;
+        self.scope_samples.clear();
+        self.computer_keyboard_release_all();
+        self.dirty = false;
+        self.write_own_lock();
+    }
+
+    /// The unsaved-work prompt for New Project. Save waits for the real save
+    /// result, so a failed or cancelled save keeps every edit and autosave.
+    fn new_project_window(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.new_project_prompt else {
+            return;
+        };
+        let mut choice = None;
+        egui::Modal::new(egui::Id::new("new_project_prompt")).show(ctx, |ui| {
+            ui.set_min_width(380.0);
+            ui.label(
+                egui::RichText::new("unsaved changes")
+                    .font(eg_display(15.0))
+                    .color(EG_BONE),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "save \"{}\" before opening {}?",
+                    self.project.name,
+                    match target {
+                        NewProjectTarget::Blank => "a new project",
+                        NewProjectTarget::Demo => "the demo song",
+                    }
+                ))
+                .font(eg_mono(10.5))
+                .color(EG_ASH),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(egui::Button::new("save"))
+                    .help("SAVE", "save this project, then start the new one.")
+                    .clicked()
+                {
+                    choice = Some("save");
+                }
+                if ui
+                    .add(egui::Button::new("discard"))
+                    .help("DISCARD", "leave these edits unsaved. the recovery autosave stays on disk.")
+                    .clicked()
+                {
+                    choice = Some("discard");
+                }
+                if ui
+                    .add(egui::Button::new("cancel"))
+                    .help("CANCEL", "keep this project and every edit.")
+                    .clicked()
+                {
+                    choice = Some("cancel");
+                }
+            });
+        });
+        if choice.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            choice = Some("cancel");
+        }
+        match choice {
+            Some("save") => {
+                self.new_project_prompt = None;
+                self.pending_after_save = Some(target);
+                self.save_project(false);
+                if self.save_job.is_none() {
+                    // The picker was cancelled or the save was refused.
+                    self.pending_after_save = None;
+                }
+            }
+            Some("discard") => {
+                self.new_project_prompt = None;
+                self.perform_new_project(target);
+            }
+            Some("cancel") => self.new_project_prompt = None,
+            _ => {}
+        }
+    }
+
+    /// Startup: a configured default template replaces the empty project when
     /// no project was opened from the command line.
     fn open_default_template_if_set(&mut self) {
         if self.project_path.is_some() || self.settings.default_template.is_empty() {
@@ -1087,8 +1249,10 @@ impl Studio {
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();
+                self.complete_pending_new_project();
             }
             Err(error) => {
+                self.pending_after_save = None;
                 self.status = "operation failed".into();
                 self.error = Some(error);
             }
