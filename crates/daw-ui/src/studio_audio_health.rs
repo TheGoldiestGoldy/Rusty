@@ -334,12 +334,19 @@ fn buffer_report(
     let mut parts = Vec::new();
     match info.buffer_selection {
         BufferSelection::Unsupported { requested: wanted, min, max } => {
-            parts.push(match configured {
+            let mut text = match configured {
                 Some(configured) if configured != wanted => format!(
-                    "set {configured}, asked {wanted}: neither offered ({min}-{max}), using the backend default"
+                    "set {configured}, asked {wanted}: neither offered ({min}-{max})"
                 ),
-                _ => format!("set {wanted} not offered ({min}-{max}), using the backend default"),
-            });
+                _ => format!("set {wanted} not offered ({min}-{max})"),
+            };
+            // The backend opens at its own default; name that period so the
+            // callback size cannot be mistaken for it.
+            match negotiated {
+                Some(negotiated) => text.push_str(&format!(", backend default {negotiated}")),
+                None => text.push_str(", using the backend default"),
+            }
+            parts.push(text);
         }
         BufferSelection::Unknown => parts.push(match negotiated {
             Some(negotiated) => format!("period unknown, backend reports {negotiated}"),
@@ -1557,15 +1564,17 @@ mod audio_health_tests {
             "set 32 not offered (64-1024), using the backend default · callback pending"
         );
         // Pulse transforms the request before selection: the saved value must
-        // survive even when the transformed request is the one refused.
+        // survive even when the transformed request is the one refused, and
+        // the backend's own default period is named so the callback size
+        // cannot be mistaken for it.
         assert_eq!(
             buffer_report(
-                &buffer_info(BufferSelection::Unsupported { requested: 256, min: 512, max: 4096 }, None, None),
+                &buffer_info(BufferSelection::Unsupported { requested: 256, min: 512, max: 4096 }, None, Some(1024)),
                 Some(32),
-                None,
+                Some((1024, 1024)),
                 false
             ),
-            "set 32, asked 256: neither offered (512-4096), using the backend default · callback pending"
+            "set 32, asked 256: neither offered (512-4096), backend default 1024 · callback 1024"
         );
         // A historical range is labelled when the stream has stopped.
         assert_eq!(
