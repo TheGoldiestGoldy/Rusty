@@ -5280,7 +5280,6 @@ impl eframe::App for Studio {
         self.poll_arrangement_export();
         self.arrangement_export_window(ctx);
         self.poll_track_print();
-        self.poll_save(ctx);
         self.poll_autosave(ctx);
         self.recover_window(ctx);
         self.sessions_window(ctx);
@@ -5464,6 +5463,10 @@ impl eframe::App for Studio {
         self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
+        // Transport input is dispatched before a completed save can install a
+        // pending New Project. A Record click on this frame must win the
+        // take guard rather than recording into the replacement project.
+        self.poll_save(ctx);
         self.footer(ctx);
         // Side panel first, so the browser spans both the arrangement and
         // editor instead of being clipped above the detail panel.

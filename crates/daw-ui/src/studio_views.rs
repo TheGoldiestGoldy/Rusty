@@ -1766,6 +1766,7 @@ impl Studio {
                     Vec2::new(width, height), Sense::click_and_drag()
                 );
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
+                    self.pending_empty_lane_seek = None;
                     band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
@@ -1876,6 +1877,7 @@ impl Studio {
                     help_at(ui, head_rect, "TRACK",
                         "click selects, shift adds, drag reorders. double-click opens its channel.");
                     if head_response.clicked() {
+                        self.pending_empty_lane_seek = None;
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
                     }
@@ -1883,6 +1885,7 @@ impl Studio {
                         open_channel = Some(track.id);
                     }
                     if head_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         header_drag = Some(track.id);
                     }
                     painter.line_segment(
@@ -1905,6 +1908,7 @@ impl Studio {
                     let lane_response = ui.interact(lane,
                         egui::Id::new(("arrangement_track_lane", track.id)), Sense::click_and_drag());
                     if lane_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         band_start = ui.input(|input| input.pointer.press_origin());
                     }
                     let id = track.id;
@@ -1979,6 +1983,8 @@ impl Studio {
                                     } else {
                                         seek_to = Some(frame);
                                     }
+                                } else {
+                                    self.pending_empty_lane_seek = None;
                                 }
                             }
                         }
@@ -3039,8 +3045,10 @@ impl Studio {
         if let Some((track, x)) = midi_clip_request {
             self.create_empty_midi_clip_at(track, x);
         } else if let Some((track, clip, toggle)) = clip_click {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, toggle, false);
         } else if let Some((track, clip, keep_group)) = drag_selection {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();

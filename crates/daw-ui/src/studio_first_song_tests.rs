@@ -555,6 +555,18 @@ mod first_song_tests {
         assert!(studio.pending_empty_lane_seek.is_none());
     }
 
+    #[test]
+    fn competing_project_or_view_transition_cancels_pending_midi_seek() {
+        let mut studio = midi_studio("cancel-pending-seek", TimeSignature::default());
+        studio.pending_empty_lane_seek = Some((12_345, 99.0));
+        studio.new_project_request(NewProjectTarget::Blank);
+        assert!(studio.pending_empty_lane_seek.is_none());
+
+        studio.pending_empty_lane_seek = Some((12_345, 99.0));
+        studio.change_view(View::Session);
+        assert!(studio.pending_empty_lane_seek.is_none());
+    }
+
     fn pointer_button(pos: Pos2, pressed: bool) -> egui::Event {
         egui::Event::PointerButton {
             pos,

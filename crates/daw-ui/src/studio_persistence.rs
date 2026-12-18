@@ -654,6 +654,7 @@ impl Studio {
     /// the transition; unsaved work gets a save / discard / cancel prompt
     /// instead of being thrown away.
     fn new_project_request(&mut self, target: NewProjectTarget) {
+        self.pending_empty_lane_seek = None;
         if self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some()
         {
             self.error = Some("finish the active take before starting a new project.".into());
