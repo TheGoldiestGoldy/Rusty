@@ -13,6 +13,7 @@ const PIANO_GRIDS: [PianoGrid; 4] = [
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PianoQuantizePrefs {
+    division: EditDivision,
     strength: u8,
     swing: u8,
     part: QuantizePart,
@@ -23,6 +24,7 @@ impl Default for PianoQuantizePrefs {
     fn default() -> Self {
         let settings = QuantizeSettings::default();
         Self {
+            division: EditDivision::Sixteenth,
             strength: settings.strength_percent,
             swing: settings.swing_percent,
             part: settings.part,
@@ -39,6 +41,11 @@ impl PianoQuantizePrefs {
         if let Some(value) = read_pref(dir, Self::FILE)
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         {
+            if let Some(division) = value["division"].as_str().and_then(EditDivision::parse)
+                && division != EditDivision::Half
+            {
+                prefs.division = division;
+            }
             if let Some(strength) = value["strength"].as_u64() {
                 prefs.strength = strength.min(100) as u8;
             }
@@ -59,6 +66,7 @@ impl PianoQuantizePrefs {
         settings.save(
             Self::FILE,
             &serde_json::json!({
+                "division": self.division.label(),
                 "strength": self.strength,
                 "swing": self.swing,
                 "part": self.part,
@@ -129,19 +137,12 @@ struct PianoNotePatch {
 }
 
 impl PianoNotePatch {
-    fn apply(self, clip: &mut Clip) -> (bool, Vec<PianoNoteId>) {
-        let ClipKind::Midi(midi) = &mut clip.kind else {
-            return (false, Vec::new());
-        };
-        let note_id = |index| PianoNoteId {
-            clip: clip.id,
-            index,
-        };
+    fn proposed_duration(&self, clip: &Clip, resizing: bool) -> i64 {
+        let ClipKind::Midi(midi) = &clip.kind else { return clip.duration.ticks() };
         let before = self.indices.iter().map(|&index| &midi.notes[index]);
-        if before.clone().eq(self.output.iter()) {
-            return (false, self.indices.into_iter().map(note_id).collect());
-        }
-        let edited_end = if self.indices.len() == self.output.len() {
+        let edited_end = if resizing {
+            self.output.first()
+        } else if self.indices.len() == self.output.len() {
             before
                 .zip(&self.output)
                 .filter_map(|(old, new)| (note_end(new) > note_end(old)).then_some(new))
@@ -153,10 +154,21 @@ impl PianoNotePatch {
                 .max_by_key(|note| note_end(note))
                 .filter(|note| note_end(note) > old_end)
         };
-        clip.duration = MusicalTime::from_ticks(clip_ticks_after_note_edit(
-            clip.duration.ticks(),
-            edited_end,
-        ));
+        clip_ticks_after_note_edit(clip.duration.ticks(), edited_end)
+    }
+
+    fn apply(self, clip: &mut Clip) -> (bool, Vec<PianoNoteId>) {
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return (false, Vec::new());
+        };
+        let note_id = |index| PianoNoteId {
+            clip: clip.id,
+            index,
+        };
+        let before = self.indices.iter().map(|&index| &midi.notes[index]);
+        if before.eq(self.output.iter()) {
+            return (false, self.indices.into_iter().map(note_id).collect());
+        }
         if self.indices.len() == self.output.len() {
             for (&index, note) in self.indices.iter().zip(self.output) {
                 midi.notes[index] = note;
@@ -191,6 +203,13 @@ impl Studio {
             .find(|clip| clip.id == id)
     }
 
+    fn piano_growth_conflict(&self, id: u64, end: i64) -> bool {
+        let Some(clip) = self.piano_clip(id) else { return false };
+        let old = clip.duration.ticks();
+        end > old && matches!(&clip.kind, ClipKind::Midi(midi) if midi.notes.iter()
+            .any(|note| (old..end).contains(&note.start.ticks())))
+    }
+
     fn piano_note(&self, id: PianoNoteId) -> Option<MidiNote> {
         let ClipKind::Midi(midi) = &self.piano_clip(id.clip)?.kind else {
             return None;
@@ -201,6 +220,12 @@ impl Studio {
     /// Gather the complete edit before writing anything. An error on one
     /// owner leaves every owner alone; a successful edit restarts once.
     fn apply_piano_edit(&mut self, roll: &PianoRoll, edit: PianoEdit) -> bool {
+        if self.view == View::Arrangement && self.project.tracks.iter().any(|track| {
+            track.frozen.is_some() && track.clips.iter().any(|clip| roll.clips.iter().any(|range| range.id == clip.id))
+        }) {
+            self.error = Some("unfreeze the track before editing its notes.".into());
+            return false;
+        }
         if self.piano_edit_protected(roll) {
             self.error = Some(
                 "recorded session clips can't be edited yet. delete the clip and record the performance again."
@@ -240,6 +265,9 @@ impl Studio {
         let mut patches = BTreeMap::<u64, PianoNotePatch>::new();
         let mut pasted_span = None;
         let mut moved_span_delta = None;
+        let resizing = matches!(&edit, PianoEdit::Resize(..));
+        let precision_edit = matches!(&edit, PianoEdit::Resize(..) | PianoEdit::Positions(_)
+            | PianoEdit::Transform(PianoTool::Quantize(_)));
         let placement = match &edit {
             PianoEdit::Paste(..) => Some("paste"),
             PianoEdit::Semitones(_) => Some("transpose"),
@@ -450,6 +478,21 @@ impl Studio {
                 }
             }
         }
+        // A clip has one shared right edge. Reject the entire transaction
+        // before any owner is written if growth would uncover a hidden onset.
+        let mut durations = BTreeMap::new();
+        for (&id, patch) in &patches {
+            let Some(clip) = self.piano_clip(id) else { return false };
+            let mut end = patch.proposed_duration(clip, resizing);
+            if let Some(span) = pasted_span {
+                end = end.max(span.end.saturating_sub(roll.clip_offset(id)));
+            }
+            if precision_edit && self.piano_growth_conflict(id, end) {
+                self.error = Some("edit would reveal a trimmed note. extend the clip first.".into());
+                return false;
+            }
+            durations.insert(id, end);
+        }
         let mut changed = false;
         let mut selection = BTreeSet::new();
         for clip in self
@@ -459,13 +502,10 @@ impl Studio {
             .flat_map(Track::all_clips_mut)
         {
             if let Some(patch) = patches.remove(&clip.id) {
+                let end = MusicalTime::from_ticks(durations[&clip.id]);
+                changed |= end != clip.duration;
+                clip.duration = end;
                 let (modified, ids) = patch.apply(clip);
-                if modified && let Some(span) = pasted_span {
-                    // The last note can end before the trailing rest, or extend
-                    // past the band. Keep both in the owning clip's local time.
-                    let end = span.end.saturating_sub(roll.clip_offset(clip.id));
-                    clip.duration = clip.duration.max(MusicalTime::from_ticks(end));
-                }
                 changed |= modified;
                 selection.extend(ids);
             }
@@ -539,7 +579,7 @@ impl Studio {
                     notes,
                     None,
                     QuantizeSettings {
-                        grid_ticks: self.piano_grid.ticks(),
+                        grid_ticks: prefs.division.ticks(),
                         strength_percent: prefs.strength,
                         swing_percent: prefs.swing,
                         part: prefs.part,
@@ -548,7 +588,9 @@ impl Studio {
                         seed: id,
                     },
                     roll.clip_offset(id),
-                    tempo_at,
+                    |tick| self.project.tempo_map
+                        .bpm_at(MusicalTime::from_ticks(origin.saturating_add(tick).max(0)))
+                        .unwrap_or(tempo),
                 ),
                 PianoTool::Legato => note_tools::legato(notes, None),
                 PianoTool::Length(length) => note_tools::set_length(notes, None, length),
@@ -696,6 +738,9 @@ impl Studio {
         if !self.midi_detail_has_keys(ctx) {
             return false;
         }
+        if self.piano_note_drag.is_some() && note_command {
+            return true;
+        }
         if self.piano_selection_has_captured() {
             if note_command {
                 self.error = Some(
@@ -712,7 +757,7 @@ impl Studio {
         }
         let Some(clip) = self.piano_editable_clip() else {
             // Hidden notes cannot take Delete, but neither can the parent clip.
-            return delete_key;
+            return delete_key || time_nudge;
         };
         let clip_id = clip.id;
         if delete_key && !delete {
@@ -758,7 +803,7 @@ impl Studio {
         } else if transpose != 0 {
             PianoEdit::Semitones(transpose as i16)
         } else if time_nudge {
-            let step = if modifiers.shift {
+            let step = if modifiers.shift || !self.piano_snap {
                 1
             } else {
                 self.effective_piano_division().ticks()
@@ -1034,7 +1079,7 @@ impl Studio {
     }
 
     fn piano_tools_menu(&mut self, ui: &mut egui::Ui, active: u64) -> Option<PianoEdit> {
-        let grid = self.piano_grid;
+        let grid = PianoGrid::Sixteenth;
         let mut edit = None;
         ui.menu_button(eg_legend("TOOLS"), |ui| { eg_menu_body(ui);
             let button = |ui: &mut egui::Ui, title, help| {
@@ -1065,7 +1110,7 @@ impl Studio {
             ui.separator();
             for (title, help, tool) in [
                 ("legato", "end each note at the next distinct onset.", PianoTool::Legato),
-                ("length to grid", "set target note lengths to the current grid step.", PianoTool::Length(grid.ticks())),
+                ("length to grid", "set target note lengths to the current grid step.", PianoTool::Length(self.effective_piano_division().ticks())),
                 ("length ×2", "double the target note lengths.", PianoTool::ScaleLength(2, 1)),
                 ("length ×½", "halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
                 ("reverse", "reverse target notes within their phrase's time span.", PianoTool::Reverse),
@@ -1097,7 +1142,6 @@ impl Studio {
         if self.detail != Detail::Clip || self.selected_clip != Some(active) {
             return;
         }
-        let grid = self.piano_grid;
         let response = egui::Modal::new(egui::Id::new("piano_tool_dialog")).show(ctx, |ui| {
             ui.set_min_width(310.0);
             match &mut dialog {
@@ -1110,7 +1154,7 @@ impl Studio {
                             self.piano_selection.len()
                         ));
                     }
-                    piano_tool_controls(ui, tool, grid);
+                    piano_tool_controls(ui, tool);
                 }
                 PianoToolDialog::Stamp(stamp) => {
                     piano_tool_heading(ui, "CHORD STAMP");
@@ -1277,12 +1321,20 @@ fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
         .help("RATE", "time between adjacent steps.");
 }
 
-fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid) {
+fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
     match tool {
         PianoTool::Quantize(prefs) => {
             piano_tool_heading(ui, "QUANTIZE");
-            ui.label(format!("grid {}", grid.label()))
-                .help("GRID", "uses the piano roll grid.");
+            egui::ComboBox::from_id_salt("quantize_division")
+                .selected_text(prefs.division.label())
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
+                    for division in EditDivision::ALL.into_iter().skip(1) {
+                        ui.selectable_value(&mut prefs.division, division, division.label());
+                    }
+                })
+                .response
+                .help("QUANTIZE DIVISION", "choose the spacing for quantize, independent of the drawing grid.");
             ui.horizontal(|ui| {
                 eg_param_knob_u8(ui, "q-strength", &mut prefs.strength, 0..=100, PianoQuantizePrefs::default().strength, "strength", "%")
                     .help(
@@ -1489,6 +1541,234 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
 
 #[cfg(test)]
 mod piano_tool_tests {
+    #[test]
+    fn precision_dense_preview_checks_each_owner_once() {
+        let mut studio = studio_with_open_clips();
+        for track in studio.project.tracks.iter_mut().take(2) {
+            let clip = &mut track.clips[0];
+            clip.duration = MusicalTime::from_ticks(5000);
+            clip.kind = ClipKind::Midi(MidiClip::new((0..5000)
+                .map(|tick| test_note(60,tick,1)).collect()));
+        }
+        let roll = open_roll(&studio);
+        studio.piano_selection = roll.notes.keys().copied().collect();
+        let positions = studio.piano_positions(&roll,5001,|p| p);
+        assert_eq!(positions.len(),10000);
+        let mut checks = vec![];
+        assert!(!studio.piano_move_conflicts(&positions, |clip,end| {
+            checks.push((clip,end));
+            studio.piano_growth_conflict(clip,end)
+        }));
+        checks.sort_unstable();
+        assert_eq!(checks.len(),2);
+        assert_eq!(checks,[(2,10001),(4,10001)]);
+    }
+
+    #[test]
+    fn precision_growth_rejects_revealing_hidden_onsets() {
+        for resize in [true, false] {
+            let mut studio = studio_with_open_clips();
+            let clip = &mut studio.project.tracks[1].clips[0];
+            clip.duration = MusicalTime::from_ticks(362);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(64,242,120),test_note(65,364,30)]));
+            let roll = open_roll(&studio);
+            studio.select_note(FIRST,false);
+            studio.select_note(SECOND,true);
+            let before = studio.project.clone();
+            let edit = if resize { PianoEdit::Resize(SECOND,125) }
+                else { PianoEdit::Positions(studio.piano_positions(&roll,5,|p| p)) };
+            assert!(!studio.apply_piano_edit(&roll,edit));
+            assert_eq!(studio.project,before);
+            assert!(studio.apply_piano_edit(&roll,PianoEdit::Resize(SECOND,122)));
+            assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(),364);
+            assert!(!open_roll(&studio).notes.contains_key(&PianoNoteId {clip:4,index:1}));
+        }
+    }
+
+    #[test]
+    fn precision_free_preview_commit_and_cancel() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        for (cancel, resize, delta) in [(true,false,2.5), (false,false,2.5), (true,true,2.5), (false,true,0.0), (false,true,2.5)] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.choose_piano_division(EditDivision::TwoFiftySixth);
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            let target = &mut studio.project.tracks[0].clips[0];
+            target.start = MusicalTime::from_ticks(960);
+            target.duration = MusicalTime::from_ticks(if resize {362} else {960});
+            target.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, 242, 480)]));
+            studio.history = ProjectHistory::new(&studio.project);
+            prime_editor(&mut studio, &ctx);
+            let before = studio.project.clone();
+            let rect = note_rects(&editor_frame(&mut studio,&ctx,vec![]))[0];
+            let builds = studio.precision_graph_builds;
+            let start = if resize { rect.right_center() - Vec2::new(1.0,0.0) } else { rect.center() };
+            let end = start + Vec2::new(delta, 0.0);
+            // Engage egui's drag threshold before settling on a five-tick displacement.
+            for event in [Event::PointerMoved(start), button(start,true), Event::PointerMoved(start + Vec2::new(10.0,0.0))] {
+                let _ = editor_frame(&mut studio,&ctx,vec![event]);
+            }
+            if resize && !cancel {
+                let _ = editor_frame(&mut studio,&ctx,vec![Event::Cut]);
+                assert_eq!(starts(&studio,clip),[242], "cut must not change drag ownership");
+            }
+            let preview = editor_frame(&mut studio,&ctx,vec![Event::PointerMoved(end)]);
+            let shown = note_rects(&preview)[0];
+            assert!((shown.right() - rect.right() - delta).abs() < 0.1);
+            assert_eq!(studio.project,before);
+            let mut events = vec![button(end,false)];
+            if cancel {
+                events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let _ = editor_frame(&mut studio,&ctx,events);
+            if cancel || delta == 0.0 {
+                assert_eq!(studio.precision_graph_builds,builds);
+                assert_eq!(studio.project,before);
+                assert_eq!(starts(&studio,clip),[242]);
+                observe_frame(&mut studio);
+                assert!(!studio.history.can_undo());
+            } else {
+                if resize {
+                    assert_eq!(studio.piano_note(FIRST).unwrap().duration.ticks(),125);
+                    assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(),367);
+                } else {
+                    assert_eq!(starts(&studio,clip),[247]);
+                }
+                verify_one_undo(&mut studio,&before);
+            }
+        }
+    }
+
+    #[test]
+    fn precision_group_growth_ignores_trimmed_notes() {
+        let mut studio = studio_with_open_clips();
+        studio.project.tracks[1].clips[0].duration = MusicalTime::from_ticks(589);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.select_note(FIRST,false);
+        studio.select_note(SECOND,true);
+        let before = studio.project.clone();
+        key(&mut studio, egui::Key::ArrowRight, egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+        assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(),590);
+        assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(),3*PPQ);
+        assert!(!open_roll(&studio).notes.contains_key(&TRIMMED));
+        verify_one_undo(&mut studio,&before);
+    }
+
+    #[test]
+    fn precision_view_changes_preserve_playback_and_export() {
+        fn render(studio: &mut Studio) -> (Vec<u64>, Vec<u32>) {
+            let onsets: Vec<_> = studio.compiled_midi_events().into_iter()
+                .filter_map(|(frame, command)| matches!(command, EngineCommand::NoteOn { .. }).then_some(frame))
+                .collect();
+            assert!(!onsets.is_empty());
+            let schedule = studio.compiled_arrangement_schedule();
+            let frames = studio.tick_to_frame(4 * PPQ);
+            let path = std::env::temp_dir().join(format!("rusty-precision-{}.wav", std::process::id()));
+            let export = studio.compiled_graph_with_live(false).unwrap();
+            assert!(render_mix_to_wav(export, &schedule, frames, &path, 48000).unwrap() > 0.0);
+            let pcm: Vec<_> = hound::WavReader::open(&path).unwrap().into_samples::<f32>()
+                .map(|s| s.unwrap().to_bits()).collect();
+            fs::remove_file(path).unwrap();
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0; 442];
+            for expected in pcm.chunks(block.len()) {
+                let played = &mut block[..expected.len()];
+                engine.process_interleaved(played, 2);
+                assert!(played.iter().map(|s| s.to_bits()).eq(expected.iter().copied()));
+            }
+            (onsets, pcm)
+        }
+        let mut studio = studio_with_open_clips();
+        studio.project.metronome_enabled = false;
+        let mut random = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Random);
+        random.uid = 123;
+        studio.project.tracks[0].midi_effects = vec![random];
+        studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(137);
+        studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        studio.project.tempo_map.insert(MusicalTime::from_ticks(3840),Tempo::from_bpm(140.0).unwrap()).unwrap();
+        studio.project.tempo_map.set_ramp(MusicalTime::ZERO,true);
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(1,TimeSignature::new(7,8).unwrap()));
+        let before = render(&mut studio);
+        let project = studio.project.clone();
+        let revision = studio.sequencer_revision;
+        let builds = studio.precision_graph_builds;
+        let prefs = studio.piano_quantize;
+        studio.choose_piano_division(EditDivision::TwoFiftySixth);
+        studio.piano_grid_mode = EditorGridMode::Adaptive;
+        studio.piano_snap = false;
+        studio.piano_zoom = 512.0;
+        studio.select_note(SECOND,false);
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        prime_editor(&mut studio,&ctx);
+        studio.open_piano_tool(4,PianoToolDialog::Transform(PianoTool::Quantize(PianoQuantizePrefs {
+            division: EditDivision::SixtyFourth, ..prefs
+        })));
+        for events in [vec![], vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]] {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| studio.draw_piano_tool_dialog(ctx));
+        }
+        assert!(studio.piano_tool_dialog.is_none());
+        assert_eq!(studio.piano_quantize,prefs);
+        assert_eq!(studio.project,project);
+        assert_eq!(studio.sequencer_revision,revision);
+        assert_eq!(studio.precision_graph_builds,builds);
+        let after = render(&mut studio);
+        assert_eq!(before.0,after.0);
+        assert!(before.1 == after.1);
+        let old = daw_core::migrate::load_project_bytes(include_bytes!("test_data/legacy-sixteen.rusty")).unwrap().project;
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(daw_core::migrate::load_project_bytes(&bytes).unwrap().project,old);
+    }
+
+    #[test]
+    fn precision_offsets_follow_tempo_map() {
+        let at = MusicalTime::from_ticks;
+        let bpm = |b| Tempo::from_bpm(b).unwrap();
+        let mut map = daw_core::TempoMap::new(bpm(120.0));
+        assert_eq!(note_timing_reference(90,0,60), Some(120));
+        assert_eq!(note_timing_reference(145,137,60), Some(180));
+        assert_eq!(note_timing_reference(i64::MAX,i64::MAX,60), None);
+        assert_eq!(note_timing_reference(145,0,15), Some(150));
+        assert_eq!(note_timing_offset_ms(&map,0,145,150), None);
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,145,150).unwrap()), "-2.604");
+        map.insert(at(960), bpm(60.0)).unwrap();
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,970,960).unwrap()), "+10.417");
+        map = daw_core::TempoMap::new(bpm(100.0));
+        map.insert(at(3840), bpm(140.0)).unwrap();
+        map.set_ramp(at(0),true);
+        assert_eq!(map.sample_frame_at(at(1000),48000).unwrap(),28538);
+        assert_eq!(map.sample_frame_at(at(960),48000).unwrap(),27449);
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,1000,960).unwrap()), "+22.688");
+    }
+
+    #[test]
+    fn precision_quantize_humanize_endpoint() {
+        for ramp in [false, true] {
+            let mut studio = studio_with_open_clips();
+            let map = &mut studio.project.tempo_map;
+            *map = daw_core::TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+            map.insert(MusicalTime::from_ticks(3840), Tempo::from_bpm(140.0).unwrap()).unwrap();
+            map.set_ramp(MusicalTime::ZERO, ramp);
+            studio.select_note(SECOND, false);
+            let mut expected = [studio.piano_note(SECOND).unwrap()];
+            let prefs = PianoQuantizePrefs { humanize_ms: 100.0, part: QuantizePart::Both, ..Default::default() };
+            note_tools::quantize_on_grid(&mut expected, None, QuantizeSettings {
+                grid_ticks: 240, seed: 4, strength_percent: prefs.strength, swing_percent: prefs.swing,
+                part: prefs.part, humanize_after_ms: prefs.humanize_ms, tempo_bpm: 100.0,
+            }, PPQ, |tick| if ramp { 100.0 + (PPQ + tick) as f64 / 96.0 } else { 100.0 });
+            studio.apply_piano_edit(&open_roll(&studio), PianoEdit::Transform(PianoTool::Quantize(prefs)));
+            assert_eq!(studio.piano_note(SECOND).unwrap(), expected[0], "ramp {ramp}");
+        }
+    }
+
     use super::*;
 
     const FIRST: PianoNoteId = PianoNoteId { clip: 2, index: 0 };
@@ -1504,6 +1784,92 @@ mod piano_tool_tests {
             duration: MusicalTime::from_ticks(length),
             velocity: 100,
             muted: false,
+        }
+    }
+
+    #[test]
+    fn precision_offset_resize_baseline() {
+        let mut studio = studio_with_open_clips();
+        for (index, track) in studio.project.tracks.iter_mut().take(2).enumerate() {
+            let clip = &mut track.clips[0];
+            clip.start = MusicalTime::from_ticks(960 + index as i64 * 137);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60 + index as u8 * 4, if index == 0 { 2 } else { 0 }, 120)]));
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_zoom = 480.0;
+        studio.piano_snap = false;
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        prime_editor(&mut studio, &ctx);
+        let roll = open_roll(&studio);
+        assert_eq!(roll.clip_offset(4), 137);
+        let mut rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+        rects.sort_by(|a,b| a.left().total_cmp(&b.left()));
+        let press = rects[1].right_center() - Vec2::new(1.0,0.0);
+        let before = studio.project.clone();
+        drag_band(&mut studio, &ctx, press, press - Vec2::new(59.5,0.0));
+        assert_eq!(studio.piano_note(SECOND).unwrap().duration.ticks(), 1, "{rects:?}");
+        verify_one_undo(&mut studio, &before);
+    }
+
+    #[test]
+    fn precision_tick_nudge_across_clips() {
+        use egui::{Key, Modifiers};
+        let mut studio = studio_with_open_clips();
+        for (index, track) in studio.project.tracks.iter_mut().take(2).enumerate() {
+            let clip = &mut track.clips[0];
+            clip.start = MusicalTime::from_ticks(960 + index as i64 * 137);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, if index == 0 { 2 } else { 0 }, 120)]));
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.select_note(FIRST, false);
+        studio.select_note(SECOND, true);
+        let before = studio.project.clone();
+        let fine = Modifiers::ALT | Modifiers::SHIFT;
+        for (snap, zoom, mods) in [(true,20.0,fine),(false,512.0,Modifiers::ALT)] {
+            studio.piano_snap = snap;
+            studio.piano_zoom = zoom;
+            key(&mut studio, Key::ArrowRight, mods);
+            assert_eq!(studio.piano_note(FIRST).unwrap(),test_note(60,3,120));
+            assert_eq!(studio.piano_note(SECOND).unwrap(),test_note(60,1,120));
+            key(&mut studio, Key::ArrowLeft, mods);
+            assert_eq!(studio.project,before);
+            key(&mut studio, Key::ArrowLeft, mods);
+            assert_eq!(studio.project,before);
+        }
+        let positions = studio.piano_positions(&open_roll(&studio), i64::MAX, |p| p);
+        assert_eq!(positions.len(), 2);
+        assert!(positions.iter().all(|(_, d, _)| *d == i64::MAX - 122));
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: PathBuf::from("freeze.wav"), frames: 0,
+        });
+        let frozen = studio.project.clone();
+        key(&mut studio, Key::ArrowRight, fine);
+        assert_eq!(studio.project, frozen);
+    }
+
+    #[test]
+    fn precision_quantize_is_explicit_and_independent() {
+        use QuantizePart::*;
+        for (offset, start, strength, part, swing, expected, length) in [
+            (0,49,50,Starts,50,55,62), (0,49,100,Both,50,60,60),
+            (0,49,100,Ends,50,49,71), (0,60,100,Starts,75,75,62),
+            (0,120,100,Starts,75,120,62), (0,90,100,Starts,50,60,62),
+            (137,8,100,Starts,50,43,62),
+        ] {
+            let mut studio = studio_with_open_clips();
+            let clip = &mut studio.project.tracks[1].clips[0];
+            clip.start = MusicalTime::from_ticks(offset);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60,start,62),test_note(66,333,10)]));
+            let prefs = PianoQuantizePrefs { division: EditDivision::SixtyFourth, strength, part, swing, humanize_ms: 0.0 };
+            studio.select_note(SECOND,false);
+            studio.piano_grid_mode = EditorGridMode::Adaptive;
+            studio.piano_zoom = 512.0;
+            studio.piano_snap = false;
+            assert_eq!(studio.effective_piano_division(), EditDivision::TwoFiftySixth);
+            studio.apply_piano_edit(&open_roll(&studio), PianoEdit::Transform(PianoTool::Quantize(prefs)));
+            assert_eq!(studio.piano_note(SECOND).unwrap(), test_note(60,expected,length));
+            assert_eq!(studio.piano_note(PianoNoteId {clip:4,index:1}).unwrap(), test_note(66,333,10));
         }
     }
 
@@ -1620,7 +1986,7 @@ mod piano_tool_tests {
     #[test]
     fn drawing_and_quantize_share_the_grid_when_a_clip_starts_off_grid() {
         let mut studio = studio_with_open_clips();
-        studio.piano_grid = PianoGrid::Quarter;
+        studio.choose_piano_division(EditDivision::Quarter);
         studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(PPQ / 2);
         let roll = open_roll(&studio);
         assert_eq!(roll.placement_tick(PPQ / 4, PPQ, true), None);
@@ -1630,7 +1996,7 @@ mod piano_tool_tests {
         studio.select_note(SECOND, true);
         assert!(studio.apply_piano_edit(
             &roll,
-            PianoEdit::Transform(PianoTool::Quantize(PianoQuantizePrefs::default()))
+            PianoEdit::Transform(PianoTool::Quantize(PianoQuantizePrefs { division: EditDivision::Quarter, ..Default::default() }))
         ));
         assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks(), 0);
         assert_eq!(studio.piano_note(SECOND).unwrap().start.ticks(), PPQ / 2);
@@ -1854,13 +2220,13 @@ mod piano_tool_tests {
         key(&mut studio, Key::Num7, Modifiers::NONE);
         for id in [FIRST, SECOND] {
             let note = studio.piano_note(id).unwrap();
-            assert_eq!(note.start.ticks(), 108 + studio.piano_grid.ticks());
+            assert_eq!(note.start.ticks(), 108 + studio.effective_piano_division().ticks());
             assert_eq!(note.pitch, 72);
             assert_eq!(note.velocity, 89);
         }
         let before = studio.project.clone();
         key(&mut studio, Key::D, Modifiers::NONE);
-        let expected = 108 + studio.piano_grid.ticks() + PPQ + PPQ / 2;
+        let expected = 108 + studio.effective_piano_division().ticks() + PPQ + PPQ / 2;
         assert_eq!(studio.piano_selection.len(), 2);
         assert!(
             studio
@@ -1881,6 +2247,11 @@ mod piano_tool_tests {
         use egui::{Key, Modifiers};
         let mut studio = studio_with_open_clips();
         studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(137);
+        // Keep the hidden onset beyond the cumulative steps. Crossing it
+        // is independently covered by precision_growth_rejects_revealing_hidden_onsets.
+        if let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind {
+            midi.notes[3].start = MusicalTime::from_ticks(12 * PPQ);
+        }
         let roll = open_roll(&studio);
         // Offset 137, q60: a click at roll tick 145 lands on line 180 (local 43);
         // SNAP off keeps the exact tick (local 8); a click before 137 is ignored.
@@ -1890,17 +2261,17 @@ mod piano_tool_tests {
         assert_eq!(roll.placement_tick(136, 60, false), None);
         assert_eq!(roll.placement_tick(250, 60, true), Some(240 - 137));
         // Alt-arrow moves by the effective division, in both modes, and the
-        // legacy field used by quantize and rate tools stays where it was.
+        // quantize preferences stay independent.
         studio.piano_keyboard_focus = true;
         studio.select_note(FIRST, false);
-        let legacy = studio.piano_grid;
+        let prefs = studio.piano_quantize;
         for division in EditDivision::ALL {
             studio.choose_piano_division(division);
             let before = studio.piano_note(FIRST).unwrap().start.ticks();
             key(&mut studio, Key::ArrowRight, Modifiers::ALT);
             assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks() - before, division.ticks());
         }
-        studio.piano_grid = legacy;
+        assert_eq!(studio.piano_quantize, prefs);
         studio.piano_edit_division = EditDivision::Sixteenth;
         studio.piano_grid_mode = EditorGridMode::Adaptive;
         for zoom in [20.0_f32, 96.0, 384.0] {
@@ -4245,7 +4616,14 @@ mod piano_tool_tests {
     fn quantize_preferences_round_trip_in_an_isolated_profile() {
         let dir = std::env::temp_dir().join(format!("rusty-piano-quantize-{}", std::process::id()));
         let settings = AppSettings::load(Some(dir.clone()));
+        for json in [r#"{"strength":70}"#, r#"{"strength":70,"division":"1/2"}"#, r#"{"strength":70,"division":42}"#] {
+            settings.save(PianoQuantizePrefs::FILE, json).unwrap();
+            let old = PianoQuantizePrefs::load(Some(&dir));
+            assert_eq!(old.division, EditDivision::Sixteenth);
+            assert_eq!(old.strength, 70);
+        }
         let prefs = PianoQuantizePrefs {
+            division: EditDivision::TwoFiftySixth,
             strength: 70,
             swing: 64,
             part: QuantizePart::Both,

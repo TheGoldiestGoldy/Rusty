@@ -596,6 +596,8 @@ pub struct Studio {
     schedule: ArrangementSchedule,
     /// Build counter for sequencers sent to the engine (newest wins there).
     sequencer_revision: u64,
+    #[cfg(test)]
+    precision_graph_builds: usize,
     /// Where the engine's unwrapped timeline was last rebased (play, seek,
     /// live swap) and the loop bracket in force then, to fold the timeline
     /// back into project frames for the playhead.
@@ -1430,6 +1432,8 @@ impl Studio {
             edit_focus: EditFocus::Clips,
             schedule: ArrangementSchedule::default(),
             sequencer_revision: 0,
+            #[cfg(test)]
+            precision_graph_builds: 0,
             display_loop: None,
             play_project_start: 0,
             loop_drag: None,
@@ -1999,6 +2003,10 @@ impl Studio {
         allow_adoption: bool,
         export_channel: Option<u64>,
     ) -> Result<daw_engine::AudioGraph, String> {
+        #[cfg(test)]
+        {
+            self.precision_graph_builds += 1;
+        }
         self.project.validate_racks().map_err(str::to_owned)?;
         if let Some(track) = self.project.tracks.iter().find(|track| {
             (self.view == View::Session || track.frozen.is_none())
@@ -4925,6 +4933,16 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        // Note IDs contain vector indices. A cut, paste or history step must
+        // never change the owner of the handle under a held pointer.
+        if self.piano_note_drag.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.piano_note_drag = None;
+                ctx.stop_dragging();
+                self.status = "note edit canceled".into();
+            }
+            return;
+        }
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),

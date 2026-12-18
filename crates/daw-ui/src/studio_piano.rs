@@ -54,6 +54,8 @@ struct PianoNoteId {
 struct PianoNoteDrag {
     id: PianoNoteId,
     resize: bool,
+    stored_length: i64,
+    visible_length: i64,
     press: Pos2,
     /// Division, SNAP and scale frozen when the drag was accepted.
     snap: EditGestureSnap<EditDivision>,
@@ -155,6 +157,22 @@ impl PianoRoll {
     }
 }
 
+fn note_timing_reference(roll_tick: i64, clip_offset: i64, step: i64) -> Option<i64> {
+    if step <= 0 || clip_offset < 0 || roll_tick < 0 {
+        return None;
+    }
+    let first = clip_offset.checked_add((-clip_offset).rem_euclid(step))?;
+    Some(nearest_edit_grid_tick(roll_tick.max(first), first, step))
+}
+
+fn note_timing_offset_ms(map: &daw_core::TempoMap, sample_rate: u32, actual: i64, reference: i64) -> Option<f64> {
+    if sample_rate == 0 || actual < 0 || reference < 0 {
+        return None;
+    }
+    let frame = |tick| map.sample_frame_at(MusicalTime::from_ticks(tick), sample_rate).ok().map(i128::from);
+    Some((frame(actual)? - frame(reference)?) as f64 * 1000.0 / f64::from(sample_rate))
+}
+
 fn piano_note_name(pitch: u8) -> String {
     format!(
         "{}{}",
@@ -173,6 +191,21 @@ fn notes_in_band<Id: Copy + Ord>(rects: &[(Id, Rect)], band: Rect) -> BTreeSet<I
 }
 
 impl Studio {
+    fn note_timing_label(&self, roll: &PianoRoll, id: PianoNoteId, tick: i64) -> String {
+        let division = self.piano_quantize.division;
+        let Some(reference) = note_timing_reference(tick, roll.clip_offset(id.clip), division.ticks()) else {
+            return String::new();
+        };
+        let origin = if self.view == View::Arrangement { roll.origin } else { 0 };
+        let mut label = format!("{} straight · {:+} ticks", division.label(), tick - reference);
+        if let (Some(a), Some(r)) = (origin.checked_add(tick), origin.checked_add(reference))
+            && let Some(ms) = note_timing_offset_ms(&self.project.tempo_map, self.sample_rate, a, r)
+        {
+            label.push_str(&format!(" · {ms:+.3} ms"));
+        }
+        label
+    }
+
     fn piano_scale(&self, clip: &Clip) -> ScaleDefinition {
         clip.scale_override
             .or(self.project.global_scale)
@@ -560,11 +593,37 @@ impl Studio {
         if let Some(span) = self.piano_span {
             min_delta = min_delta.max(-span.start);
         }
-        let ticks = ticks.max(min_delta);
+        let last_end = targets.iter()
+            .map(|(_, note, start)| start.saturating_add(note.duration.ticks()))
+            .max().unwrap_or(0);
+        let ticks = ticks.clamp(min_delta, i64::MAX - last_end);
         targets
             .into_iter()
             .map(|(id, note, _)| (id, ticks, pitch(note.pitch)))
             .collect()
+    }
+
+    fn piano_move_conflicts(
+        &self,
+        positions: &[(PianoNoteId, i64, u8)],
+        mut check: impl FnMut(u64, i64) -> bool,
+    ) -> bool {
+        // piano_positions emits each owner's targets contiguously. Only
+        // its furthest projected end can determine whether growth is safe.
+        positions.chunk_by(|(a, ..), (b, ..)| a.clip == b.clip).any(|group| {
+            let (id, delta, _) = group[0];
+            if delta <= 0 {
+                return false;
+            }
+            let Some(Clip { kind: ClipKind::Midi(midi), .. }) = self.piano_clip(id.clip) else {
+                return true;
+            };
+            group.iter()
+                .filter_map(|(target, ..)| midi.notes.get(target.index))
+                .map(note_end)
+                .max()
+                .is_some_and(|end| check(id.clip, end.saturating_add(delta)))
+        })
     }
 
     fn draw_or_stamp_note(
@@ -772,6 +831,7 @@ impl Studio {
         }
         // FOLD or a scale change can hide selected pitches immediately.
         self.sync_piano_selection(&roll);
+        let mut timing_slot = None;
         ui.horizontal(|ui| {
             if let Some(id) = self.piano_selected
                 && let Some(note) = roll.notes.get(&id)
@@ -819,6 +879,7 @@ impl Studio {
                 // The readout also takes a typed value, as the old slider did.
                 let typed = ui.add_sized([34.0, 18.0], egui::DragValue::new(&mut velocity).range(1..=127).speed(0.5))
                     .help("VELOCITY", "type a velocity from 1 to 127, or drag the number.");
+                timing_slot = Some((id, note.start.ticks(), Pos2::new(ui.cursor().left(), typed.rect.center().y)));
                 if (response.changed() || typed.changed()) && velocity != note.velocity {
                     action = Some(PianoEdit::Velocities(vec![(id, velocity)]));
                 }
@@ -1074,7 +1135,7 @@ impl Studio {
                              let stopped = response.drag_stopped_by(primary);
                              let pointer = response.interact_pointer_pos()
                                  .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-                             if response.drag_started_by(primary) && let Some(pos) = pointer {
+                             if response.drag_started_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
                                  if !self.piano_selection.contains(&id) { self.select_note(id, false); }
                                  self.piano_selected = Some(id);
                                  let press = pos - response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1086,7 +1147,9 @@ impl Studio {
                                      }));
                                  } else {
                                      let resize = press.x >= bounds.right() - (bounds.width() / 3.0).clamp(2.0, 9.0);
-                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press, snap: EditGestureSnap {
+                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press,
+                                         stored_length: note.duration.ticks(), visible_length: end.saturating_sub(start),
+                                         snap: EditGestureSnap {
                                          grid: division, enabled: self.piano_snap, px_per_quarter: px_beat,
                                          scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W } });
                                  }
@@ -1100,10 +1163,17 @@ impl Studio {
                                      let ticks = if frozen.enabled { snap_piano_tick(raw, drag_quantum) } else { raw }
                                          * if delta.x < 0.0 { -1 } else { 1 };
                                      if drag.resize {
-                                         let length = end.saturating_sub(start).saturating_add(ticks)
-                                             .max(if frozen.enabled { drag_quantum } else { 1 });
-                                         resizing = Some((id, length));
-                                         if stopped && ticks != 0 { action = Some(PianoEdit::Resize(id, length)); }
+                                         if ticks != 0 {
+                                             let length = drag.visible_length.saturating_add(ticks)
+                                                 .max(if frozen.enabled { drag_quantum } else { 1 });
+                                             if length != drag.stored_length || length > drag.visible_length {
+                                                 let local = start.saturating_sub(range.offset);
+                                                 if !self.piano_growth_conflict(id.clip, local.saturating_add(length)) {
+                                                     resizing = Some((id, length));
+                                                 }
+                                                 if stopped { action = Some(PianoEdit::Resize(id, length)); }
+                                             }
+                                         }
                                      } else {
                                          let steps = (delta.y / PIANO_ROW_H).round() as i64;
                                          let positions = self.piano_positions(&roll, ticks, |pitch| {
@@ -1111,7 +1181,11 @@ impl Studio {
                                                  rows[(row as i64 + steps).clamp(0, rows.len() as i64 - 1) as usize]
                                              })
                                          });
-                                         moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                                         let conflict = self.piano_move_conflicts(&positions, |clip, end|
+                                             self.piano_growth_conflict(clip, end));
+                                         if !conflict {
+                                             moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                                         }
                                          if stopped { action = Some(PianoEdit::Positions(positions)); }
                                      }
                                      if stopped { self.piano_note_drag = None; }
@@ -1133,13 +1207,20 @@ impl Studio {
                                  action = Some(PianoEdit::Delete(BTreeSet::from([id])));
                              }
                              if hovered || response.dragged() {
+                                 let tick = moving.get(&id).map_or(start, |&(delta, _)| start.saturating_add(delta));
                                  response.help("NOTE", format!(
-                                     "{} · {} · velocity {}. drag to move, drag the right edge to resize.",
-                                     range.label, piano_note_name(note.pitch), note.velocity));
+                                     "{} · {} · velocity {}. {}. drag to move, drag the right edge to resize.",
+                                     range.label, piano_note_name(note.pitch), note.velocity,
+                                     self.note_timing_label(&roll, id, tick)));
                              }
                          }
                          widgets.push((id, note, bounds, range.color, end, hovered));
                      }
+                 }
+                 if let Some((id, tick, _)) = &mut timing_slot
+                     && let Some(&(delta, _)) = moving.get(id)
+                 {
+                     *tick = tick.saturating_add(delta);
                  }
                  for (id, note, bounds, color, end, hovered) in widgets {
                      let start = note.start.ticks();
@@ -1391,6 +1472,10 @@ impl Studio {
                         }
                     }
             });
+        if let Some((id, tick, pos)) = timing_slot {
+            ui.painter().text(pos, egui::Align2::LEFT_CENTER,
+                self.note_timing_label(&roll, id, tick), eg_mono(10.0), EG_ASH);
+        }
         // A zoom that arrives during a note drag waits until the drag ends.
         let zoom_result = if self.piano_note_drag.is_some() {
             if zoom_result.is_some() {
