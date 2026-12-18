@@ -816,6 +816,9 @@ impl Studio {
         // History records the edit, but only the edit path marks the
         // document dirty, and New Project must see it before discarding.
         self.dirty = true;
+        if self.error.as_deref().is_some_and(|message| message.starts_with("a one-bar midi clip does not fit here")) {
+            self.error = None;
+        }
         self.status = format!("new midi clip · bar {}", bar + 1);
     }
 

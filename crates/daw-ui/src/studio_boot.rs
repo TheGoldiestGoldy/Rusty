@@ -1241,15 +1241,15 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
     let text_top = bar.bottom() + 14.0;
     if let Some(message) = view.failure {
         let keys = if view.stage == BootStage::AudioEngine { 3.0 } else { 2.0 };
-        let width = right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0;
+        let width = (right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0).max(1.0);
         let galley = painter.layout(
             message.to_string(),
             eg_mono(9.5),
             EG_BONE,
-            width.max(120.0),
+            width,
         );
         // Two lines at most; the full text is in the main window's error bar.
-        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width.max(120.0), 26.0));
+        let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width, 26.0));
         painter
             .with_clip_rect(clip)
             .galley(clip.min, galley, EG_BONE);

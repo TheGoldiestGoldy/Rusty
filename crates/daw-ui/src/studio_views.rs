@@ -3182,6 +3182,7 @@ impl Studio {
         // have had a chance to cancel it. A held press may still become a
         // competing click or drag on a later frame.
         if self.audio_take_active()
+            || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
             || egui::Popup::is_any_open(ui.ctx())
             || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
         {

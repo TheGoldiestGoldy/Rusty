@@ -40,7 +40,7 @@ mod first_song_tests {
     }
 
     #[test]
-    fn ordinary_launch_is_empty_with_master_available() {
+    fn empty_project_fixture_has_master_and_no_clips() {
         let studio = empty_studio("launch");
         assert!(studio.project.tracks.is_empty());
         assert!(
@@ -166,6 +166,8 @@ mod first_song_tests {
         studio.selected_clip = Some(2);
         studio.arrangement_selection = vec![2];
         studio.selected_tracks = vec![1, 2];
+        studio.track_rename = Some((1, "old track".into()));
+        studio.marker_rename = Some((1, "old marker".into()));
         studio.piano_keyboard_focus = true;
         studio.piano_note_owned = true;
         studio.track_meters.insert(1, EgMeter::default());
@@ -183,6 +185,7 @@ mod first_song_tests {
         assert_eq!(studio.selected_clip, None);
         assert_eq!(studio.selected_track, None);
         assert!(studio.arrangement_selection.is_empty());
+        assert!(studio.track_rename.is_none() && studio.marker_rename.is_none());
         assert!(
             studio.selected_tracks.is_empty(),
             "track selection must not survive a project transition"
@@ -489,8 +492,8 @@ mod first_song_tests {
         assert!(error.contains("next free bar is bar 2"), "{error}");
 
         // The next bar is free, so a click there creates a second clip.
-        studio.error = None;
         studio.create_empty_midi_clip_at(1, 4.0 * studio.zoom);
+        assert!(studio.error.is_none());
         assert_eq!(studio.project.tracks[0].clips.len(), 2);
         assert_eq!(studio.project.tracks[0].clips[1].start.ticks(), 4 * PPQ);
     }
@@ -690,6 +693,54 @@ mod first_song_tests {
         assert_eq!(studio.arrangement_seek_revision, 0);
         assert!(studio.pending_arrangement_seek.is_none());
         assert!(studio.pending_empty_lane_seek.is_none());
+    }
+
+    #[test]
+    fn unrelated_control_release_cancels_the_pending_lane_seek() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("other-control", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let pos = Pos2::new(25.0, 15.0);
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+            frame: 12_345, deadline: 0.30, track: 1, position: Pos2::new(500.0, 200.0),
+        });
+        timed_frame(&ctx, &mut studio, vec![pointer_button(pos, true)], 0.20);
+        timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], 0.35);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+    }
+
+    #[test]
+    fn dirty_template_request_waits_for_a_decision_and_preserves_the_target() {
+        let mut studio = midi_studio("template-prompt", TimeSignature::default());
+        studio.templates_root = Some(private_state_root("prompt-templates"));
+        let template = studio.save_as_template("First song").unwrap();
+        studio.project.tracks[0].name = "Edited".into();
+        studio.dirty = true;
+        let target = NewProjectTarget::Template(template);
+        studio.new_project_request(target.clone());
+        assert_eq!(studio.new_project_prompt, Some(target.clone()));
+        assert_eq!(studio.project.tracks[0].name, "Edited");
+        studio.new_project_request(NewProjectTarget::Demo);
+        assert_eq!(studio.new_project_prompt, Some(target));
+        studio.pending_after_save = studio.new_project_prompt.take();
+        studio.dirty = false;
+        studio.complete_pending_new_project();
+        assert_eq!(studio.project.tracks[0].name, "Keys");
+        assert!(studio.dirty && studio.project_path.is_none());
+        assert!(studio.template_instance.is_some());
+        studio.discard_template_instance();
+    }
+
+    #[test]
+    fn template_cannot_replace_a_recording_project() {
+        let mut studio = midi_studio("template-take", TimeSignature::default());
+        studio.templates_root = Some(private_state_root("take-templates"));
+        let template = studio.save_as_template("Before recording").unwrap();
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        assert!(studio.instantiate_template(&template).is_err());
+        assert!(studio.midi_take.is_some());
+        assert_eq!(studio.project.tracks[0].name, "Keys");
     }
 
     #[test]

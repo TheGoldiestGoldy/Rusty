@@ -1,6 +1,6 @@
 # Rustie Agent Report: 2026-12-18 / UX18-02 first song
 
-> **Status:** Implemented, candidate for independent review. PR-scoped: no merge or installation by this writer.
+> **History** — The initial OpenCode run below predates the review repairs. The newer Codex checks are listed separately.
 > **Workspace:** `/home/johnny/.codex/worktrees/ux18-02-first-song/Rustie` (branch `launch/ux18-02-first-song`, base `ad0d2793309aaa1d3b1892c0f355328f3df527b5`)
 > **Agent and date:** OpenCode · SubQ Savant 1.4 Free · 18 December 2026
 
@@ -13,7 +13,7 @@
 | Loading window | `crates/daw-ui/src/studio_boot.rs`, `crates/daw-ui/src/main.rs` | A failed audio stage now offers SETTINGS beside RETRY and CONTINUE; SETTINGS opens the editor on Audio → Devices. Startup timings append to `~/.cache/rusty/startup.log` (cold/warm profile, process → splash → handoff, first delivered input, no busy cursor is ever set). | Working |
 | Hover channel selection | `crates/daw-ui/src/studio_views.rs` | Pointer over an Arrangement row selects that channel, mapped by whole row (no widget-to-widget flicker). Suppressed during any pointer-down drag, resize, take, menu/pop-up, text entry, rename, modal or floating window. | Working |
 | First MIDI clip | `crates/daw-ui/src/studio_views.rs`, `crates/daw-ui/src/studio_clip_management.rs` | Double-click on empty MIDI lane space creates one empty one-bar clip in the local meter at the snapped tick, selects it, marks the document dirty and opens the Piano Roll. The first click's seek is put back by the double-click, so the gesture creates without retiming. It never overwrites or truncates: an occupied bar is refused with the conflicting clip and next free bar named. One history step; the clip can be trimmed, deleted, recreated and filled with notes. | Working |
-| Tests | `crates/daw-ui/src/studio_first_song_tests.rs` (new, included from `studio.rs`) | 16 focused tests: empty launch/master, demo identity, empty Arrangement and Session render, New Project reset and take guard, pending/failed save, 4/4 · 3/4 · 7/8 lengths, meter boundary, snap on/off, collision refusal, clip lifecycle, Ctrl+N under computer MIDI keys, empty save/reopen/template, real double-click and hover/drag frames. | Working |
+| Tests | `crates/daw-ui/src/studio_first_song_tests.rs` (new, included from `studio.rs`) | Focused coverage includes empty launch/master, demo identity, empty Arrangement and Session render, New Project reset and take guard, pending/failed save, 4/4 · 3/4 · 7/8 lengths, meter boundary, snap on/off, collision refusal, clip lifecycle, Ctrl+N under computer MIDI keys, empty save/reopen/template, real double-click and hover/drag frames. | Working |
 
 No schema, dependency or licence change. Existing project files, recovery, templates and settings are preserved.
 
@@ -30,6 +30,12 @@ Measured startup (`evidence/02/startup-interaction.log` and the warm run): splas
 
 ## 3. Verification
 
+The initial results below belong to the OpenCode candidate. On the subsequent merged-base candidate `27b816b`, 34 focused tests passed. The full workspace with a private ALSA null device passed 1,872 tests with 52 ignored. The release allocation guard passed 78 with one ignored. Cold and warm X11 launches matched nine interaction captures each. A private save reopened through `--project` without changing the saved bytes.
+
+The follow-up passed all 37 focused tests. It covers template switching during recording and unsaved edits, stale rename drafts, delayed seeks after unrelated clicks, clip-creation retries and splash text bounds. See the PR checks for the final candidate.
+
+### Initial OpenCode results
+
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `$PLAN/rusty-cargo +1.97.0 fmt --all -- --check` | Passed |
@@ -42,7 +48,7 @@ Measured startup (`evidence/02/startup-interaction.log` and the warm run): splas
 | Diff hygiene | `git diff --check` | Passed |
 | App launch/UI | Private-profile Xvfb runs described above | Verified: empty Arrangement, narrow layout, boot failure keys, SETTINGS handoff, New Project prompt |
 | Audio output | No physical device was opened or heard | Not tested; owner acceptance remains open |
-| Regression | Focused `first_song_tests` (16) and the full daw-ui suite | Passed |
+| Regression | Initial `first_song_tests` and the full daw-ui suite | Passed |
 
 ## 4. Known issues and limitations
 

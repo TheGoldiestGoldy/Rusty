@@ -248,7 +248,7 @@ fn write_autosave(dir: &Path, bytes: &[u8], now: u64, keep: usize) -> Result<Pat
 /// One user template: a project file plus copies of the media it uses.
 /// Templates are ordinary project folders under the User Library, so a user
 /// can inspect, back up or delete one with a file manager.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TemplateEntry {
     /// Folder name, also the stable value stored in preferences.
     slug: String,
@@ -662,6 +662,9 @@ impl Studio {
     /// the transition; unsaved work gets a save / discard / cancel prompt
     /// instead of being thrown away.
     fn new_project_request(&mut self, target: NewProjectTarget) {
+        if self.new_project_prompt.is_some() {
+            return;
+        }
         self.pending_empty_lane_seek = None;
         if self.audio_take_active() {
             self.error = Some("finish the active take before starting a new project.".into());
@@ -709,6 +712,11 @@ impl Studio {
             NewProjectTarget::Demo => {
                 self.install_unsaved_project(Self::demo_project());
                 self.status = "demo song · save as to keep your changes".into();
+            }
+            NewProjectTarget::Template(template) => {
+                if let Err(error) = self.instantiate_template(&template) {
+                    self.error = Some(error);
+                }
             }
         }
     }
@@ -761,7 +769,7 @@ impl Studio {
     /// The unsaved-work prompt for New Project. Save waits for the real save
     /// result, so a failed or cancelled save keeps every edit and autosave.
     fn new_project_window(&mut self, ctx: &egui::Context) {
-        let Some(target) = self.new_project_prompt else {
+        let Some(target) = self.new_project_prompt.as_ref() else {
             return;
         };
         let mut choice = None;
@@ -780,6 +788,7 @@ impl Studio {
                     match target {
                         NewProjectTarget::Blank => "a new project",
                         NewProjectTarget::Demo => "the demo song",
+                        NewProjectTarget::Template(template) => &template.name,
                     }
                 ))
                 .font(eg_mono(10.5))
@@ -815,8 +824,7 @@ impl Studio {
         }
         match choice {
             Some("save") => {
-                self.new_project_prompt = None;
-                self.pending_after_save = Some(target);
+                self.pending_after_save = self.new_project_prompt.take();
                 self.save_project(false);
                 if self.save_job.is_none() {
                     // The picker was cancelled or the save was refused.
@@ -824,8 +832,9 @@ impl Studio {
                 }
             }
             Some("discard") => {
-                self.new_project_prompt = None;
-                self.perform_new_project(target);
+                if let Some(target) = self.new_project_prompt.take() {
+                    self.perform_new_project(target);
+                }
             }
             Some("cancel") => self.new_project_prompt = None,
             _ => {}
@@ -922,6 +931,9 @@ impl Studio {
     /// File → New from Template: a fresh unsaved project with its own media
     /// copies and its own object IDs. The template itself is only read.
     fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        if self.audio_take_active() {
+            return Err("finish the active take before opening a template.".into());
+        }
         if self.new_project_prompt.is_some() {
             return Err("finish the new project prompt before opening a template.".into());
         }
@@ -1704,13 +1716,8 @@ impl Studio {
                     if let Some(index) = ui_state.selected
                         && let Some(template) = ui_state.entries.get(index).cloned()
                     {
-                        match self.instantiate_template(&template) {
-                            Ok(()) => self.template_ui = None,
-                            Err(error) => {
-                                ui_state.error = Some(error);
-                                self.template_ui = Some(ui_state);
-                            }
-                        }
+                        self.template_ui = None;
+                        self.new_project_request(NewProjectTarget::Template(template));
                     } else {
                         self.template_ui = None;
                     }

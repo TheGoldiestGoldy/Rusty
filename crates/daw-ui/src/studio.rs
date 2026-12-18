@@ -118,10 +118,11 @@ enum Detail {
 
 /// What File → New Project (or the demo entry) installs once unsaved work
 /// is protected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum NewProjectTarget {
     Blank,
     Demo,
+    Template(TemplateEntry),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4620,6 +4621,8 @@ impl Studio {
         self.last_plugin_touch.clear();
         self.stop_playback();
         // Lane indices and track ids belong to the previous project.
+        self.track_rename = None;
+        self.marker_rename = None;
         self.automation_armed = false;
         self.automation_gesture = None;
         self.automation_drag = None;
@@ -5287,6 +5290,8 @@ impl eframe::App for Studio {
         if self.meters_need_repaint {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        // Apply queued hardware Record commands before any New/Discard guard.
+        self.poll_midi_events();
         self.editor_shortcuts(ctx);
         self.computer_keyboard(ctx);
 
@@ -5323,7 +5328,6 @@ impl eframe::App for Studio {
         self.new_project_window(ctx);
         self.history_panel(ctx);
         self.missing_media_window(ctx);
-        self.poll_midi_events();
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
         self.poll_session_recording();
