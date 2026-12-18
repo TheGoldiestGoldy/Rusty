@@ -54,6 +54,8 @@ struct PianoNoteId {
 struct PianoNoteDrag {
     id: PianoNoteId,
     resize: bool,
+    stored_length: i64,
+    visible_length: i64,
     press: Pos2,
     /// Division, SNAP and scale frozen when the drag was accepted.
     snap: EditGestureSnap<EditDivision>,
@@ -560,7 +562,10 @@ impl Studio {
         if let Some(span) = self.piano_span {
             min_delta = min_delta.max(-span.start);
         }
-        let ticks = ticks.max(min_delta);
+        let last_end = targets.iter()
+            .map(|(_, note, start)| start.saturating_add(note.duration.ticks()))
+            .max().unwrap_or(0);
+        let ticks = ticks.clamp(min_delta, i64::MAX - last_end);
         targets
             .into_iter()
             .map(|(id, note, _)| (id, ticks, pitch(note.pitch)))
@@ -1086,7 +1091,9 @@ impl Studio {
                                      }));
                                  } else {
                                      let resize = press.x >= bounds.right() - (bounds.width() / 3.0).clamp(2.0, 9.0);
-                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press, snap: EditGestureSnap {
+                                     self.piano_note_drag = Some(PianoNoteDrag { id, resize, press,
+                                         stored_length: note.duration.ticks(), visible_length: end.saturating_sub(start),
+                                         snap: EditGestureSnap {
                                          grid: division, enabled: self.piano_snap, px_per_quarter: px_beat,
                                          scroll_x: visible.left() - rect.left(), time_origin_x: PIANO_KEY_W } });
                                  }
@@ -1100,10 +1107,14 @@ impl Studio {
                                      let ticks = if frozen.enabled { snap_piano_tick(raw, drag_quantum) } else { raw }
                                          * if delta.x < 0.0 { -1 } else { 1 };
                                      if drag.resize {
-                                         let length = end.saturating_sub(start).saturating_add(ticks)
-                                             .max(if frozen.enabled { drag_quantum } else { 1 });
-                                         resizing = Some((id, length));
-                                         if stopped && ticks != 0 { action = Some(PianoEdit::Resize(id, length)); }
+                                         if ticks != 0 {
+                                             let length = drag.visible_length.saturating_add(ticks)
+                                                 .max(if frozen.enabled { drag_quantum } else { 1 });
+                                             if length != drag.stored_length {
+                                                 resizing = Some((id, length));
+                                                 if stopped { action = Some(PianoEdit::Resize(id, length)); }
+                                             }
+                                         }
                                      } else {
                                          let steps = (delta.y / PIANO_ROW_H).round() as i64;
                                          let positions = self.piano_positions(&roll, ticks, |pitch| {

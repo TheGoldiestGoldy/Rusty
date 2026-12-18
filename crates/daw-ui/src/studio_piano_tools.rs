@@ -201,6 +201,11 @@ impl Studio {
     /// Gather the complete edit before writing anything. An error on one
     /// owner leaves every owner alone; a successful edit restarts once.
     fn apply_piano_edit(&mut self, roll: &PianoRoll, edit: PianoEdit) -> bool {
+        if self.view == View::Arrangement && self.project.tracks.iter().any(|track| {
+            track.frozen.is_some() && track.clips.iter().any(|clip| roll.clips.iter().any(|range| range.id == clip.id))
+        }) {
+            return false;
+        }
         if self.piano_edit_protected(roll) {
             self.error = Some(
                 "recorded session clips can't be edited yet. delete the clip and record the performance again."
@@ -696,6 +701,9 @@ impl Studio {
         if !self.midi_detail_has_keys(ctx) {
             return false;
         }
+        if self.piano_note_drag.is_some() && note_command {
+            return true;
+        }
         if self.piano_selection_has_captured() {
             if note_command {
                 self.error = Some(
@@ -712,7 +720,7 @@ impl Studio {
         }
         let Some(clip) = self.piano_editable_clip() else {
             // Hidden notes cannot take Delete, but neither can the parent clip.
-            return delete_key;
+            return delete_key || time_nudge;
         };
         let clip_id = clip.id;
         if delete_key && !delete {
@@ -758,7 +766,7 @@ impl Studio {
         } else if transpose != 0 {
             PianoEdit::Semitones(transpose as i16)
         } else if time_nudge {
-            let step = if modifiers.shift {
+            let step = if modifiers.shift || !self.piano_snap {
                 1
             } else {
                 self.effective_piano_division().ticks()
@@ -1505,6 +1513,67 @@ mod piano_tool_tests {
             velocity: 100,
             muted: false,
         }
+    }
+
+    #[test]
+    fn precision_offset_resize_baseline() {
+        let mut studio = studio_with_open_clips();
+        for (index, track) in studio.project.tracks.iter_mut().take(2).enumerate() {
+            let clip = &mut track.clips[0];
+            clip.start = MusicalTime::from_ticks(960 + index as i64 * 137);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60 + index as u8 * 4, if index == 0 { 2 } else { 0 }, 120)]));
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.piano_zoom = 480.0;
+        studio.piano_snap = false;
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        prime_editor(&mut studio, &ctx);
+        let roll = open_roll(&studio);
+        assert_eq!(roll.clip_offset(4), 137);
+        let mut rects = note_rects(&editor_frame(&mut studio, &ctx, vec![]));
+        rects.sort_by(|a,b| a.left().total_cmp(&b.left()));
+        let press = rects[1].right_center() - Vec2::new(1.0,0.0);
+        let before = studio.project.clone();
+        drag_band(&mut studio, &ctx, press, press - Vec2::new(59.5,0.0));
+        assert_eq!(studio.piano_note(SECOND).unwrap().duration.ticks(), 1, "{rects:?}");
+        verify_one_undo(&mut studio, &before);
+    }
+
+    #[test]
+    fn precision_tick_nudge_across_clips() {
+        use egui::{Key, Modifiers};
+        let mut studio = studio_with_open_clips();
+        for (index, track) in studio.project.tracks.iter_mut().take(2).enumerate() {
+            let clip = &mut track.clips[0];
+            clip.start = MusicalTime::from_ticks(960 + index as i64 * 137);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, if index == 0 { 2 } else { 0 }, 120)]));
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.select_note(FIRST, false);
+        studio.select_note(SECOND, true);
+        let before = studio.project.clone();
+        let fine = Modifiers::ALT | Modifiers::SHIFT;
+        for (snap, zoom, mods) in [(true,20.0,fine),(false,512.0,Modifiers::ALT)] {
+            studio.piano_snap = snap;
+            studio.piano_zoom = zoom;
+            key(&mut studio, Key::ArrowRight, mods);
+            assert_eq!(studio.piano_note(FIRST).unwrap(),test_note(60,3,120));
+            assert_eq!(studio.piano_note(SECOND).unwrap(),test_note(60,1,120));
+            key(&mut studio, Key::ArrowLeft, mods);
+            assert_eq!(studio.project,before);
+            key(&mut studio, Key::ArrowLeft, mods);
+            assert_eq!(studio.project,before);
+        }
+        let positions = studio.piano_positions(&open_roll(&studio), i64::MAX, |p| p);
+        assert_eq!(positions.len(), 2);
+        assert!(positions.iter().all(|(_, d, _)| *d == i64::MAX - 122));
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: PathBuf::from("freeze.wav"), frames: 0,
+        });
+        let frozen = studio.project.clone();
+        key(&mut studio, Key::ArrowRight, fine);
+        assert_eq!(studio.project, frozen);
     }
 
     fn studio_with_open_clips() -> Studio {
