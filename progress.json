@@ -1,0 +1,1045 @@
+{
+  "schema": 1,
+  "snapshot_sha256": "401d281017854155725b8af4f97ae6b0f94ebcd88977c5db9ba09c98c9aedbd9",
+  "as_of": "2026-12-18T16:23:47+00:00",
+  "main": "1fdc45038de736d72e48026559d1d4c4dc774bd3",
+  "legend": [
+    [
+      "Earlier progress",
+      "#73676D"
+    ],
+    [
+      "Dec 7 03:06",
+      "#D983BD"
+    ],
+    [
+      "Dec 7 03:45",
+      "#F3C75F"
+    ],
+    [
+      "Dec 7 12:06",
+      "#75D7A8"
+    ],
+    [
+      "Dec 7 21:45",
+      "#65D8EA"
+    ],
+    [
+      "Dec 7 22:05",
+      "#819DFE"
+    ],
+    [
+      "Dec 7 23:35",
+      "#CAA0FB"
+    ],
+    [
+      "Dec 8 17:16",
+      "#F37B88"
+    ],
+    [
+      "Dec 8 17:35",
+      "#F79ACC"
+    ],
+    [
+      "Dec 8 18:44",
+      "#B8DE71"
+    ],
+    [
+      "Dec 8 19:39",
+      "#849DC9"
+    ],
+    [
+      "Dec 8 20:39",
+      "#61B9A2"
+    ],
+    [
+      "Dec 8 22:23",
+      "#B6B3FF"
+    ],
+    [
+      "Dec 8 22:34",
+      "#F5EC88"
+    ],
+    [
+      "Dec 8 22:52",
+      "#7AAAC5"
+    ],
+    [
+      "Dec 9 02:58",
+      "#4EA5B4"
+    ],
+    [
+      "Dec 9 23:52",
+      "#A9C6F0"
+    ],
+    [
+      "Dec 10 02:27",
+      "#B891DB"
+    ],
+    [
+      "Dec 10 13:59",
+      "#E8B3D9"
+    ],
+    [
+      "Dec 10 15:44",
+      "#65C9B6"
+    ],
+    [
+      "Dec 10 17:12",
+      "#D5C78B"
+    ],
+    [
+      "Dec 10 18:50",
+      "#8BDBA1"
+    ],
+    [
+      "Dec 10 19:33",
+      "#A7A1E3"
+    ],
+    [
+      "Dec 10 20:14",
+      "#CD91B2"
+    ],
+    [
+      "Dec 10 20:16",
+      "#6FB8ED"
+    ],
+    [
+      "Dec 10 20:28",
+      "#99C58A"
+    ],
+    [
+      "Dec 10 20:34",
+      "#D9C69B"
+    ],
+    [
+      "Dec 10 20:52",
+      "#9AC6C5"
+    ],
+    [
+      "Dec 10 20:56",
+      "#D47FE3"
+    ],
+    [
+      "Dec 10 22:26",
+      "#73F5BB"
+    ],
+    [
+      "Dec 10 23:30",
+      "#9496E3"
+    ],
+    [
+      "Dec 10 23:35",
+      "#ABF589"
+    ],
+    [
+      "Dec 11 00:55",
+      "#D162A6"
+    ],
+    [
+      "Dec 11 01:10",
+      "#56D5E3"
+    ],
+    [
+      "Dec 11 02:14",
+      "#F5E49F"
+    ],
+    [
+      "Dec 11 02:30",
+      "#A475D1"
+    ],
+    [
+      "Dec 11 04:33",
+      "#6BE385"
+    ],
+    [
+      "Dec 11 05:38",
+      "#F55D68"
+    ],
+    [
+      "Dec 11 06:40",
+      "#88A2D1"
+    ],
+    [
+      "Dec 11 18:40",
+      "#C0E37F"
+    ],
+    [
+      "Dec 11 19:55",
+      "#F573EE"
+    ],
+    [
+      "Dec 11 20:20",
+      "#4FD1B2"
+    ],
+    [
+      "Dec 11 21:59",
+      "#9C89F5"
+    ],
+    [
+      "Dec 11 22:17",
+      "#6FD162"
+    ],
+    [
+      "Dec 11 22:50",
+      "#E3568F"
+    ],
+    [
+      "Dec 11 23:53",
+      "#9FDBF5"
+    ],
+    [
+      "Dec 12 01:33",
+      "#D0D175"
+    ],
+    [
+      "Dec 12 14:58",
+      "#C16BE3"
+    ],
+    [
+      "Dec 12 16:33",
+      "#5DF59E"
+    ],
+    [
+      "Dec 12 16:50",
+      "#D19288"
+    ],
+    [
+      "Dec 12 16:56",
+      "#7F8FE3"
+    ],
+    [
+      "Dec 12 17:13",
+      "#ADF573"
+    ],
+    [
+      "Dec 12 18:39",
+      "#D14FAF"
+    ],
+    [
+      "Dec 12 20:09",
+      "#94E3E1"
+    ],
+    [
+      "Dec 12 20:34",
+      "#F5D289"
+    ],
+    [
+      "Dec 12 21:35",
+      "#8D62D1"
+    ],
+    [
+      "Dec 12 22:28",
+      "#56E364"
+    ],
+    [
+      "Dec 12 23:25",
+      "#F59FB0"
+    ],
+    [
+      "Dec 12 23:59",
+      "#75A2D1"
+    ],
+    [
+      "Dec 13 00:14",
+      "#C9E36B"
+    ],
+    [
+      "Dec 13 00:29",
+      "#EA5DF5"
+    ],
+    [
+      "Dec 13 00:34",
+      "#88D1B6"
+    ],
+    [
+      "Dec 13 03:25",
+      "#7A73F5"
+    ],
+    [
+      "Dec 13 13:28",
+      "#6FD14F"
+    ],
+    [
+      "Dec 13 21:48",
+      "#E394BE"
+    ],
+    [
+      "Dec 13 23:59",
+      "#89E2F5"
+    ],
+    [
+      "Dec 15 00:22",
+      "#D1C462"
+    ],
+    [
+      "Dec 16 00:16",
+      "#AA56E3"
+    ],
+    [
+      "Dec 16 01:02",
+      "#9FF5B9"
+    ],
+    [
+      "Dec 17 23:37",
+      "#D17675"
+    ],
+    [
+      "Dec 18 01:51",
+      "#6B8DE3"
+    ],
+    [
+      "Dec 18 02:10",
+      "#B4F55D"
+    ],
+    [
+      "Dec 18 02:33",
+      "#D188C7"
+    ],
+    [
+      "Dec 18 03:09",
+      "#70D8D2"
+    ],
+    [
+      "Dec 18 10:23",
+      "#7FE3D3"
+    ],
+    [
+      "Dec 18 16:23",
+      "#FF9B54"
+    ]
+  ],
+  "rows": [
+    {
+      "id": "010",
+      "title": "Identify the actual audio route",
+      "now": 100,
+      "delta": 0,
+      "updated": true,
+      "stage": "credited",
+      "segments": {
+        "0": 100
+      }
+    },
+    {
+      "id": "020",
+      "title": "Open the AIR through direct ALSA",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 75
+      }
+    },
+    {
+      "id": "030",
+      "title": "Connect Rusty to standalone JACK",
+      "now": 100,
+      "delta": 0,
+      "updated": false,
+      "stage": "credited",
+      "segments": {
+        "0": 75,
+        "19": 25
+      }
+    },
+    {
+      "id": "040",
+      "title": "Measure and repair tracking clicks",
+      "now": 75,
+      "delta": 0,
+      "updated": true,
+      "stage": "hardware",
+      "segments": {
+        "15": 75
+      }
+    },
+    {
+      "id": "050",
+      "title": "Stream long clips in Arrangement",
+      "now": 100,
+      "delta": 0,
+      "updated": false,
+      "stage": "credited",
+      "segments": {
+        "0": 75,
+        "19": 25
+      }
+    },
+    {
+      "id": "060",
+      "title": "Stream Session clips and recorded takes",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 75
+      }
+    },
+    {
+      "id": "070",
+      "title": "Use peak files and enforce the media budget",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 75
+      }
+    },
+    {
+      "id": "080",
+      "title": "Qualify streaming under load and during export",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 75
+      }
+    },
+    {
+      "id": "090",
+      "title": "Calibrate recorded input and monitor drift",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 75
+      }
+    },
+    {
+      "id": "092",
+      "title": "Recover direct audio devices without losing a take",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 50,
+        "1": 25
+      }
+    },
+    {
+      "id": "095",
+      "title": "Route physical channels in ALSA and JACK",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "1": 25,
+        "4": 25,
+        "5": 25
+      }
+    },
+    {
+      "id": "100",
+      "title": "Recover remaining edits from the early worktrees",
+      "now": 100,
+      "delta": 0,
+      "updated": false,
+      "stage": "credited",
+      "segments": {
+        "0": 100
+      }
+    },
+    {
+      "id": "110",
+      "title": "Finish the plug-in editor host split",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "0": 25,
+        "2": 25,
+        "6": 25
+      }
+    },
+    {
+      "id": "120",
+      "title": "Plug-in transport and dynamic latency",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "2": 50,
+        "12": 10,
+        "13": 5,
+        "14": 5,
+        "15": 5
+      }
+    },
+    {
+      "id": "130",
+      "title": "Finish shared-memory IPC for both formats",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "2": 50,
+        "15": 25
+      }
+    },
+    {
+      "id": "140",
+      "title": "Set the measured plug-in bridge delay",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "15": 75
+      }
+    },
+    {
+      "id": "150",
+      "title": "Finish plug-in manager and chain editing",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "16": 75
+      }
+    },
+    {
+      "id": "160",
+      "title": "Complete native parameter automation",
+      "now": 100,
+      "delta": 0,
+      "updated": false,
+      "stage": "credited",
+      "segments": {
+        "15": 70,
+        "16": 5,
+        "19": 25
+      }
+    },
+    {
+      "id": "170",
+      "title": "Land the recovered MIDI effects chain",
+      "now": 100,
+      "delta": 0,
+      "updated": false,
+      "stage": "credited",
+      "segments": {
+        "15": 60,
+        "16": 15,
+        "19": 25
+      }
+    },
+    {
+      "id": "180",
+      "title": "Integrate tempo and meter maps",
+      "now": 100,
+      "delta": 0,
+      "updated": true,
+      "stage": "credited",
+      "segments": {
+        "17": 10,
+        "19": 65,
+        "25": 25
+      }
+    },
+    {
+      "id": "190",
+      "title": "Record and edit automation gestures",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "34": 75
+      }
+    },
+    {
+      "id": "200",
+      "title": "Repair the existing export pull request",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "0": 25,
+        "1": 25,
+        "3": 25
+      }
+    },
+    {
+      "id": "201",
+      "title": "Verify freeze, codecs and aligned stems",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "0": 25,
+        "1": 25,
+        "22": 25
+      }
+    },
+    {
+      "id": "210",
+      "title": "Record loop takes and comp a track",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "36": 70,
+        "37": 5
+      }
+    },
+    {
+      "id": "220",
+      "title": "Collect project media and relink missing assets",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "18": 25,
+        "37": 50
+      }
+    },
+    {
+      "id": "230",
+      "title": "Finish backup recovery, templates and history",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "44": 75
+      }
+    },
+    {
+      "id": "240",
+      "title": "Deliver non-destructive stretch and pitch",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "44": 10,
+        "45": 15,
+        "47": 25,
+        "50": 10,
+        "61": 15
+      }
+    },
+    {
+      "id": "250",
+      "title": "Edit warp markers and detect loop tempo",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "57": 50,
+        "59": 25
+      }
+    },
+    {
+      "id": "260",
+      "title": "Complete Arrangement editing and navigation",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "29": 25,
+        "31": 50
+      }
+    },
+    {
+      "id": "270",
+      "title": "Finish mixer controls, meters and solo",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "39": 75
+      }
+    },
+    {
+      "id": "280",
+      "title": "Route sidechains to external plug-ins",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "35": 75
+      }
+    },
+    {
+      "id": "290",
+      "title": "Host LV2 audio, MIDI and parameters",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "30": 70,
+        "32": 5
+      }
+    },
+    {
+      "id": "300",
+      "title": "Complete LV2 state, editors and export",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "40": 75
+      }
+    },
+    {
+      "id": "310",
+      "title": "Close desktop acceptance on merged early features",
+      "now": 25,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "63": 25
+      }
+    },
+    {
+      "id": "320",
+      "title": "Save device presets and compare A and B",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "38": 75
+      }
+    },
+    {
+      "id": "330",
+      "title": "Build parallel racks and macro mapping",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "45": 25,
+        "47": 50
+      }
+    },
+    {
+      "id": "340",
+      "title": "Deliver multi-zone sampler editing",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "63": 50,
+        "64": 25
+      }
+    },
+    {
+      "id": "350",
+      "title": "Expand drum pads, routing and steps",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "48": 25,
+        "68": 50
+      }
+    },
+    {
+      "id": "360",
+      "title": "Ship modulation effects",
+      "now": 50,
+      "delta": 0,
+      "updated": true,
+      "stage": "draft",
+      "segments": {
+        "26": 25,
+        "73": 25
+      }
+    },
+    {
+      "id": "370",
+      "title": "Ship dynamics and transient effects",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "issue",
+      "segments": {
+        "65": 25,
+        "66": 50
+      }
+    },
+    {
+      "id": "380",
+      "title": "Ship spatial and analysis devices",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "45": 60,
+        "47": 15
+      }
+    },
+    {
+      "id": "390",
+      "title": "Qualify and integrate the flagship synth voice",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "deferred",
+      "segments": {}
+    },
+    {
+      "id": "400",
+      "title": "Finish the flagship synth editor and sounds",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "deferred",
+      "segments": {
+        "62": 50,
+        "63": 25
+      }
+    },
+    {
+      "id": "410",
+      "title": "Map controllers and external MIDI",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "33": 75
+      }
+    },
+    {
+      "id": "420",
+      "title": "Qualify clock sync, Link and MPE",
+      "now": 50,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "56": 25,
+        "66": 25
+      }
+    },
+    {
+      "id": "430",
+      "title": "Complete Session launching and follow actions",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "39": 75
+      }
+    },
+    {
+      "id": "440",
+      "title": "Record Session into slots and Arrangement",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "hardware",
+      "segments": {
+        "43": 25,
+        "45": 25,
+        "47": 25
+      }
+    },
+    {
+      "id": "450",
+      "title": "Index the user library and search it",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "reviewed",
+      "segments": {
+        "69": 75
+      }
+    },
+    {
+      "id": "460",
+      "title": "Finish cue preview and library hot-swap",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "470",
+      "title": "Finish keyboard and screen-reader access",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "480",
+      "title": "Measure and repair performance regressions",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "490",
+      "title": "Clear the licence and content inventory",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "500",
+      "title": "Package the paired app and worker",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "502",
+      "title": "Build and test the Flatpak",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "504",
+      "title": "Build Debian, RPM and Arch packages",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "510",
+      "title": "Finish opt-in updates and distro installation tests",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "520",
+      "title": "Refresh manual, shortcuts and demo projects",
+      "now": 80,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "7": 25,
+        "8": 50,
+        "9": 5
+      }
+    },
+    {
+      "id": "530",
+      "title": "Deliver the opt-in guided tour",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "540",
+      "title": "Refresh the architecture explainer",
+      "now": 50,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "15": 50
+      }
+    },
+    {
+      "id": "550",
+      "title": "Exercise reliability and triage defects",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "560",
+      "title": "Run the two-machine musical acceptance",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "570",
+      "title": "Verify release compliance and build reproducibility",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "580",
+      "title": "Prepare site and launch material",
+      "now": 75,
+      "delta": 0,
+      "updated": false,
+      "stage": "partial",
+      "segments": {
+        "0": 50,
+        "9": 10,
+        "10": 3,
+        "15": 12
+      }
+    },
+    {
+      "id": "590",
+      "title": "Freeze the candidate and issue go or no-go",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    },
+    {
+      "id": "600",
+      "title": "Cut the owner-approved release",
+      "now": 0,
+      "delta": 0,
+      "updated": false,
+      "stage": "waiting",
+      "segments": {}
+    }
+  ]
+}
