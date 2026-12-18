@@ -227,6 +227,42 @@ with sync_playwright() as pw:
             arg=(bar - 1) * 240 / 176)
         expect(cue).to_have_attribute("aria-current", "time")
         expect(film).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    # Hold the real kit decodes so a new video can take over mid-audition.
+    page.evaluate("""() => {
+        const decode = AudioContext.prototype.decodeAudioData;
+        const gate = new Promise(resolve => window.resumeDecode = resolve);
+        AudioContext.prototype.decodeAudioData = async function (...args) {
+            window.decoding = true;
+            await gate;
+            return decode.apply(this, args);
+        };
+        window.drumCalls = [];
+        for (const name of ["start", "stop"]) {
+            const original = AudioBufferSourceNode.prototype[name];
+            AudioBufferSourceNode.prototype[name] = function (...args) {
+                drumCalls.push(name);
+                return original.apply(this, args);
+            };
+        }
+    }""")
+    crash = page.get_by_role("button", name="Crash pad", exact=True)
+    crash.tap()
+    page.wait_for_function("!!window.decoding")
+    expect(film).to_have_js_property("paused", True)
+    replay.evaluate("video => video.play()")
+    page.evaluate("resumeDecode()")
+    expect(page.locator("#kitStatus")).to_have_text("", timeout=20000)
+    assert page.evaluate("drumCalls") == [], "late drum hit over the session"
+    crash.tap()
+    expect(replay).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    assert page.evaluate("drumCalls") == ["start", "stop"], "audition continued over the film"
+    page.locator("#clearBtn").tap()
+    page.get_by_role("button", name="Kick step 1", exact=True).tap()
+    expect(film).to_have_js_property("paused", True)
+    replay.evaluate("video => video.play()")
+    print("PASS queued kit, live drum pad and step auditions with Afterburn")
     piano.tap()
     expect(replay).to_have_js_property("paused", True)
     expect(piano).to_have_attribute("aria-label", "Pause PNO-1")
@@ -247,4 +283,10 @@ with sync_playwright() as pw:
     assert downloaded.value.failure() is None
     assert not errors, errors
     print("PASS Afterburn film, session, six chapter cues, playback exclusion and project download")
+    page.close()
+    page = browser.new_page(java_script_enabled=False)
+    page.goto(f"{url}/")
+    expect(page.locator("video[controls]")).to_have_count(2)
+    expect(page.locator(".watch:visible, .song-cues button:visible")).to_have_count(0)
+    print("PASS native controls without JavaScript and no inactive chapter buttons")
     browser.close()

@@ -442,7 +442,9 @@ footer {
 .replay { position: relative; }
 .replay .watch span { top: 50%; }
 .session video { aspect-ratio: 80 / 49; scroll-margin-block: 80px 8px; }
-.song-cues { display: grid; align-self: stretch; grid-template-rows: repeat(6, 1fr); }
+.session:has(.song-cues[hidden]) { grid-template-columns: 1fr; }
+.song-cues:not([hidden]) { display: grid; align-self: stretch; }
+.song-cues { grid-template-rows: repeat(6, 1fr); }
 .song-cues button {
   display: flex; text-align: left; align-items: baseline; gap: 16px; min-height: 48px;
   padding: 8px; border: 0; border-top: 1px solid var(--line); cursor: pointer;

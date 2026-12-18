@@ -16,16 +16,21 @@
 
   // Native controls, chapter buttons, instrument previews and the sequencer
   // all go through the same playback events, including keyboard starts.
-  let current = null;
+  const players = [];
+  function pauseOthers(active) {
+    for (const player of players) {
+      if (player !== active && !player.paused) player.pause();
+    }
+  }
   function register(media) {
+    players.push(media);
     media.addEventListener("play", () => {
       if (media.paused) return;
-      if (current && current !== media) current.pause();
-      current = media;
+      pauseOthers(media);
       document.dispatchEvent(new Event("rusty-preview-start"));
     });
   }
-  document.addEventListener("rusty-sequencer-start", () => current?.pause());
+  document.addEventListener("rusty-sequencer-start", () => pauseOthers());
   // Keep the native controls as the no-script fallback. With scripting, the
   // poster is a large play target until the first play or chapter selection.
   document.querySelectorAll(".watch").forEach(watch => {
@@ -47,7 +52,8 @@
   });
 
   const session = document.getElementById("sessionVideo");
-  const chapters = [...document.querySelectorAll(".song-cues button")];
+  const cues = document.querySelector(".song-cues");
+  const chapters = [...cues.querySelectorAll("button")];
   const seconds = chapters.map(cue => (Number(cue.dataset.bar) - 1) * 4 * 60 / 176);
   function markChapter() {
     const index = seconds.findLastIndex(time => session.currentTime >= time);
@@ -64,6 +70,7 @@
       session.scrollIntoView({block: "nearest"});
     });
   });
+  cues.hidden = false;
   document.querySelectorAll(".card[data-src]").forEach((card) => {
     const btn = card.querySelector(".play");
     const bar = document.createElement("div");
