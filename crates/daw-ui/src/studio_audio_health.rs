@@ -319,6 +319,57 @@ fn output_channel_layout(channels: u16) -> String {
     }
 }
 
+/// The buffer facts kept apart: the saved setting, what Rusty asked the
+/// backend for, what the backend accepted (or manages itself) and what the
+/// callbacks actually deliver.
+fn buffer_report(
+    configured: Option<u32>,
+    requested: Option<u32>,
+    negotiated: Option<u32>,
+    observed: Option<(u32, u32)>,
+) -> String {
+    let mut parts = Vec::new();
+    match requested {
+        None => parts.push(match negotiated {
+            Some(negotiated) => format!("server-managed, backend {negotiated}"),
+            None => "server-managed".to_owned(),
+        }),
+        Some(requested) => {
+            if let (Some(configured), Some(negotiated)) = (configured, negotiated)
+                && configured == requested
+                && negotiated == requested
+            {
+                parts.push(format!("{requested} frames"));
+            } else {
+                parts.push(match configured {
+                    Some(configured) if configured != requested => {
+                        format!("set {configured}, asked {requested}")
+                    }
+                    _ => format!("asked {requested}"),
+                });
+                parts.push(match negotiated {
+                    Some(negotiated) => format!("backend {negotiated}"),
+                    None => "backend period unknown".to_owned(),
+                });
+            }
+        }
+    }
+    parts.push(match observed {
+        Some((min, max)) if min == max => format!("callback {min}"),
+        Some((min, max)) => format!("callback {min}-{max}"),
+        None => "callback pending".to_owned(),
+    });
+    parts.join(" · ")
+}
+
+/// The callback frame range this stream has delivered, if any.
+fn observed_callback_range(health: &daw_engine::health::StreamHealth) -> Option<(u32, u32)> {
+    let min = health.callback_frames_min.load(Ordering::Relaxed);
+    let max = health.callback_frames_max.load(Ordering::Relaxed);
+    (min > 0 && max >= min).then_some((min, max))
+}
+
+
 /// What the background probe found.
 #[derive(Default)]
 struct DeviceProbe {
@@ -524,12 +575,17 @@ impl Studio {
             ui.label(egui::RichText::new("BUFFER").size(10.0).color(STUDIO_DIM));
             self.audio_buffer_picker(ui, "audio_buffer_frames", &mut frames);
         });
-        if let Some(driver) = &self.driver {
+        if let Some(driver) = self.current_audio_driver() {
             let info = driver.info();
-            let actual = info.requested_fixed_buffer_frames
-                .map_or("set by the sound server".to_string(), |f| format!("{f} frames"));
-            ui.label(egui::RichText::new(format!("{} · {} Hz · {actual}", info.backend, info.sample_rate))
-                .size(10.0).color(STUDIO_DIM));
+            let report = buffer_report(
+                Some(self.buffer_frames),
+                info.requested_fixed_buffer_frames,
+                info.negotiated_buffer_frames,
+                observed_callback_range(&driver.telemetry().health),
+            );
+            ui.label(egui::RichText::new(format!("{} · {} Hz · {report}", info.backend, info.sample_rate))
+                .size(10.0).color(STUDIO_DIM))
+                .on_hover_text("the saved setting, what was asked of the backend, what it accepted and the callback sizes actually measured.");
         }
         self.audio_route_controls(ui);
         self.set_buffer_frames(frames);
@@ -775,7 +831,7 @@ impl Studio {
         let xruns = health.backend_xruns.load(Ordering::Relaxed);
         if xruns > self.audio_health.logged_xruns {
             let frames = health.last_buffer_frames.load(Ordering::Relaxed);
-            eprintln!("[{}] output backend xrun: {} new, {xruns} total, buffer {frames} frames at {} Hz",
+            eprintln!("[{}] output backend xrun: {} new, {xruns} total, last callback {frames} frames at {} Hz",
                 unix_now(), xruns - self.audio_health.logged_xruns, self.sample_rate);
             self.audio_health.logged_xruns = xruns;
         } else if xruns < self.audio_health.logged_xruns {
@@ -1373,6 +1429,31 @@ mod audio_health_tests {
         assert_eq!(output_channel_layout(1), "mono · channel 1");
         assert_eq!(output_channel_layout(2), "stereo · channels 1+2");
         assert_eq!(output_channel_layout(6), "6 channels · 1–6");
+    }
+
+    #[test]
+    fn ux18_buffer_report_separates_asked_backend_and_callback() {
+        // Exact agreement collapses to one number, with the measurement kept.
+        assert_eq!(
+            buffer_report(Some(128), Some(128), Some(128), Some((128, 128))),
+            "128 frames · callback 128"
+        );
+        // The saved 32 was raised before the backend saw it; all three show.
+        assert_eq!(
+            buffer_report(Some(32), Some(256), Some(256), Some((256, 256))),
+            "set 32, asked 256 · backend 256 · callback 256"
+        );
+        // A backend that reports no period must not borrow the request.
+        assert_eq!(
+            buffer_report(Some(128), Some(128), None, Some((21, 272))),
+            "asked 128 · backend period unknown · callback 21-272"
+        );
+        // JACK and a Pulse default: the server owns the period.
+        assert_eq!(
+            buffer_report(None, None, Some(1024), Some((1024, 1024))),
+            "server-managed, backend 1024 · callback 1024"
+        );
+        assert_eq!(buffer_report(None, None, None, None), "server-managed · callback pending");
     }
 
     #[test]

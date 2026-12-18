@@ -719,6 +719,7 @@ fn run_stream(
         channels: 2,
         physical_output_channels: 0,
         requested_fixed_buffer_frames: config.fixed_quantum.then_some(frames),
+        negotiated_buffer_frames: Some(frames),
         jack_buffer_frames_at_open: None,
         jack_route: None,
         rt_scheduling: PriorityStatus::Unavailable,

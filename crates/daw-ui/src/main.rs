@@ -381,8 +381,25 @@ fn main() -> eframe::Result {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(1000)
             .clamp(200, 10_000);
+        let probe_backend = match std::env::var("RUSTIE_PROBE_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "alsa" => Backend::Alsa,
+            "jack" => Backend::Jack,
+            _ => Backend::PulseAudio,
+        };
+        let probe_host = match probe_backend {
+            Backend::Alsa => cpal::HostId::Alsa,
+            Backend::Jack => cpal::HostId::Jack,
+            _ => cpal::HostId::PulseAudio,
+        };
         let config = DriverConfig {
-            backend_preference: Backend::PulseAudio,
+            backend_preference: probe_backend,
+            device_id: std::env::var("RUSTIE_PROBE_DEVICE")
+                .ok()
+                .map(|id| cpal::DeviceId::new(probe_host, id)),
             buffer_frames: requested,
             sample_rate,
             promote_realtime: false,
@@ -422,10 +439,13 @@ fn main() -> eframe::Result {
         let callbacks = t.callbacks.load(Ordering::Relaxed);
         let rendered = t.rendered_frames.load(Ordering::Relaxed);
         println!(
-            "Transport probe: device={}; callbacks={callbacks}; generated_frame={generated}; rendered_frames={rendered}; playback_delay_ms={:.2}; fixed_buffer={:?}",
+            "Transport probe: device={}; callbacks={callbacks}; generated_frame={generated}; rendered_frames={rendered}; playback_delay_ms={:.2}; fixed_buffer={:?}; negotiated_buffer={:?}; callback_frames={}..={}",
             driver.info().device,
             delay as f64 / 1000.0,
-            driver.info().requested_fixed_buffer_frames
+            driver.info().requested_fixed_buffer_frames,
+            driver.info().negotiated_buffer_frames,
+            t.health.callback_frames_min.load(Ordering::Relaxed),
+            t.health.callback_frames_max.load(Ordering::Relaxed),
         );
         println!(
             "Transport displayed frame after delay compensation: {}",

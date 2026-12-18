@@ -465,8 +465,12 @@ impl Studio {
         };
         let info = driver.info();
         let telemetry = driver.telemetry();
-        let buffer = info.requested_fixed_buffer_frames
-            .map_or("SERVER BUFFER".to_string(), |frames| format!("{frames} FRAMES"));
+        let buffer = buffer_report(
+            Some(self.buffer_frames),
+            info.requested_fixed_buffer_frames,
+            info.negotiated_buffer_frames,
+            observed_callback_range(&telemetry.health),
+        );
         let delay_us = telemetry.predicted_playback_delay_us.load(Ordering::Relaxed);
         let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
         let latency = if delay_us > 0 {
