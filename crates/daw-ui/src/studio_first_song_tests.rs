@@ -556,6 +556,28 @@ mod first_song_tests {
     }
 
     #[test]
+    fn header_click_on_expired_seek_frame_cancels_without_moving_transport() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("expired-seek-header", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let header = ctx
+            .read_response(egui::Id::new(("arrangement_track_head", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(header.left() + 10.0, header.top() + 14.0);
+        studio.pending_empty_lane_seek = Some((12_345, 0.30));
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+            0.20,
+        );
+        timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], 0.35);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.playhead_frame, 0, "a header click must cancel before seek");
+    }
+
+    #[test]
     fn competing_project_or_view_transition_cancels_pending_midi_seek() {
         let mut studio = midi_studio("cancel-pending-seek", TimeSignature::default());
         studio.pending_empty_lane_seek = Some((12_345, 99.0));

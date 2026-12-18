@@ -1698,15 +1698,6 @@ impl Studio {
         let can_paste = self.channel_clipboard.is_some();
         let mut open_channel = None;
         let mut seek_to = None;
-        if let Some((frame, deadline)) = self.pending_empty_lane_seek {
-            let now = ui.ctx().input(|input| input.time);
-            if now >= deadline {
-                self.pending_empty_lane_seek = None;
-                self.seek_to_frame(frame);
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
-            }
-        }
         let mut automation_edit = None;
         let mut automation_target = None;
         let automation_returns: Vec<_> = self.project.returns().map(|track| (track.id, track.name.clone())).collect();
@@ -1877,7 +1868,6 @@ impl Studio {
                     help_at(ui, head_rect, "TRACK",
                         "click selects, shift adds, drag reorders. double-click opens its channel.");
                     if head_response.clicked() {
-                        self.pending_empty_lane_seek = None;
                         header_click = Some((track.id, ui.input(|input|
                             input.modifiers.shift || input.modifiers.command)));
                     }
@@ -3082,6 +3072,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
+            self.pending_empty_lane_seek = None;
             self.click_track_header(id, add);
         }
         if let Some(id) = open_channel {
@@ -3168,7 +3159,11 @@ impl Studio {
         if gesture_done {
             self.clip_gesture_snap = None;
         }
-        if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
+        if let Some(frame) = seek_to {
+            self.pending_empty_lane_seek = None;
+            self.seek_to_frame(frame);
+            ui.ctx().request_repaint();
+        }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some((track, take, start, end)) = take_comp
             && let Err(error) = self.comp_select(track, take, start, end)
@@ -3176,6 +3171,22 @@ impl Studio {
             self.error = Some(error);
         }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
+        // Resolve an expired click only after this frame's other gestures
+        // have had a chance to cancel it. A held press may still become a
+        // competing click or drag on a later frame.
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.pending_empty_lane_seek = None;
+        }
+        if let Some((frame, deadline)) = self.pending_empty_lane_seek {
+            let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
+            if now < deadline {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
+            } else if !primary_down {
+                self.pending_empty_lane_seek = None;
+                self.seek_to_frame(frame);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
