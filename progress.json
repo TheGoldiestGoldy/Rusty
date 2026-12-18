@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "401d281017854155725b8af4f97ae6b0f94ebcd88977c5db9ba09c98c9aedbd9",
-  "as_of": "2026-12-18T16:23:47+00:00",
-  "main": "1fdc45038de736d72e48026559d1d4c4dc774bd3",
+  "snapshot_sha256": "9c634c87c9a4492b3fd9443fe0e8d46932ef8c12ba218c1684e3ed3f9fde23ab",
+  "as_of": "2026-12-18T17:41:51+00:00",
+  "main": "d743555c8dff38df0b727542adefcb4ac108068b",
   "legend": [
     [
       "Earlier progress",
@@ -306,6 +306,10 @@
     ],
     [
       "Dec 18 16:23",
+      "#714FD1"
+    ],
+    [
+      "Dec 18 17:41",
       "#FF9B54"
     ]
   ],
@@ -315,7 +319,7 @@
       "title": "Identify the actual audio route",
       "now": 100,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "credited",
       "segments": {
         "0": 100
@@ -349,7 +353,7 @@
       "title": "Measure and repair tracking clicks",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "15": 75
@@ -540,7 +544,7 @@
       "title": "Integrate tempo and meter maps",
       "now": 100,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "credited",
       "segments": {
         "17": 10,
@@ -614,7 +618,7 @@
       "title": "Finish backup recovery, templates and history",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "reviewed",
       "segments": {
         "44": 75
@@ -652,7 +656,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "reviewed",
       "segments": {
         "29": 25,
@@ -767,7 +771,7 @@
       "title": "Ship modulation effects",
       "now": 50,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "draft",
       "segments": {
         "26": 25,
