@@ -18,6 +18,7 @@ const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
 /// Match egui's default double-click window so a single MIDI-lane click can
 /// be delayed without changing when egui recognizes the second click.
 const MIDI_LANE_DOUBLE_CLICK_DELAY: f64 = 0.3;
+const MIDI_LANE_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 
 #[derive(Clone, Copy)]
 enum TempoLaneEdit {
@@ -1939,42 +1940,49 @@ impl Studio {
                             });
                             if !over_clip {
                                 clicked_empty_lane = true;
-                                if lane_response.double_clicked() {
-                                    if kind == TrackKind::Midi {
-                                        if recording {
-                                            self.error = Some(
-                                                "stop the current take before adding a midi clip."
-                                                    .into(),
-                                            );
-                                        } else {
-                                            // The first click is still pending.
-                                            // Cancel that single-click seek so
-                                            // the clip gesture emits no
-                                            // transport command.
-                                            self.pending_empty_lane_seek = None;
-                                            midi_clip_request = Some((
-                                                id,
-                                                pos.x - (canvas.left() + TRACK_HEADER_W),
-                                            ));
-                                        }
+                                let now = ui.ctx().input(|input| input.time);
+                                // egui counts releases globally. The first
+                                // click must also belong to this same lane
+                                // and be near the second click.
+                                let create_clip = kind == TrackKind::Midi
+                                    && lane_response.double_clicked()
+                                    && self.pending_empty_lane_seek.is_some_and(|pending| {
+                                        pending.track == id && now <= pending.deadline
+                                            && pending.position.distance(pos)
+                                                <= MIDI_LANE_DOUBLE_CLICK_DISTANCE
+                                    });
+                                if !plain_click {
+                                    self.pending_empty_lane_seek = None;
+                                } else if create_clip {
+                                    self.pending_empty_lane_seek = None;
+                                    if recording {
+                                        self.error = Some(
+                                            "stop the current take before adding a midi clip.".into(),
+                                        );
+                                    } else {
+                                        midi_clip_request = Some((
+                                            id,
+                                            pos.x - (canvas.left() + TRACK_HEADER_W),
+                                        ));
                                     }
-                                } else if plain_click {
+                                } else if kind == TrackKind::Midi || !lane_response.double_clicked() {
                                     let frame = timeline_seek_frame(
                                         pos.x, canvas.left(), self.zoom,
                                         tempo_map, self.sample_rate,
                                     );
                                     if kind == TrackKind::Midi {
-                                        let deadline = ui.ctx().input(|input| input.time)
-                                            + MIDI_LANE_DOUBLE_CLICK_DELAY;
-                                        self.pending_empty_lane_seek = Some((frame, deadline));
+                                        self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+                                            frame,
+                                            deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
+                                            track: id,
+                                            position: pos,
+                                        });
                                         ui.ctx().request_repaint_after(
                                             Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
                                         );
                                     } else {
                                         seek_to = Some(frame);
                                     }
-                                } else {
-                                    self.pending_empty_lane_seek = None;
                                 }
                             }
                         }
@@ -3160,7 +3168,6 @@ impl Studio {
             self.clip_gesture_snap = None;
         }
         if let Some(frame) = seek_to {
-            self.pending_empty_lane_seek = None;
             self.seek_to_frame(frame);
             ui.ctx().request_repaint();
         }
@@ -3177,12 +3184,11 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.pending_empty_lane_seek = None;
         }
-        if let Some((frame, deadline)) = self.pending_empty_lane_seek {
+        if let Some(PendingEmptyLaneSeek { frame, deadline, .. }) = self.pending_empty_lane_seek {
             let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
             if now < deadline {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
             } else if !primary_down {
-                self.pending_empty_lane_seek = None;
                 self.seek_to_frame(frame);
                 ui.ctx().request_repaint();
             }

@@ -206,6 +206,14 @@ fn bar_ticks_for(signature: TimeSignature) -> i64 {
     i64::from(signature.numerator).saturating_mul(PPQ * 4) / denominator
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingEmptyLaneSeek {
+    frame: u64,
+    deadline: f64,
+    track: u64,
+    position: Pos2,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -439,7 +447,7 @@ pub struct Studio {
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
     /// side effects.
-    pending_empty_lane_seek: Option<(u64, f64)>,
+    pending_empty_lane_seek: Option<PendingEmptyLaneSeek>,
     /// A live graph swap was sent and not yet adopted; the playhead display
     /// rebases at its swap point once it is.
     live_swap_pending: bool,
@@ -956,6 +964,7 @@ impl Studio {
     }
 
     fn seek_to_frame(&mut self, frame: u64) {
+        self.pending_empty_lane_seek = None;
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.error = Some(
                 "stop the current take before seeking: moving the transport while armed would misalign the recording."
@@ -3743,6 +3752,7 @@ impl Studio {
         recording: Option<(RecordingPlan, Option<TimedHardwareInput<'_>>)>,
         record_performance: bool,
     ) {
+        self.pending_empty_lane_seek = None;
         if self.session_performance.is_some() {
             self.error = Some("finish the arrangement recording before starting playback".into());
             return;
@@ -3907,6 +3917,7 @@ impl Studio {
     }
 
     fn pause_playback(&mut self) {
+        self.pending_empty_lane_seek = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -3932,6 +3943,7 @@ impl Studio {
     }
 
     fn stop_playback(&mut self) {
+        self.pending_empty_lane_seek = None;
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4365,6 +4377,9 @@ impl Studio {
     }
 
     fn open_project(&mut self) {
+        if self.project_save_in_progress() {
+            return;
+        }
         if self.session_performance.is_some() {
             self.error =
                 Some("finish the arrangement recording before opening another project".into());
@@ -4384,6 +4399,9 @@ impl Studio {
     /// Return whether the project opened writable.
     /// Nonfatal repair warnings still go to the footer.
     fn load_project_path(&mut self, path: PathBuf) -> bool {
+        if self.project_save_in_progress() {
+            return false;
+        }
         if self.session_performance.is_some() {
             self.error =
                 Some("finish the arrangement recording before opening another project".into());
@@ -5463,10 +5481,6 @@ impl eframe::App for Studio {
         self.sync_plugin_editors();
         self.begin_hover_help(ctx);
         self.studio_transport(ctx);
-        // Transport input is dispatched before a completed save can install a
-        // pending New Project. A Record click on this frame must win the
-        // take guard rather than recording into the replacement project.
-        self.poll_save(ctx);
         self.footer(ctx);
         // Side panel first, so the browser spans both the arrangement and
         // editor instead of being clipped above the detail panel.
@@ -5605,6 +5619,13 @@ impl eframe::App for Studio {
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
             self.piano_note_drag = None;
+        }
+        // Apply save results after the visible project's input and history.
+        // An edit or Record action delivered on this frame belongs to it.
+        if self.pending_after_save.is_some() && gesture_active {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            self.poll_save(ctx);
         }
     }
 }

@@ -723,10 +723,12 @@ impl Boot {
             return;
         }
         if self.soundfont_requested.is_none() {
-            // The project's banks, plus the default bank so the Library's
-            // instruments play on the first click.
+            // Project banks gate handoff. On a blank launch the optional
+            // default bank loads on demand when an instrument uses it.
             let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
-            if let Some(default) = self.studio.default_bank_name()
+            let needs_preload = self.initial_project.is_some()
+                || self.initial_demo || !self.studio.settings.default_template.is_empty();
+            if needs_preload && let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)
                 })
@@ -1330,7 +1332,7 @@ impl StartupTrace {
         self.first_input_at = Some(now);
         if let Some(handoff) = self.handoff_at {
             append_startup_log(&format!(
-                "unix={} first_input={kind} after_handoff_ms={:.1}",
+                "unix={} first_raw_input={kind} after_handoff_ms={:.1}",
                 unix_seconds(),
                 now.saturating_duration_since(handoff).as_secs_f64() * 1000.0
             ));
@@ -1347,7 +1349,7 @@ impl StartupTrace {
         self.boot_logged = true;
         let splash = self.splash_at.unwrap_or(handoff);
         append_startup_log(&format!(
-            "unix={} boot profile={} process_to_splash_ms={:.1} splash_to_handoff_ms={:.1} process_to_handoff_ms={:.1} busy_cursor=none",
+            "unix={} boot profile={} process_to_splash_ms={:.1} splash_to_handoff_ms={:.1} process_to_handoff_ms={:.1}",
             unix_seconds(),
             if self.cold { "cold" } else { "warm" },
             splash.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0,

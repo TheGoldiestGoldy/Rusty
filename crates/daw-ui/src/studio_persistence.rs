@@ -650,6 +650,14 @@ impl Studio {
             .unwrap_or_default();
     }
 
+    fn project_save_in_progress(&mut self) -> bool {
+        if self.save_job.is_none() {
+            return false;
+        }
+        self.error = Some("still saving the project; try again when the save finishes.".into());
+        true
+    }
+
     /// File → New Project and the explicit demo entry. A running take blocks
     /// the transition; unsaved work gets a save / discard / cancel prompt
     /// instead of being thrown away.
@@ -660,8 +668,7 @@ impl Studio {
             self.error = Some("finish the active take before starting a new project.".into());
             return;
         }
-        if self.save_job.is_some() {
-            self.error = Some("still saving the project; try again when the save finishes.".into());
+        if self.project_save_in_progress() {
             return;
         }
         if self.dirty {
@@ -913,6 +920,9 @@ impl Studio {
     /// File → New from Template: a fresh unsaved project with its own media
     /// copies and its own object IDs. The template itself is only read.
     fn instantiate_template(&mut self, template: &TemplateEntry) -> Result<(), String> {
+        if self.save_job.is_some() {
+            return Err("still saving the project; try again when the save finishes.".into());
+        }
         let (mut project, read_only, warnings) = Self::read_project_file(&template.project)?;
         if let Some(reason) = read_only {
             return Err(reason);

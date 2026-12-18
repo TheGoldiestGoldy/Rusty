@@ -279,6 +279,27 @@ mod first_song_tests {
     }
 
     #[test]
+    fn open_request_during_save_keeps_the_originating_project() {
+        let mut studio = midi_studio("open-during-save", TimeSignature::default());
+        let original = studio.state_root.as_ref().unwrap().join("original.rusty");
+        studio.project_path = Some(original.clone());
+        let (_tx, rx) = std::sync::mpsc::channel();
+        studio.save_job = Some(SaveJob {
+            path: original.clone(),
+            revision: studio.history.revision(),
+            started: std::time::Instant::now(),
+            rx,
+        });
+        studio.pending_after_save = Some(NewProjectTarget::Blank);
+        assert!(!studio.load_project_path(original.with_file_name("other.rusty")));
+        assert_eq!(studio.project_path.as_ref(), Some(&original));
+        assert_eq!(studio.project.tracks[0].name, "Keys");
+        assert!(studio.save_job.is_some());
+        assert_eq!(studio.pending_after_save, Some(NewProjectTarget::Blank));
+        assert!(studio.error.as_deref().unwrap().contains("still saving"));
+    }
+
+    #[test]
     fn a_take_started_while_saving_keeps_the_pending_project() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.state_root = Some(private_state_root("take-during-save"));
@@ -412,6 +433,14 @@ mod first_song_tests {
         events: Vec<egui::Event>,
         time: f64,
     ) {
+        let modifiers = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                egui::Event::PointerButton { modifiers, .. } => Some(*modifiers),
+                _ => None,
+            })
+            .unwrap_or_default();
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(
@@ -419,6 +448,7 @@ mod first_song_tests {
                     Vec2::new(1100.0, 480.0),
                 )),
                 time: Some(time),
+                modifiers,
                 events,
                 ..Default::default()
             },
@@ -536,7 +566,7 @@ mod first_song_tests {
         assert!(
             studio
                 .pending_empty_lane_seek
-                .is_some_and(|(frame, _)| frame > 0),
+                .is_some_and(|pending| pending.frame > 0),
             "pending seek should target the clicked timeline position: {:?}",
             studio.pending_empty_lane_seek
         );
@@ -565,7 +595,7 @@ mod first_song_tests {
             .unwrap()
             .rect;
         let pos = Pos2::new(header.left() + 10.0, header.top() + 14.0);
-        studio.pending_empty_lane_seek = Some((12_345, 0.30));
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 0.30, track: 1, position: Pos2::ZERO });
         timed_frame(
             &ctx,
             &mut studio,
@@ -578,13 +608,84 @@ mod first_song_tests {
     }
 
     #[test]
+    fn modified_second_click_cancels_the_seek_without_creating_a_clip() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("modified-second-click", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], 0.15);
+        assert!(studio.pending_empty_lane_seek.is_some());
+        let modified = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        timed_frame(&ctx, &mut studio, vec![modified(true)], 0.20);
+        timed_frame(&ctx, &mut studio, vec![modified(false)], 0.25);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+    }
+
+    #[test]
+    fn fast_clicks_on_different_midi_lanes_do_not_create_a_clip() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("two-lanes", TimeSignature::default());
+        studio.project.tracks.push(Track::new(2, "Other", TrackKind::Midi));
+        studio.next_id = 3;
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        for (track, press, release) in [(1_u64, 0.10, 0.15), (2_u64, 0.20, 0.25)] {
+            let lane = ctx
+                .read_response(egui::Id::new(("arrangement_track_lane", track)))
+                .unwrap()
+                .rect;
+            let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+            timed_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+                press,
+            );
+            timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], release);
+        }
+        assert!(studio.project.tracks.iter().all(|track| track.clips.is_empty()));
+        assert_eq!(studio.pending_empty_lane_seek.unwrap().track, 2);
+    }
+
+    #[test]
+    fn explicit_transport_action_supersedes_a_pending_lane_click() {
+        let mut studio = midi_studio("explicit-transport", TimeSignature::default());
+        studio.playhead_frame = 10_000;
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 0.30, track: 1, position: Pos2::ZERO });
+        studio.stop_playback();
+        assert_eq!(studio.playhead_frame, 0);
+        assert!(studio.pending_empty_lane_seek.is_none());
+
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 0.30, track: 1, position: Pos2::ZERO });
+        studio.seek_to_frame(21_000);
+        assert_eq!(studio.playhead_frame, 21_000);
+        assert!(studio.pending_empty_lane_seek.is_none());
+    }
+
+    #[test]
     fn competing_project_or_view_transition_cancels_pending_midi_seek() {
         let mut studio = midi_studio("cancel-pending-seek", TimeSignature::default());
-        studio.pending_empty_lane_seek = Some((12_345, 99.0));
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 99.0, track: 1, position: Pos2::ZERO });
         studio.new_project_request(NewProjectTarget::Blank);
         assert!(studio.pending_empty_lane_seek.is_none());
 
-        studio.pending_empty_lane_seek = Some((12_345, 99.0));
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 99.0, track: 1, position: Pos2::ZERO });
         studio.change_view(View::Session);
         assert!(studio.pending_empty_lane_seek.is_none());
     }
