@@ -355,6 +355,12 @@ pub struct EngineTelemetry {
     /// Per callback-block peak of the right output channel (channel 1;
     /// equal to the left one on a mono device).
     pub current_peak_right_bits: AtomicU32,
+    /// Maximum absolute rendered sample amplitude observed on the left channel
+    /// since engine start.
+    pub output_peak_left_bits: AtomicU32,
+    /// Maximum absolute rendered sample amplitude observed on the right channel
+    /// since engine start.
+    pub output_peak_right_bits: AtomicU32,
     /// Recent master output (mono sum, decimated) for the UI scope.
     pub scope: ScopeRing,
     /// Device-backend prediction of callback-to-output delay. Not round-trip latency.
@@ -2570,6 +2576,12 @@ impl RenderEngine {
         self.telemetry
             .current_peak_right_bits
             .store(peak_right.to_bits(), Ordering::Relaxed);
+        self.telemetry
+            .output_peak_left_bits
+            .fetch_max(peak_left.to_bits(), Ordering::Relaxed);
+        self.telemetry
+            .output_peak_right_bits
+            .fetch_max(peak_right.to_bits(), Ordering::Relaxed);
         let loudness = self.live_loudness.snapshot();
         let lufs_bits =
             |value: Option<f32>| value.map_or_else(|| f32::NEG_INFINITY.to_bits(), f32::to_bits);
@@ -3177,10 +3189,14 @@ mod tests {
         assert_eq!(bits(&telemetry.current_peak_left_bits), 0.5);
         assert_eq!(bits(&telemetry.current_peak_right_bits), 0.25);
         assert_eq!(bits(&telemetry.current_peak_bits), 0.5);
+        assert_eq!(bits(&telemetry.output_peak_left_bits), 0.5);
+        assert_eq!(bits(&telemetry.output_peak_right_bits), 0.25);
         // Mono device: both channels report the folded-down signal.
         engine.process_interleaved(&mut out, 1);
         assert_eq!(bits(&telemetry.current_peak_left_bits), 0.375);
         assert_eq!(bits(&telemetry.current_peak_right_bits), 0.375);
+        assert_eq!(bits(&telemetry.output_peak_left_bits), 0.5);
+        assert_eq!(bits(&telemetry.output_peak_right_bits), 0.375);
     }
 
     #[test]

@@ -135,8 +135,17 @@ fn main() {
     println!("Channels: {}", driver.info().channels);
     println!("RT scheduling: {}", driver.info().rt_scheduling);
     println!(
-        "Fixed buffer request: {:?}",
-        driver.info().requested_fixed_buffer_frames
+        "Output route: backend={} device={} device_id={} channels={}",
+        driver.info().backend,
+        driver.info().device,
+        driver.info().device_id,
+        driver.info().channels,
+    );
+    println!(
+        "Buffer facts: requested={:?} selection={:?} backend={:?}",
+        driver.info().requested_fixed_buffer_frames,
+        driver.info().buffer_selection,
+        driver.info().negotiated_buffer_frames,
     );
     let telemetry = driver.controller().telemetry().clone();
     driver
@@ -148,10 +157,10 @@ fn main() {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(2) {
         generated_left = generated_left.max(f32::from_bits(
-            telemetry.current_peak_left_bits.load(Ordering::Relaxed),
+            telemetry.output_peak_left_bits.load(Ordering::Relaxed),
         ));
         generated_right = generated_right.max(f32::from_bits(
-            telemetry.current_peak_right_bits.load(Ordering::Relaxed),
+            telemetry.output_peak_right_bits.load(Ordering::Relaxed),
         ));
         thread::sleep(Duration::from_millis(10));
     }
@@ -172,6 +181,9 @@ fn main() {
             f32::NEG_INFINITY
         }
     );
+    let callback_min = telemetry.health.callback_frames_min.load(Ordering::Relaxed);
+    let callback_max = telemetry.health.callback_frames_max.load(Ordering::Relaxed);
+    println!("Callback frames: {}..={}", callback_min, callback_max,);
     println!("Output buffer time can exceed wall-clock time due to PulseAudio prebuffering.");
     println!("XRuns: not instrumented; callback count alone does not prove glitch-free audio.");
     if callbacks == 0 || rendered == 0 {
@@ -189,6 +201,10 @@ fn main() {
     }
     if lr_test {
         println!("L/R generated peaks: left {generated_left:.6}, right {generated_right:.6}");
+        println!(
+            "L/R guarantee: generated callback peaks only; this does not inspect \
+             speaker routing or a server monitor."
+        );
         if generated_left <= 0.01 || generated_right <= 0.01 {
             eprintln!("FAIL: low-level L/R test did not generate both separated channels");
             std::process::exit(1);

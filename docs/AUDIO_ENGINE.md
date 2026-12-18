@@ -383,8 +383,12 @@ The tone is intentionally low-volume. `--lr-test` is opt-in and emits a
 two-second generated signal with left-only 440 Hz for the first half and
 right-only 440 Hz for the second half, then stops. Its reported peaks prove
 generated channel separation and callback delivery, not physical speaker
-routing. Disable/stop other sound sources if you need isolation and monitor
-speaker volume sensibly.
+routing or a server-monitor capture. The probe prints the requested buffer,
+selection mode, backend-reported buffer, callback range and opened output
+route so a fixed request, a server-managed default and the observed callback
+are not conflated. Its channel peaks are lifetime maxima from the callbacks,
+so a fast software PCM cannot hide one half between UI polls. Disable/stop
+other sound sources if you need isolation and monitor speaker volume sensibly.
 
 ## Required next diagnostic experiments
 
