@@ -282,6 +282,8 @@ struct Boot {
     /// Sample rate chosen by the audio stage, once known.
     rate: Option<u32>,
     audio_rx: Option<mpsc::Receiver<AudioBootMessage>>,
+    /// Bounded wait for the second output buffer once the first arrived.
+    second_buffer_deadline: Option<Instant>,
     plugin_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_rx: Option<mpsc::Receiver<Vec<PathBuf>>>,
     soundfont_requested: Option<Vec<String>>,
@@ -337,6 +339,7 @@ impl Boot {
             frames: 0,
             rate: None,
             audio_rx: None,
+            second_buffer_deadline: None,
             plugin_rx: None,
             soundfont_rx: None,
             soundfont_requested: None,
@@ -367,9 +370,16 @@ impl Boot {
             && now.saturating_duration_since(*since) > BootStage::AudioEngine.timeout()
             && self.studio.parked_driver.is_some()
         {
+            let callbacks = self.studio.parked_driver.as_ref().map_or(0, |parked| {
+                parked.driver.telemetry().callbacks.load(Ordering::Relaxed)
+            });
             self.seq.fail(
                 BootStage::AudioEngine,
-                "the audio device opened but delivered no buffers. another app may hold it.",
+                if callbacks == 0 {
+                    "the audio device opened but delivered no buffers. another app may hold it."
+                } else {
+                    "the audio output stopped after its first buffer. choose another output or retry in Settings → Audio."
+                },
             );
         }
         self.seq.expire(now);
@@ -446,11 +456,12 @@ impl Boot {
                         self.studio.sample_rate / 1000
                     );
                     self.detail(stage, text);
+                    let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
                     self.studio.parked_driver = Some(ParkedDriver {
                         driver: *driver,
                         backend: self.studio.backend,
                         parked_at: Instant::now(),
-                        callbacks_at_park: 0,
+                        callbacks_at_park,
                         buffer_frames: self.studio.buffer_frames,
                     });
                     self.studio.output_warm_attempted = true;
@@ -471,10 +482,29 @@ impl Boot {
             }
         }
         // Ready means the device is really pulling buffers, so the first Play
-        // is fast and the meters move.
-        if let Some(parked) = self.studio.parked_driver.as_ref()
-            && parked.driver.telemetry().callbacks.load(Ordering::Relaxed) > 0
+        // is fast and the meters move. One callback alone can be followed by
+        // silence, so wait briefly for a second one before calling it ready.
+        let callbacks = self.studio.parked_driver.as_ref().map_or(0, |parked| {
+            parked.driver.telemetry().callbacks.load(Ordering::Relaxed)
+        });
+        if callbacks == 0 {
+            // A replaced stream starts its own bounded wait.
+            self.second_buffer_deadline = None;
+        }
+        if callbacks == 1 && self.seq.is_running(stage) {
+            let deadline = *self
+                .second_buffer_deadline
+                .get_or_insert_with(|| now + Duration::from_secs(2));
+            if now >= deadline {
+                self.seq.fail(
+                    stage,
+                    "the audio output stopped after its first buffer. choose another output or retry in Settings → Audio.",
+                );
+            }
+        }
+        if callbacks > 1
             && self.seq.is_running(stage)
+            && let Some(parked) = self.studio.parked_driver.as_ref()
         {
             let info = parked.driver.info();
             let text = format!(

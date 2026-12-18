@@ -466,10 +466,10 @@ impl Studio {
         let info = driver.info();
         let telemetry = driver.telemetry();
         let buffer = buffer_report(
+            info,
             Some(self.buffer_frames),
-            info.requested_fixed_buffer_frames,
-            info.negotiated_buffer_frames,
             observed_callback_range(&telemetry.health),
+            self.audio_health.stream_stalled,
         );
         let delay_us = telemetry.predicted_playback_delay_us.load(Ordering::Relaxed);
         let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
@@ -484,7 +484,7 @@ impl Studio {
             info.backend.to_uppercase(), info.sample_rate);
         if info.backend != "PipeWire" {
             let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-            line.push_str(&format!(" · XRUN {xruns}"));
+            line.push_str(&format!(" · TOTAL XRUN {xruns}"));
         }
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
@@ -746,13 +746,20 @@ impl Studio {
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);
         let (line, warning) = self.audio_status_line();
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), 26.0), Sense::hover());
+        let color = if warning { EG_AMBER } else { EG_EMBER };
+        let width = (ui.available_width().max(200.0) - 20.0).max(120.0);
+        let mut job = egui::text::LayoutJob::simple(line, eg_mono(10.0), color, width);
+        job.wrap.max_rows = 3;
+        let galley = ui.painter().layout_job(job);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width + 20.0, (galley.size().y + 8.0).max(26.0)),
+            Sense::hover(),
+        );
         let painter = ui.painter_at(rect);
         eg_lcd_backdrop(&painter, rect);
-        painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
-            eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
+        painter.galley(rect.left_top() + Vec2::new(10.0, 4.0), galley, color);
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. xrun reports come from the backend. gaps counts inferred missed callback periods.");
+        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. the buffer line separates your setting, the request, the backend's period and the callbacks measured. xrun reports come from the backend; gaps counts inferred missed callback periods.");
         self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);

@@ -323,43 +323,71 @@ fn output_channel_layout(channels: u16) -> String {
 /// backend for, what the backend accepted (or manages itself) and what the
 /// callbacks actually deliver.
 fn buffer_report(
+    info: &daw_engine::DriverInfo,
     configured: Option<u32>,
-    requested: Option<u32>,
-    negotiated: Option<u32>,
     observed: Option<(u32, u32)>,
+    stalled: bool,
 ) -> String {
+    use daw_engine::driver::BufferSelection;
+    let requested = info.requested_fixed_buffer_frames;
+    let negotiated = info.negotiated_buffer_frames;
     let mut parts = Vec::new();
-    match requested {
-        None => parts.push(match negotiated {
+    match info.buffer_selection {
+        BufferSelection::Unsupported { requested: wanted, min, max } => parts.push(format!(
+            "set {wanted} not offered ({min}-{max}), using the backend default"
+        )),
+        BufferSelection::Unknown => parts.push(match negotiated {
+            Some(negotiated) => format!("period unknown, backend reports {negotiated}"),
+            None => "period unknown".to_owned(),
+        }),
+        BufferSelection::ServerManaged => parts.push(match negotiated {
             Some(negotiated) => format!("server-managed, backend {negotiated}"),
             None => "server-managed".to_owned(),
         }),
-        Some(requested) => {
-            if let (Some(configured), Some(negotiated)) = (configured, negotiated)
-                && configured == requested
-                && negotiated == requested
-            {
-                parts.push(format!("{requested} frames"));
-            } else {
-                parts.push(match configured {
-                    Some(configured) if configured != requested => {
-                        format!("set {configured}, asked {requested}")
-                    }
-                    _ => format!("asked {requested}"),
-                });
-                parts.push(match negotiated {
-                    Some(negotiated) => format!("backend {negotiated}"),
-                    None => "backend period unknown".to_owned(),
-                });
+        BufferSelection::Fixed => {
+            let requested = requested.unwrap_or_default();
+            match (configured, negotiated) {
+                (Some(configured), Some(negotiated))
+                    if configured == requested && negotiated == requested =>
+                {
+                    parts.push(format!("{requested} frames"));
+                }
+                _ => {
+                    parts.push(match configured {
+                        Some(configured) if configured != requested => {
+                            format!("set {configured}, asked {requested}")
+                        }
+                        _ => format!("asked {requested}"),
+                    });
+                    parts.push(match negotiated {
+                        Some(negotiated) => format!("backend {negotiated}"),
+                        None => "backend period unknown".to_owned(),
+                    });
+                }
             }
         }
     }
+    let suffix = if stalled { " (stalled)" } else { "" };
     parts.push(match observed {
-        Some((min, max)) if min == max => format!("callback {min}"),
-        Some((min, max)) => format!("callback {min}-{max}"),
+        Some((min, max)) if min == max => format!("callback {min}{suffix}"),
+        Some((min, max)) => format!("callback {min}-{max}{suffix}"),
         None => "callback pending".to_owned(),
     });
     parts.join(" · ")
+}
+
+/// Whether the callback counter has stopped advancing. Returns the verdict
+/// and the state to compare next frame.
+fn callback_progress(
+    previous: Option<(u64, Instant)>,
+    callbacks: u64,
+    now: Instant,
+    timeout: Duration,
+) -> (bool, (u64, Instant)) {
+    match previous {
+        Some((last, at)) if callbacks == last => (now.duration_since(at) > timeout, (last, at)),
+        _ => (false, (callbacks, now)),
+    }
 }
 
 /// The callback frame range this stream has delivered, if any.
@@ -410,6 +438,12 @@ struct AudioHealthState {
     logged_dropped: u64,
     /// Telemetry identity, so a new stream restarts the log count.
     stream: usize,
+    /// Callback progress watch: stream identity, last count and when it last changed.
+    callback_watch: Option<(usize, u64, Instant)>,
+    /// The open stream has stopped delivering callbacks.
+    stream_stalled: bool,
+    /// The stall was already reported for this stream.
+    logged_stall: bool,
     /// Set after a caught render panic until the user restarts audio.
     engine_failed: bool,
     /// The output that disappeared; cleared when it is back.
@@ -578,10 +612,10 @@ impl Studio {
         if let Some(driver) = self.current_audio_driver() {
             let info = driver.info();
             let report = buffer_report(
+                info,
                 Some(self.buffer_frames),
-                info.requested_fixed_buffer_frames,
-                info.negotiated_buffer_frames,
                 observed_callback_range(&driver.telemetry().health),
+                self.audio_health.stream_stalled,
             );
             ui.label(egui::RichText::new(format!("{} · {} Hz · {report}", info.backend, info.sample_rate))
                 .size(10.0).color(STUDIO_DIM))
@@ -820,6 +854,29 @@ impl Studio {
             self.audio_health.logged_xruns = 0;
             self.audio_health.logged_gaps = 0;
             self.audio_health.logged_dropped = 0;
+            self.audio_health.callback_watch = None;
+            self.audio_health.stream_stalled = false;
+            self.audio_health.logged_stall = false;
+        }
+        // A stream is only healthy while its callback counter advances. The
+        // first callback alone can be followed by silence.
+        let callbacks = telemetry.callbacks.load(Ordering::Relaxed);
+        let previous = self.audio_health.callback_watch
+            .filter(|(watched, _, _)| *watched == stream)
+            .map(|(_, count, at)| (count, at));
+        let (stalled, (count, at)) = callback_progress(previous, callbacks, Instant::now(), Duration::from_secs(2));
+        self.audio_health.callback_watch = Some((stream, count, at));
+        self.audio_health.stream_stalled = stalled;
+        if stalled
+            && !self.audio_health.logged_stall
+            && !health.panicked.load(Ordering::Acquire)
+            && !health.device_lost.load(Ordering::Acquire)
+        {
+            self.audio_health.logged_stall = true;
+            eprintln!("[{}] audio output stalled: no callback for over 2 s", unix_now());
+            self.error = Some("audio output stopped delivering callbacks. your project is safe; press restart audio.".into());
+            self.status = "audio output stalled".into();
+            self.audio_health.engine_failed = true;
         }
         let dropped = dropped_commands(&telemetry);
         if dropped > self.audio_health.logged_dropped {
@@ -1431,29 +1488,88 @@ mod audio_health_tests {
         assert_eq!(output_channel_layout(6), "6 channels · 1–6");
     }
 
+    fn buffer_info(
+        selection: daw_engine::driver::BufferSelection,
+        requested: Option<u32>,
+        negotiated: Option<u32>,
+    ) -> daw_engine::DriverInfo {
+        daw_engine::DriverInfo {
+            backend: "Alsa".into(),
+            device: "Default Audio Device".into(),
+            device_id: "alsa:default".into(),
+            sample_rate: 48_000,
+            channels: 2,
+            physical_output_channels: 2,
+            requested_fixed_buffer_frames: requested,
+            buffer_selection: selection,
+            negotiated_buffer_frames: negotiated,
+            jack_buffer_frames_at_open: None,
+            jack_route: None,
+            rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+            render_workers: 0,
+        }
+    }
+
     #[test]
     fn ux18_buffer_report_separates_asked_backend_and_callback() {
+        use daw_engine::driver::BufferSelection;
+        let fixed = |requested, negotiated| {
+            buffer_info(BufferSelection::Fixed, Some(requested), negotiated)
+        };
         // Exact agreement collapses to one number, with the measurement kept.
         assert_eq!(
-            buffer_report(Some(128), Some(128), Some(128), Some((128, 128))),
+            buffer_report(&fixed(128, Some(128)), Some(128), Some((128, 128)), false),
             "128 frames · callback 128"
         );
         // The saved 32 was raised before the backend saw it; all three show.
         assert_eq!(
-            buffer_report(Some(32), Some(256), Some(256), Some((256, 256))),
+            buffer_report(&fixed(256, Some(256)), Some(32), Some((256, 256)), false),
             "set 32, asked 256 · backend 256 · callback 256"
         );
         // A backend that reports no period must not borrow the request.
         assert_eq!(
-            buffer_report(Some(128), Some(128), None, Some((21, 272))),
+            buffer_report(&fixed(128, None), Some(128), Some((21, 272)), false),
             "asked 128 · backend period unknown · callback 21-272"
         );
         // JACK and a Pulse default: the server owns the period.
         assert_eq!(
-            buffer_report(None, None, Some(1024), Some((1024, 1024))),
+            buffer_report(
+                &buffer_info(BufferSelection::ServerManaged, None, Some(1024)),
+                Some(128),
+                Some((1024, 1024)),
+                false
+            ),
             "server-managed, backend 1024 · callback 1024"
         );
-        assert_eq!(buffer_report(None, None, None, None), "server-managed · callback pending");
+        // A saved size the backend cannot offer is not "server-managed".
+        assert_eq!(
+            buffer_report(
+                &buffer_info(BufferSelection::Unsupported { requested: 32, min: 64, max: 1024 }, None, None),
+                Some(32),
+                None,
+                false
+            ),
+            "set 32 not offered (64-1024), using the backend default · callback pending"
+        );
+        // A historical range is labelled when the stream has stopped.
+        assert_eq!(
+            buffer_report(&fixed(256, Some(256)), Some(32), Some((512, 512)), true),
+            "set 32, asked 256 · backend 256 · callback 512 (stalled)"
+        );
+    }
+
+    #[test]
+    fn ux18_callback_progress_distinguishes_pending_progressing_and_stalled() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(2);
+        let (stalled, state) = callback_progress(None, 1, now, timeout);
+        assert!(!stalled, "the first reading is pending, not stalled");
+        let (stalled, state) = callback_progress(Some(state), 1, now + Duration::from_millis(500), timeout);
+        assert!(!stalled);
+        let (stalled, state) = callback_progress(Some(state), 2, now + Duration::from_millis(600), timeout);
+        assert!(!stalled, "a new callback clears the watch");
+        let (stalled, _) = callback_progress(Some(state), 2, now + Duration::from_secs(3), timeout);
+        assert!(stalled, "no callback for longer than the timeout is a stall");
     }
 
     #[test]

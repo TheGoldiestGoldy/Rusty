@@ -93,6 +93,7 @@ impl Studio {
             }
             if alive
                 && healthy
+                && !self.audio_health.stream_stalled
                 && parked.buffer_frames == config.buffer_frames
                 && parked.backend == config.backend_preference
                 && (!matches!(parked.backend, Backend::Alsa | Backend::Jack)
@@ -121,6 +122,11 @@ impl Studio {
 
     fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
         let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
+        // A fresh, open stream supersedes a previous stall or panic report.
+        self.audio_health.engine_failed = false;
+        self.audio_health.stream_stalled = false;
+        self.audio_health.logged_stall = false;
+        self.audio_health.callback_watch = None;
         if let Some(previous) = &self.audio_health.jack_output_to_restore {
             let current = driver.info().jack_route.as_ref().ok_or("cannot reopen the previous jack playback route")?;
             current.restore(previous, false)?;
@@ -155,11 +161,12 @@ impl Studio {
         let config = self.driver_config();
         // Best effort: if no device is available the first Play reports it.
         if let Ok(driver) = self.open_playback_route(graph, &config) {
+            let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
             self.parked_driver = Some(ParkedDriver {
                 driver,
                 backend: self.backend,
                 parked_at: Instant::now(),
-                callbacks_at_park: 0,
+                callbacks_at_park,
                 buffer_frames: self.buffer_frames,
             });
         }

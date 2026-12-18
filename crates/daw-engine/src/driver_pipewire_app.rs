@@ -719,7 +719,15 @@ fn run_stream(
         channels: 2,
         physical_output_channels: 0,
         requested_fixed_buffer_frames: config.fixed_quantum.then_some(frames),
-        negotiated_buffer_frames: Some(frames),
+        buffer_selection: if config.fixed_quantum {
+            BufferSelection::Fixed
+        } else {
+            BufferSelection::ServerManaged
+        },
+        // The validated graph quantum, not the requested setting.
+        negotiated_buffer_frames: u32::try_from(filter.quantum())
+            .ok()
+            .filter(|quantum| *quantum > 0),
         jack_buffer_frames_at_open: None,
         jack_route: None,
         rt_scheduling: PriorityStatus::Unavailable,
