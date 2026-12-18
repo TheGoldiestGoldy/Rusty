@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 18 December 2026 · PulseAudio playback at 44.1 kHz
+
+- Rusty requests at least 256 frames for PulseAudio playback at 44.1 kHz to reduce dropouts during playback and seeks. If you selected 32, 64 or 128 frames, your preference stays saved and the larger request can add a few milliseconds of latency.
+
 ## 18 December 2026 · Audio routes and buffer sizes report the truth
 
 - A failed audio start now leads with the reason from the driver you chose. The other drivers are listed as fallbacks, so an ALSA request no longer ends with a JACK remedy.

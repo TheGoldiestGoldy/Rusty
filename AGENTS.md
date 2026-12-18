@@ -1,5 +1,7 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-18 H02.** [AIR PulseAudio checks](docs/agent-reports/2026-12-18-h02-air-pulse.md) cover the 44.1 kHz output period and the limits of stream monitoring. Physical listening remains open.
+
 **2026-12-16 H09 toolbar candidate.** A passive 64 × 24 OLED uses the space left by the existing controls and help. See the [H09 report](docs/agent-reports/2026-12-16-h09-oled.md) for reproduction and limits.
 
 **2026-12-18 UX18-01 follow-up candidate.** Source commit `1316c43f201f` ranks unpinned outputs per backend while preserving explicit IDs and adds the opt-in `daw-audio-probe --lr-test` generated left/right stop test. Final local gates passed 1,834 workspace tests, strict Clippy, release `rt_no_alloc` 78, scripts, license, notices and diff. Private ALSA null passed generated L/R; private Pulse fixed-period mode stalled before the right half while server-managed mode carried both channels with larger nominal buffering. Physical AIR playback/listening remains open. See `docs/agent-reports/2026-12-18-ux18-01-audio-followup.md` and the UX18 evidence folder.

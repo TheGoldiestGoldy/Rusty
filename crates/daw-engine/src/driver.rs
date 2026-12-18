@@ -879,15 +879,12 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
-/// Lengthen very short playback requests at 48 kHz: CPAL negotiates a
-/// two-period PulseAudio queue, and shorter periods underflowed during edits
-/// and seeks. A callback longer than a sandboxed plug-in's bridge delay asks
-/// for the reply in the same callback that sent the input, so the plug-in is
-/// missed. On PipeWire's Pulse server a 256-frame request at 48 kHz is
-/// delivered as 256-frame callbacks. At other rates the server rounds requests
-/// up further, so they are passed through unchanged.
+/// CPAL targets a two-period PulseAudio queue. At 44.1 kHz, a 32-frame
+/// request leaves just 1.45 ms in total. AIR playback also lost samples
+/// intermittently at 128 frames. Use the existing 48 kHz floor here too.
+/// Larger user requests and untested high rates keep their original periods.
 fn pulse_output_period(requested: u32, rate: u32) -> u32 {
-    if rate == 48_000 {
+    if matches!(rate, 44_100 | 48_000) {
         requested.max(PULSE_MINIMUM_PERIOD)
     } else {
         requested
@@ -1123,11 +1120,18 @@ mod tests {
     }
 
     #[test]
-    fn pulse_output_period_raises_short_requests_only_at_48_khz() {
+    fn pulse_output_period_protects_short_air_requests_at_44k1() {
+        for requested in [32, 64, 128, 256, 512, 1024, 2048] {
+            assert_eq!(pulse_output_period(requested, 44_100), requested.max(256));
+        }
+    }
+
+    #[test]
+    fn pulse_output_period_preserves_48_khz_and_high_rate_policy() {
         assert_eq!(pulse_output_period(32, 48_000), 256);
         assert_eq!(pulse_output_period(128, 48_000), 256);
         assert_eq!(pulse_output_period(1024, 48_000), 1024);
-        for rate in [44_100, 88_200, 96_000] {
+        for rate in [88_200, 96_000] {
             assert_eq!(pulse_output_period(128, rate), 128);
         }
     }
