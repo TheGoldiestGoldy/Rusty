@@ -1515,6 +1515,27 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
 #[cfg(test)]
 mod piano_tool_tests {
     #[test]
+    fn precision_offsets_follow_tempo_map() {
+        let at = MusicalTime::from_ticks;
+        let bpm = |b| Tempo::from_bpm(b).unwrap();
+        let mut map = daw_core::TempoMap::new(bpm(120.0));
+        assert_eq!(note_timing_reference(90,0,60), Some(120));
+        assert_eq!(note_timing_reference(145,137,60), Some(180));
+        assert_eq!(note_timing_reference(i64::MAX,i64::MAX,60), None);
+        assert_eq!(note_timing_reference(145,0,15), Some(150));
+        assert_eq!(note_timing_offset_ms(&map,0,145,150), None);
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,145,150).unwrap()), "-2.604");
+        map.insert(at(960), bpm(60.0)).unwrap();
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,970,960).unwrap()), "+10.417");
+        map = daw_core::TempoMap::new(bpm(100.0));
+        map.insert(at(3840), bpm(140.0)).unwrap();
+        map.set_ramp(at(0),true);
+        assert_eq!(map.sample_frame_at(at(1000),48000).unwrap(),28538);
+        assert_eq!(map.sample_frame_at(at(960),48000).unwrap(),27449);
+        assert_eq!(format!("{:+.3}", note_timing_offset_ms(&map,48000,1000,960).unwrap()), "+22.688");
+    }
+
+    #[test]
     fn precision_quantize_humanize_endpoint() {
         for ramp in [false, true] {
             let mut studio = studio_with_open_clips();
