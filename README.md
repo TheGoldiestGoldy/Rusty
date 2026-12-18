@@ -17,9 +17,9 @@ True black, ember orange for what is live, lamp-red keys you can see are pressab
 
 <br>
 
-<img src="site/media/rusty-playing.gif" width="100%" alt="Rusty playing a six-track song: the playhead moves across the arrangement while meters and the output scope react">
+<a href="https://thegoldiestgoldy.github.io/Rusty/"><img src="site/media/afterburn-film.jpg" width="100%" alt="Watch the one-minute Rusty film"></a>
 
-<sub>The desktop app playing the earlier six-track arrangement of <i>Ember Night</i>. Captured from the running program by <a href="scripts/showcase">a script in this repo</a>, not mocked up.</sub>
+<sub><a href="https://thegoldiestgoldy.github.io/Rusty/">Watch the film</a> · <a href="https://thegoldiestgoldy.github.io/Rusty/#listen">Explore the eight tracks behind <i>Afterburn</i></a></sub>
 
 </div>
 
@@ -39,7 +39,7 @@ Rusty began on 16 November 2026 with a native audio engine and a musical time mo
 
 Rusty is a free digital audio workstation written in Rust for Linux. It is available as a development preview. The [release decision](docs/BETA1_RELEASE_DECISION.md) tracks the physical recording and listening checks for Beta 1.
 
-- **Hear the workstation.** In *Ember Night*, the brushed drums drop out for a solo before the synth arpeggio enters. [Listen from either section](https://thegoldiestgoldy.github.io/Rusty/#listen), [watch the arrangement play](https://thegoldiestgoldy.github.io/Rusty/media/rusty-playing.mp4?v=4) or [download the eight-track project with its drum recordings](https://thegoldiestgoldy.github.io/Rusty/media/ember-night.zip?v=4). Unzip the folder and open `Ember Night.rusty` in the Linux development preview.
+- **Hear the workstation.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the film soundtrack](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). Unzip the folder and open `Afterburn.rusty` in the Linux development preview.
 - **Play the drum sounds.** Pick a kit, press Play and switch steps on or off to build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play).
 - **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png) and [drum rack](site/media/closeup-drumrack.png) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
 

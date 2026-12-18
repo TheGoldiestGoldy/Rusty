@@ -170,44 +170,143 @@ with sync_playwright() as pw:
     expect(clap).to_have_attribute("aria-pressed", "true")
     assert not errors, errors
     print("PASS 32 recorded sample responses, decoded waveforms, kit labels, stable patterns and playback")
-    # The demo, instrument previews and drum sequencer share one audio lane.
-    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
-    page.add_init_script("""window.demoAudio = [];
-        const NativeAudio = window.Audio;
-        window.Audio = class extends NativeAudio {
-            constructor(...args) {
-                super(...args);
-                window.demoAudio.push(this);
-            }
-        };
-    """)
-    page.goto(f"{url}/#listen")
-    hero = page.locator("#soundToggle")
-    song = page.locator(".card.song")
-    song_button = song.locator(".play")
+    # The two videos, instrument previews and drum sequencer share one audio lane.
+    page.close()
+    page = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True, reduced_motion="reduce")
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    media = []
+    page.on("request", lambda request: media.append(request.url) if request.url.endswith(".mp4") else None)
+    if url.startswith("http://127.0.0.1:"):
+        # The CI server (python -m http.server) ignores byte ranges. Serve the
+        # requested bytes of the actual MP4 like Pages, so Chrome can seek
+        # before the entire recording has buffered. Never intercept live tests.
+        def serve_range(route):
+            response = route.fetch()
+            requested = route.request.headers.get("range", "")
+            if response.status != 200 or not requested.startswith("bytes="):
+                route.fulfill(response=response)
+                return
+            body = response.body()
+            first, last = requested[6:].split("-")
+            start = int(first)
+            end = min(int(last or len(body) - 1), len(body) - 1)
+            route.fulfill(status=206, body=body[start:end + 1], content_type="video/mp4",
+                          headers={"Accept-Ranges": "bytes", "Content-Range": f"bytes {start}-{end}/{len(body)}"})
+
+        page.route("**/media/afterburn-session.mp4", serve_range)
+    page.goto(f"{url}/")
+    expect(page.locator("main > :first-child video")).to_have_attribute("src", "media/afterburn-film.mp4")
+    expect(page.locator("#play + #listen video")).to_have_attribute("src", "media/afterburn-session.mp4")
+    expect(page.locator("body")).not_to_contain_text("Ember Night")
+    assert not media, media
+    film = page.locator("#heroVideo")
+    replay = page.locator("#sessionVideo")
     piano = page.locator('.card[data-src$="/pno-1.mp3"] .play')
     sequencer = page.locator("#playBtn")
-    hero.tap()
-    expect(hero).to_have_attribute("aria-pressed", "true")
-    page.wait_for_function("document.querySelector('#heroVideo').currentTime > 0.1")
-    song.get_by_role("button", name="0:26 · solo").tap()
-    expect(hero).to_have_attribute("aria-pressed", "false")
-    expect(song_button).to_have_attribute("aria-label", "Pause EMBER NIGHT")
-    page.wait_for_function("""() => window.demoAudio.some(audio =>
-        audio.src.includes('/ember-night.mp3') && !audio.paused &&
-        audio.currentTime >= 25.7 && audio.currentTime < 28)""")
+    expect(film).to_be_in_viewport(ratio=0.99)
+    page.locator(".menu").tap()
+    expect(page.locator("#primary")).to_be_visible()
+    page.keyboard.press("Escape")
+    expect(page.locator("#primary")).to_be_hidden()
+    page.screenshot(path=str(out / "afterburn-film.png"))
+    page.locator(".film .watch").tap()
+    expect(film).to_have_js_property("muted", False)
+    page.wait_for_function("heroVideo.currentTime > 0.1 && !heroVideo.paused")
+    assert not any("session.mp4" in path for path in media)
+    page.locator(".menu").tap()
+    page.locator('nav a[href="#listen"]').tap()
+    expect(page.locator("#primary")).to_be_hidden()
+    page.screenshot(path=str(out / "afterburn-session.png"))
+    # Jump directly into the unloaded recording, then seek through the chapters.
+    for bar in [21, 25, 27, 33, 1, 9]:
+        cue = page.locator(f'[data-bar="{bar}"]')
+        cue.tap()
+        page.wait_for_function("""start => !sessionVideo.paused && !sessionVideo.seeking &&
+            sessionVideo.currentTime > start + 0.05 && sessionVideo.currentTime < start + 2.5""",
+            arg=(bar - 1) * 240 / 176)
+        expect(cue).to_have_attribute("aria-current", "time")
+        expect(film).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    # Hold the real kit decodes so a new video can take over mid-audition.
+    page.evaluate("""() => {
+        const decode = AudioContext.prototype.decodeAudioData;
+        let gate;
+        window.holdDecodes = () => {
+            window.decoding = false;
+            gate = new Promise(resolve => window.resumeDecode = resolve);
+        };
+        holdDecodes();
+        AudioContext.prototype.decodeAudioData = async function (...args) {
+            window.decoding = true;
+            await gate;
+            return decode.apply(this, args);
+        };
+        window.drumCalls = [];
+        for (const name of ["start", "stop"]) {
+            const original = AudioBufferSourceNode.prototype[name];
+            AudioBufferSourceNode.prototype[name] = function (...args) {
+                drumCalls.push(name);
+                return original.apply(this, args);
+            };
+        }
+    }""")
+    crash = page.get_by_role("button", name="Crash pad", exact=True)
+    crash.tap()
+    page.wait_for_function("!!window.decoding")
+    expect(film).to_have_js_property("paused", True)
+    replay.evaluate("video => video.play()")
+    page.evaluate("resumeDecode()")
+    expect(page.locator("#kitStatus")).to_have_text("", timeout=20000)
+    assert page.evaluate("drumCalls") == [], "late drum hit over the session"
+    crash.tap()
+    expect(replay).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    assert page.evaluate("drumCalls") == ["start", "stop"], "audition continued over the film"
+    page.locator("#clearBtn").tap()
+    page.get_by_role("button", name="Kick step 1", exact=True).tap()
+    expect(film).to_have_js_property("paused", True)
+    replay.evaluate("video => video.play()")
+    kits = page.locator("#kitSelect")
+    page.evaluate("holdDecodes(); drumCalls.length = 0")
+    kits.select_option("Punch")
+    page.wait_for_function("!!window.decoding")
+    expect(replay).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    page.evaluate("resumeDecode()")
+    expect(page.locator("#kitStatus")).to_have_text("", timeout=20000)
+    assert page.evaluate("drumCalls") == [], "late kit change over the film"
+    kits.select_option("Boom")
+    expect(film).to_have_js_property("paused", True)
+    page.wait_for_function("drumCalls.includes('start')")
+    replay.evaluate("video => video.play()")
+    print("PASS queued and cached kit changes, pad and step auditions with Afterburn")
     piano.tap()
-    expect(song_button).to_have_attribute("aria-label", "Play EMBER NIGHT")
+    expect(replay).to_have_js_property("paused", True)
     expect(piano).to_have_attribute("aria-label", "Pause PNO-1")
     sequencer.tap()
     expect(piano).to_have_attribute("aria-label", "Play PNO-1")
     expect(sequencer).to_have_text("■ stop", timeout=20000)
-    song_button.tap()
+    kits.select_option("Punch")
+    expect(sequencer).to_have_text("■ stop")
+    replay.evaluate("video => video.play()")
     expect(sequencer).to_have_text("▶ play")
-    expect(song_button).to_have_attribute("aria-label", "Pause EMBER NIGHT")
+    expect(replay).to_have_js_property("paused", False)
+    film.evaluate("video => video.play()")
+    expect(replay).to_have_js_property("paused", True)
+    sequencer.tap()
+    expect(film).to_have_js_property("paused", True)
+    sequencer.tap()
     with page.expect_download() as downloaded:
-        song.get_by_role("link", name="Download the Rusty project (ZIP)").tap()
-    assert downloaded.value.suggested_filename == "ember-night.zip"
+        page.locator(".project [download]").first.tap()
+    assert downloaded.value.suggested_filename == "afterburn.zip"
     assert downloaded.value.failure() is None
-    print("PASS Ember Night video, section cue, playback exclusion and project download")
+    assert not errors, errors
+    print("PASS Afterburn film, session, six chapter cues, playback exclusion and project download")
+    page.close()
+    page = browser.new_page(java_script_enabled=False)
+    page.goto(f"{url}/")
+    expect(page.locator("video[controls]")).to_have_count(2)
+    expect(page.locator(".watch:visible, .song-cues button:visible")).to_have_count(0)
+    print("PASS native controls without JavaScript and no inactive chapter buttons")
     browser.close()
