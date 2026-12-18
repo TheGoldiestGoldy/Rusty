@@ -4,19 +4,20 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Rusty · a native Linux DAW</title>
-<meta name="description" content="Rusty is a free, open-source digital audio workstation for Linux, written in Rust. True black, ember orange, lamp-red keys and a cobalt accent, built in the open.">
+<meta name="description" content="Watch Rusty in action, make a beat and open the eight-track project behind Afterburn. A free, open-source music studio for Linux.">
 <meta property="og:title" content="Rusty · a native Linux DAW">
 <meta property="og:description" content="Free for life. Written in Rust. Built in the open.">
-<meta property="og:image" content="media/og.png">
+<meta property="og:image" content="https://thegoldiestgoldy.github.io/Rusty/media/afterburn-film.jpg">
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="media/icon.png">
-<link rel="stylesheet" href="style.css?v=ember-night-2">
+<link rel="stylesheet" href="style.css?v=afterburn-1">
 </head>
 <body>
 
 <header class="topbar">
   <a class="wordmark" href="#top">RUSTY<span>.</span></a>
-  <nav>
+  <button class="key menu" aria-expanded="false" aria-controls="primary" hidden>menu</button>
+  <nav id="primary">
     <a href="#tour">TOUR</a>
     <a href="#play">PLAY</a>
     <a href="#listen">LISTEN</a>
@@ -31,29 +32,31 @@
 
 <!-- HERO -->
 <section class="hero">
-  <div class="lcd-row">
-    <div class="lcd"><span class="lcd-label">STATUS</span><span class="lcd-value">DEV PREVIEW</span></div>
-    <div class="lcd"><span class="lcd-label">PLATFORM</span><span class="lcd-value">LINUX</span></div>
-    <div class="lcd"><span class="lcd-label">LICENCE</span><span class="lcd-value">GPL-3.0+</span></div>
-    <div class="lcd"><span class="lcd-label">PRICE</span><span class="lcd-value ember">0.00</span></div>
-  </div>
-  <h1>A music workstation<br>for Linux.</h1>
-  <p class="lede">Record, arrange, sequence and mix on Linux. Rusty is a free, open-source DAW written in Rust. It is still in development.</p>
-  <div class="cta">
-    <a class="btn ember" href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">BUILD IT</a>
-    <a class="btn" href="#play">PLAY THE DRUMS ↓</a>
-  </div>
-
-  <figure class="hero-video">
-    <video id="heroVideo" src="media/rusty-playing.mp4?v=4" poster="media/ember-night.jpg?v=4" autoplay muted loop playsinline preload="metadata"></video>
-    <button id="soundToggle" class="key small" aria-pressed="false">SOUND OFF</button>
-    <figcaption>Watch <em>Ember Night</em> play in Rusty. <a href="#listen">Hear the parts and download the project</a>.</figcaption>
+  <figure class="film">
+    <video id="heroVideo" src="media/afterburn-film.mp4" poster="media/afterburn-film.jpg"
+           width="1920" height="1080" controls playsinline preload="none" aria-label="Rusty in one minute, featuring Afterburn">
+      <a href="media/afterburn-film.mp4">watch the Rusty film</a>
+    </video>
+    <button class="watch" type="button" aria-controls="heroVideo" hidden>
+      <span><svg width="14" height="16" viewBox="0 0 14 16" aria-hidden="true"><path fill="currentColor" d="M1 1L13 8L1 15Z"/></svg>watch film <small>1:00</small></span>
+    </button>
   </figure>
+  <div class="intro">
+    <div>
+      <h1>A free, open-source DAW.</h1>
+      <p class="lede">Record, arrange and mix on Linux. Rusty is built in Rust.</p>
+    </div>
+    <div class="cta">
+      <a class="btn ember" href="#play">play the drums</a>
+      <a class="btn" href="#listen">inside Afterburn ↓</a>
+    </div>
+  </div>
 </section>
 
 <!-- DEVELOPMENT NOTE -->
 <section class="release-note" aria-label="Development status">
-  <p><strong>Development preview</strong> · Linux · Free and open source</p>
+  <p><strong>Development preview</strong> · Linux · GPL-3.0+</p>
+  <a href="https://github.com/TheGoldiestGoldy/Rusty#build-and-run">Build Rusty</a>
   <a href="#story">Read the latest development notes</a>
 </section>
 
@@ -159,17 +162,35 @@
 <!-- LISTEN -->
 <section id="listen" class="listen">
   <h2><span class="idx">03</span> LISTEN</h2>
-  <article class="card song" data-src="media/ember-night.mp3?v=4">
-    <header><span class="code">EMBER NIGHT</span><button class="key small play" aria-label="Play Ember Night">▶</button></header>
-    <h3>Eight tracks at 112 BPM</h3>
-    <p>A piano phrase passes to FM-1 bells over brushed drums. Listen for the LNF-1 solo when the beat drops out, then the SYN-1 arpeggio as the filter opens.</p>
-    <div class="song-cues" role="group" aria-label="Play Ember Night from a section">
-      <button class="key small" data-bar="1">0:00 · piano</button>
-      <button class="key small" data-bar="5">0:09 · bells</button>
-      <button class="key small" data-bar="13">0:26 · solo</button>
-      <button class="key small" data-bar="17">0:34 · arpeggio</button>
+  <article class="song" aria-labelledby="song-title">
+    <header>
+      <h3 id="song-title">watch <em>Afterburn</em> play in Rusty.</h3>
+      <p>8 tracks · 176 bpm · F minor</p>
+    </header>
+    <div class="session">
+      <div class="replay">
+        <video id="sessionVideo" src="media/afterburn-session.mp4" poster="media/afterburn-session.jpg"
+               width="1920" height="1176" playsinline controls preload="none" aria-label="Afterburn, the film soundtrack playing in Rusty">
+          <a href="media/afterburn-session.mp4">watch the session</a>
+        </video>
+        <button class="watch" type="button" aria-controls="sessionVideo" hidden>
+          <span><svg width="14" height="16" viewBox="0 0 14 16" aria-hidden="true"><path fill="currentColor" d="M1 1L13 8L1 15Z"/></svg>play session <small>1:00</small></span>
+        </button>
+      </div>
+      <div class="song-cues" role="group" aria-label="Play Afterburn from a section">
+        <button data-bar="1"><time datetime="PT0S">0:00</time><span>the arrangement<small>Follow the piano as the snare builds.</small></span></button>
+        <button data-bar="9"><time datetime="PT11S">0:11</time><span>the first drop<small>Watch the bass and drums hit together.</small></span></button>
+        <button data-bar="21"><time datetime="PT27S">0:27</time><span>grand piano<small>Trace the five-note melody above the chords.</small></span></button>
+        <button data-bar="25"><time datetime="PT33S">0:33</time><span>breakbeat<small>Follow the kick and snare across the grid.</small></span></button>
+        <button data-bar="27"><time datetime="PT35S">0:35</time><span>bass<small>Hear the Reese growl over the sub.</small></span></button>
+        <button data-bar="33"><time datetime="PT44S">0:44</time><span>the final drop<small>Listen for the lead an octave higher.</small></span></button>
+      </div>
     </div>
-    <p><a href="media/ember-night.zip?v=4" download>Download the Rusty project (ZIP)</a> · Unzip the folder and open <em>Ember Night.rusty</em>. The drum recordings are included.</p>
+    <div class="project">
+      <a class="btn ember" href="media/afterburn.zip" download>download project <small>ZIP · 34 MB</small></a>
+      <p>Unzip the folder and open <em>Afterburn.rusty</em> in Rusty. Edit the piano and drums or remix the six audio tracks. All samples are included.</p>
+      <a href="media/afterburn.m4a" download>audio only ↓</a>
+    </div>
   </article>
   <p class="section-lede">Hear four of Rusty’s built-in instruments on their own.</p>
   <div class="cards">
@@ -302,7 +323,7 @@
 </footer>
 
 <script src="tour.js"></script>
-<script src="drums.js?v=ember-night-2"></script>
-<script src="site.js?v=ember-night-2"></script>
+<script src="drums.js?v=afterburn-1"></script>
+<script src="site.js?v=afterburn-1"></script>
 </body>
 </html>
