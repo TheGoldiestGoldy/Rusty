@@ -39,6 +39,10 @@ fn lr_test_frames(sample_rate: u32) -> Arc<[StereoFrame]> {
         .into()
 }
 
+fn lr_test_has_stereo_output(channels: u16) -> bool {
+    channels >= 2
+}
+
 fn main() {
     let args = env::args().collect::<Vec<_>>();
     if args.len() == 1 {
@@ -147,6 +151,11 @@ fn main() {
         driver.info().buffer_selection,
         driver.info().negotiated_buffer_frames,
     );
+    if lr_test && !lr_test_has_stereo_output(driver.info().channels) {
+        eprintln!("FAIL: mono output; L/R output test unavailable");
+        driver.stop();
+        std::process::exit(1);
+    }
     let telemetry = driver.controller().telemetry().clone();
     driver
         .controller()
@@ -231,5 +240,11 @@ mod tests {
                 .any(|frame| frame.right.abs() > 0.01)
         );
         assert!(frames[48_000..].iter().all(|frame| frame.left == 0.0));
+    }
+
+    #[test]
+    fn lr_test_rejects_mono_output() {
+        assert!(!lr_test_has_stereo_output(1));
+        assert!(lr_test_has_stereo_output(2));
     }
 }
