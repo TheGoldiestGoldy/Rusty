@@ -1515,6 +1515,77 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
 #[cfg(test)]
 mod piano_tool_tests {
     #[test]
+    fn precision_view_changes_preserve_playback_and_export() {
+        fn render(studio: &mut Studio) -> (Vec<u64>, Vec<u32>) {
+            let onsets: Vec<_> = studio.compiled_midi_events().into_iter()
+                .filter_map(|(frame, command)| matches!(command, EngineCommand::NoteOn { .. }).then_some(frame))
+                .collect();
+            assert!(!onsets.is_empty());
+            let schedule = studio.compiled_arrangement_schedule();
+            let frames = studio.tick_to_frame(4 * PPQ);
+            let path = std::env::temp_dir().join(format!("rusty-precision-{}.wav", std::process::id()));
+            let export = studio.compiled_graph_with_live(false).unwrap();
+            assert!(render_mix_to_wav(export, &schedule, frames, &path, 48000).unwrap() > 0.0);
+            let pcm: Vec<_> = hound::WavReader::open(&path).unwrap().into_samples::<f32>()
+                .map(|s| s.unwrap().to_bits()).collect();
+            fs::remove_file(path).unwrap();
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0; 442];
+            for expected in pcm.chunks(block.len()) {
+                let played = &mut block[..expected.len()];
+                engine.process_interleaved(played, 2);
+                assert!(played.iter().map(|s| s.to_bits()).eq(expected.iter().copied()));
+            }
+            (onsets, pcm)
+        }
+        let mut studio = studio_with_open_clips();
+        studio.project.metronome_enabled = false;
+        let mut random = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Random);
+        random.uid = 123;
+        studio.project.tracks[0].midi_effects = vec![random];
+        studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(137);
+        studio.project.tempo_map = daw_core::TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        studio.project.tempo_map.insert(MusicalTime::from_ticks(3840),Tempo::from_bpm(140.0).unwrap()).unwrap();
+        studio.project.tempo_map.set_ramp(MusicalTime::ZERO,true);
+        studio.apply_tempo_lane_edit(TempoLaneEdit::Meter(1,TimeSignature::new(7,8).unwrap()));
+        let before = render(&mut studio);
+        let project = studio.project.clone();
+        let revision = studio.sequencer_revision;
+        let builds = studio.precision_graph_builds;
+        let prefs = studio.piano_quantize;
+        studio.choose_piano_division(EditDivision::TwoFiftySixth);
+        studio.piano_grid_mode = EditorGridMode::Adaptive;
+        studio.piano_snap = false;
+        studio.piano_zoom = 512.0;
+        studio.select_note(SECOND,false);
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        prime_editor(&mut studio,&ctx);
+        studio.open_piano_tool(4,PianoToolDialog::Transform(PianoTool::Quantize(PianoQuantizePrefs {
+            division: EditDivision::SixtyFourth, ..prefs
+        })));
+        for events in [vec![], vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]] {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| studio.draw_piano_tool_dialog(ctx));
+        }
+        assert!(studio.piano_tool_dialog.is_none());
+        assert_eq!(studio.piano_quantize,prefs);
+        assert_eq!(studio.project,project);
+        assert_eq!(studio.sequencer_revision,revision);
+        assert_eq!(studio.precision_graph_builds,builds);
+        let after = render(&mut studio);
+        assert_eq!(before.0,after.0);
+        assert!(before.1 == after.1);
+        let old = daw_core::migrate::load_project_bytes(include_bytes!("test_data/legacy-sixteen.rusty")).unwrap().project;
+        let bytes = serde_json::to_vec(&old).unwrap();
+        assert_eq!(daw_core::migrate::load_project_bytes(&bytes).unwrap().project,old);
+    }
+
+    #[test]
     fn precision_offsets_follow_tempo_map() {
         let at = MusicalTime::from_ticks;
         let bpm = |b| Tempo::from_bpm(b).unwrap();
