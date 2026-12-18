@@ -1541,15 +1541,17 @@ impl Studio {
         self.show_sessions = !self.pending_sessions.is_empty();
     }
 
-    fn recover_session(&mut self, session: &StaleSession) {
-        let Some(newest) = session.newest.clone() else { return };
+    fn recover_session(&mut self, session: &StaleSession) -> bool {
+        let Some(newest) = session.newest.clone() else { return false };
         if self.recover_from(newest.path) {
             self.release_stale_lock(session);
+            return true;
         }
+        false
     }
 
-    fn open_session_read_only(&mut self, session: &StaleSession) {
-        let Some(path) = session.lock.path.clone() else { return };
+    fn open_session_read_only(&mut self, session: &StaleSession) -> bool {
+        let Some(path) = session.lock.path.clone() else { return false };
         if self.load_project_path(path) {
             self.read_only = Some(if session.live {
                 "This project is still open in another Rusty window. This window is read-only."
@@ -1560,27 +1562,38 @@ impl Studio {
             });
             self.status = "Opened read-only • use Save As for a separate copy".into();
             self.release_stale_lock(session);
+            return true;
         }
+        false
     }
 
-    fn recover_session_and_save_as(&mut self, session: &StaleSession) {
-        let Some(newest) = session.newest.clone() else { return };
-        let Some(chosen) = Self::pick_path(true, false) else { return };
-        let target = match project_folder_target(&chosen) {
+    fn recover_session_and_save_as(&mut self, session: &StaleSession) -> bool {
+        let Some(chosen) = Self::pick_path(true, false) else { return false };
+        self.recover_session_to(session, &chosen)
+    }
+
+    fn recover_session_to(&mut self, session: &StaleSession, chosen: &Path) -> bool {
+        let Some(newest) = session.newest.clone() else { return false };
+        let target = match project_folder_target(chosen) {
             Ok(target) => target,
             Err(error) => {
                 self.error = Some(error);
-                return;
+                return false;
             }
         };
-        if let Err(error) = self.ensure_safe_save_target(&target) {
-            self.error = Some(error);
-            return;
+        // Recovery switches projects before starting the save. The normal
+        // Save exception for the current project would let the recovered
+        // copy overwrite that original, even if it was opened read-only.
+        if !matches!(fs::symlink_metadata(&target), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            self.error = Some("choose a new project folder for the recovered copy.".into());
+            return false;
         }
-        if self.recover_from(newest.path) {
-            self.release_stale_lock(session);
-            self.start_save_with_media(target, true);
+        if !self.recover_from(newest.path) {
+            return false;
         }
+        self.release_stale_lock(session);
+        self.start_save_with_media(target, true);
+        true
     }
 
     /// Startup recovery offers for sessions that did not close cleanly.
@@ -1619,7 +1632,19 @@ impl Studio {
                     .on_hover_text("close for this run · Esc");
                 close = x.clicked();
                 let sessions = if count == 1 { "1 SESSION".into() } else { format!("{count} SESSIONS") };
-                heading(ui, 28.0, "PROJECT / AUTOSAVE", &sessions);
+                // At high scale the chosen row can scroll completely out
+                // of view. Keep the action target visible while tabbing.
+                if count as f32 * 62.0 > row_height {
+                    let session = &self.pending_sessions[index];
+                    let label = format!("SELECTED {} / {count} · {}", index + 1, session.lock.project);
+                    ui.add_sized([width, 28.0],
+                        egui::Label::new(egui::RichText::new(label).font(eg_mono(12.0)).color(EG_BONE))
+                            .selectable(false).truncate().halign(egui::Align::Min))
+                        .on_hover_text(session.lock.path.as_ref().map_or_else(
+                            || session.lock.project.clone(), |path| path.display().to_string()));
+                } else {
+                    heading(ui, 28.0, "PROJECT / AUTOSAVE", &sessions);
+                }
                 egui::ScrollArea::vertical().id_salt("startup sessions")
                     .max_height(row_height).auto_shrink([false, true]).show(ui, |ui| {
                         for (i, session) in self.pending_sessions.iter().enumerate() {
@@ -1683,16 +1708,23 @@ impl Studio {
             });
         close |= modal.is_top_modal && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         if !close && let Some(what) = action {
-            let session = self.pending_sessions.remove(index);
-            match what {
+            let session = self.pending_sessions[index].clone();
+            // Return to the editor after opening a project. A second action
+            // must never replace a recovered, unsaved copy. Other sessions
+            // keep their locks. Cancel and failed opens leave the row intact.
+            let opened = match what {
                 "recover" => self.recover_session(&session),
                 "save_as" => self.recover_session_and_save_as(&session),
                 "read_only" => self.open_session_read_only(&session),
-                "discard" => self.release_stale_lock(&session),
-                // Dismiss hides this row for this run and keeps the lock.
-                _ => {}
+                _ => false,
+            };
+            if opened || matches!(what, "discard" | "dismiss") {
+                if what == "discard" {
+                    self.release_stale_lock(&session);
+                }
+                self.pending_sessions.remove(index);
+                close = opened || self.pending_sessions.is_empty();
             }
-            close = self.pending_sessions.is_empty();
         }
         if close {
             self.show_sessions = false;

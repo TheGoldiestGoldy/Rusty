@@ -261,6 +261,51 @@ mod backup_tests {
     }
 
     #[test]
+    fn recovery_save_as_never_overwrites_the_current_project_or_releases_its_live_lock() {
+        let root = profile("recovery-protect-current");
+        let target = root.join("Live/Live.rusty");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let original = bytes_of(&project_named("Live", 1));
+        fs::write(&target, &original).unwrap();
+        let mut studio = studio_in(&root);
+        let live = studio.autosaves_root().join("live");
+        let pid = std::os::unix::process::parent_id();
+        let owner = lock(pid, process_start_time(pid).unwrap(), "Live", Some(target.clone()));
+        write_lock_file(&live, &owner);
+        let old_dir = studio.autosaves_root().join("interrupted");
+        let old = lock(u32::MAX, 1, "Sketch", None);
+        write_lock_file(&old_dir, &old);
+        let backup = bytes_of(&project_named("Sketch", 3));
+        let path = write_autosave(&old_dir, &backup, 100, 5).unwrap();
+        let sessions = scan_sessions(&studio.autosaves_root());
+        studio.open_session_read_only(sessions.iter().find(|s| s.live).unwrap());
+        assert_eq!(studio.project_path.as_ref(), Some(&target));
+        assert!(studio.read_only.is_some());
+        let interrupted = sessions.iter().find(|s| !s.live).unwrap();
+        studio.recover_session_to(interrupted, &root.join("Live.rusty"));
+        studio.wait_for_save();
+        assert_eq!(fs::read(&target).unwrap(), original, "the current live file changed");
+        assert_eq!(read_session_lock(&live), Some(owner));
+        assert_eq!(read_session_lock(&old_dir), Some(old));
+        assert_eq!(fs::read(&path).unwrap(), backup);
+        assert!(studio.error.as_deref().is_some_and(|e| e.contains("new project folder")));
+        assert!(studio.read_only.is_some());
+        assert_eq!(studio.project.name, "Live");
+        // A writable project supplied at startup must also be protected.
+        studio.read_only = None;
+        assert!(!studio.recover_session_to(interrupted, &target));
+        assert_eq!(studio.project_path.as_ref(), Some(&target));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert!(studio.recover_session_to(interrupted, &root.join("Safe.rusty")));
+        studio.wait_for_save();
+        assert_eq!(studio.project.name, "Sketch");
+        assert!(root.join("Safe/Safe.rusty").is_file());
+        assert_eq!(fs::read(target).unwrap(), original);
+        assert_eq!(fs::read(path).unwrap(), backup);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
         let root = profile("locks");
         let own_start = process_start_time(std::process::id()).expect("/proc is available");
