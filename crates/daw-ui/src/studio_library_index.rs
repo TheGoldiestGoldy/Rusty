@@ -38,9 +38,8 @@ struct SearchRequest {
 
 enum SearchJob {
     Search(SearchRequest),
-    /// The change, and the whole of this window's marks in case the file
-    /// cannot be read.
-    SaveMarks(MarkChange, Arc<Marks>, PathBuf),
+    SaveMarks(MarkChange, PathBuf),
+    SavePlace(PlaceChange, PathBuf),
 }
 
 struct SearchResult {
@@ -59,6 +58,7 @@ struct LibraryWorkers {
     jobs: Option<mpsc::Sender<SearchJob>>,
     found: mpsc::Receiver<SearchResult>,
     failures: mpsc::Receiver<String>,
+    places: mpsc::Receiver<Vec<PathBuf>>,
     latest: Arc<std::sync::atomic::AtomicU64>,
     stop: Arc<AtomicBool>,
     searcher: Option<std::thread::JoinHandle<()>>,
@@ -72,6 +72,7 @@ impl LibraryWorkers {
         let (scanned_tx, scanned) = mpsc::channel();
         let (jobs, job_requests) = mpsc::channel::<SearchJob>();
         let (found_tx, found) = mpsc::channel();
+        let (places_tx, places) = mpsc::channel();
         let (failure_tx, failures) = mpsc::channel::<String>();
         let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
@@ -95,13 +96,14 @@ impl LibraryWorkers {
         let searcher = std::thread::Builder::new()
             .name("rusty-library-search".into())
             .spawn(move || {
-                library_search_loop(job_requests, found_tx, failure_tx, &search_latest, &search_wake);
+                library_search_loop(job_requests, found_tx, places_tx, failure_tx, &search_latest, &search_wake);
             })?;
         Ok(Self {
             scan,
             scanned,
             jobs: Some(jobs),
             found,
+            places,
             failures,
             latest,
             stop,
@@ -205,26 +207,24 @@ fn library_scan_loop(
 fn library_search_loop(
     jobs: mpsc::Receiver<SearchJob>,
     found: mpsc::Sender<SearchResult>,
+    places: mpsc::Sender<Vec<PathBuf>>,
     failures: mpsc::Sender<String>,
     latest: &std::sync::atomic::AtomicU64,
     wake: &LibraryWake,
 ) {
     for job in jobs {
         match job {
-            SearchJob::SaveMarks(change, mine, path) => {
-                // Another window may have written since this one loaded, or
-                // be writing now.
-                let _lock = lock_beside(&path);
-                let (mut marks, warning) = Marks::load(&path);
-                match warning {
-                    Some(warning) => {
-                        let _ = failures.send(warning);
-                        marks = (*mine).clone();
-                    }
-                    None => change.apply(&mut marks),
+            SearchJob::SaveMarks(change, path) => {
+                if let Err(error) = save_mark_change(&path, change) {
+                    let _ = failures.send(format!("can't save library marks ({error}). check library.json and retry."));
                 }
-                if let Err(error) = marks.save(&path) {
-                    let _ = failures.send(format!("could not save favourites and tags: {error}"));
+            }
+            SearchJob::SavePlace(change, path) => {
+                match save_place_change(&path, change) {
+                    Ok(updated) => { let _ = places.send(updated); }
+                    Err(error) => {
+                        let _ = failures.send(format!("can't save library folders ({error}). check library-places and retry."));
+                    }
                 }
             }
             SearchJob::Search(request) => {
@@ -256,10 +256,10 @@ fn library_search_loop(
                 if found.send(result).is_err() {
                     return;
                 }
-                if let Some(ctx) = wake.get() {
-                    ctx.request_repaint();
-                }
             }
+        }
+        if let Some(ctx) = wake.get() {
+            ctx.request_repaint();
         }
     }
 }
@@ -326,13 +326,58 @@ impl MarkChange {
     }
 }
 
-/// Hold the lock file next to `path` until the result is dropped. A disk that
-/// cannot lock still saves.
-fn lock_beside(path: &Path) -> Option<std::fs::File> {
-    std::fs::create_dir_all(path.parent()?).ok()?;
-    let file = std::fs::File::create(path.with_extension("lock")).ok()?;
-    file.lock().ok()?;
-    Some(file)
+/// The sidecar stays put across atomic replacements. Bound contention because
+/// closing a window drains this worker before exit.
+fn lock_beside(path: &Path) -> io::Result<fs::File> {
+    fs::create_dir_all(path.parent().ok_or_else(|| io::Error::other("missing directory"))?)?;
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn save_mark_change(path: &Path, change: MarkChange) -> io::Result<()> {
+    let _lock = lock_beside(path)?;
+    let mut marks = Marks::read(path)?;
+    change.apply(&mut marks);
+    marks.save(path)
+}
+
+enum PlaceChange {
+    Add(PathBuf),
+    Remove(PathBuf),
+}
+
+fn save_place_change(path: &Path, change: PlaceChange) -> Result<Vec<PathBuf>, String> {
+    let _lock = lock_beside(path).map_err(|e| e.to_string())?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => String::new(),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut places: Vec<_> = text.lines().map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+    match change {
+        PlaceChange::Add(folder) => {
+            if places.contains(&folder) {
+                return Ok(places);
+            }
+            if folder.to_str().is_none_or(|s| s.contains(['\n', '\r']) || s.trim() != s) {
+                return Err("unsupported folder name".into());
+            }
+            places.push(folder);
+        }
+        PlaceChange::Remove(folder) => places.retain(|p| p != &folder),
+    }
+    let contents: String = places.iter().map(|p| format!("{}\n", p.display())).collect();
+    atomic_save_project(path, contents.as_bytes())?;
+    Ok(places)
 }
 
 /// A change to the marks, chosen in a row menu.
@@ -488,12 +533,11 @@ impl Studio {
         if self.library.workers.is_none() {
             let marks_path = library_marks_path();
             if let Some(path) = &marks_path {
-                let (marks, warning) = Marks::load(path);
-                self.library.marks = Arc::new(marks);
-                self.library.marks_path = marks_path;
-                if warning.is_some() {
-                    self.error = warning;
+                match Marks::read(path) {
+                    Ok(marks) => self.library.marks = Arc::new(marks),
+                    Err(error) => self.error = Some(format!("can't read library marks ({error}). check library.json.")),
                 }
+                self.library.marks_path = marks_path;
             }
             match LibraryWorkers::spawn(library_cache_path(), user_library_root()) {
                 Ok(workers) => self.library.workers = Some(workers),
@@ -516,6 +560,11 @@ impl Studio {
         let Some(workers) = &self.library.workers else {
             return;
         };
+        if let Some(places) = workers.places.try_iter().last() {
+            self.settings.library_places = places;
+            self.rescan_library();
+        }
+        let Some(workers) = &self.library.workers else { return };
         if let Ok(failure) = workers.failures.try_recv() {
             self.error = Some(failure);
         }
@@ -643,11 +692,17 @@ impl Studio {
     fn change_marks(&mut self, change: MarkChange) {
         change.apply(Arc::make_mut(&mut self.library.marks));
         self.library.marks_revision += 1;
-        if let (Some(workers), Some(path)) = (&self.library.workers, &self.library.marks_path)
-            && let Some(jobs) = &workers.jobs
-        {
-            let job = SearchJob::SaveMarks(change, self.library.marks.clone(), path.clone());
-            let _ = jobs.send(job);
+        if let Some(path) = self.library.marks_path.clone() {
+            self.queue_library_save(SearchJob::SaveMarks(change, path));
+        } else {
+            self.error = Some("can't save library marks. check your data directory.".into());
+        }
+    }
+
+    fn queue_library_save(&mut self, job: SearchJob) {
+        let jobs = self.library.workers.as_ref().and_then(|workers| workers.jobs.as_ref());
+        if jobs.is_none_or(|jobs| jobs.send(job).is_err()) {
+            self.error = Some("can't save library changes. restart rusty and retry.".into());
         }
     }
 
@@ -888,6 +943,104 @@ mod library_index_ui_tests {
         studio.library.filter.favourites = false;
         studio.change_marks(MarkChange::Tags("fx:EQ3".into(), "vocal chain".into()));
         assert!(studio.library_matches("fx:EQ3", "EQ3", "vocal"));
+    }
+
+    fn save_window(config: &Place) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings = AppSettings::load(Some(config.0.clone()));
+        studio.sample_roots.clear();
+        studio.rescan_library();
+        studio.library.marks_path = Some(config.0.join("library.json"));
+        studio
+    }
+
+    #[test]
+    fn concurrent_folder_add_add_and_add_remove_survive_restart() {
+        let config = Place::new("concurrent-places");
+        let path = config.0.join("library-places");
+        let first = config.0.join("first");
+        let second = config.0.join("second");
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        // Keep both requests outstanding. Neither UI call may wait on the lock.
+        let guard = lock_beside(&path).unwrap();
+        a.add_library_place(first.clone());
+        b.add_library_place(second.clone());
+        assert!(!path.exists());
+        drop(guard);
+        drop((a, b));
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        let mut saved = a.settings.library_places.clone();
+        saved.sort();
+        assert_eq!(saved, [first.clone(), second.clone()]);
+
+        let guard = lock_beside(&path).unwrap();
+        a.remove_library_place(&first);
+        b.add_library_place(config.0.join("third"));
+        drop(guard);
+        drop((a, b));
+        assert_eq!(save_window(&config).settings.library_places, [second, config.0.join("third")]);
+    }
+
+    #[test]
+    fn concurrent_marks_merge_fields_after_lock_release() {
+        let config = Place::new("concurrent-marks");
+        let path = config.0.join("library.json");
+        let mut a = save_window(&config);
+        let mut b = save_window(&config);
+        let guard = lock_beside(&path).unwrap();
+        a.change_marks(MarkChange::Tags("item".into(), "kick".into()));
+        b.change_marks(MarkChange::Colour("item".into(), Some(2)));
+        let mut earlier = Marks::default();
+        earlier.toggle_favourite("item");
+        earlier.save(&path).unwrap();
+        drop(guard);
+        drop((a, b));
+        let marks = Marks::read(&path).unwrap();
+        assert!(marks.favourites.contains("item"));
+        assert_eq!(marks.tags["item"], ["kick"]);
+        assert_eq!(marks.colours["item"], 2);
+    }
+
+    fn expect_save_error(studio: &mut Studio, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.pump_library_index();
+            if let Some(error) = studio.error.take() {
+                assert!(error.contains(what), "{error}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "missing save error");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn failed_lock_or_read_preserves_data_and_reports_both_errors() {
+        for failed_lock in [true, false] {
+            let config = Place::new("save-failure");
+            let path = config.0.join("library.json");
+            let places = config.0.join("library-places");
+            let mut studio = save_window(&config);
+            if failed_lock {
+                fs::create_dir(path.with_extension("lock")).unwrap();
+                fs::create_dir(places.with_extension("lock")).unwrap();
+                Marks::default().save(&path).unwrap();
+                fs::write(&places, "original\n").unwrap();
+            } else {
+                fs::write(&path, "invalid json").unwrap();
+                fs::write(&places, [0xff]).unwrap();
+            }
+            let before = (fs::read(&path).unwrap(), fs::read(&places).unwrap());
+            for _ in 0..2 {
+                studio.change_marks(MarkChange::Favourite("item".into(), true));
+                expect_save_error(&mut studio, "save library marks");
+                studio.add_library_place(config.0.join("new"));
+                expect_save_error(&mut studio, "save library folders");
+            }
+            assert_eq!(before, (fs::read(path).unwrap(), fs::read(places).unwrap()));
+        }
     }
 
     #[test]
