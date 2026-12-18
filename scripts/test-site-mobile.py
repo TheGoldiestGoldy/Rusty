@@ -231,7 +231,12 @@ with sync_playwright() as pw:
     # Hold the real kit decodes so a new video can take over mid-audition.
     page.evaluate("""() => {
         const decode = AudioContext.prototype.decodeAudioData;
-        const gate = new Promise(resolve => window.resumeDecode = resolve);
+        let gate;
+        window.holdDecodes = () => {
+            window.decoding = false;
+            gate = new Promise(resolve => window.resumeDecode = resolve);
+        };
+        holdDecodes();
         AudioContext.prototype.decodeAudioData = async function (...args) {
             window.decoding = true;
             await gate;
@@ -262,13 +267,28 @@ with sync_playwright() as pw:
     page.get_by_role("button", name="Kick step 1", exact=True).tap()
     expect(film).to_have_js_property("paused", True)
     replay.evaluate("video => video.play()")
-    print("PASS queued kit, live drum pad and step auditions with Afterburn")
+    kits = page.locator("#kitSelect")
+    page.evaluate("holdDecodes(); drumCalls.length = 0")
+    kits.select_option("Punch")
+    page.wait_for_function("!!window.decoding")
+    expect(replay).to_have_js_property("paused", True)
+    film.evaluate("video => video.play()")
+    page.evaluate("resumeDecode()")
+    expect(page.locator("#kitStatus")).to_have_text("", timeout=20000)
+    assert page.evaluate("drumCalls") == [], "late kit change over the film"
+    kits.select_option("Boom")
+    expect(film).to_have_js_property("paused", True)
+    page.wait_for_function("drumCalls.includes('start')")
+    replay.evaluate("video => video.play()")
+    print("PASS queued and cached kit changes, pad and step auditions with Afterburn")
     piano.tap()
     expect(replay).to_have_js_property("paused", True)
     expect(piano).to_have_attribute("aria-label", "Pause PNO-1")
     sequencer.tap()
     expect(piano).to_have_attribute("aria-label", "Play PNO-1")
     expect(sequencer).to_have_text("■ stop", timeout=20000)
+    kits.select_option("Punch")
+    expect(sequencer).to_have_text("■ stop")
     replay.evaluate("video => video.play()")
     expect(sequencer).to_have_text("▶ play")
     expect(replay).to_have_js_property("paused", False)

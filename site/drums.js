@@ -395,6 +395,7 @@
     document.dispatchEvent(new Event("rusty-sequencer-start"));
     selectPad(voice);
     if (ctx?.state === "running" && activeKit === kit) {
+      kitStatus.textContent = "";
       trigger(voice, ctx.currentTime);
     } else {
       const generation = auditionGeneration;
@@ -455,8 +456,12 @@
       pad.setAttribute("aria-label", name + " pad");
     });
     rowEls.forEach((_, voice) => labelRow(voice));
-    selectPad(selected);
-    prepareKit().then((ready) => { if (ready && !playing && !starting) trigger(selected, ctx.currentTime); });
+    if (playing || starting) {
+      selectPad(selected);
+      prepareKit();
+    } else {
+      audition(selected);
+    }
   });
   kitStatus.textContent = "play a pad to load";
   selectPad(0);
@@ -853,6 +858,8 @@
 
   async function start() {
     document.dispatchEvent(new Event("rusty-sequencer-start"));
+    // Drop any preview requested before the pattern took over the kit.
+    ++auditionGeneration;
     starting = true;
     const token = ++startToken;
     playBtn.textContent = "■ cancel";
