@@ -137,19 +137,12 @@ struct PianoNotePatch {
 }
 
 impl PianoNotePatch {
-    fn apply(self, clip: &mut Clip) -> (bool, Vec<PianoNoteId>) {
-        let ClipKind::Midi(midi) = &mut clip.kind else {
-            return (false, Vec::new());
-        };
-        let note_id = |index| PianoNoteId {
-            clip: clip.id,
-            index,
-        };
+    fn proposed_duration(&self, clip: &Clip, resizing: bool) -> i64 {
+        let ClipKind::Midi(midi) = &clip.kind else { return clip.duration.ticks() };
         let before = self.indices.iter().map(|&index| &midi.notes[index]);
-        if before.clone().eq(self.output.iter()) {
-            return (false, self.indices.into_iter().map(note_id).collect());
-        }
-        let edited_end = if self.indices.len() == self.output.len() {
+        let edited_end = if resizing {
+            self.output.first()
+        } else if self.indices.len() == self.output.len() {
             before
                 .zip(&self.output)
                 .filter_map(|(old, new)| (note_end(new) > note_end(old)).then_some(new))
@@ -161,10 +154,21 @@ impl PianoNotePatch {
                 .max_by_key(|note| note_end(note))
                 .filter(|note| note_end(note) > old_end)
         };
-        clip.duration = MusicalTime::from_ticks(clip_ticks_after_note_edit(
-            clip.duration.ticks(),
-            edited_end,
-        ));
+        clip_ticks_after_note_edit(clip.duration.ticks(), edited_end)
+    }
+
+    fn apply(self, clip: &mut Clip) -> (bool, Vec<PianoNoteId>) {
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            return (false, Vec::new());
+        };
+        let note_id = |index| PianoNoteId {
+            clip: clip.id,
+            index,
+        };
+        let before = self.indices.iter().map(|&index| &midi.notes[index]);
+        if before.eq(self.output.iter()) {
+            return (false, self.indices.into_iter().map(note_id).collect());
+        }
         if self.indices.len() == self.output.len() {
             for (&index, note) in self.indices.iter().zip(self.output) {
                 midi.notes[index] = note;
@@ -197,6 +201,13 @@ impl Studio {
             .iter()
             .flat_map(Track::all_clips)
             .find(|clip| clip.id == id)
+    }
+
+    fn piano_growth_conflict(&self, id: u64, end: i64) -> bool {
+        let Some(clip) = self.piano_clip(id) else { return false };
+        let old = clip.duration.ticks();
+        end > old && matches!(&clip.kind, ClipKind::Midi(midi) if midi.notes.iter()
+            .any(|note| (old..end).contains(&note.start.ticks())))
     }
 
     fn piano_note(&self, id: PianoNoteId) -> Option<MidiNote> {
@@ -255,6 +266,8 @@ impl Studio {
         let mut pasted_span = None;
         let mut moved_span_delta = None;
         let resizing = matches!(&edit, PianoEdit::Resize(..));
+        let precision_edit = matches!(&edit, PianoEdit::Resize(..) | PianoEdit::Positions(_)
+            | PianoEdit::Transform(PianoTool::Quantize(_)));
         let placement = match &edit {
             PianoEdit::Paste(..) => Some("paste"),
             PianoEdit::Semitones(_) => Some("transpose"),
@@ -465,6 +478,21 @@ impl Studio {
                 }
             }
         }
+        // A clip has one shared right edge. Reject the entire transaction
+        // before any owner is written if growth would uncover a hidden onset.
+        let mut durations = BTreeMap::new();
+        for (&id, patch) in &patches {
+            let Some(clip) = self.piano_clip(id) else { return false };
+            let mut end = patch.proposed_duration(clip, resizing);
+            if let Some(span) = pasted_span {
+                end = end.max(span.end.saturating_sub(roll.clip_offset(id)));
+            }
+            if precision_edit && self.piano_growth_conflict(id, end) {
+                self.error = Some("edit would reveal a trimmed note. extend the clip first.".into());
+                return false;
+            }
+            durations.insert(id, end);
+        }
         let mut changed = false;
         let mut selection = BTreeSet::new();
         for clip in self
@@ -474,20 +502,10 @@ impl Studio {
             .flat_map(Track::all_clips_mut)
         {
             if let Some(patch) = patches.remove(&clip.id) {
-                // An explicit handle can grow the visible clip even when
-                // the new end is earlier than the original hidden tail.
-                if resizing {
-                    let end = clip_ticks_after_note_edit(clip.duration.ticks(), patch.output.first());
-                    changed |= end > clip.duration.ticks();
-                    clip.duration = MusicalTime::from_ticks(end);
-                }
+                let end = MusicalTime::from_ticks(durations[&clip.id]);
+                changed |= end != clip.duration;
+                clip.duration = end;
                 let (modified, ids) = patch.apply(clip);
-                if modified && let Some(span) = pasted_span {
-                    // The last note can end before the trailing rest, or extend
-                    // past the band. Keep both in the owning clip's local time.
-                    let end = span.end.saturating_sub(roll.clip_offset(clip.id));
-                    clip.duration = clip.duration.max(MusicalTime::from_ticks(end));
-                }
                 changed |= modified;
                 selection.extend(ids);
             }
@@ -1524,6 +1542,27 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
 #[cfg(test)]
 mod piano_tool_tests {
     #[test]
+    fn precision_growth_rejects_revealing_hidden_onsets() {
+        for resize in [true, false] {
+            let mut studio = studio_with_open_clips();
+            let clip = &mut studio.project.tracks[1].clips[0];
+            clip.duration = MusicalTime::from_ticks(362);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(64,242,120),test_note(65,364,30)]));
+            let roll = open_roll(&studio);
+            studio.select_note(FIRST,false);
+            studio.select_note(SECOND,true);
+            let before = studio.project.clone();
+            let edit = if resize { PianoEdit::Resize(SECOND,125) }
+                else { PianoEdit::Positions(studio.piano_positions(&roll,5,|p| p)) };
+            assert!(!studio.apply_piano_edit(&roll,edit));
+            assert_eq!(studio.project,before);
+            assert!(studio.apply_piano_edit(&roll,PianoEdit::Resize(SECOND,122)));
+            assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(),364);
+            assert!(!open_roll(&studio).notes.contains_key(&PianoNoteId {clip:4,index:1}));
+        }
+    }
+
+    #[test]
     fn precision_free_preview_commit_and_cancel() {
         use egui::{Event, Key, Modifiers, PointerButton};
         let button = |pos, pressed| Event::PointerButton {
@@ -2185,6 +2224,11 @@ mod piano_tool_tests {
         use egui::{Key, Modifiers};
         let mut studio = studio_with_open_clips();
         studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(137);
+        // Keep the hidden onset beyond the cumulative steps. Crossing it
+        // is independently covered by precision_growth_rejects_revealing_hidden_onsets.
+        if let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind {
+            midi.notes[3].start = MusicalTime::from_ticks(12 * PPQ);
+        }
         let roll = open_roll(&studio);
         // Offset 137, q60: a click at roll tick 145 lands on line 180 (local 43);
         // SNAP off keeps the exact tick (local 8); a click before 137 is ignored.

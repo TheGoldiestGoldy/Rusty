@@ -1144,7 +1144,10 @@ impl Studio {
                                              let length = drag.visible_length.saturating_add(ticks)
                                                  .max(if frozen.enabled { drag_quantum } else { 1 });
                                              if length != drag.stored_length || length > drag.visible_length {
-                                                 resizing = Some((id, length));
+                                                 let local = start.saturating_sub(range.offset);
+                                                 if !self.piano_growth_conflict(id.clip, local.saturating_add(length)) {
+                                                     resizing = Some((id, length));
+                                                 }
                                                  if stopped { action = Some(PianoEdit::Resize(id, length)); }
                                              }
                                          }
@@ -1155,7 +1158,13 @@ impl Studio {
                                                  rows[(row as i64 + steps).clamp(0, rows.len() as i64 - 1) as usize]
                                              })
                                          });
-                                         moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                                         let conflict = positions.iter().any(|&(target, delta, _)| {
+                                             delta > 0 && self.piano_note(target).is_some_and(|n|
+                                                 self.piano_growth_conflict(target.clip, note_end(&n).saturating_add(delta)))
+                                         });
+                                         if !conflict {
+                                             moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
+                                         }
                                          if stopped { action = Some(PianoEdit::Positions(positions)); }
                                      }
                                      if stopped { self.piano_note_drag = None; }
