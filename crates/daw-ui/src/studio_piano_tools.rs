@@ -13,6 +13,7 @@ const PIANO_GRIDS: [PianoGrid; 4] = [
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct PianoQuantizePrefs {
+    division: EditDivision,
     strength: u8,
     swing: u8,
     part: QuantizePart,
@@ -23,6 +24,7 @@ impl Default for PianoQuantizePrefs {
     fn default() -> Self {
         let settings = QuantizeSettings::default();
         Self {
+            division: EditDivision::Sixteenth,
             strength: settings.strength_percent,
             swing: settings.swing_percent,
             part: settings.part,
@@ -39,6 +41,11 @@ impl PianoQuantizePrefs {
         if let Some(value) = read_pref(dir, Self::FILE)
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         {
+            if let Some(division) = value["division"].as_str().and_then(EditDivision::parse)
+                && division != EditDivision::Half
+            {
+                prefs.division = division;
+            }
             if let Some(strength) = value["strength"].as_u64() {
                 prefs.strength = strength.min(100) as u8;
             }
@@ -59,6 +66,7 @@ impl PianoQuantizePrefs {
         settings.save(
             Self::FILE,
             &serde_json::json!({
+                "division": self.division.label(),
                 "strength": self.strength,
                 "swing": self.swing,
                 "part": self.part,
@@ -544,7 +552,7 @@ impl Studio {
                     notes,
                     None,
                     QuantizeSettings {
-                        grid_ticks: self.piano_grid.ticks(),
+                        grid_ticks: prefs.division.ticks(),
                         strength_percent: prefs.strength,
                         swing_percent: prefs.swing,
                         part: prefs.part,
@@ -553,7 +561,9 @@ impl Studio {
                         seed: id,
                     },
                     roll.clip_offset(id),
-                    tempo_at,
+                    |tick| self.project.tempo_map
+                        .bpm_at(MusicalTime::from_ticks(origin.saturating_add(tick).max(0)))
+                        .unwrap_or(tempo),
                 ),
                 PianoTool::Legato => note_tools::legato(notes, None),
                 PianoTool::Length(length) => note_tools::set_length(notes, None, length),
@@ -1042,7 +1052,7 @@ impl Studio {
     }
 
     fn piano_tools_menu(&mut self, ui: &mut egui::Ui, active: u64) -> Option<PianoEdit> {
-        let grid = self.piano_grid;
+        let grid = PianoGrid::Sixteenth;
         let mut edit = None;
         ui.menu_button(eg_legend("TOOLS"), |ui| { eg_menu_body(ui);
             let button = |ui: &mut egui::Ui, title, help| {
@@ -1073,7 +1083,7 @@ impl Studio {
             ui.separator();
             for (title, help, tool) in [
                 ("legato", "end each note at the next distinct onset.", PianoTool::Legato),
-                ("length to grid", "set target note lengths to the current grid step.", PianoTool::Length(grid.ticks())),
+                ("length to grid", "set target note lengths to the current grid step.", PianoTool::Length(self.effective_piano_division().ticks())),
                 ("length ×2", "double the target note lengths.", PianoTool::ScaleLength(2, 1)),
                 ("length ×½", "halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
                 ("reverse", "reverse target notes within their phrase's time span.", PianoTool::Reverse),
@@ -1105,7 +1115,6 @@ impl Studio {
         if self.detail != Detail::Clip || self.selected_clip != Some(active) {
             return;
         }
-        let grid = self.piano_grid;
         let response = egui::Modal::new(egui::Id::new("piano_tool_dialog")).show(ctx, |ui| {
             ui.set_min_width(310.0);
             match &mut dialog {
@@ -1118,7 +1127,7 @@ impl Studio {
                             self.piano_selection.len()
                         ));
                     }
-                    piano_tool_controls(ui, tool, grid);
+                    piano_tool_controls(ui, tool);
                 }
                 PianoToolDialog::Stamp(stamp) => {
                     piano_tool_heading(ui, "CHORD STAMP");
@@ -1285,12 +1294,20 @@ fn piano_tool_rate(ui: &mut egui::Ui, rate: &mut PianoGrid) {
         .help("RATE", "time between adjacent steps.");
 }
 
-fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid) {
+fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
     match tool {
         PianoTool::Quantize(prefs) => {
             piano_tool_heading(ui, "QUANTIZE");
-            ui.label(format!("grid {}", grid.label()))
-                .help("GRID", "uses the piano roll grid.");
+            egui::ComboBox::from_id_salt("quantize_division")
+                .selected_text(prefs.division.label())
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
+                    for division in EditDivision::ALL.into_iter().skip(1) {
+                        ui.selectable_value(&mut prefs.division, division, division.label());
+                    }
+                })
+                .response
+                .help("QUANTIZE DIVISION", "choose the spacing for quantize, independent of the drawing grid.");
             ui.horizontal(|ui| {
                 eg_param_knob_u8(ui, "q-strength", &mut prefs.strength, 0..=100, PianoQuantizePrefs::default().strength, "strength", "%")
                     .help(
@@ -1497,6 +1514,26 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool, grid: PianoGrid)
 
 #[cfg(test)]
 mod piano_tool_tests {
+    #[test]
+    fn precision_quantize_humanize_endpoint() {
+        for ramp in [false, true] {
+            let mut studio = studio_with_open_clips();
+            let map = &mut studio.project.tempo_map;
+            *map = daw_core::TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+            map.insert(MusicalTime::from_ticks(3840), Tempo::from_bpm(140.0).unwrap()).unwrap();
+            map.set_ramp(MusicalTime::ZERO, ramp);
+            studio.select_note(SECOND, false);
+            let mut expected = [studio.piano_note(SECOND).unwrap()];
+            let prefs = PianoQuantizePrefs { humanize_ms: 100.0, part: QuantizePart::Both, ..Default::default() };
+            note_tools::quantize_on_grid(&mut expected, None, QuantizeSettings {
+                grid_ticks: 240, seed: 4, strength_percent: prefs.strength, swing_percent: prefs.swing,
+                part: prefs.part, humanize_after_ms: prefs.humanize_ms, tempo_bpm: 100.0,
+            }, PPQ, |tick| if ramp { 100.0 + (PPQ + tick) as f64 / 96.0 } else { 100.0 });
+            studio.apply_piano_edit(&open_roll(&studio), PianoEdit::Transform(PianoTool::Quantize(prefs)));
+            assert_eq!(studio.piano_note(SECOND).unwrap(), expected[0], "ramp {ramp}");
+        }
+    }
+
     use super::*;
 
     const FIRST: PianoNoteId = PianoNoteId { clip: 2, index: 0 };
@@ -1574,6 +1611,31 @@ mod piano_tool_tests {
         let frozen = studio.project.clone();
         key(&mut studio, Key::ArrowRight, fine);
         assert_eq!(studio.project, frozen);
+    }
+
+    #[test]
+    fn precision_quantize_is_explicit_and_independent() {
+        use QuantizePart::*;
+        for (offset, start, strength, part, swing, expected, length) in [
+            (0,49,50,Starts,50,55,62), (0,49,100,Both,50,60,60),
+            (0,49,100,Ends,50,49,71), (0,60,100,Starts,75,75,62),
+            (0,120,100,Starts,75,120,62), (0,90,100,Starts,50,60,62),
+            (137,8,100,Starts,50,43,62),
+        ] {
+            let mut studio = studio_with_open_clips();
+            let clip = &mut studio.project.tracks[1].clips[0];
+            clip.start = MusicalTime::from_ticks(offset);
+            clip.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60,start,62),test_note(66,333,10)]));
+            let prefs = PianoQuantizePrefs { division: EditDivision::SixtyFourth, strength, part, swing, humanize_ms: 0.0 };
+            studio.select_note(SECOND,false);
+            studio.piano_grid_mode = EditorGridMode::Adaptive;
+            studio.piano_zoom = 512.0;
+            studio.piano_snap = false;
+            assert_eq!(studio.effective_piano_division(), EditDivision::TwoFiftySixth);
+            studio.apply_piano_edit(&open_roll(&studio), PianoEdit::Transform(PianoTool::Quantize(prefs)));
+            assert_eq!(studio.piano_note(SECOND).unwrap(), test_note(60,expected,length));
+            assert_eq!(studio.piano_note(PianoNoteId {clip:4,index:1}).unwrap(), test_note(66,333,10));
+        }
     }
 
     fn studio_with_open_clips() -> Studio {
@@ -1689,7 +1751,7 @@ mod piano_tool_tests {
     #[test]
     fn drawing_and_quantize_share_the_grid_when_a_clip_starts_off_grid() {
         let mut studio = studio_with_open_clips();
-        studio.piano_grid = PianoGrid::Quarter;
+        studio.choose_piano_division(EditDivision::Quarter);
         studio.project.tracks[1].clips[0].start = MusicalTime::from_ticks(PPQ / 2);
         let roll = open_roll(&studio);
         assert_eq!(roll.placement_tick(PPQ / 4, PPQ, true), None);
@@ -1699,7 +1761,7 @@ mod piano_tool_tests {
         studio.select_note(SECOND, true);
         assert!(studio.apply_piano_edit(
             &roll,
-            PianoEdit::Transform(PianoTool::Quantize(PianoQuantizePrefs::default()))
+            PianoEdit::Transform(PianoTool::Quantize(PianoQuantizePrefs { division: EditDivision::Quarter, ..Default::default() }))
         ));
         assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks(), 0);
         assert_eq!(studio.piano_note(SECOND).unwrap().start.ticks(), PPQ / 2);
@@ -1923,13 +1985,13 @@ mod piano_tool_tests {
         key(&mut studio, Key::Num7, Modifiers::NONE);
         for id in [FIRST, SECOND] {
             let note = studio.piano_note(id).unwrap();
-            assert_eq!(note.start.ticks(), 108 + studio.piano_grid.ticks());
+            assert_eq!(note.start.ticks(), 108 + studio.effective_piano_division().ticks());
             assert_eq!(note.pitch, 72);
             assert_eq!(note.velocity, 89);
         }
         let before = studio.project.clone();
         key(&mut studio, Key::D, Modifiers::NONE);
-        let expected = 108 + studio.piano_grid.ticks() + PPQ + PPQ / 2;
+        let expected = 108 + studio.effective_piano_division().ticks() + PPQ + PPQ / 2;
         assert_eq!(studio.piano_selection.len(), 2);
         assert!(
             studio
@@ -1959,17 +2021,17 @@ mod piano_tool_tests {
         assert_eq!(roll.placement_tick(136, 60, false), None);
         assert_eq!(roll.placement_tick(250, 60, true), Some(240 - 137));
         // Alt-arrow moves by the effective division, in both modes, and the
-        // legacy field used by quantize and rate tools stays where it was.
+        // quantize preferences stay independent.
         studio.piano_keyboard_focus = true;
         studio.select_note(FIRST, false);
-        let legacy = studio.piano_grid;
+        let prefs = studio.piano_quantize;
         for division in EditDivision::ALL {
             studio.choose_piano_division(division);
             let before = studio.piano_note(FIRST).unwrap().start.ticks();
             key(&mut studio, Key::ArrowRight, Modifiers::ALT);
             assert_eq!(studio.piano_note(FIRST).unwrap().start.ticks() - before, division.ticks());
         }
-        studio.piano_grid = legacy;
+        assert_eq!(studio.piano_quantize, prefs);
         studio.piano_edit_division = EditDivision::Sixteenth;
         studio.piano_grid_mode = EditorGridMode::Adaptive;
         for zoom in [20.0_f32, 96.0, 384.0] {
@@ -4314,7 +4376,14 @@ mod piano_tool_tests {
     fn quantize_preferences_round_trip_in_an_isolated_profile() {
         let dir = std::env::temp_dir().join(format!("rusty-piano-quantize-{}", std::process::id()));
         let settings = AppSettings::load(Some(dir.clone()));
+        for json in [r#"{"strength":70}"#, r#"{"strength":70,"division":"1/2"}"#, r#"{"strength":70,"division":42}"#] {
+            settings.save(PianoQuantizePrefs::FILE, json).unwrap();
+            let old = PianoQuantizePrefs::load(Some(&dir));
+            assert_eq!(old.division, EditDivision::Sixteenth);
+            assert_eq!(old.strength, 70);
+        }
         let prefs = PianoQuantizePrefs {
+            division: EditDivision::TwoFiftySixth,
             strength: 70,
             swing: 64,
             part: QuantizePart::Both,
