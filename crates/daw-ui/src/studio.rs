@@ -4398,13 +4398,8 @@ impl Studio {
         if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return;
         }
-        if self.session_performance.is_some() {
-            self.error =
-                Some("finish the arrangement recording before opening another project".into());
-            return;
-        }
-        if self.recorder.is_some() {
-            self.error = Some("finish the wav take before opening a different project.".into());
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before opening another project.".into());
             return;
         }
         if let Some(path) = Self::pick_path(false, false) {
@@ -4420,17 +4415,11 @@ impl Studio {
         if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return false;
         }
-        if self.session_performance.is_some() {
-            self.error =
-                Some("finish the arrangement recording before opening another project".into());
+        if self.audio_take_active() {
+            self.error = Some("finish the active take before opening another project.".into());
             return false;
         }
         self.midi_close_outputs();
-        if self.recorder.is_some() {
-            self.error =
-                Some("finish and save the current wav take before opening another project.".into());
-            return false;
-        }
         let (project, read_only, warnings) = match Self::read_project_file(&path) {
             Ok(loaded) => loaded,
             Err(error) => {
@@ -4620,6 +4609,39 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        self.new_project_prompt = None;
+        self.pending_after_save = None;
+        self.arrange_gesture = None;
+        self.ruler_gesture = None;
+        self.loop_drag = None;
+        self.punch_drag = None;
+        self.clip_drag_preview = None;
+        self.clip_drag_origin_x = None;
+        self.clip_gesture_snap = None;
+        self.clip_resize_drag = None;
+        self.clip_resize_preview = None;
+        self.queued_arrange_zoom = None;
+        self.piano_note_drag = None;
+        self.crossfade_drag = None;
+        self.time_selection = None;
+        self.pending_arrangement_seek = None;
+        self.seek_preview_frame = None;
+        self.pending_empty_lane_seek = None;
+        self.track_delete = None;
+        self.slice_dialog = None;
+        self.piano_tool_dialog = None;
+        // A finished plug-in render would call add_audio on whatever project
+        // is current, so the old job is dropped with its receiver. Its WAV
+        // stays in Music/Rusty Plugin Renders; it is never added here.
+        self.plugin_job = None;
+        self.track_meters.clear();
+        self.track_rms_meters.clear();
+        self.track_clips.clear();
+        self.master_meter_left = EgMeter::default();
+        self.master_meter_right = EgMeter::default();
+        self.master_clip = false;
+        self.scope_samples.clear();
+        self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
         self.track_rename = None;
         self.marker_rename = None;

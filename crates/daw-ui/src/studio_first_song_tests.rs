@@ -318,6 +318,18 @@ mod first_song_tests {
     }
 
     #[test]
+    fn opening_or_recovering_another_project_cannot_replace_a_midi_take() {
+        let mut studio = midi_studio("take-and-open", TimeSignature::default());
+        let other = studio.state_root.as_ref().unwrap().join("other.rusty");
+        atomic_save_project(&other, &daw_core::project_to_json(&Studio::empty_project(), false).unwrap()).unwrap();
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        assert!(!studio.load_project_path(other.clone()));
+        assert!(!studio.recover_from(other));
+        assert!(studio.midi_take.is_some());
+        assert_eq!(studio.project.tracks[0].name, "Keys");
+    }
+
+    #[test]
     fn new_prompt_owns_the_project_until_the_user_chooses() {
         let mut studio = midi_studio("prompt-owner", TimeSignature::default());
         let path = studio.state_root.as_ref().unwrap().join("other.rusty");
@@ -715,6 +727,8 @@ mod first_song_tests {
         let mut studio = midi_studio("template-prompt", TimeSignature::default());
         studio.templates_root = Some(private_state_root("prompt-templates"));
         let template = studio.save_as_template("First song").unwrap();
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        studio.plugin_job = Some(receiver);
         studio.project.tracks[0].name = "Edited".into();
         studio.dirty = true;
         let target = NewProjectTarget::Template(template);
@@ -729,6 +743,7 @@ mod first_song_tests {
         assert_eq!(studio.project.tracks[0].name, "Keys");
         assert!(studio.dirty && studio.project_path.is_none());
         assert!(studio.template_instance.is_some());
+        assert!(studio.plugin_job.is_none());
         studio.discard_template_instance();
     }
 

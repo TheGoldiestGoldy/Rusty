@@ -32,7 +32,7 @@ Measured startup (`evidence/02/startup-interaction.log` and the warm run): splas
 
 The initial results below belong to the OpenCode candidate. On the subsequent merged-base candidate `27b816b`, 34 focused tests passed. The full workspace with a private ALSA null device passed 1,872 tests with 52 ignored. The release allocation guard passed 78 with one ignored. Cold and warm X11 launches matched nine interaction captures each. A private save reopened through `--project` without changing the saved bytes.
 
-The follow-up passed all 37 focused tests. It covers template switching during recording and unsaved edits, stale rename drafts, delayed seeks after unrelated clicks, clip-creation retries and splash text bounds. See the PR checks for the final candidate.
+The 37 focused tests at `69489a9` covered template switching during recording and unsaved edits, stale rename drafts, delayed seeks after unrelated clicks and clip-creation retries. Splash text bounds were checked by source inspection. The subsequent repair also tests a pending render during a template switch and guards Open and Recover during MIDI capture. See the PR checks for the final candidate.
 
 ### Initial OpenCode results
 
