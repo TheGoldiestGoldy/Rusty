@@ -815,6 +815,9 @@ impl Studio {
         // Reveal the Piano Roll immediately; the clip is empty and editable.
         self.detail = Detail::Clip;
         self.focus_detail();
+        // History records the edit, but only the edit path marks the
+        // document dirty, and New Project must see it before discarding.
+        self.dirty = true;
         self.status = format!("new midi clip · bar {}", bar + 1);
     }
 

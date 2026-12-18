@@ -1637,6 +1637,8 @@ impl Studio {
         let mut clicked_empty_lane = false;
         // Double-click on empty MIDI lane space: (track, x in the lane).
         let mut midi_clip_request: Option<(u64, f32)> = None;
+        // Playhead to put back when a double-click follows its first seek.
+        let mut restore_seek: Option<u64> = None;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
@@ -1941,6 +1943,11 @@ impl Studio {
                                                     .into(),
                                             );
                                         } else {
+                                            // The first click already seeked:
+                                            // put the playhead back so the
+                                            // double-click creates without
+                                            // retiming.
+                                            restore_seek = self.empty_lane_seek_origin.take();
                                             midi_clip_request = Some((
                                                 id,
                                                 pos.x - (canvas.left() + TRACK_HEADER_W),
@@ -1948,6 +1955,8 @@ impl Studio {
                                         }
                                     }
                                 } else if plain_click {
+                                    self.empty_lane_seek_origin =
+                                        (kind == TrackKind::Midi).then_some(self.playhead_frame);
                                     seek_to = Some(timeline_seek_frame(
                                         pos.x, canvas.left(), self.zoom,
                                         tempo_map, self.sample_rate,
@@ -3009,11 +3018,16 @@ impl Studio {
             self.selected_track = Some(track_id);
             ui.ctx().request_repaint();
         }
+        if let Some(origin) = restore_seek {
+            self.seek_to_frame(origin);
+        }
         if let Some((track, x)) = midi_clip_request {
             self.create_empty_midi_clip_at(track, x);
         } else if let Some((track, clip, toggle)) = clip_click {
+            self.empty_lane_seek_origin = None;
             self.select_arrangement_clip(track, clip, toggle, false);
         } else if let Some((track, clip, keep_group)) = drag_selection {
+            self.empty_lane_seek_origin = None;
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
@@ -3047,6 +3061,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
+            self.empty_lane_seek_origin = None;
             self.click_track_header(id, add);
         }
         if let Some(id) = open_channel {

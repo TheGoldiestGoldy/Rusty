@@ -168,6 +168,8 @@ mod first_song_tests {
         studio.piano_keyboard_focus = true;
         studio.piano_note_owned = true;
         studio.track_meters.insert(1, EgMeter::default());
+        let (_render_tx, render_rx) = std::sync::mpsc::channel();
+        studio.plugin_job = Some(render_rx);
         studio.new_project_request(NewProjectTarget::Blank);
         assert_eq!(
             studio.new_project_prompt,
@@ -183,6 +185,7 @@ mod first_song_tests {
         assert!(!studio.piano_keyboard_focus);
         assert!(!studio.piano_note_owned);
         assert!(studio.track_meters.is_empty());
+        assert!(studio.plugin_job.is_none(), "old render cannot target the new project");
         assert!(!studio.dirty);
         assert!(!studio.history.can_undo());
         assert!(!studio.history.can_redo());
@@ -417,6 +420,11 @@ mod first_song_tests {
         assert_eq!(clips[0].duration.ticks(), 4 * PPQ);
         assert_eq!(studio.selected_clip, Some(clips[0].id));
         assert_eq!(studio.detail, Detail::Clip);
+        assert!(studio.dirty, "creating a clip is an unsaved edit");
+        assert_eq!(
+            studio.playhead_frame, 0,
+            "the first click's seek is put back by the double-click"
+        );
 
         let selection = studio.editor_selection();
         studio.history.observe(&mut studio.project, selection, false);

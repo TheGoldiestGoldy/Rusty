@@ -436,6 +436,10 @@ pub struct Studio {
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
     pending_arrangement_seek: Option<u64>,
+    /// Playhead before the first click of a possible double-click on an
+    /// empty MIDI lane. A double-click restores it instead of keeping the
+    /// seek the first click made.
+    empty_lane_seek_origin: Option<u64>,
     /// A live graph swap was sent and not yet adopted; the playhead display
     /// rebases at its swap point once it is.
     live_swap_pending: bool,
@@ -1334,6 +1338,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             pending_arrangement_seek: None,
+            empty_lane_seek_origin: None,
             live_swap_pending: false,
             arrangement_plain_press: false,
             playing: false,

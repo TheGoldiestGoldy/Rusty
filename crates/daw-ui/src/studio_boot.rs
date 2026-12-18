@@ -1403,10 +1403,13 @@ impl eframe::App for RustyApp {
                 && let AppPhase::Loading(boot) =
                     std::mem::replace(&mut self.phase, AppPhase::Switching)
             {
+                // Build the Studio first: a default template can still load
+                // media synchronously, so handoff must include that work.
+                let studio = boot.into_studio();
                 open_main_window(ctx);
                 self.startup.mark_handoff();
                 self.startup.log_boot();
-                self.phase = AppPhase::Running(Box::new(boot.into_studio()));
+                self.phase = AppPhase::Running(Box::new(studio));
                 return;
             }
         }

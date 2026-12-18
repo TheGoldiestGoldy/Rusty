@@ -722,10 +722,15 @@ impl Studio {
         self.time_selection = None;
         self.pending_arrangement_seek = None;
         self.seek_preview_frame = None;
+        self.empty_lane_seek_origin = None;
         self.track_delete = None;
         self.clip_delete = None;
         self.slice_dialog = None;
         self.piano_tool_dialog = None;
+        // A finished plug-in render would call add_audio on whatever project
+        // is current, so the old job is dropped with its receiver. Its WAV
+        // stays in Music/Rusty Plugin Renders; it is never added here.
+        self.plugin_job = None;
         self.track_meters.clear();
         self.track_rms_meters.clear();
         self.track_clips.clear();
