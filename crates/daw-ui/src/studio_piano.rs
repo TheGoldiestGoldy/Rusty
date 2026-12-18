@@ -603,6 +603,29 @@ impl Studio {
             .collect()
     }
 
+    fn piano_move_conflicts(
+        &self,
+        positions: &[(PianoNoteId, i64, u8)],
+        mut check: impl FnMut(u64, i64) -> bool,
+    ) -> bool {
+        // piano_positions emits each owner's targets contiguously. Only
+        // its furthest projected end can determine whether growth is safe.
+        positions.chunk_by(|(a, ..), (b, ..)| a.clip == b.clip).any(|group| {
+            let (id, delta, _) = group[0];
+            if delta <= 0 {
+                return false;
+            }
+            let Some(Clip { kind: ClipKind::Midi(midi), .. }) = self.piano_clip(id.clip) else {
+                return true;
+            };
+            group.iter()
+                .filter_map(|(target, ..)| midi.notes.get(target.index))
+                .map(note_end)
+                .max()
+                .is_some_and(|end| check(id.clip, end.saturating_add(delta)))
+        })
+    }
+
     fn draw_or_stamp_note(
         &self,
         clip: &Clip,
@@ -1158,10 +1181,8 @@ impl Studio {
                                                  rows[(row as i64 + steps).clamp(0, rows.len() as i64 - 1) as usize]
                                              })
                                          });
-                                         let conflict = positions.iter().any(|&(target, delta, _)| {
-                                             delta > 0 && self.piano_note(target).is_some_and(|n|
-                                                 self.piano_growth_conflict(target.clip, note_end(&n).saturating_add(delta)))
-                                         });
+                                         let conflict = self.piano_move_conflicts(&positions, |clip, end|
+                                             self.piano_growth_conflict(clip, end));
                                          if !conflict {
                                              moving.extend(positions.iter().map(|&(id, ticks, pitch)| (id, (ticks, pitch))));
                                          }

@@ -1542,6 +1542,29 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
 #[cfg(test)]
 mod piano_tool_tests {
     #[test]
+    fn precision_dense_preview_checks_each_owner_once() {
+        let mut studio = studio_with_open_clips();
+        for track in studio.project.tracks.iter_mut().take(2) {
+            let clip = &mut track.clips[0];
+            clip.duration = MusicalTime::from_ticks(5000);
+            clip.kind = ClipKind::Midi(MidiClip::new((0..5000)
+                .map(|tick| test_note(60,tick,1)).collect()));
+        }
+        let roll = open_roll(&studio);
+        studio.piano_selection = roll.notes.keys().copied().collect();
+        let positions = studio.piano_positions(&roll,5001,|p| p);
+        assert_eq!(positions.len(),10000);
+        let mut checks = vec![];
+        assert!(!studio.piano_move_conflicts(&positions, |clip,end| {
+            checks.push((clip,end));
+            studio.piano_growth_conflict(clip,end)
+        }));
+        checks.sort_unstable();
+        assert_eq!(checks.len(),2);
+        assert_eq!(checks,[(2,10001),(4,10001)]);
+    }
+
+    #[test]
     fn precision_growth_rejects_revealing_hidden_onsets() {
         for resize in [true, false] {
             let mut studio = studio_with_open_clips();
