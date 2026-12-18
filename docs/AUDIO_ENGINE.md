@@ -72,7 +72,7 @@ UI / control thread
 - Node routing graph with up to **64** nodes and declared latency delay buffers; calculated PDC does **not** prove correct external plugin latency handling.
 - Simple built-in 16-voice sine synth; not a production sample/synthesis engine.
 - PCM output through CPAL 0.18.2; enumerates native **ALSA**, **PulseAudio**, **JACK** hosts where present.
-- Driver validates 44.1, 48, 88.2 and 96 kHz requests. For ALSA and PulseAudio, Audio Settings offers a buffer preference from 32 to 2048 frames, saved in `~/.config/rustie/audio-buffer-frames`. When JACK is selected, Rusty follows the server's sample rate and period. The server must already be running.
+- Driver validates 44.1, 48, 88.2 and 96 kHz requests. For ALSA and PulseAudio, Audio Settings offers a buffer preference from 32 to 2048 frames, saved in `~/.config/rustie/audio-buffer-frames`. When JACK is selected, Rusty follows the server's sample rate and period. The server must already be running. The audio panels show the saved setting, the request, the period the backend accepted and the callback frame range separately, because a backend may round or override the request.
 - JACK capture uses two named CPAL input ports, initially connected to the server's system capture pair when present. Choose **JACK capture (stereo)** in Devices, then select stereo or a single channel. A saved input from another backend needs to be changed explicitly. JACK connections can also be inspected and patched in the server's routing tools.
 - Direct ALSA and JACK streams can expose more than one stereo pair. The capture selector offers each verified mono channel and complete pair. Mixer output choices route the master mix, individual tracks or returns to a physical pair. Direct paths honor mixer gains and processing, and the engine aligns the physical terminal buses with the master. An unmatched odd output channel remains silent.
 - Physical outputs and higher input assignments apply to the current project session. The versioned project keeps existing stereo and first-pair input fields and offline export still renders the normal stereo mix. To measure or apply an input offset, use the first master output pair.
@@ -354,10 +354,11 @@ Tests cover our code paths, not internal behavior of all CPAL/platform dependenc
 ## What audio latency numbers actually mean
 
 - **Requested buffer:** nominal stream block request. `128 / 48000 = 2.67 ms` of samples per buffer, **not** round-trip or end-to-end latency.
+- **Backend period and callback size:** the period the backend reports after negotiation and the frame range actually delivered to the callback. They are shown apart from the request because they can differ (PulseAudio rounds and can deliver more than one period per callback; JACK's period is the server quantum). Neither is a latency measurement.
 - **Callback-to-output prediction:** supplied by the native backend's callback timestamps, subject to backend implementation.
 - **Audible onset latency:** time from user pressing Play (or scheduled MIDI onset) to the physical output. Needs direct loopback/mic measurement.
 - **Measured recording correction:** on a returned line signal, the frame distance between the test signal's render position and its arrival on the backend's capture clock. The capture timestamp accounts for the backend's input buffer age. This replaces the output-only estimate when placing physical takes and is separate from audible monitor delay.
-- **XRuns:** underrun/overrun deadlines; no quantitative xrun reporting is implemented yet.
+- **XRuns:** underrun/overrun deadlines reported by the playback backend, plus timing gaps inferred from late callbacks. Both are counters, not latency measurements.
 
 ## Reported device issues
 

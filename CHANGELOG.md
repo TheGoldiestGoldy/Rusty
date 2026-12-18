@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 18 December 2026 · Audio routes and buffer sizes report the truth
+
+- A failed audio start now leads with the reason from the driver you chose. The other drivers are listed as fallbacks, so an ALSA request no longer ends with a JACK remedy.
+- Audio Settings and Devices show the saved buffer size, what was asked, the period the backend accepted and the callback sizes actually measured. A server that rounds or overrides the request is now visible instead of looking like your setting.
+- The xrun log names the last callback size instead of calling it the buffer.
+
 ## 17 December 2026 · The Library indexes your folders and searches them
 
 - Samples and MIDI files are indexed in the background, with no 2,400-file limit. Files you add, rename or delete show up without a restart, folders you add are remembered, and `~/Music/Rusty/User Library/` is created for you.
