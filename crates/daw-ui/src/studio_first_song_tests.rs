@@ -210,6 +210,39 @@ mod first_song_tests {
     }
 
     #[test]
+    fn replacing_project_cancels_controller_preview_even_if_clip_id_is_reused() {
+        let mut studio = midi_studio("swap-controller", TimeSignature::default());
+        studio.create_empty_midi_clip_at(1, 0.0);
+        let id = studio.selected_clip.unwrap();
+        studio.piano_lane_gesture = Some((id, LaneGesture::Controller {
+            lane: ControllerLane::new(ControllerTarget::Cc(1)),
+            mode: CcGesture::Paint { last: (0, 0.5) },
+        }));
+        studio.piano_rubber = Some(Pos2::ZERO);
+        let replacement = studio.project.clone();
+        studio.install_project_at(None, replacement, HashMap::new(), vec![]);
+        assert_eq!(studio.selected_clip, Some(id));
+        assert!(studio.piano_lane_gesture.is_none());
+        assert!(studio.piano_rubber.is_none());
+    }
+
+    #[test]
+    fn replacing_project_cancels_warp_edits_and_step_previews() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.state_root = Some(private_state_root("swap-warp"));
+        studio.warp_marker_selected = Some((2, 100));
+        studio.warp_marker_drag = Some(WarpMarkerDrag { clip: 2, source_frame: 100, tick: 480 });
+        studio.step_ui.vel_drag = Some((2, true));
+        studio.step_ui.performance_cell = Some((2, 36, 0));
+        studio.perform_new_project(NewProjectTarget::Blank);
+        studio.finish_step_gestures(false);
+        assert!(studio.warp_marker_drag.is_none());
+        assert!(studio.warp_marker_selected.is_none());
+        assert!(studio.step_ui.performance_cell.is_none());
+        assert!(!studio.dirty, "releasing the old stroke cannot dirty the new project");
+    }
+
+    #[test]
     fn a_take_blocks_new_project() {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.state_root = Some(private_state_root("take"));

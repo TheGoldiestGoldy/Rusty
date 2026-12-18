@@ -4621,7 +4621,15 @@ impl Studio {
         self.clip_resize_drag = None;
         self.clip_resize_preview = None;
         self.queued_arrange_zoom = None;
+        // Release can arrive in the replacement project, where a new clip
+        // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
+        self.piano_lane_gesture = None;
+        self.piano_rubber = None;
+        self.piano_ghost_tracks = None;
+        self.warp_marker_selected = None;
+        self.warp_marker_drag = None;
+        self.arrangement_plain_press = false;
         self.crossfade_drag = None;
         self.time_selection = None;
         self.pending_arrangement_seek = None;
@@ -4707,7 +4715,13 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = path;
-        self.step_ui.editor_choice = None;
+        // stop_playback reset live notes. Discard old strokes without
+        // committing them or restarting playback on the new project.
+        self.step_ui = StepUi {
+            duration: self.step_ui.duration,
+            page_bars: self.step_ui.page_bars,
+            ..StepUi::default()
+        };
         self.next_id = self.project.next_object_id().unwrap();
         self.selected_track = self.project.tracks.first().map(|t| t.id);
         self.selected_clip = self
