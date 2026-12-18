@@ -37,6 +37,8 @@ struct SearchRequest {
 }
 
 enum LibrarySave {
+    #[cfg(test)]
+    Fence(mpsc::SyncSender<()>),
     SaveMarks(MarkChange, PathBuf),
     SavePlace(PlaceChange, PathBuf),
 }
@@ -110,6 +112,11 @@ impl LibraryWorkers {
             .spawn(move || {
                 for edit in edits {
                     let reply = match edit {
+                        #[cfg(test)]
+                        LibrarySave::Fence(ready) => {
+                            let _ = ready.send(());
+                            continue;
+                        }
                         LibrarySave::SaveMarks(change, path) => SaveReply::Marks(
                             save_mark_change(&path, change).map_err(|e| e.to_string())
                         ),
@@ -410,6 +417,7 @@ struct LibraryState {
     confirmed_marks: Option<Arc<Marks>>,
     close_after_save: bool,
     save_failed: bool,
+    save_errors: Vec<String>,
     /// Counts of the whole index, for the category tiles.
     samples_indexed: usize,
     /// Matches of the current search, of which `sample_paths` is one page.
@@ -443,6 +451,7 @@ impl Default for LibraryState {
             confirmed_marks: None,
             close_after_save: false,
             save_failed: false,
+            save_errors: Vec::new(),
             samples_indexed: 0,
             sample_total: 0,
             midi_total: 0,
@@ -583,7 +592,7 @@ impl Studio {
         let Some(workers) = &self.library.workers else { return };
         let mut places = None;
         let mut marks_changed = false;
-        let mut failure = workers.failures.try_recv().ok();
+        let failures = &mut self.library.save_errors;
         while self.library.pending_saves != 0 {
             let reply = match workers.replies.try_recv() {
                 Ok(reply) => reply,
@@ -596,7 +605,7 @@ impl Studio {
                         self.library.marks_revision += 1;
                     }
                     self.library.save_failed = true;
-                    failure = Some("can't confirm library saves. restart rusty and check your changes.".into());
+                    failures.push("can't confirm library saves. restart rusty and check your changes.".into());
                     break;
                 }
             };
@@ -605,7 +614,7 @@ impl Studio {
                 SaveReply::Places(Ok(saved)) => places = Some(saved),
                 SaveReply::Places(Err(error)) => {
                     self.library.save_failed = true;
-                    failure = Some(format!("can't save library folders ({error}). check library-places and retry."));
+                    failures.push(format!("can't save library folders ({error}). check library-places and retry."));
                 }
                 SaveReply::Marks(result) => {
                     self.library.pending_marks.pop_front();
@@ -613,12 +622,20 @@ impl Studio {
                         Ok(marks) => self.library.confirmed_marks = Some(Arc::new(marks)),
                         Err(error) => {
                             self.library.save_failed = true;
-                            failure = Some(format!("can't save library marks ({error}). check library.json and retry."));
+                            failures.push(format!("can't save library marks ({error}). check library.json and retry."));
                         }
                     }
                     marks_changed = true;
                 }
             }
+        }
+        if self.library.save_failed && !failures.is_empty() {
+            // Keep both kinds of error even when one batch spans multiple frames.
+            failures.sort_unstable();
+            failures.dedup();
+            self.error = Some(failures.join(" · "));
+        } else if let Ok(error) = workers.failures.try_recv() {
+            self.error = Some(error);
         }
         // Rebase newer menu edits just once per batch of save replies.
         if marks_changed && let Some(mut marks) = self.library.confirmed_marks.clone() {
@@ -636,9 +653,6 @@ impl Studio {
             self.rescan_library();
         }
         let Some(workers) = &self.library.workers else { return };
-        if let Some(failure) = failure {
-            self.error = Some(failure);
-        }
         let mut newest = None;
         while let Ok(result) = workers.scanned.try_recv() {
             newest = Some(result);
@@ -784,6 +798,9 @@ impl Studio {
             self.library.save_failed = true;
             self.error = Some("can't save library changes. restart rusty and retry.".into());
             return false;
+        }
+        if self.library.pending_saves == 0 {
+            self.library.save_errors.clear();
         }
         self.library.pending_saves += 1;
         true
@@ -1157,24 +1174,71 @@ mod library_index_ui_tests {
         assert!(Marks::read(&path).unwrap().favourites.contains("item"));
     }
 
+    // A rendezvous holds the worker between edits without relying on lock timing.
+    fn save_fence(studio: &Studio) -> mpsc::Receiver<()> {
+        let (ready, wait) = mpsc::sync_channel(0);
+        let workers = studio.library.workers.as_ref().unwrap();
+        workers.saves.as_ref().unwrap().send(LibrarySave::Fence(ready)).unwrap();
+        wait
+    }
+
     #[test]
-    fn immediate_close_waits_for_failed_folder_save_without_blocking_search() {
-        let config = Place::new("close-save");
-        let mut studio = save_window(&config);
-        let path = config.0.join("library-places");
-        let _guard = lock_beside(&path).unwrap();
-        studio.add_library_place(config.0.join("new"));
-        let ctx = eg_test_context();
-        let mut input = egui::RawInput::default();
-        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
-        let output = ctx.run(input, |ctx| studio.studio_browser(ctx));
-        assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
-            .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
-        studio.search = "kick".into();
-        studio.library_settle();
-        assert!(studio.error.is_none());
-        expect_save_error(&mut studio, "save library folders");
-        assert!(!path.exists());
+    fn mixed_save_failures_reach_the_same_frame_in_either_order() {
+        for folder_first in [true, false] {
+            let config = Place::new("mixed-failure");
+            let mut studio = save_window(&config);
+            fs::create_dir(config.0.join("library.lock")).unwrap();
+            fs::create_dir(config.0.join("library-places.lock")).unwrap();
+            for folder in [folder_first, !folder_first] {
+                if folder {
+                    studio.add_library_place(config.0.join("new"));
+                } else {
+                    studio.apply_mark(MarkAction::Favourite("item".into()));
+                }
+            }
+            save_fence(&studio).recv_timeout(Duration::from_secs(5)).unwrap();
+            studio.pump_library_index();
+            assert_eq!(studio.library.pending_saves, 0);
+            let error = studio.error.as_deref().unwrap();
+            assert!(error.contains("library folders") && error.contains("marks"), "{error}");
+        }
+    }
+
+    #[test]
+    fn immediate_close_waits_for_folder_save_without_blocking_search() {
+        for fail in [true, false] {
+            let config = Place::new("close-save");
+            let mut studio = save_window(&config);
+            let path = config.0.join("library-places");
+            if fail {
+                fs::create_dir(path.with_extension("lock")).unwrap();
+            }
+            // Drop this receiver before Studio even if an assertion fails.
+            let release = save_fence(&studio);
+            studio.add_library_place(config.0.join("new"));
+            let ctx = eg_test_context();
+            let mut input = egui::RawInput::default();
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().events.push(egui::ViewportEvent::Close);
+            let output = ctx.run(input, |ctx| studio.studio_browser(ctx));
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::CancelClose)));
+            studio.search = "kick".into();
+            studio.library_settle();
+            assert!(studio.error.is_none());
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
+            save_fence(&studio).recv_timeout(Duration::from_secs(5)).unwrap();
+            let output = ctx.run(Default::default(), |ctx| studio.studio_browser(ctx));
+            let closed = output.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::Close));
+            assert_eq!(closed, !fail);
+            assert_eq!(path.exists(), !fail);
+            if fail {
+                assert!(studio.error.as_deref().unwrap().contains("save library folders"));
+                let next = ctx.run(Default::default(), |ctx| studio.studio_browser(ctx));
+                assert!(!next.viewport_output[&egui::ViewportId::ROOT].commands.iter()
+                    .any(|cmd| matches!(cmd, egui::ViewportCommand::Close)));
+            }
+        }
     }
 
     #[test]
