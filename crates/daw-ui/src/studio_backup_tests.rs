@@ -305,6 +305,53 @@ mod backup_tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn future_session(root: &Path) -> (Studio, StaleSession, Vec<u8>) {
+        let studio = studio_in(root);
+        let mut data: serde_json::Value = serde_json::from_slice(&bytes_of(&project_named("Future", 1))).unwrap();
+        data["schema_version"] = 99.into();
+        data["future_field"] = "preserve".into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let target = root.join("Future.rusty");
+        fs::write(&target, &bytes).unwrap();
+        let dir = studio.autosaves_root().join("foreign");
+        write_lock_file(&dir, &lock(u32::MAX, 1, "Future", Some(target)));
+        write_autosave(&dir, &bytes, 200, 5).unwrap();
+        let session = scan_sessions(&studio.autosaves_root()).pop().unwrap();
+        (studio, session, bytes)
+    }
+
+    #[test]
+    fn recovery_newer_saved_project_opens_read_only_without_losing_the_live_lock() {
+        let root = profile("future-owner");
+        let (mut studio, mut session, bytes) = future_session(&root);
+        let parent = std::os::unix::process::parent_id();
+        session.lock.pid = parent;
+        session.lock.start_time = process_start_time(parent).unwrap();
+        session.live = true;
+        write_lock_file(&session.dir, &session.lock);
+        assert!(studio.open_session_read_only(&session), "viewing must close the modal");
+        assert!(studio.read_only.as_deref().unwrap().contains("newer Rusty"));
+        assert_eq!(fs::read(session.lock.path.as_ref().unwrap()).unwrap(), bytes);
+        assert_eq!(read_session_lock(&session.dir).as_ref(), Some(&session.lock));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_newer_backup_can_be_viewed_without_saving_or_forgetting_it() {
+        let root = profile("future-backup");
+        let (mut studio, session, bytes) = future_session(&root);
+        assert!(session.can_recover() && !session.can_save_as());
+        assert!(session.recovery_detail(300).1.contains("read-only"));
+        assert!(studio.recover_session_to(&session, &root.join("Other.rusty")));
+        assert!(studio.save_job.is_none());
+        assert!(!root.join("Other/Other.rusty").exists());
+        assert_eq!(studio.project.name, "Future");
+        assert!(studio.read_only.as_deref().unwrap().contains("newer Rusty"));
+        assert_eq!(read_session_lock(&session.dir).as_ref(), Some(&session.lock));
+        assert_eq!(fs::read(&session.newest.as_ref().unwrap().path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
         let root = profile("locks");

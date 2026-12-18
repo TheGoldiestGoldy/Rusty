@@ -75,6 +75,7 @@ struct AutosaveEntry {
 /// anything is replaced.
 #[derive(Clone, Debug, PartialEq)]
 struct AutosavePreview {
+    read_only: bool,
     name: String,
     tracks: usize,
     clips: usize,
@@ -175,6 +176,7 @@ fn read_autosave_preview(path: &Path) -> Option<AutosavePreview> {
         .map(|track| track.clips.len() + track.session_slots.len())
         .sum();
     Some(AutosavePreview {
+        read_only: loaded.read_only.is_some(),
         name: loaded.project.name.clone(),
         tracks: loaded.project.tracks.len(),
         clips,
@@ -474,7 +476,7 @@ impl StaleSession {
     }
 
     fn can_save_as(&self) -> bool {
-        self.can_recover()
+        self.can_recover() && !self.newest.as_ref().and_then(|e| e.preview.as_ref()).is_some_and(|p| p.read_only)
     }
 
     fn recovery_status(&self) -> (&'static str, Color32) {
@@ -500,6 +502,13 @@ impl StaleSession {
         let Some((entry, preview)) = self.newest.as_ref().and_then(|e| Some((e, e.preview.as_ref()?))) else {
             return ("no autosave can be opened".into(), "the files stay on disk. dismiss this offer or discard the closed session.");
         };
+        if preview.read_only {
+            return (if self.newer_damaged {
+                "earlier valid autosave · newer Rusty version".into()
+            } else {
+                "newer Rusty version".into()
+            }, "this copy opens read-only. use a newer Rusty to recover all fields.");
+        }
         let counts = format!("{} tracks · {} clips", preview.tracks, preview.clips);
         if self.newer_damaged {
             (format!("earlier valid autosave · {} · {counts}", age_label(entry.written, now)),
@@ -1458,8 +1467,11 @@ impl Studio {
     }
 
     fn recover_from(&mut self, path: PathBuf) -> bool {
-        if !self.load_project_path(path.clone()) {
+        if !self.open_project_for_viewing(path.clone()) {
             return false;
+        }
+        if self.read_only.is_some() {
+            return true;
         }
         self.project_path = None; // Save As, don't overwrite recovery file accidentally.
         self.dirty = true;
@@ -1543,16 +1555,21 @@ impl Studio {
 
     fn recover_session(&mut self, session: &StaleSession) -> bool {
         let Some(newest) = session.newest.clone() else { return false };
-        if self.recover_from(newest.path) {
-            self.release_stale_lock(session);
-            return true;
+        if !self.recover_from(newest.path) {
+            return false;
         }
-        false
+        if self.read_only.is_none() {
+            self.release_stale_lock(session);
+        }
+        true
     }
 
     fn open_session_read_only(&mut self, session: &StaleSession) -> bool {
         let Some(path) = session.lock.path.clone() else { return false };
-        if self.load_project_path(path) {
+        if self.open_project_for_viewing(path) {
+            if self.read_only.is_some() {
+                return true; // Keep the newer-version warning and session lock.
+            }
             self.read_only = Some(if session.live {
                 "This project is still open in another Rusty window. This window is read-only."
                     .into()
@@ -1590,6 +1607,10 @@ impl Studio {
         }
         if !self.recover_from(newest.path) {
             return false;
+        }
+        // The file may have changed since scanning. Never write a lossy copy.
+        if self.read_only.is_some() {
+            return true;
         }
         self.release_stale_lock(session);
         self.start_save_with_media(target, true);
@@ -1689,7 +1710,9 @@ impl Studio {
                     key(ui, "DISMISS", 92.0, "dismiss");
                     let read = session.can_open_saved();
                     let recover = session.can_recover();
-                    let right = if read { 128.0 } else { 0.0 } + if recover { 250.0 } else { 0.0 };
+                    let right = if read { 128.0 } else { 0.0 }
+                        + if session.can_save_as() { 158.0 } else { 0.0 }
+                        + if recover { 92.0 } else { 0.0 };
                     if stacked {
                         ui.end_row();
                     } else {
@@ -1702,7 +1725,7 @@ impl Studio {
                         key(ui, "RECOVER & SAVE AS…", 150.0, "save_as");
                     }
                     if recover {
-                        key(ui, "RECOVER", 92.0, "recover");
+                        key(ui, if session.can_save_as() { "RECOVER" } else { "VIEW COPY" }, 92.0, "recover");
                     }
                 });
             });
