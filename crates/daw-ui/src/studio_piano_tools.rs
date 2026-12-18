@@ -212,6 +212,7 @@ impl Studio {
         if self.view == View::Arrangement && self.project.tracks.iter().any(|track| {
             track.frozen.is_some() && track.clips.iter().any(|clip| roll.clips.iter().any(|range| range.id == clip.id))
         }) {
+            self.error = Some("unfreeze the track before editing its notes.".into());
             return false;
         }
         if self.piano_edit_protected(roll) {
@@ -253,6 +254,7 @@ impl Studio {
         let mut patches = BTreeMap::<u64, PianoNotePatch>::new();
         let mut pasted_span = None;
         let mut moved_span_delta = None;
+        let resizing = matches!(&edit, PianoEdit::Resize(..));
         let placement = match &edit {
             PianoEdit::Paste(..) => Some("paste"),
             PianoEdit::Semitones(_) => Some("transpose"),
@@ -472,6 +474,13 @@ impl Studio {
             .flat_map(Track::all_clips_mut)
         {
             if let Some(patch) = patches.remove(&clip.id) {
+                // An explicit handle can grow the visible clip even when
+                // the new end is earlier than the original hidden tail.
+                if resizing {
+                    let end = clip_ticks_after_note_edit(clip.duration.ticks(), patch.output.first());
+                    changed |= end > clip.duration.ticks();
+                    clip.duration = MusicalTime::from_ticks(end);
+                }
                 let (modified, ids) = patch.apply(clip);
                 if modified && let Some(span) = pasted_span {
                     // The last note can end before the trailing rest, or extend
@@ -1514,6 +1523,78 @@ fn piano_tool_controls(ui: &mut egui::Ui, tool: &mut PianoTool) {
 
 #[cfg(test)]
 mod piano_tool_tests {
+    #[test]
+    fn precision_free_preview_commit_and_cancel() {
+        use egui::{Event, Key, Modifiers, PointerButton};
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        for (cancel, resize, delta) in [(true,false,2.5), (false,false,2.5), (true,true,2.5), (false,true,0.0), (false,true,2.5)] {
+            let (mut studio, clip, ctx) = phrase_studio();
+            studio.choose_piano_division(EditDivision::TwoFiftySixth);
+            studio.piano_snap = false;
+            studio.piano_zoom = 480.0;
+            let target = &mut studio.project.tracks[0].clips[0];
+            target.start = MusicalTime::from_ticks(960);
+            target.duration = MusicalTime::from_ticks(if resize {362} else {960});
+            target.kind = ClipKind::Midi(MidiClip::new(vec![test_note(60, 242, 480)]));
+            studio.history = ProjectHistory::new(&studio.project);
+            prime_editor(&mut studio, &ctx);
+            let before = studio.project.clone();
+            let rect = note_rects(&editor_frame(&mut studio,&ctx,vec![]))[0];
+            let builds = studio.precision_graph_builds;
+            let start = if resize { rect.right_center() - Vec2::new(1.0,0.0) } else { rect.center() };
+            let end = start + Vec2::new(delta, 0.0);
+            // Engage egui's drag threshold before settling on a five-tick displacement.
+            for event in [Event::PointerMoved(start), button(start,true), Event::PointerMoved(start + Vec2::new(10.0,0.0))] {
+                let _ = editor_frame(&mut studio,&ctx,vec![event]);
+            }
+            if resize && !cancel {
+                let _ = editor_frame(&mut studio,&ctx,vec![Event::Cut]);
+                assert_eq!(starts(&studio,clip),[242], "cut must not change drag ownership");
+            }
+            let preview = editor_frame(&mut studio,&ctx,vec![Event::PointerMoved(end)]);
+            let shown = note_rects(&preview)[0];
+            assert!((shown.right() - rect.right() - delta).abs() < 0.1);
+            assert_eq!(studio.project,before);
+            let mut events = vec![button(end,false)];
+            if cancel {
+                events.push(Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+            }
+            let _ = editor_frame(&mut studio,&ctx,events);
+            if cancel || delta == 0.0 {
+                assert_eq!(studio.precision_graph_builds,builds);
+                assert_eq!(studio.project,before);
+                assert_eq!(starts(&studio,clip),[242]);
+                observe_frame(&mut studio);
+                assert!(!studio.history.can_undo());
+            } else {
+                if resize {
+                    assert_eq!(studio.piano_note(FIRST).unwrap().duration.ticks(),125);
+                    assert_eq!(studio.piano_clip(clip).unwrap().duration.ticks(),367);
+                } else {
+                    assert_eq!(starts(&studio,clip),[247]);
+                }
+                verify_one_undo(&mut studio,&before);
+            }
+        }
+    }
+
+    #[test]
+    fn precision_group_growth_ignores_trimmed_notes() {
+        let mut studio = studio_with_open_clips();
+        studio.project.tracks[1].clips[0].duration = MusicalTime::from_ticks(589);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.select_note(FIRST,false);
+        studio.select_note(SECOND,true);
+        let before = studio.project.clone();
+        key(&mut studio, egui::Key::ArrowRight, egui::Modifiers::ALT | egui::Modifiers::SHIFT);
+        assert_eq!(studio.piano_clip(4).unwrap().duration.ticks(),590);
+        assert_eq!(studio.piano_clip(2).unwrap().duration.ticks(),3*PPQ);
+        assert!(!open_roll(&studio).notes.contains_key(&TRIMMED));
+        verify_one_undo(&mut studio,&before);
+    }
+
     #[test]
     fn precision_view_changes_preserve_playback_and_export() {
         fn render(studio: &mut Studio) -> (Vec<u64>, Vec<u32>) {

@@ -1112,7 +1112,7 @@ impl Studio {
                              let stopped = response.drag_stopped_by(primary);
                              let pointer = response.interact_pointer_pos()
                                  .or_else(|| ui.input(|input| input.pointer.latest_pos()));
-                             if response.drag_started_by(primary) && let Some(pos) = pointer {
+                             if response.drag_started_by(primary) && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && let Some(pos) = pointer {
                                  if !self.piano_selection.contains(&id) { self.select_note(id, false); }
                                  self.piano_selected = Some(id);
                                  let press = pos - response.total_drag_delta().unwrap_or(Vec2::ZERO);
@@ -1143,7 +1143,7 @@ impl Studio {
                                          if ticks != 0 {
                                              let length = drag.visible_length.saturating_add(ticks)
                                                  .max(if frozen.enabled { drag_quantum } else { 1 });
-                                             if length != drag.stored_length {
+                                             if length != drag.stored_length || length > drag.visible_length {
                                                  resizing = Some((id, length));
                                                  if stopped { action = Some(PianoEdit::Resize(id, length)); }
                                              }

@@ -4933,6 +4933,16 @@ impl Studio {
 
 impl Studio {
     fn editor_shortcuts(&mut self, ctx: &egui::Context) {
+        // Note IDs contain vector indices. A cut, paste or history step must
+        // never change the owner of the handle under a held pointer.
+        if self.piano_note_drag.is_some() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.piano_note_drag = None;
+                ctx.stop_dragging();
+                self.status = "note edit canceled".into();
+            }
+            return;
+        }
         let shortcuts = ctx.input(|input| {
             (
                 input.key_pressed(egui::Key::Space),
