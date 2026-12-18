@@ -107,17 +107,25 @@ fn calibration_key_for_output(
     if buffer == 0 {
         return None;
     }
-    // CPAL reports default aliases for ALSA configurations and JACK ports.
-    // Include the JACK server name so private/default servers never share a setting.
-    let jack_server =
-        (info.backend == "Jack").then(|| std::env::var("JACK_DEFAULT_SERVER").unwrap_or_default());
+    // Keep the original six-field preference key. The route qualifier
+    // disambiguates JACK servers and, for newly raised 44.1 kHz Pulse
+    // periods, separates old offsets from measurements at the new latency.
+    // Use the stable request, since actual Pulse callback lengths vary.
+    let route_qualifier = match info.backend.as_str() {
+        "Jack" => Some(std::env::var("JACK_DEFAULT_SERVER").unwrap_or_default()),
+        "PulseAudio" if info.sample_rate == 44_100 => info
+            .requested_fixed_buffer_frames
+            .filter(|&requested| requested > buffer)
+            .map(|requested| format!("pulse-output:{requested}")),
+        _ => None,
+    };
     Some(input_route_key(
         &source.id,
         channels,
         &info.device_id,
         info.sample_rate,
         buffer,
-        jack_server.as_deref(),
+        route_qualifier.as_deref(),
     ))
 }
 
@@ -127,7 +135,7 @@ fn input_route_key(
     output_id: &str,
     rate: u32,
     buffer: u32,
-    jack_server: Option<&str>,
+    route_qualifier: Option<&str>,
 ) -> String {
     serde_json::json!([
         input.to_string(),
@@ -135,7 +143,7 @@ fn input_route_key(
         output_id,
         rate,
         buffer,
-        jack_server
+        route_qualifier
     ])
     .to_string()
 }
@@ -778,6 +786,65 @@ mod input_calibration_tests {
             frame.right = *value;
         }
         assert!(measure_probe_delay(&samples, &probe, starts, rate).is_err());
+    }
+
+    #[test]
+    fn pulse_44k1_offsets_follow_both_saved_buffer_and_fixed_request() {
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::PulseAudio, "source"),
+            label: "Pulse input".into(),
+            channels: 2,
+        };
+        let channels = InputChannelMap::Stereo(0);
+        let mut info = daw_engine::DriverInfo {
+            backend: "PulseAudio".into(),
+            device: "Pulse output".into(),
+            device_id: "pulseaudio:sink".into(),
+            sample_rate: 44_100,
+            channels: 2,
+            physical_output_channels: 2,
+            requested_fixed_buffer_frames: Some(256),
+            buffer_selection: daw_engine::driver::BufferSelection::Fixed,
+            negotiated_buffer_frames: Some(256),
+            jack_buffer_frames_at_open: None,
+            jack_route: None,
+            rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,
+            render_workers: 0,
+        };
+        let old_key =
+            |rate, saved| input_route_key(&source.id, channels, &info.device_id, rate, saved, None);
+        let dir = std::env::temp_dir().join(format!("rusty-pulse-offset-{}", std::process::id()));
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.settings.config_dir = Some(dir.clone());
+        let measured = |frames| InputCalibration {
+            measured: Some(frames),
+            ..InputCalibration::default()
+        };
+        for saved in [32, 64, 128] {
+            let old = old_key(44_100, saved);
+            studio
+                .write_input_calibration(old.clone(), measured(90))
+                .unwrap();
+            let offset = |settings: &AppSettings, observed| {
+                input_offset_for_output(settings, &source, channels, &info, observed, saved)
+            };
+            assert_eq!(offset(&studio.settings, 256), None);
+            let key = calibration_key_for_output(&source, channels, &info, 0, saved).unwrap();
+            studio.write_input_calibration(key, measured(310)).unwrap();
+            let reopened = AppSettings::load(Some(dir.clone()));
+            assert_eq!(reopened.input_calibrations[&old].offset(), Some(90));
+            assert_eq!(offset(&reopened, 512), Some(310));
+        }
+        let key = |info: &daw_engine::DriverInfo, saved| {
+            calibration_key_for_output(&source, channels, info, 256, saved).unwrap()
+        };
+        assert_eq!(key(&info, 256), old_key(44_100, 256));
+        info.requested_fixed_buffer_frames = None;
+        assert_eq!(key(&info, 32), old_key(44_100, 32));
+        info.sample_rate = 48_000;
+        info.requested_fixed_buffer_frames = Some(256);
+        assert_eq!(key(&info, 32), old_key(48_000, 32));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
