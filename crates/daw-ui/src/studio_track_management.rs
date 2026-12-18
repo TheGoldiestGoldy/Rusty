@@ -218,7 +218,7 @@ impl Studio {
                     self.dirty = true;
                 }
             }
-            TrackAction::AddMidi => self.add_midi_track(),
+            TrackAction::AddMidi => self.add_midi_track_from_ui(),
             TrackAction::AddReturn => self.add_return_track(),
             TrackAction::SetColor(id, color) => {
                 if let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) {

@@ -364,6 +364,12 @@ impl Boot {
         boot
     }
 
+    fn launching_blank(&self) -> bool {
+        self.initial_project.is_none()
+            && !self.initial_demo
+            && self.studio.settings.default_template.is_empty()
+    }
+
     fn detail(&mut self, stage: BootStage, text: impl Into<String>) {
         self.details[stage.index()] = text.into();
     }
@@ -556,7 +562,14 @@ impl Boot {
             self.studio.rescan_library();
             if self.studio.library.workers.is_none() {
                 self.seq.fail(stage, "library index did not start");
+            } else if self.launching_blank() {
+                self.detail(stage, "INDEXING IN THE BACKGROUND");
+                self.seq.finish(stage);
+                self.mark_browser_ready();
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         self.studio.pump_library_index();
@@ -584,9 +597,23 @@ impl Boot {
             self.detail(stage, "CLAP · VST3 · LV2 FOLDERS");
             let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
             match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
+                Ok(receiver) if self.launching_blank() => {
+                    self.studio.boot_plugin_catalog = Some((now, receiver));
+                    self.detail(stage, "INDEXING IN THE BACKGROUND");
+                    self.seq.finish(stage);
+                    self.mark_browser_ready();
+                }
                 Ok(receiver) => self.plugin_rx = Some(receiver),
+                Err(error) if self.launching_blank() => {
+                    self.studio.error = Some(format!("plug-in catalog did not start: {error}"));
+                    self.seq.finish(stage);
+                    self.mark_browser_ready();
+                }
                 Err(error) => self.seq.fail(stage, error),
             }
+            return;
+        }
+        if self.seq.resolved(stage) {
             return;
         }
         match poll_boot_worker(&mut self.plugin_rx) {
@@ -726,9 +753,7 @@ impl Boot {
             // Project banks gate handoff. On a blank launch the optional
             // default bank loads on demand when an instrument uses it.
             let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
-            let needs_preload = self.initial_project.is_some()
-                || self.initial_demo || !self.studio.settings.default_template.is_empty();
-            if needs_preload && let Some(default) = self.studio.default_bank_name()
+            if !self.launching_blank() && let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)
                 })
@@ -995,6 +1020,25 @@ impl Boot {
         }
         studio.write_own_lock();
         studio
+    }
+}
+
+impl Studio {
+    fn poll_boot_plugin_catalog(&mut self, ctx: &egui::Context) {
+        let Some((started, receiver)) = self.boot_plugin_catalog.as_ref() else { return };
+        match receiver.try_recv() {
+            Ok(paths) => {
+                self.boot_plugin_catalog = None;
+                self.plugin_paths = paths;
+            }
+            Err(TryRecvError::Empty) if started.elapsed() < BootStage::PluginScan.timeout() => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(_) => {
+                self.boot_plugin_catalog = None;
+                self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into());
+            }
+        }
     }
 }
 

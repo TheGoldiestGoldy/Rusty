@@ -1228,7 +1228,7 @@ impl Studio {
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
             }
-            Some("midi") => self.add_midi_track(),
+            Some("midi") => self.add_midi_track_from_ui(),
             Some("import_midi") => {
                 if let Some(path) = Self::pick_midi_path(false, "") { self.import_midi_file(&path, None); }
             }
@@ -3181,7 +3181,10 @@ impl Studio {
         // Resolve an expired click only after this frame's other gestures
         // have had a chance to cancel it. A held press may still become a
         // competing click or drag on a later frame.
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.recorder.is_some() || self.midi_take.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
+        {
             self.pending_empty_lane_seek = None;
         }
         if let Some(PendingEmptyLaneSeek { frame, deadline, .. }) = self.pending_empty_lane_seek {

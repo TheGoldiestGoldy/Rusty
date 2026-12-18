@@ -60,6 +60,7 @@ fn skip_hidden_row(ui: &mut egui::Ui) -> bool {
 
 impl Studio {
     fn refresh_library(&mut self) {
+        self.boot_plugin_catalog = None;
         self.rescan_library();
         self.plugin_paths = scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders));
         self.browser_ready = true;

@@ -460,6 +460,17 @@ mod first_song_tests {
     }
 
     #[test]
+    fn arrangement_add_midi_creates_an_empty_lane() {
+        let mut studio = empty_studio("add-empty-midi-track");
+        studio.add_midi_track_from_ui();
+        assert_eq!(studio.project.tracks.len(), 1);
+        assert!(studio.project.tracks[0].clips.is_empty());
+        assert_eq!(studio.selected_track, Some(studio.project.tracks[0].id));
+        assert!(studio.selected_clip.is_none());
+        assert!(studio.dirty);
+    }
+
+    #[test]
     fn double_click_on_an_empty_midi_lane_creates_selects_and_opens_the_clip() {
         let ctx = eg_test_context();
         let mut studio = empty_studio("double-click");
@@ -676,6 +687,43 @@ mod first_song_tests {
         studio.seek_to_frame(21_000);
         assert_eq!(studio.playhead_frame, 21_000);
         assert!(studio.pending_empty_lane_seek.is_none());
+    }
+
+    #[test]
+    fn opening_lane_context_menu_cancels_an_expired_seek() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("context-menu-seek", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 120.0, lane.center().y);
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+            frame: 12_345, deadline: 0.30, track: 1, position: pos,
+        });
+        let secondary = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        timed_frame(&ctx, &mut studio, vec![secondary(true), secondary(false)], 0.35);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+    }
+
+    #[test]
+    fn deferred_plugin_catalog_is_adopted_after_the_editor_opens() {
+        let mut studio = empty_studio("deferred-plugin-catalog");
+        let ctx = eg_test_context();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        studio.boot_plugin_catalog = Some((Instant::now(), receiver));
+        studio.poll_boot_plugin_catalog(&ctx);
+        assert!(studio.plugin_paths.is_empty());
+        assert!(studio.boot_plugin_catalog.is_some());
+        let path = PathBuf::from("fixture.clap");
+        sender.send(vec![path.clone()]).unwrap();
+        studio.poll_boot_plugin_catalog(&ctx);
+        assert_eq!(studio.plugin_paths, vec![path]);
+        assert!(studio.boot_plugin_catalog.is_none());
     }
 
     #[test]

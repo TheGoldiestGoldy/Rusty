@@ -535,6 +535,7 @@ pub struct Studio {
     /// .mid / .midi files found in the Library folders.
     midi_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
+    boot_plugin_catalog: Option<(Instant, mpsc::Receiver<Vec<PathBuf>>)>,
     plugin_selected: Option<PathBuf>,
     plugin_classes: Vec<PluginClass>,
     selected_class_id: Option<String>,
@@ -1430,6 +1431,7 @@ impl Studio {
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
+            boot_plugin_catalog: None,
             plugin_selected: None,
             plugin_classes: Vec::new(),
             selected_class_id: None,
@@ -1810,7 +1812,15 @@ impl Studio {
     }
 
     fn add_midi_track(&mut self) {
-        if self.visible_clip_count() >= self.visible_clip_limit()
+        self.add_midi_track_with_clip(true);
+    }
+
+    fn add_midi_track_from_ui(&mut self) {
+        self.add_midi_track_with_clip(self.view == View::Session);
+    }
+
+    fn add_midi_track_with_clip(&mut self, seed_clip: bool) {
+        if (seed_clip && self.visible_clip_count() >= self.visible_clip_limit())
             || self.project.tracks.len() >= MAX_TRACKS
         {
             self.error = Some(format!(
@@ -1821,32 +1831,37 @@ impl Studio {
         }
         let track_id = self.next_id;
         self.next_id += 1;
-        let clip_id = self.next_id;
-        self.next_id += 1;
         let mut track = Track::new(track_id, format!("MIDI {track_id}"), TrackKind::Midi);
-        let clip = Clip {
-            id: clip_id,
-            start: MusicalTime::ZERO,
-            duration: MusicalTime::from_ticks(16 * PPQ),
-            kind: ClipKind::Midi(MidiClip::default()),
-            scale_override: None,
-            envelopes: Vec::new(),
-            session_capture: None,
-            take_id: None,
-            groove: None,
-            color: None,
-        };
-        if self.view == View::Session {
-            track
-                .session_slots
-                .insert(self.project.session.as_ref().unwrap().scenes[0], clip);
+        let selected_clip = if seed_clip {
+            let clip_id = self.next_id;
+            self.next_id += 1;
+            let clip = Clip {
+                id: clip_id,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(16 * PPQ),
+                kind: ClipKind::Midi(MidiClip::default()),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            };
+            if self.view == View::Session {
+                track
+                    .session_slots
+                    .insert(self.project.session.as_ref().unwrap().scenes[0], clip);
+            } else {
+                track.clips.push(clip);
+            }
+            Some(clip_id)
         } else {
-            track.clips.push(clip);
-        }
+            None
+        };
 
         self.project.tracks.push(track);
         self.selected_track = Some(track_id);
-        self.selected_clip = Some(clip_id);
+        self.selected_clip = selected_clip;
         self.dirty = true;
         self.restart_for_edit();
     }
@@ -5294,6 +5309,7 @@ impl eframe::App for Studio {
         self.factory_credits_window(ctx);
         self.poll_plugin_job();
         self.poll_plugin_scan();
+        self.poll_boot_plugin_catalog(ctx);
         self.update_plugin_manager(ctx);
         self.poll_arrangement_export();
         self.arrangement_export_window(ctx);
