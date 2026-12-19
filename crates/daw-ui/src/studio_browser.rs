@@ -74,8 +74,95 @@ impl Studio {
         self.status = "library row selected · drag it onto a target to insert".into();
     }
 
+    /// Keyboard navigation while the Library list owns focus: arrows move
+    /// the highlighted row, Enter loads it, Space previews, Escape stops a
+    /// preview or releases focus. Consuming the keys here keeps the global
+    /// arrangement clip-nudge / seek keys from firing at the same time.
+    fn library_keyboard(&mut self, ctx: &egui::Context) {
+        if !ctx.memory(|memory| memory.has_focus(library_keyboard_id())) {
+            return;
+        }
+        let down = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+        });
+        let up = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+        });
+        let enter = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        });
+        let space = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+        let escape = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        if escape {
+            if self.factory.previewer.is_active() {
+                self.factory.previewer.stop();
+                self.status = "preview stopped".into();
+            } else {
+                ctx.memory_mut(|memory| memory.surrender_focus(library_keyboard_id()));
+                self.status = "library keyboard released".into();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if matches!(self.browser_section, BrowserSection::Factory) {
+            self.factory_keyboard(ctx, down, up, enter, space);
+            return;
+        }
+        if down || up {
+            let rows = self.library.visible.clone();
+            if rows.is_empty() {
+                return;
+            }
+            let current = self
+                .library_selected
+                .as_deref()
+                .and_then(|selected| rows.iter().position(|(id, _)| id == selected));
+            let index = match (current, down) {
+                (Some(index), true) => (index + 1).min(rows.len() - 1),
+                (Some(index), false) => index.saturating_sub(1),
+                (None, true) => 0,
+                (None, false) => rows.len() - 1,
+            };
+            let (id, item) = rows[index].clone();
+            self.library_selected = Some(id);
+            self.library.scroll_to_selected = true;
+            self.status = format!("{} selected · enter loads · space previews", item.label());
+            ctx.request_repaint();
+            return;
+        }
+        if enter {
+            if let Some((id, item)) = self
+                .library
+                .visible
+                .iter()
+                .find(|(id, _)| Some(id.as_str()) == self.library_selected.as_deref())
+                .cloned()
+            {
+                self.library_selected = Some(id);
+                self.activate_library_item(item);
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if space && !self.toggle_library_selected_preview(ctx) {
+            if self.playing {
+                self.stop_playback();
+            } else {
+                self.start_playback();
+            }
+        }
+    }
+
     fn studio_browser(&mut self, ctx: &egui::Context) {
         if !self.browser_ready { self.refresh_library(); }
+        self.library_keyboard(ctx);
+        self.library.visible.clear();
         self.ensure_presets_loaded();
         if let Some(workers) = &self.library.workers {
             workers.wake.get_or_init(|| ctx.clone());
@@ -92,6 +179,8 @@ impl Studio {
         let mut open_in_sampler: Option<PathBuf> = None;
         let mut slice_sample: Option<PathBuf> = None;
         let mut audition_sample: Option<PathBuf> = None;
+        let mut clicked_item: Option<LibraryItem> = None;
+        let mut visible_rows: Vec<(String, LibraryItem)> = Vec::new();
         // A single click only selects a Library row. `selected_row` is the
         // row id to highlight; nothing here changes the project.
         let mut selected_row: Option<String> = None;
@@ -117,6 +206,16 @@ impl Studio {
             .exact_width(self.browser_width).resizable(false)
             .show(ctx, |ui| {
                 help_region(ui, ui.max_rect(), "LIBRARY");
+                let library_focused = ctx.memory(|memory| memory.has_focus(library_keyboard_id()));
+                let _ = ui.interact(ui.max_rect(), library_keyboard_id(), Sense::focusable_noninteractive());
+                if library_focused {
+                    ui.painter().rect_stroke(
+                        ui.max_rect().shrink(2.0),
+                        3.0,
+                        Stroke::new(1.0_f32, EG_COBALT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.horizontal(|ui| {
                     let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
                     eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
@@ -146,7 +245,32 @@ impl Studio {
                     .hint_text(egui::RichText::new("search  ·  ctrl+f").color(EG_ASH))
                     .id(egui::Id::new("source_search"))
                     .desired_width(f32::INFINITY)).help("SEARCH", "filter this category. pick all to search everything.");
-                ui.add_space(12.0);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if eg_key(ui, "library-auto", Vec2::new(44.0, 20.0), "auto", self.library.auto_preview, EgKeyStyle::Toggle)
+                        .help("AUTO-PREVIEW", "preview a library row when you click it. off: clicks only select; space previews.")
+                        .clicked()
+                    {
+                        self.library.auto_preview = !self.library.auto_preview;
+                        self.library.focus_requested = true;
+                    }
+                    if eg_key(ui, "library-swap", Vec2::new(44.0, 20.0), "swap", self.library.hot_swap.is_some(), EgKeyStyle::Toggle)
+                        .help("HOT-SWAP", "arm in-place replacement for the selected drum pad or midi track instrument. clicking a library sound then swaps it with one undo step; click swap again to stop.")
+                        .clicked()
+                    {
+                        self.toggle_hot_swap_target();
+                        self.library.focus_requested = true;
+                    }
+                    if let Some(target) = self.library.hot_swap {
+                        let label = match target {
+                            HotSwapTarget::Pad { pad, .. } => format!("pad {:02}", pad + 1),
+                            HotSwapTarget::Instrument { .. } => "instrument".into(),
+                        };
+                        ui.label(egui::RichText::new(label).font(eg_mono(9.0)).color(EG_AMBER));
+                    }
+                });
+                ui.add_space(6.0);
 
                 let counts = [
                     self.factory.library.as_ref().map(|l| l.asset_count()),
@@ -210,7 +334,7 @@ impl Studio {
                         let width = (rect.width() - 8.0).max(120.0);
                         egui::Area::new(egui::Id::new("factory_preview_overlay"))
                             .order(egui::Order::Foreground)
-                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 82.0))
                             .show(ui.ctx(), |ui| {
                                 ui.set_width(width);
                                 self.factory_preview_player(ui);
@@ -243,7 +367,7 @@ impl Studio {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", (!marks_only).then_some(daw_engine::NativeKind::ALL.len()));
                             let selected = self.library_selected.as_deref();
-                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark);
+                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark, &mut visible_rows);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
@@ -267,8 +391,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Native(device.bank)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Native(device.bank));
                                 }
                             }
                             let selected = self.library_selected.as_deref();
@@ -279,6 +408,7 @@ impl Studio {
                                 &mut selected_row,
                                 &mut rescan_soundfonts,
                                 &mut mark,
+                                &mut visible_rows,
                             );
                             ui.add_space(10.0);
                         }
@@ -297,8 +427,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Effect(kind)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Effect(kind));
                                 }
                             }
                             ui.add_space(10.0);
@@ -318,8 +453,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::MidiEffect(kind)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::MidiEffect(kind));
                                 }
                             }
                             ui.add_space(10.0);
@@ -346,8 +486,17 @@ impl Studio {
                                 if usable {
                                     row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
                                 }
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if usable {
+                                    visible_rows.push((id.clone(), LibraryItem::Plugin(path.clone())));
+                                }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    if usable {
+                                        clicked_item = Some(LibraryItem::Plugin(path.clone()));
+                                    }
                                 }
                             }
                             if matches.next().is_some() {
@@ -393,9 +542,16 @@ impl Studio {
                                     .help("SAMPLE", format!("{}. click to audition it; drag it onto an audio track or a drum pad to place it. space previews it again. right-click: favourite, tag or open in sampler.", path.display()));
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Sample(path.clone())));
                                 if row.clicked() {
-                                    audition_sample = Some(path.clone());
+                                    if self.library.auto_preview {
+                                        audition_sample = Some(path.clone());
+                                    }
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Sample(path.clone()));
                                 }
                                 row.context_menu(|ui| { eg_menu_body(ui);
                                     mark_menu(ui, &self.library.marks, &id, true, &mut mark);
@@ -462,7 +618,14 @@ impl Studio {
                                     paint_row_marks(ui, &row, &self.library.marks, &id);
                                     row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
-                                    if row.clicked() { selected_row = Some(id); }
+                                    if is_selected && self.library.scroll_to_selected {
+                                        row.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    visible_rows.push((id.clone(), LibraryItem::Midi(path.clone())));
+                                    if row.clicked() {
+                                        selected_row = Some(id.clone());
+                                        clicked_item = Some(LibraryItem::Midi(path.clone()));
+                                    }
                                     });
                                 }
                                 if total > self.midi_paths.len() {
@@ -516,14 +679,16 @@ impl Studio {
                 let width = (rect.width() - 8.0).max(120.0);
                 egui::Area::new(egui::Id::new("factory_preview_overlay"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 82.0))
                     .show(ui.ctx(), |ui| {
                         ui.set_width(width);
                         self.factory_preview_player(ui);
                     });
             }
             });
+        self.library.visible = visible_rows;
         self.library.panel = shown.response.rect;
+        self.library.scroll_to_selected = false;
         self.library_tag_editor(ctx);
         if let Some(action) = mark {
             self.apply_mark(action);
@@ -549,28 +714,49 @@ impl Studio {
         self.finish_library_close(ctx);
         if refresh { self.refresh_library(); self.refresh_presets(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
-        let auditioning = audition_sample.is_some();
-        if let Some(path) = audition_sample {
-            self.audition_library_sample(path);
-        }
         if let Some(id) = selected_row {
             self.select_library_row(id);
-            if auditioning {
-                if let Some(error) = &self.factory.previewer.error {
-                    self.status = format!("sample selected · preview unavailable: {error}");
-                } else {
-                    self.status = "loading sample preview · drag it onto an audio track or pad to place it".into();
-                }
-            }
+            self.library.focus_requested = true;
+        }
+        // A click with hot-swap armed replaces the target in place and
+        // consumes the click instead of merely auditioning it.
+        let mut consumed_click = false;
+        if let Some(item) = clicked_item
+            && self.library.hot_swap.is_some()
+            && self.apply_hot_swap_item(&item)
+        {
+            consumed_click = true;
         }
         if let Some((kind, preset)) = preview_builtin {
-            self.start_native_preview(kind, preset);
+            let mut builtin_swapped = false;
+            if self.library.hot_swap.is_some()
+                && self.apply_hot_swap_item(&LibraryItem::Device(kind, preset))
+            {
+                builtin_swapped = true;
+                consumed_click = true;
+            }
+            if !builtin_swapped && self.library.auto_preview {
+                self.start_native_preview(kind, preset);
+            }
+        }
+        if !consumed_click
+            && let Some(path) = audition_sample
+        {
+            self.audition_library_sample(path);
+            if let Some(error) = &self.factory.previewer.error {
+                self.status = format!("sample selected · preview unavailable: {error}");
+            } else {
+                self.status = "loading sample preview · drag it onto an audio track or pad to place it".into();
+            }
         }
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = slice_sample {
             self.slice_dialog = Some(SliceDialog::new(SliceTarget::Sample(path)));
         }
         if let Some(path) = import { self.import_audio(path); }
+        if std::mem::take(&mut self.library.focus_requested) {
+            ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
+        }
     }
 }
 
@@ -589,6 +775,76 @@ mod browser_geometry_tests {
         discover_plugin_bundles(&folder, "vst3", &mut paths);
         fs::remove_dir_all(folder).unwrap();
         assert_eq!(paths, vec![bundle]);
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_library_search_field() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let modifiers = egui::Modifiers { command: true, ctrl: true, ..Default::default() };
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            modifiers,
+            events: vec![Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.editor_shortcuts(ctx);
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("source_search"))));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+            assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("source_search"))),
+                "the browser draws and keeps the focused search field");
+        });
+    }
+
+    #[test]
+    fn browser_focus_enables_arrow_navigation_in_the_library() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.browser_section = BrowserSection::Samples;
+        studio.library.auto_preview = false;
+        studio.sample_paths = vec![PathBuf::from("/tmp/kick.wav")];
+        studio.library.focus_requested = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
+        assert_eq!(studio.library.visible.len(), 1, "the sample row is navigable: {:?}", studio.library.visible);
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.studio_browser(ctx);
+            assert!(!ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)),
+                "the focused Library consumes the arrow");
+        });
+        assert_eq!(studio.library_selected.as_deref(), Some("sample:/tmp/kick.wav"));
+        // The widget is drawn each frame, so focus survives the next frame.
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
     }
 
     /// Regression from the 2026-11-18 screencast: the LIBRARY boundary moved

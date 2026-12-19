@@ -24,6 +24,29 @@ use daw_engine::multisample::{
 /// without a bound. Decoding runs off the audio callback.
 const MAX_PREVIEW_SECONDS: usize = 60;
 
+/// Tempo metadata known by the caller for one preview row.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PreviewSoundHint {
+    loop_kind: Option<bool>,
+    bpm: Option<f64>,
+}
+
+/// Tempo-match request for the next preview when the transport plays.
+fn preview_tempo_request(
+    playing: bool,
+    project_bpm: f64,
+    hint: PreviewSoundHint,
+) -> Option<TempoMatchRequest> {
+    if !playing || !project_bpm.is_finite() || project_bpm <= 0.0 {
+        return None;
+    }
+    Some(TempoMatchRequest {
+        project_bpm,
+        source_bpm: hint.bpm,
+        loop_kind: hint.loop_kind,
+    })
+}
+
 /// Shared between the UI and the audition stream's callback. The callback
 /// only reads atomics and `try_lock`s, so it never waits on the UI.
 #[derive(Default)]
@@ -64,7 +87,37 @@ impl PreviewShared {
     }
 }
 
-type PreviewLoad = mpsc::Receiver<Result<Arc<[StereoFrame]>, String>>;
+/// How a preview should follow the running project tempo. Only built while
+/// the transport plays; stopping or a plain click previews the raw sound.
+#[derive(Clone, Debug, PartialEq)]
+struct TempoMatchRequest {
+    project_bpm: f64,
+    /// Tempo metadata from the asset, when the library already knows it.
+    source_bpm: Option<f64>,
+    /// `Some(true)` for loops and musical previews, `Some(false)` for
+    /// one-shots, `None` to decide from duration and detected tempo.
+    loop_kind: Option<bool>,
+}
+
+/// What the player announces when a preview was time-matched.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewTempoMatch {
+    source_bpm: f64,
+    target_bpm: f64,
+    speed: f64,
+}
+
+/// One finished audition decode, peaks and tempo already measured off the
+/// UI thread.
+struct PreviewDecoded {
+    frames: Arc<[StereoFrame]>,
+    peaks: Arc<[f32]>,
+    /// `Some(None)` means the sound has no clear tempo.
+    tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
+    matched: Option<PreviewTempoMatch>,
+}
+
+type PreviewLoad = mpsc::Receiver<Result<PreviewDecoded, String>>;
 
 /// The item named in the player under the factory credits box.
 #[derive(Clone, Debug)]
@@ -72,6 +125,7 @@ struct PreviewTrack {
     id: String,
     name: String,
     path: PathBuf,
+    tempo_match: Option<TempoMatchRequest>,
 }
 
 /// Fill one output callback from the audition buffer. Pure apart from the
@@ -123,10 +177,11 @@ struct SamplePreviewer {
     /// the next PLAY recreate it after a device change.
     stream_error: Arc<std::sync::atomic::AtomicBool>,
     error: Option<String>,
-    /// Tempo of the auditioned file, filled in by its decode thread once the
-    /// audio is already playing. Each audition gets a new slot, so a result
-    /// for an earlier file never shows up under a later one. Display only.
-    tempo: Arc<std::sync::Mutex<Option<Option<daw_engine::tempo::TempoEstimate>>>>,
+    /// Tempo of the last auditioned file, measured in its decode thread.
+    /// Display only: previewing never changes a project.
+    tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
+    /// The last preview's tempo match, when the transport was playing.
+    tempo_match: Option<PreviewTempoMatch>,
 }
 
 impl Default for SamplePreviewer {
@@ -143,7 +198,8 @@ impl Default for SamplePreviewer {
             looping: false,
             stream_error: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             error: None,
-            tempo: Arc::default(),
+            tempo: None,
+            tempo_match: None,
         }
     }
 }
@@ -182,9 +238,23 @@ impl SamplePreviewer {
 
     /// Start a named preview. The previous voice is stopped before the new
     /// file is requested, so rapid clicks never layer two items.
-    fn play_track(&mut self, path: PathBuf, id: String, name: String) {
+    fn play_track(
+        &mut self,
+        path: PathBuf,
+        id: String,
+        name: String,
+        tempo_match: Option<TempoMatchRequest>,
+    ) {
         self.stop();
-        self.track = Some(PreviewTrack { id, name, path: path.clone() });
+        self.track = Some(PreviewTrack {
+            id,
+            name,
+            path: path.clone(),
+            tempo_match: tempo_match.clone(),
+        });
+        self.tempo = None;
+        self.tempo_match = None;
+        self.peaks = None;
         if let Err(error) = self.ensure_stream() {
             self.error = Some(error);
             return;
@@ -192,30 +262,9 @@ impl SamplePreviewer {
         let rate = self.rate;
         let (sender, receiver) = mpsc::channel();
         let job = path.clone();
-        let tempo = Arc::default();
-        self.tempo = Arc::clone(&tempo);
         let _ = std::thread::Builder::new().name("rusty-audition".into()).spawn(move || {
-            let result = match decode_to_source(&job, rate, 0) {
-                Ok(Source::Samples { frames, .. }) => {
-                    let max = rate as usize * MAX_PREVIEW_SECONDS;
-                    let frames = if frames.len() > max {
-                        frames[..max].to_vec().into()
-                    } else {
-                        frames
-                    };
-                    Ok(frames)
-                }
-                Ok(_) => Err("no audio".to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            let decoded = result.as_ref().ok().cloned();
+            let result = decode_preview(&job, rate, tempo_match.as_ref());
             let _ = sender.send(result);
-            // Playback has its audio; measure the tempo afterwards.
-            if let Some(frames) = decoded {
-                let estimate = daw_engine::tempo::detect_tempo_chunked(
-                    frames.chunks(TempoAnalyses::CHUNK_FRAMES), rate);
-                *tempo.lock().unwrap() = Some(estimate);
-            }
         });
         self.loading = Some((path, receiver));
         self.error = None;
@@ -223,7 +272,7 @@ impl SamplePreviewer {
 
     fn replay(&mut self) {
         let Some(track) = self.track.clone() else { return };
-        self.play_track(track.path, track.id, track.name);
+        self.play_track(track.path, track.id, track.name, track.tempo_match);
     }
 
     fn stop(&mut self) {
@@ -236,13 +285,19 @@ impl SamplePreviewer {
         self.stop();
         self.track = None;
         self.peaks = None;
-        self.tempo = Arc::default();
+        self.tempo = None;
+        self.tempo_match = None;
     }
 
-    /// Detected tempo of the auditioned file: `None` while it is measured,
-    /// `Some(None)` when the file has no clear tempo.
+    /// Detected tempo of the auditioned file: `Some(None)` when the file has
+    /// no clear tempo.
     fn tempo(&self) -> Option<Option<daw_engine::tempo::TempoEstimate>> {
-        self.tempo.lock().unwrap().clone()
+        self.tempo.clone()
+    }
+
+    /// Source and project tempo of the last matched preview, if any.
+    fn tempo_match(&self) -> Option<PreviewTempoMatch> {
+        self.tempo_match
     }
 
     fn set_volume(&self, volume: f32) {
@@ -283,16 +338,17 @@ impl SamplePreviewer {
         }
         if let Some((path, receiver)) = &self.loading {
             match receiver.try_recv() {
-                Ok(Ok(frames)) => {
-                    let peaks = native_sample_peaks(&frames);
-                    let length = frames.len();
+                Ok(Ok(decoded)) => {
+                    let length = decoded.frames.len();
                     let old = std::mem::replace(&mut *self.shared.playback.lock().unwrap(), PreviewPlayback {
-                        frames: Some(frames),
+                        frames: Some(decoded.frames),
                         position: 0,
                         playing: true,
                     });
                     drop(old);
-                    self.peaks = Some((path.clone(), peaks, length));
+                    self.peaks = Some((path.clone(), decoded.peaks, length));
+                    self.tempo = decoded.tempo;
+                    self.tempo_match = decoded.matched;
                     self.loading = None;
                 }
                 Ok(Err(error)) => {
@@ -321,6 +377,157 @@ impl SamplePreviewer {
     fn progress(&self) -> Option<f32> {
         self.progress_fraction()
     }
+}
+
+/// Decode one preview off the UI thread: trim, measure tempo, optionally
+/// time-match a loop to the running project, then compute its waveform peaks.
+fn decode_preview(
+    path: &Path,
+    rate: u32,
+    tempo_match: Option<&TempoMatchRequest>,
+) -> Result<PreviewDecoded, String> {
+    let frames: Arc<[StereoFrame]> = match decode_to_source(path, rate, 0) {
+        Ok(Source::Samples { frames, .. }) => {
+            let max = rate as usize * MAX_PREVIEW_SECONDS;
+            if frames.len() > max {
+                frames[..max].to_vec().into()
+            } else {
+                frames
+            }
+        }
+        Ok(_) => return Err("no audio".to_string()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let (frames, tempo, matched) = prepare_preview_frames(frames, rate, tempo_match);
+    let peaks = native_sample_peaks(&frames);
+    Ok(PreviewDecoded { frames, peaks, tempo, matched })
+}
+
+/// Measure tempo and, for a loop while the transport plays, time-stretch the
+/// decoded frames to the project tempo. Pure apart from the engine's offline
+/// warp worker, so focused tests exercise it without an audio device.
+fn prepare_preview_frames(
+    frames: Arc<[StereoFrame]>,
+    rate: u32,
+    request: Option<&TempoMatchRequest>,
+) -> (
+    Arc<[StereoFrame]>,
+    Option<Option<daw_engine::tempo::TempoEstimate>>,
+    Option<PreviewTempoMatch>,
+) {
+    let estimate = daw_engine::tempo::detect_tempo_chunked(
+        frames.chunks(TempoAnalyses::CHUNK_FRAMES),
+        rate,
+    );
+    let Some(request) = request else {
+        return (frames, Some(estimate), None);
+    };
+    let is_loop = match request.loop_kind {
+        Some(flag) => flag,
+        None => frames.len() >= rate as usize * 2 && estimate.is_some(),
+    };
+    if !is_loop {
+        return (frames, Some(estimate), None);
+    }
+    let source_bpm = request
+        .source_bpm
+        .or_else(|| estimate.as_ref().map(|tempo| tempo.bpm))
+        .filter(|bpm| bpm.is_finite() && *bpm > 20.0 && *bpm < 400.0);
+    let Some(source_bpm) = source_bpm else {
+        return (frames, Some(estimate), None);
+    };
+    if !request.project_bpm.is_finite() || request.project_bpm <= 0.0 {
+        return (frames, Some(estimate), None);
+    }
+    let speed = request.project_bpm / source_bpm;
+    if !(0.5..=2.0).contains(&speed) || (speed - 1.0).abs() < 0.005 {
+        return (frames, Some(estimate), None);
+    }
+    let max_frames = rate as usize * MAX_PREVIEW_SECONDS;
+    let usable = ((max_frames as f64 * speed).floor() as usize)
+        .max(1)
+        .min(frames.len());
+    let source: Arc<[StereoFrame]> = if usable < frames.len() {
+        frames[..usable].to_vec().into()
+    } else {
+        frames.clone()
+    };
+    match tempo_match_frames(source, rate, speed) {
+        Ok(stretched) => (
+            stretched,
+            Some(estimate),
+            Some(PreviewTempoMatch {
+                source_bpm,
+                target_bpm: request.project_bpm,
+                speed,
+            }),
+        ),
+        Err(_) => (frames, Some(estimate), None),
+    }
+}
+
+/// Time-stretch resident stereo frames with the merged offline warp voice
+/// (daw-stretch), preserving pitch. Speed is source frames per output frame:
+/// a 90 BPM loop played in a 120 BPM project uses 120 / 90 = 1.333.
+fn tempo_match_frames(
+    source: Arc<[StereoFrame]>,
+    rate: u32,
+    speed: f64,
+) -> Result<Arc<[StereoFrame]>, String> {
+    if !speed.is_finite() || !(0.5..=2.0).contains(&speed) {
+        return Err("tempo match speed is outside the preview range".into());
+    }
+    if source.is_empty() || rate == 0 {
+        return Ok(source);
+    }
+    let output_frames = ((source.len() as f64) / speed).round().max(1.0) as u64;
+    let placement = daw_engine::LaneClipPlacement {
+        start_frame: 0,
+        end_frame: output_frames,
+        source_offset_frames: 0,
+        gain: 1.0,
+        fade_in_frames: 0,
+        fade_out_frames: 0,
+        crossfade_frames: 0,
+        crossfade_curve: daw_core::CrossfadeCurve::EqualPower,
+        play: daw_engine::ClipPlayback::NORMAL,
+    };
+    let params = daw_engine::WarpParams {
+        speed,
+        semitones: 0.0,
+        accurate_pitch: false,
+        seed: 0x460,
+        tonality_hz: 0.0,
+    };
+    let voice = daw_engine::WarpedLaneClip::new(
+        placement,
+        source,
+        rate,
+        params,
+        daw_engine::WarpMode::Offline,
+        0,
+    )
+    .map_err(|error| error.to_string())?;
+    let mut builder = GraphBuilder::new(rate);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::prepared_clip_lane(vec![daw_engine::LaneClipSource::Warped(Box::new(voice))]),
+        ))
+        .add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let graph = builder.build().map_err(|error| format!("preview warp graph: {error:?}"))?;
+    let mut pcm = Vec::with_capacity(output_frames as usize * 2);
+    daw_engine::offline::render_offline(graph, output_frames, &[], |chunk| {
+        pcm.extend_from_slice(chunk);
+        Ok::<(), String>(())
+    })
+    .map_err(|error| error.to_string())?;
+    let mut frames = Vec::with_capacity(pcm.len() / 2);
+    for pair in pcm.chunks_exact(2) {
+        frames.push(StereoFrame { left: pair[0], right: pair[1] });
+    }
+    Ok(frames.into())
 }
 
 // ------------------------------------------------------------------ multisample cache
@@ -1108,23 +1315,43 @@ impl Studio {
         self.status = format!("{} loaded in a DRUM RACK", kit.name);
     }
 
+    /// Project tempo at the arrangement start; the cue preview follows it
+    /// while transport is playing. Display/preview only: never edits project.
+    fn preview_project_bpm(&self) -> f64 {
+        self.project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .map_or(120.0, |tempo| tempo.bpm())
+    }
+
+    fn preview_tempo_request_for(&self, hint: PreviewSoundHint) -> Option<TempoMatchRequest> {
+        preview_tempo_request(self.playing, self.preview_project_bpm(), hint)
+    }
+
     /// Start the generated preview for a factory item, or fall back to the
     /// raw sample file when no preview has been generated (one-shots/loops).
     /// This never touches the project, history or audio graph.
-    fn start_factory_preview(&mut self, id: &str, name: &str, fallback: Option<PathBuf>) {
+    fn start_factory_preview_with(
+        &mut self,
+        id: &str,
+        name: &str,
+        fallback: Option<PathBuf>,
+        hint: PreviewSoundHint,
+    ) {
+        let tempo_match = self.preview_tempo_request_for(hint);
         let generated = self.factory.preview_item(id)
             .filter(|item| !item.silent)
             .and_then(|item| self.factory.preview_file(item));
         if let Some(path) = generated.filter(|path| path.is_file()) {
             self.factory.previewer.set_volume(self.factory.volume);
-            self.factory.previewer.play_track(path, id.to_string(), name.to_string());
+            self.factory.previewer.play_track(path, id.to_string(), name.to_string(), tempo_match);
             self.status = format!("previewing {name}");
             return;
         }
         if let Some(path) = fallback {
             if path.is_file() {
                 self.factory.previewer.set_volume(self.factory.volume);
-                self.factory.previewer.play_track(path, id.to_string(), name.to_string());
+                self.factory.previewer.play_track(path, id.to_string(), name.to_string(), tempo_match);
                 self.status = format!("auditioning {name} · no generated preview");
             } else {
                 self.factory.previewer.clear();
@@ -1145,16 +1372,23 @@ impl Studio {
         let Some(preset) = kind.presets().get(preset) else { return };
         let id = native_preset_id(kind.bank(), preset.name);
         let name = format!("{} · {}", kind.code(), preset.name);
-        self.start_factory_preview(&id, &name, None);
+        self.start_factory_preview_with(
+            &id,
+            &name,
+            None,
+            PreviewSoundHint { loop_kind: Some(true), bpm: None },
+        );
     }
 
-    /// The compact transport directly beneath the factory credits/detail box.
+    /// The compact cue transport and waveform beneath the factory detail box
+    /// and every other Library section while a preview is active.
     fn factory_preview_player(&mut self, ui: &mut egui::Ui) {
         let Some(track) = self.factory.previewer.track().cloned() else { return };
         let playing = self.factory.previewer.is_playing();
         let loading = self.factory.previewer.is_loading();
         let mut looping = self.factory.previewer.loop_enabled();
         let progress = self.factory.previewer.progress_fraction().unwrap_or(0.0);
+        let matched = self.factory.previewer.tempo_match();
         egui::Frame::new()
             .fill(EG_CARBON)
             .stroke(Stroke::new(1.0_f32, EG_LINE2))
@@ -1178,7 +1412,7 @@ impl Studio {
                         playing,
                         EgKeyStyle::Primary,
                     )
-                    .on_hover_text("play or stop the selected factory sound. escape also stops it.")
+                    .on_hover_text("play or stop the preview through the dedicated cue output. escape also stops it.")
                     .clicked()
                     {
                         if playing || loading {
@@ -1203,10 +1437,15 @@ impl Studio {
                         self.factory.previewer.set_loop(looping);
                         ui.ctx().request_repaint();
                     }
-                    if let Some(Some(tempo)) = self.factory.previewer.tempo() {
+                    if let Some(matched) = matched {
+                        ui.label(egui::RichText::new(format!("{:.0} bpm", matched.target_bpm)).size(11.0).color(EG_BONE))
+                            .on_hover_text(format!(
+                                "preview matched to the playing project tempo: {:.1} → {:.1} bpm, speed {:.2}×. previewing changes nothing in the project.",
+                                matched.source_bpm, matched.target_bpm, matched.speed));
+                    } else if let Some(Some(tempo)) = self.factory.previewer.tempo() {
                         ui.label(egui::RichText::new(format!("{:.1} bpm", tempo.bpm)).size(11.0).color(EG_BONE))
                             .on_hover_text(format!(
-                                "tempo measured from this sound, {:.0}% sure. previewing changes nothing in the project.",
+                                "tempo measured from this sound, {:.0}% sure. start playback and preview to match it. previewing changes nothing in the project.",
                                 tempo.confidence * 100.0));
                     }
                     let name_color = if self.factory.previewer.error.is_some() { EG_REC } else { EG_BONE };
@@ -1221,8 +1460,8 @@ impl Studio {
                     let mut volume = self.factory.volume;
                     if eg_fader(ui, &mut volume, 1.0, 0.7, Vec2::new(58.0, 15.0), false, EG_COBALT)
                         .help(
-                            "PREVIEW VOLUME",
-                            "shared factory preview level. it does not change the project master. wheel nudges it; double-click returns to 70%.",
+                            "CUE LEVEL",
+                            "level of the dedicated cue signal. it does not pass through any track, the master or rendered stems. wheel nudges it; double-click returns to 70%.",
                         )
                         .changed()
                     {
@@ -1230,6 +1469,36 @@ impl Studio {
                         self.factory.previewer.set_volume(volume);
                     }
                 });
+                // Real waveform of the decoded (and tempo-matched) preview.
+                // Peaks come from the decode worker, never from a fake curve.
+                let (wave, _) = ui.allocate_exact_size(
+                    Vec2::new(ui.available_width(), 20.0),
+                    Sense::hover(),
+                );
+                let painter = ui.painter_at(wave);
+                painter.rect_filled(wave, 1.0, EG_VOID);
+                painter.line_segment(
+                    [wave.left_center(), wave.right_center()],
+                    Stroke::new(1.0_f32, EG_LINE),
+                );
+                if let Some((_, peaks, _)) = &self.factory.previewer.peaks
+                    && !peaks.is_empty()
+                {
+                    let n = peaks.len();
+                    for (i, peak) in peaks.iter().enumerate() {
+                        let x = wave.left() + (i as f32 + 0.5) * wave.width() / n as f32;
+                        let h = (peak.clamp(0.0, 1.0) * wave.height() * 0.46).max(0.5);
+                        painter.line_segment(
+                            [Pos2::new(x, wave.center().y - h), Pos2::new(x, wave.center().y + h)],
+                            Stroke::new(1.0_f32, EG_EMBER.gamma_multiply(0.8)),
+                        );
+                    }
+                    let x = wave.left() + progress.clamp(0.0, 1.0) * wave.width();
+                    painter.line_segment(
+                        [Pos2::new(x, wave.top()), Pos2::new(x, wave.bottom())],
+                        Stroke::new(1.0_f32, EG_BONE),
+                    );
+                }
                 let (rect, _) = ui.allocate_exact_size(
                     Vec2::new(ui.available_width(), 3.0),
                     Sense::hover(),
@@ -1391,6 +1660,9 @@ impl Studio {
                             r
                         }
                     };
+                    if selected && self.library.scroll_to_selected {
+                        response.scroll_to_me(Some(egui::Align::Center));
+                    }
                     if response.clicked() {
                         selected_row = Some(*row);
                     }
@@ -1398,29 +1670,203 @@ impl Studio {
             });
         if let Some(row) = selected_row {
             self.factory.selected = Some(row);
-            let pack = row_pack(&library, row);
-            let pack_id = &pack.manifest.id;
-            match row {
-                FactoryRow::Sound(_, a) => {
-                    let asset = &pack.assets[a as usize];
-                    self.start_factory_preview(&asset.id, &asset.name, pack.file(&asset.path));
-                }
-                FactoryRow::Instrument(_, i) => {
-                    let inst = &pack.manifest.instruments[i as usize];
-                    let name = format!("{} {}", pack.manifest.name, inst.name);
-                    let id = instrument_id(pack_id, &inst.sfz);
-                    self.start_factory_preview(&id, name.trim(), None);
-                }
-                FactoryRow::Kit(_, k) => {
-                    let kit = &pack.manifest.kits[k as usize];
-                    let name = format!("{} · {}", pack.manifest.name, kit.name);
-                    let id = kit_id(pack_id, &kit.name);
-                    self.start_factory_preview(&id, &name, None);
-                }
+            // A click inside the Library focuses its keyboard context so the
+            // arrows and Enter move rows instead of nudging arrangement clips.
+            self.library.focus_requested = true;
+            let item = self.factory_row_item(row);
+            let swapped = item.is_some_and(|item| {
+                self.library.hot_swap.is_some() && self.apply_hot_swap_item(&item)
+            });
+            if !swapped && self.library.auto_preview {
+                self.preview_factory_row(row);
             }
         }
         ui.add_space(6.0);
         self.factory_info(ui, &library);
+    }
+
+    /// The LibraryItem payload a factory row would drag or load.
+    fn factory_row_item(&self, row: FactoryRow) -> Option<LibraryItem> {
+        let library = self.factory.library.as_ref()?;
+        let pack = row_pack(library, row);
+        match row {
+            FactoryRow::Instrument(_, i) => {
+                let inst = pack.manifest.instruments.get(i as usize)?;
+                Some(LibraryItem::FactoryInstrument(
+                    pack.manifest.id.clone(),
+                    inst.sfz.clone(),
+                    format!("{} {}", pack.manifest.name, inst.name),
+                ))
+            }
+            FactoryRow::Kit(_, k) => Some(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize)),
+            FactoryRow::Sound(_, a) => {
+                let asset = pack.assets.get(a as usize)?;
+                Some(LibraryItem::FactorySample(
+                    pack.manifest.id.clone(),
+                    asset.path.clone(),
+                    pack.file(&asset.path).unwrap_or_default(),
+                ))
+            }
+        }
+    }
+
+    fn factory_row_label(&self, row: FactoryRow) -> String {
+        let Some(library) = self.factory.library.as_ref() else { return String::new() };
+        let pack = row_pack(library, row);
+        match row {
+            FactoryRow::Instrument(_, i) => pack
+                .manifest
+                .instruments
+                .get(i as usize)
+                .map(|inst| format!("{} {}", pack.manifest.name, inst.name))
+                .unwrap_or_default(),
+            FactoryRow::Kit(_, k) => pack
+                .manifest
+                .kits
+                .get(k as usize)
+                .map(|kit| kit.name.clone())
+                .unwrap_or_default(),
+            FactoryRow::Sound(_, a) => pack
+                .assets
+                .get(a as usize)
+                .map(|asset| asset.name.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Play one factory row's generated/fallback preview through the cue.
+    fn preview_factory_row(&mut self, row: FactoryRow) {
+        let library = match self.factory.library.clone() {
+            Some(library) => library,
+            None => return,
+        };
+        let pack = row_pack(&library, row);
+        let pack_id = &pack.manifest.id;
+        match row {
+            FactoryRow::Sound(_, a) => {
+                let Some(asset) = pack.assets.get(a as usize) else { return };
+                let hint = PreviewSoundHint {
+                    loop_kind: Some(asset.kind == "loop"),
+                    bpm: asset.bpm.map(f64::from),
+                };
+                self.start_factory_preview_with(
+                    &asset.id,
+                    &asset.name,
+                    pack.file(&asset.path),
+                    hint,
+                );
+            }
+            FactoryRow::Instrument(_, i) => {
+                let Some(inst) = pack.manifest.instruments.get(i as usize) else { return };
+                let name = format!("{} {}", pack.manifest.name, inst.name);
+                let id = instrument_id(pack_id, &inst.sfz);
+                self.start_factory_preview_with(
+                    &id,
+                    name.trim(),
+                    None,
+                    PreviewSoundHint { loop_kind: Some(true), bpm: None },
+                );
+            }
+            FactoryRow::Kit(_, k) => {
+                let Some(kit) = pack.manifest.kits.get(k as usize) else { return };
+                let name = format!("{} · {}", pack.manifest.name, kit.name);
+                let id = kit_id(pack_id, &kit.name);
+                self.start_factory_preview_with(
+                    &id,
+                    &name,
+                    None,
+                    PreviewSoundHint { loop_kind: Some(true), bpm: None },
+                );
+            }
+        }
+    }
+
+    /// Space in a focused Factory section toggles the selected row's preview.
+    fn toggle_factory_row_preview(&mut self, row: FactoryRow) -> bool {
+        let library = match self.factory.library.as_ref() {
+            Some(library) => library,
+            None => return false,
+        };
+        let pack = row_pack(library, row);
+        let id = match row {
+            FactoryRow::Sound(_, a) => pack.assets.get(a as usize).map(|asset| asset.id.clone()),
+            FactoryRow::Instrument(_, i) => pack
+                .manifest
+                .instruments
+                .get(i as usize)
+                .map(|inst| instrument_id(&pack.manifest.id, &inst.sfz)),
+            FactoryRow::Kit(_, k) => pack
+                .manifest
+                .kits
+                .get(k as usize)
+                .map(|kit| kit_id(&pack.manifest.id, &kit.name)),
+        };
+        let Some(id) = id else { return false };
+        if self.factory.previewer.is_active()
+            && self.factory.previewer.track().is_some_and(|track| track.id == id)
+        {
+            self.factory.previewer.stop();
+            self.status = "preview stopped".into();
+        } else {
+            self.preview_factory_row(row);
+        }
+        true
+    }
+
+    /// Enter in a focused Factory section loads the selected row to the
+    /// chosen target (hot-swap pad/instrument, selected drum pad or track).
+    fn activate_factory_row(&mut self, row: FactoryRow) {
+        if let Some(item) = self.factory_row_item(row) {
+            self.activate_library_item(item);
+        }
+    }
+
+    /// Arrow/Enter/Space handling while the Factory section owns keyboard
+    /// focus. Keys were consumed before the global shortcut pass.
+    fn factory_keyboard(&mut self, ctx: &egui::Context, down: bool, up: bool, enter: bool, space: bool) {
+        let rows = self.factory.rows.clone();
+        if rows.is_empty() {
+            if space {
+                if self.playing { self.stop_playback(); } else { self.start_playback(); }
+            }
+            return;
+        }
+        let current = self
+            .factory
+            .selected
+            .and_then(|selected| rows.iter().position(|row| *row == selected));
+        if down || up {
+            let index = match (current, down) {
+                (Some(index), true) => (index + 1).min(rows.len() - 1),
+                (Some(index), false) => index.saturating_sub(1),
+                (None, true) => 0,
+                (None, false) => rows.len() - 1,
+            };
+            let row = rows[index];
+            self.factory.selected = Some(row);
+            self.library.scroll_to_selected = true;
+            let label = self.factory_row_label(row);
+            self.status = format!("{label} · enter loads · space previews");
+            ctx.request_repaint();
+            return;
+        }
+        if enter {
+            if let Some(row) = self.factory.selected.filter(|row| rows.contains(row)) {
+                self.activate_factory_row(row);
+            }
+            return;
+        }
+        if space {
+            if let Some(row) = self.factory.selected.filter(|row| rows.contains(row)) {
+                if !self.toggle_factory_row_preview(row) {
+                    if self.playing { self.stop_playback(); } else { self.start_playback(); }
+                }
+            } else if self.playing {
+                self.stop_playback();
+            } else {
+                self.start_playback();
+            }
+        }
     }
 
     /// Details, audition and licence of the selected factory row.
@@ -1490,7 +1936,16 @@ impl Studio {
                     painter.text(rect.center(), egui::Align2::CENTER_CENTER, "CLICK TO AUDITION", eg_mono(9.0), EG_SMOKE);
                 }
                 if response.is_some_and(|response| response.clicked()) {
-                    self.start_factory_preview(&asset.id, &asset.name, path.clone());
+                    self.library.focus_requested = true;
+                    self.start_factory_preview_with(
+                        &asset.id,
+                        &asset.name,
+                        path.clone(),
+                        PreviewSoundHint {
+                            loop_kind: Some(asset.kind == "loop"),
+                            bpm: asset.bpm.map(f64::from),
+                        },
+                    );
                 }
                 let mut facts = Vec::new();
                 if let Some(rate) = asset.sample_rate { facts.push(format!("{:.1} kHz", rate as f32 / 1000.0)); }
@@ -1839,6 +2294,7 @@ mod factory_tests {
             id: "native:rusty-syn-1:Mono Glide".into(),
             name: "SYN-1 · Mono Glide".into(),
             path: path.clone(),
+            tempo_match: None,
         });
         previewer.peaks = Some((path, Arc::from(vec![0.1_f32; 100]), 100));
         previewer.shared.playback.lock().unwrap().position = 40;
@@ -1888,7 +2344,12 @@ mod factory_tests {
         let mut studio = Studio::with_sample_rate(44_100);
         let (send, receive) = mpsc::channel();
         studio.factory.previewer.loading = Some((PathBuf::from("preview.ogg"), receive));
-        send.send(Ok(Arc::from([StereoFrame { left: 1.0, right: 1.0 }]))).unwrap();
+        send.send(Ok(PreviewDecoded {
+            frames: Arc::from([StereoFrame { left: 1.0, right: 1.0 }]),
+            peaks: Arc::from(vec![1.0_f32]),
+            tempo: None,
+            matched: None,
+        })).unwrap();
         let _ = ctx.run(egui::RawInput {
             events: vec![egui::Event::Key {
                 key: egui::Key::Escape,
@@ -1932,7 +2393,7 @@ mod factory_tests {
     fn a_missing_preview_is_reported_without_fake_player_state() {
         let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut studio = Studio::new(&creation, None);
-        studio.start_factory_preview("missing:id", "missing sound", None);
+        studio.start_factory_preview_with("missing:id", "missing sound", None, PreviewSoundHint::default());
         assert!(studio.factory.previewer.track().is_none());
         assert!(!studio.factory.previewer.is_playing());
         assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
@@ -2223,5 +2684,413 @@ mod factory_tests {
         assert!(notice.contains("MB of audio"), "{notice}");
         assert!(notice.contains("rusty_content.py build ganjo"), "{notice}");
         assert!(!missing_pack_notice("unknown-pack", "x.sfz").contains("MB of audio"));
+    }
+
+    // ---------------------------------------------------------- 460 cue preview
+
+    const PREVIEW_RATE: u32 = 48_000;
+
+    fn preview_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-preview-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Decaying sine bursts on every beat at `bpm`, so both onset spacing and
+    /// pitch can be measured from the stretched preview.
+    fn beat_bursts(rate: u32, bpm: f64, beats: usize, burst_hz: f32, burst_frames: usize) -> Arc<[StereoFrame]> {
+        let beat_frames = (rate as f64 * 60.0 / bpm).round() as usize;
+        let mut frames = vec![StereoFrame::ZERO; beat_frames * beats];
+        for beat in 0..beats {
+            let start = beat * beat_frames;
+            for offset in 0..burst_frames.min(beat_frames) {
+                let env = (1.0 - offset as f32 / burst_frames as f32).max(0.0);
+                let sample = (std::f32::consts::TAU * burst_hz * offset as f32 / rate as f32).sin()
+                    * 0.8
+                    * env;
+                frames[start + offset] = StereoFrame { left: sample, right: sample };
+            }
+        }
+        frames.into()
+    }
+
+    fn burst_onsets(frames: &[StereoFrame], threshold: f32, min_gap: usize) -> Vec<usize> {
+        let mut onsets = Vec::new();
+        let mut last: Option<usize> = None;
+        let mut index = 0;
+        while index < frames.len() {
+            if frames[index].left.abs() > threshold
+                && last.is_none_or(|previous| index >= previous + min_gap)
+            {
+                onsets.push(index);
+                last = Some(index);
+                index += min_gap;
+            } else {
+                index += 1;
+            }
+        }
+        onsets
+    }
+
+    #[test]
+    fn tempo_match_scales_a_loop_to_the_playing_project_and_keeps_pitch() {
+        let source = beat_bursts(PREVIEW_RATE, 90.0, 8, 1_000.0, 1_500);
+        let request = TempoMatchRequest {
+            project_bpm: 120.0,
+            source_bpm: Some(90.0),
+            loop_kind: Some(true),
+        };
+        let (matched, tempo, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&request));
+        let info = info.expect("the loop matched the project tempo");
+        assert_eq!(info.source_bpm, 90.0);
+        assert_eq!(info.target_bpm, 120.0);
+        assert!((info.speed - 4.0 / 3.0).abs() < 1.0e-6);
+        assert!(tempo.is_some(), "tempo is measured for the player label");
+        let expected = (source.len() as f64 / info.speed).round() as usize;
+        assert!(
+            matched.len().abs_diff(expected) <= 64,
+            "stretched length {} vs expected {expected}",
+            matched.len()
+        );
+        // 90 -> 120 BPM shortens every beat from 0.667 s to 0.5 s (24,000 frames).
+        let onsets = burst_onsets(&matched, 0.08, 12_000);
+        assert!(onsets.len() >= 6, "detected onsets: {onsets:?}");
+        let span = (onsets[onsets.len() - 1] - onsets[0]) as f64;
+        let mean_gap = span / (onsets.len() - 1) as f64;
+        assert!(
+            (mean_gap - 24_000.0).abs() <= 128.0,
+            "mean beat gap {mean_gap:.1} frames, onsets {onsets:?}"
+        );
+        for pair in onsets.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!((gap as i64 - 24_000).abs() <= 512, "beat gap {gap} frames");
+        }
+        // The 1 kHz burst stays at 1 kHz; plain resampling to 1.333x would
+        // move it to about 1.33 kHz. Measure zero crossings inside one burst.
+        let second = onsets[1];
+        let window = &matched[second + 200..second + 800];
+        let crossings = window.windows(2).filter(|pair| {
+            (pair[0].left >= 0.0) != (pair[1].left >= 0.0)
+        }).count();
+        let seconds = (window.len() - 1) as f32 / PREVIEW_RATE as f32;
+        let hz = crossings as f32 / (2.0 * seconds);
+        assert!((850.0..=1_150.0).contains(&hz), "stretched burst pitch {hz:.0} Hz");
+
+        // One-shots and already-matching tempos stay raw; unknown/out-of-range
+        // ratios are left plain rather than failing the audition.
+        let one_shot = TempoMatchRequest { loop_kind: Some(false), ..request.clone() };
+        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&one_shot));
+        assert!(info.is_none());
+        assert_eq!(plain.len(), source.len());
+        let same = TempoMatchRequest { project_bpm: 90.0, ..request.clone() };
+        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&same));
+        assert!(info.is_none());
+        assert_eq!(plain.len(), source.len());
+        let extreme = TempoMatchRequest { project_bpm: 400.0, ..request };
+        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&extreme));
+        assert!(info.is_none());
+        assert_eq!(plain.len(), source.len());
+        // Stopped transport sends no request at all.
+        assert_eq!(preview_tempo_request(false, 120.0, PreviewSoundHint::default()), None);
+        assert_eq!(
+            preview_tempo_request(true, 120.0, PreviewSoundHint { loop_kind: Some(true), bpm: Some(90.0) }),
+            Some(TempoMatchRequest { project_bpm: 120.0, source_bpm: Some(90.0), loop_kind: Some(true) })
+        );
+    }
+
+    fn write_preview_wav(path: &Path, rate: u32, frames: usize, hz: f32) {
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for index in 0..frames {
+            let sample = (std::f32::consts::TAU * hz * index as f32 / rate as f32).sin() * 0.4;
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn decoding_a_loop_measures_tempo_and_computes_waveform_peaks_off_thread() {
+        let dir = preview_dir("decode");
+        let wav = dir.join("loop90.wav");
+        // 8 beats at 90 BPM = 5.333 s.
+        write_preview_wav(&wav, PREVIEW_RATE, 256_000, 440.0);
+        let request = TempoMatchRequest {
+            project_bpm: 120.0,
+            source_bpm: Some(90.0),
+            loop_kind: Some(true),
+        };
+        let decoded = decode_preview(&wav, PREVIEW_RATE, Some(&request)).unwrap();
+        assert!(!decoded.frames.is_empty());
+        assert!(decoded.frames.len() < 256_000, "tempo match shortened the loop");
+        assert!(decoded.matched.is_some());
+        assert!(!decoded.peaks.is_empty() && decoded.peaks.len() <= 384);
+        let loudest = decoded.peaks.iter().copied().fold(0.0_f32, f32::max);
+        assert!(loudest > 0.1, "waveform peaks reflect the real audio: {loudest}");
+        assert!(decoded.tempo.is_some());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cue_level_scales_only_the_dedicated_preview_output() {
+        let shared = PreviewShared::default();
+        shared.volume_bits.store(0.7_f32.to_bits(), Ordering::Relaxed);
+        let frames: Arc<[StereoFrame]> = Arc::from([
+            StereoFrame { left: 1.0, right: -2.0 },
+            StereoFrame { left: 0.5, right: 0.25 },
+        ]);
+        *shared.playback.lock().unwrap() = PreviewPlayback {
+            frames: Some(frames),
+            position: 0,
+            playing: true,
+        };
+        let mut block = [0.0_f32; 8];
+        shared.render(&mut block, 2);
+        assert_eq!(&block[..4], &[0.7, -1.4, 0.35, 0.175]);
+        shared.volume_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
+        shared.stop();
+        *shared.playback.lock().unwrap() = PreviewPlayback {
+            frames: Some(Arc::from([StereoFrame { left: 1.0, right: 1.0 }])),
+            position: 0,
+            playing: true,
+        };
+        let mut block = [0.0_f32; 2];
+        shared.render(&mut block, 2);
+        assert_eq!(block, [0.25, 0.25], "cue level is the only gain on the cue path");
+    }
+
+    #[test]
+    fn cue_audio_never_reaches_an_exported_stem() {
+        let dir = preview_dir("cue-stem");
+        let evidence = std::env::var_os("RUSTY_460_EVIDENCE").map(PathBuf::from);
+        let out_dir = evidence.unwrap_or_else(|| dir.clone());
+        fs::create_dir_all(&out_dir).unwrap();
+        let loop_wav = dir.join("stem-source.wav");
+        write_preview_wav(&loop_wav, PREVIEW_RATE, PREVIEW_RATE as usize, 220.0);
+        let mut studio = Studio::with_sample_rate(PREVIEW_RATE);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("cue-proof", Tempo::from_bpm(120.0).unwrap());
+        studio.decode_cached(&loop_wav).unwrap();
+        let mut track = Track::new(91, "TONE", TrackKind::Audio);
+        let ticks = PPQ * 2;
+        track.clips.push(Clip {
+            id: 700,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(ticks),
+            kind: ClipKind::Audio(AudioClip::new(loop_wav.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(track);
+        studio.next_id = 1_000;
+        let frames = studio.tick_to_frame(ticks);
+        assert!(frames > 0);
+        let before_project = studio.project.clone();
+
+        let base_path = out_dir.join("stem-before-cue.wav");
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        let peak = render_mix_to_wav(graph, &schedule, frames, &base_path, PREVIEW_RATE).unwrap();
+        assert!(peak > 0.01, "the synthetic stem has real signal: {peak}");
+        let bytes_before = fs::read(&base_path).unwrap();
+
+        // A loud 1 kHz cue voice in the separate preview stream, playing at
+        // 70% while the stem renders again.
+        let cue_frames: Arc<[StereoFrame]> = (0..PREVIEW_RATE as usize)
+            .map(|index| {
+                let sample = (std::f32::consts::TAU * 1_000.0 * index as f32 / PREVIEW_RATE as f32).sin() * 0.5;
+                StereoFrame { left: sample, right: sample }
+            })
+            .collect::<Vec<_>>()
+            .into();
+        studio.factory.volume = 0.7;
+        studio.factory.previewer.set_volume(0.7);
+        studio.factory.previewer.track = Some(PreviewTrack {
+            id: "cue:proof".into(),
+            name: "cue proof tone".into(),
+            path: loop_wav.clone(),
+            tempo_match: None,
+        });
+        studio.factory.previewer.peaks = Some((
+            loop_wav.clone(),
+            native_sample_peaks(&cue_frames),
+            cue_frames.len(),
+        ));
+        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
+            frames: Some(Arc::clone(&cue_frames)),
+            position: 0,
+            playing: true,
+        };
+        assert!(studio.factory.previewer.is_playing());
+        let mut cue_block = vec![0.0_f32; 512 * 2];
+        studio.factory.previewer.shared.render(&mut cue_block, 2);
+        let cue_peak = cue_block.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(cue_peak > 0.2, "the cue stream is audibly active: {cue_peak}");
+
+        let with_cue_path = out_dir.join("stem-with-cue.wav");
+        let schedule = studio.compiled_arrangement_schedule();
+        let graph = studio.compiled_graph_with_live(false).unwrap();
+        render_mix_to_wav(graph, &schedule, frames, &with_cue_path, PREVIEW_RATE).unwrap();
+        let bytes_after = fs::read(&with_cue_path).unwrap();
+        assert_eq!(bytes_before, bytes_after, "cue audio must not reach a rendered stem");
+        assert_eq!(studio.project, before_project, "previewing never edits the project");
+        assert!(studio.factory.previewer.is_playing(), "the cue stayed active through the export");
+
+        // Save a short cue capture next to the stem pair as synthetic audio
+        // evidence (private temp only unless the evidence directory is set).
+        let cue_path = out_dir.join("cue-output.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: PREVIEW_RATE,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&cue_path, spec).unwrap();
+        let mut rendered = Vec::new();
+        let mut block = vec![0.0_f32; 480 * 2];
+        for _ in 0..10 {
+            studio.factory.previewer.shared.render(&mut block, 2);
+            rendered.extend_from_slice(&block);
+        }
+        let cue_render_peak = rendered.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(cue_render_peak > 0.2);
+        for sample in &rendered {
+            writer.write_sample(*sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        println!(
+            "460 cue proof: stem {frames} frames peak {peak:.4}, cue block peak {cue_peak:.4}, cue capture peak {cue_render_peak:.4}, bytes equal {}",
+            bytes_before.len()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn auto_preview_off_keeps_rows_selectable_and_changes_no_project_state() {
+        use egui::{Event, PointerButton, RawInput};
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(44_100);
+        studio.library.auto_preview = false;
+        studio.factory.kind = FactoryKind::All;
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: PathBuf::from("/test"),
+            packs: vec![InstalledPack {
+                dir: PathBuf::from("/test/p"),
+                manifest: daw_core::content::PackManifest {
+                    id: "p".into(),
+                    name: "Fixture".into(),
+                    ..Default::default()
+                },
+                assets: vec![AssetRecord {
+                    id: "p:s".into(),
+                    name: "Test Sample".into(),
+                    path: "s.wav".into(),
+                    kind: "one-shot".into(),
+                    ..Default::default()
+                }],
+            }],
+            errors: vec![],
+        }));
+        let before = studio.project.clone();
+        let mut time = 0.0;
+        let mut frame = |events: Vec<Event>| {
+            time += 0.05;
+            ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.factory_browser(ui, ""));
+            })
+        };
+        let output = frame(vec![]);
+        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == "Test Sample" => Some(text.pos + Vec2::new(4.0, 5.0)),
+            _ => None,
+        }).expect("fixture row is drawn");
+        let _ = frame(vec![Event::PointerMoved(pos)]);
+        for _ in 0..2 {
+            let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
+            let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
+        }
+        assert_eq!(studio.factory.selected, Some(FactoryRow::Sound(0, 0)));
+        assert!(studio.factory.previewer.track().is_none(), "click only selects when auto-preview is off");
+        assert!(!studio.factory.previewer.is_loading());
+        assert!(studio.factory.previewer.error.is_none());
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn preview_player_draws_the_real_waveform_and_matched_tempo() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let wav = PathBuf::from("matched.wav");
+        let peaks: Arc<[f32]> = Arc::from(vec![0.1_f32, 0.8, 0.4, 0.2, 0.9, 0.05, 0.3, 0.6]);
+        studio.factory.volume = 0.7;
+        studio.factory.previewer.set_volume(0.7);
+        studio.factory.previewer.track = Some(PreviewTrack {
+            id: "p:loop".into(),
+            name: "Test Loop".into(),
+            path: wav.clone(),
+            tempo_match: None,
+        });
+        studio.factory.previewer.peaks = Some((wav, Arc::clone(&peaks), 48_000));
+        studio.factory.previewer.tempo_match = Some(PreviewTempoMatch {
+            source_bpm: 90.0,
+            target_bpm: 120.0,
+            speed: 4.0 / 3.0,
+        });
+        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
+            frames: Some(Arc::from(vec![StereoFrame { left: 0.5, right: 0.5 }; 48_000])),
+            position: 12_000,
+            playing: true,
+        };
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 120.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.factory_preview_player(ui));
+            },
+        );
+        let mut labels = Vec::new();
+        fn collect(shape: &egui::epaint::Shape, labels: &mut Vec<String>, segments: &mut usize) {
+            match shape {
+                egui::epaint::Shape::Text(text) => labels.push(text.galley.text().to_string()),
+                egui::epaint::Shape::LineSegment { .. } => *segments += 1,
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, labels, segments);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut segments = 0usize;
+        for shape in &output.shapes {
+            collect(&shape.shape, &mut labels, &mut segments);
+        }
+        assert!(labels.iter().any(|label| label == "120 bpm"), "{labels:?}");
+        assert!(labels.iter().any(|label| label == "Test Loop"), "{labels:?}");
+        assert!(segments >= peaks.len(), "waveform bars are drawn from the peaks: {segments}");
     }
 }

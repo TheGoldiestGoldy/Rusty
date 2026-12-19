@@ -647,6 +647,7 @@ impl Studio {
         self.show_devices = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn instrument_rack_browser(
         &self,
         ui: &mut egui::Ui,
@@ -655,6 +656,7 @@ impl Studio {
         select: &mut Option<String>,
         rescan: &mut bool,
         mark: &mut Option<MarkAction>,
+        visible: &mut Vec<(String, LibraryItem)>,
     ) {
         if self.soundfont_banks.is_empty() {
             // Not an error: SoundFonts are optional. A quiet object, one line.
@@ -705,6 +707,10 @@ impl Studio {
                     button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
                     paint_row_marks(ui, &button, &self.library.marks, &preset_id);
                     button.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
+                    if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {
+                        button.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    visible.push((preset_id.clone(), LibraryItem::Instrument(preset)));
                     if button.clicked() {
                         *select = Some(preset_id);
                     }
