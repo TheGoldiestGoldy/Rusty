@@ -381,6 +381,10 @@ pub struct Studio {
     midi_external_held: HashMap<(Arc<str>, u8, u8), (String, u8)>,
     /// Per-port Track/Remote/Sync flags from Settings > DEVICES.
     midi_ports: BTreeMap<String, MidiPortSetting>,
+    /// Last message seen per port, for the activity line.
+    midi_port_last: BTreeMap<String, (Instant, String)>,
+    /// The last connect error per port, kept until it reconnects.
+    midi_port_errors: BTreeMap<String, String>,
     /// Per-port per-channel destination table read by the input thread.
     midi_port_targets: BTreeMap<String, PortTargets>,
     /// Per-port Track flag shared with its router.
@@ -391,6 +395,12 @@ pub struct Studio {
     midi_mappings_panel: bool,
     /// A target waiting for the next hardware control.
     midi_learn: Option<MidiLearnArm>,
+    /// A captured control that collides with an existing mapping; waits for
+    /// an explicit replace / add alongside / cancel choice.
+    midi_learn_conflict: Option<MidiLearnConflict>,
+    /// Description of the most recently captured control, shown in the
+    /// mappings panel as confirmation of source and destination.
+    midi_learn_confirmed: Option<String>,
     /// Pickup/button state per mapping ((global, index)).
     midi_mapping_states: HashMap<(bool, usize), MidiMappingState>,
     /// App-level transport mappings, shared by every project.
@@ -400,6 +410,11 @@ pub struct Studio {
     computer_keyboard: bool,
     /// Key -> (note, velocity, node that received the note-on).
     computer_keyboard_held: HashMap<egui::Key, (u8, u8, u32)>,
+    /// Key for each semitone of one octave, C at index 0. Remappable for
+    /// non-US layouts; persisted with the rest of the computer keyboard.
+    computer_key_map: [egui::Key; 13],
+    /// The semitone waiting for a new key in Settings, if any.
+    computer_key_remap: Option<usize>,
     computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
@@ -1192,6 +1207,7 @@ impl Studio {
         let next_id = project.next_object_id().unwrap();
         let midi_ports = load_midi_ports(settings.config_dir.as_deref());
         let midi_global_mappings = load_global_midi_mappings(settings.config_dir.as_deref());
+        let computer_keys = ComputerKeyboardPrefs::load(settings.config_dir.as_deref());
         // An empty project selects nothing; a populated one starts on its
         // first track and clip.
         let selected_track = project.tracks.first().map(|track| track.id);
@@ -1304,16 +1320,22 @@ impl Studio {
             midi_clock_offsets: BTreeMap::new(),
             midi_external_held: HashMap::new(),
             midi_ports,
+            midi_port_last: BTreeMap::new(),
+            midi_port_errors: BTreeMap::new(),
             midi_port_targets: BTreeMap::new(),
             midi_port_track_flags: BTreeMap::new(),
             midi_last_scan: None,
             midi_mappings_panel: false,
             midi_learn: None,
+            midi_learn_conflict: None,
+            midi_learn_confirmed: None,
             midi_mapping_states: HashMap::new(),
             midi_global_mappings,
-            computer_keyboard: false,
+            computer_keyboard: computer_keys.enabled,
             computer_keyboard_held: HashMap::new(),
-            computer_velocity: 100,
+            computer_key_map: computer_keys.layout,
+            computer_key_remap: None,
+            computer_velocity: computer_keys.velocity,
             midi_live: LiveMidiShared::default(),
             midi_held: HashMap::new(),
             midi_sustain_node: [None; 16],
@@ -1328,7 +1350,7 @@ impl Studio {
             soundfont_error: None,
             soundfont_rebuild_pending: false,
             soundfont_ready: false,
-            keyboard_octave: 0,
+            keyboard_octave: computer_keys.octave,
             instrument_tones: HashMap::new(),
             lnf1_handles: HashMap::new(),
             lnf1_page: Lnf1Page::Tune,
@@ -5225,17 +5247,22 @@ impl Studio {
                     && self.view == View::Arrangement
                     && !window_open
                     && !audition_focus
+                    && !self.computer_keyboard_owns_key(egui::Key::S)
                 {
                     self.split_selected_clip();
                 }
-                if key_q && !audition_focus {
+                if key_q && !audition_focus && !self.computer_keyboard_owns_key(egui::Key::Q) {
                     self.snap = !self.snap;
                 }
                 // R reverses the selected audio clips (R is a note while the
                 // instrument rack's typing keyboard is live, see `L` below).
                 let typing_rack = self.show_devices
                     && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
-                if key_r && !steps_own_keys && !typing_rack {
+                if key_r
+                    && !steps_own_keys
+                    && !typing_rack
+                    && !self.computer_keyboard_owns_key(egui::Key::R)
+                {
                     let clips = self.selected_audio_clips();
                     if !clips.is_empty() {
                         self.toggle_reverse(&clips);
@@ -5244,16 +5271,36 @@ impl Studio {
                 // L is a note while the instrument rack's typing keyboard is live.
                 let typing_keyboard = self.show_devices
                     && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
-                if key_l && self.view == View::Arrangement && !typing_keyboard {
+                if key_l
+                    && self.view == View::Arrangement
+                    && !typing_keyboard
+                    && !self.computer_keyboard_owns_key(egui::Key::L)
+                {
                     self.toggle_arrangement_loop();
                 }
-                if key_m && self.view == View::Arrangement && !typing_keyboard {
+                if key_m
+                    && self.view == View::Arrangement
+                    && !typing_keyboard
+                    && !self.computer_keyboard_owns_key(egui::Key::M)
+                {
                     self.add_marker_at_playhead();
                 }
-                if (key_comma || key_period) && !typing_keyboard {
+                if (key_comma || key_period)
+                    && !typing_keyboard
+                    && !self.computer_keyboard_owns_key(if key_comma {
+                        egui::Key::Comma
+                    } else {
+                        egui::Key::Period
+                    })
+                {
                     self.step_marker(if key_comma { -1 } else { 1 });
                 }
-                if key_z && self.view == View::Arrangement && !typing_keyboard && !audition_focus {
+                if key_z
+                    && self.view == View::Arrangement
+                    && !typing_keyboard
+                    && !audition_focus
+                    && !self.computer_keyboard_owns_key(egui::Key::Z)
+                {
                     if shift {
                         self.zoom_to_arrangement_selection();
                     } else {

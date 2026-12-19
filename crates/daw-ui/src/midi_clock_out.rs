@@ -29,11 +29,24 @@ struct Source {
 impl ClockPort {
     pub fn open(name: String) -> Result<Self, String> {
         let output = MidiOutput::new("Rusty clock").map_err(|e| e.to_string())?;
-        let port = output
-            .ports()
-            .into_iter()
-            .find(|port| output.port_name(port).ok().as_ref() == Some(&name))
-            .ok_or_else(|| format!("MIDI clock output disconnected: {name}"))?;
+        // Saved clock outputs use the stable identity without ALSA's transient
+        // `client:port` address; only one unambiguous live port may match.
+        let wanted = daw_core::midi_map::stable_midi_port_name(&name);
+        let mut matches = output.ports().into_iter().filter(|port| {
+            output
+                .port_name(port)
+                .ok()
+                .is_some_and(|found| daw_core::midi_map::stable_midi_port_name(&found) == wanted)
+        });
+        let port = match (matches.next(), matches.next()) {
+            (Some(port), None) => port,
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "several MIDI clock output ports are named {wanted}; cannot choose safely"
+                ));
+            }
+            _ => return Err(format!("MIDI clock output disconnected: {wanted}")),
+        };
         let connection = output
             .connect(&port, "Rusty clock")
             .map_err(|e| e.to_string())?;

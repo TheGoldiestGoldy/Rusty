@@ -551,7 +551,10 @@ impl Studio {
     fn computer_keyboard(&mut self, ctx: &egui::Context) {
         let rack_visible = self.show_devices
             && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
-        let active = rack_visible && !ctx.wants_keyboard_input() && ctx.input(|input| {
+        // The MIDI-input computer keyboard (a-k row) is the single performance
+        // path while it is enabled; the rack's own typing map stands down so
+        // one key never starts two notes.
+        let active = rack_visible && !self.computer_keyboard && !ctx.wants_keyboard_input() && ctx.input(|input| {
             input.focused && !input.modifiers.any()
         });
         let released = self.keyboard_held.keys().copied()

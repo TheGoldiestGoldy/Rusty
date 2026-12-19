@@ -24,6 +24,7 @@ enum SettingsSection {
     #[default]
     Audio,
     Devices,
+    Midi,
     Plugins,
     Arrangement,
     General,
@@ -83,12 +84,13 @@ fn load_library_side(dir: Option<&Path>) -> LibrarySide {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [Self::Audio, Self::Devices, Self::Plugins, Self::Arrangement, Self::General];
+    const ALL: [Self; 6] = [Self::Audio, Self::Devices, Self::Midi, Self::Plugins, Self::Arrangement, Self::General];
 
     fn label(self) -> &'static str {
         match self {
             Self::Audio => "AUDIO",
             Self::Devices => "DEVICES",
+            Self::Midi => "MIDI",
             Self::Plugins => "PLUG-INS",
             Self::Arrangement => "ARRANGEMENT",
             Self::General => "GENERAL",
@@ -99,6 +101,7 @@ impl SettingsSection {
         match self {
             Self::Audio => "driver, sample rate, buffer size and the live stream status.",
             Self::Devices => "recording input of the audio track and the midi keyboard.",
+            Self::Midi => "computer keyboard, midi learn and live midi input.",
             Self::Plugins => "folders rusty searches for plug-ins, your own folders and what the scan found.",
             Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
             Self::General => "hover help and how many autosaves to keep.",
@@ -555,6 +558,7 @@ impl Studio {
                             ui.vertical(|ui| match self.settings.section {
                                 SettingsSection::Audio => self.settings_audio(ui),
                                 SettingsSection::Devices => self.settings_devices(ui),
+                                SettingsSection::Midi => self.settings_midi(ui),
                                 SettingsSection::Plugins => self.settings_plugins(ui),
                                 SettingsSection::Arrangement => self.settings_arrangement(ui),
                                 SettingsSection::General => self.settings_general(ui),
