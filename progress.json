@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "23636f0c0359f9e87273f632f45c92f8f63151d435189685cdca2e03198e5e2d",
-  "as_of": "2026-12-19T07:02:56+00:00",
+  "snapshot_sha256": "4417db747f9f70c868e77cdfdd9e58a26d6cb6256c27eccac98d5bca8815618b",
+  "as_of": "2026-12-19T18:18:01+00:00",
   "main": "a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f",
   "legend": [
     [
@@ -338,6 +338,10 @@
     ],
     [
       "Dec 19 07:02",
+      "#A3D188"
+    ],
+    [
+      "Dec 19 18:18",
       "#FF9B54"
     ]
   ],
@@ -696,8 +700,8 @@
       "title": "Finish mixer controls, meters and solo",
       "now": 75,
       "delta": 0,
-      "updated": false,
-      "stage": "hardware",
+      "updated": true,
+      "stage": "draft",
       "segments": {
         "39": 75
       }
@@ -741,8 +745,8 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": false,
-      "stage": "partial",
+      "updated": true,
+      "stage": "issue",
       "segments": {
         "63": 25
       }
@@ -856,7 +860,7 @@
       "title": "Map controllers and external MIDI",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "33": 75
@@ -914,8 +918,8 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": false,
-      "stage": "waiting",
+      "updated": true,
+      "stage": "issue",
       "segments": {}
     },
     {
