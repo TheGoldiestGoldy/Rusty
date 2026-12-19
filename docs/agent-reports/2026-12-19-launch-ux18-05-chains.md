@@ -1,6 +1,6 @@
 # Rusty Agent Report: 19 December 2026 / UX18-05 discoverable mixer and one-drop mastering chains
 
-> **Status:** Implemented in source, local gates passed and tested head pushed for independent review. This writer stops at the tested PR boundary: no merge, installation or owner acceptance is claimed. Physical listening, long-run CPU and desktop acceptance remain open.
+> **Status:** Implemented in source, local gates passed and tested code head pushed to draft PR #209 for independent review. This writer stops at the tested PR boundary: no merge, installation or owner acceptance is claimed. Hosted checks and the fresh Codex-scheduled independent reviewer remain pending; physical listening, long-run CPU and desktop acceptance remain open.
 > **Workspace:** isolated worktree `/home/johnny/.codex/worktrees/ux18-05-chains/Rustie` on `launch/ux18-05-chains`
 > **Agent and date:** OpenCode writer (opencode-go, DeepSeek V4.1 Flash / requested Flash Max), 19 December 2026
 
@@ -68,7 +68,7 @@ Design rubric self-check for the master chain panel (dense-editor grammar; rows 
 | Release build | `rusty-cargo +1.97.0 build --release --locked -p daw-ui` | Passed (`05/release-ui.log`) |
 | App launch/UI | private Xvfb release app with isolated null ALSA and private HOME/XDG | Verified: demo, Library Mixing/Mastering, one-action Clean Finish, Punch existing-limiter preview, Mixer master strip (6 captures under `05/screenshots/`) |
 | Audio output / physical listening | Physical AIR/headphone listening not performed; no physical route touched | Not tested |
-| Independent review / CI | Fresh read-only reviewer requested through Codex after push | [PENDING] |
+| Independent review / CI | Draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/209 at tested code head `21ba2d401c230f591ecd21bceda50c2898d1f565` | Hosted `check` and CodeQL started; fresh independent reviewer remains for Codex to schedule (no self-approval). This report-only commit follows the tested code head. |
 
 ## 4. Known issues and limitations
 
@@ -86,11 +86,11 @@ Design rubric self-check for the master chain panel (dense-editor grammar; rows 
 2. **Owner/installed check** on a private mix: apply one Master chain and one bus chain, adjust, compare before/after with match/mono, undo, save, reopen, export; measure final file and unaffected control bounce. Confirm AIR/headphone listening separately.
 3. **Decision on persistent recipe binding** if reopened projects must show the named recipe controls (schema field and migration).
 4. **Decision/qualification for true-peak limiting** before offering Peak Guard or dBTP ceilings; otherwise keep dBFS sample language.
-5. Resolve Warm Finish alias qualification if the measured result does not meet the chosen criterion; otherwise record its measured value.
+5. Warm Finish synthetic alias measurement is recorded (-67.0 dBc default, -56.8 dBc max Drive, test gate -45 dBc); listening across real material remains owner work.
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `launch/ux18-05-chains`; base `a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f`; first commit `589d5d4` (`UX18-05: define mastering recipes and safe serial insertion`); final tested head/PR [PENDING].
+- Branch and HEAD: `launch/ux18-05-chains`; base `a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f`; commits `589d5d4` (core recipes/insertion) and tested code head `21ba2d401c230f591ecd21bceda50c2898d1f565` (tree `682d9fa601e5132b88759e4c45872ffb4179dfe8`); draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/209. This report-only documentation commit follows the tested code head.
 - Committed/pushed: second scoped slice committed and pushed; draft PR open for independent review (exact head/PR in `05/HANDOFF.md`). No merge, install, publication, owner communication or successor launch by this writer.
 - Changed/untracked files: see handoff and `git status`; new source files `crates/daw-core/src/mastering.rs`, `crates/daw-ui/src/studio_mastering.rs`, `crates/daw-engine/tests/mastering_recipes.rs`, this report plus updated docs/tests listed above.
 - New evidence: `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/master-plan-75-2026-12-19/05/` (logs, private env/config, screenshots when captured).
@@ -98,4 +98,4 @@ Design rubric self-check for the master chain panel (dense-editor grammar; rows 
 
 ## 7. Next-agent handoff
 
-Read this report, the numbered brief Resume handoff (`owner-sequence-2026-12-18/05-chains.md`) and `master-plan-75-2026-12-19/05/HANDOFF.md`. Recipe definitions and insertion API live in `daw-core::mastering`; UI flow in `daw-ui/src/studio_mastering.rs`; monitoring stage in `daw-engine/src/engine.rs`/`graph.rs`; export guard in `studio_export_dialog.rs`. Keep `tests/mastering_recipes.rs`, `master_engine` monitor tests and `rt_no_alloc` case intact. Do not claim Peak Guard/dBTP or persistent recipe grouping; do not weaken the export guard or make monitoring state affect exports.
+Read this report, the numbered brief Resume handoff (`owner-sequence-2026-12-18/05-chains.md`) and `master-plan-75-2026-12-19/05/HANDOFF.md`. Recipe definitions and insertion API live in `daw-core::mastering`; UI flow in `daw-ui/src/studio_mastering.rs`; monitoring stage in `daw-engine/src/engine.rs`/`graph.rs`; export guard in `studio_export_dialog.rs`. Keep `tests/mastering_recipes.rs`, `master_monitor_tests` and the `rt_no_alloc` monitor case intact. Do not claim Peak Guard/dBTP or persistent recipe grouping; do not weaken the export guard or make monitoring state affect exports.
