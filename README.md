@@ -172,7 +172,7 @@ Rusty is a **development preview**. These are the current compatibility and rele
 
 ## Build and run
 
-On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu:
+On Debian or Ubuntu, or on an Arch-based system, the bootstrap script installs the build dependencies and Rust, builds Rusty, and adds it to your app menu. It uses `apt-get` or `pacman`:
 
 ```bash
 git clone https://github.com/TheGoldiestGoldy/Rusty.git
@@ -180,14 +180,16 @@ cd Rusty
 ./scripts/bootstrap-rusty.sh
 ```
 
-Or build it yourself. You need Rust 1.89 or newer, a C toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development packages ([full list](docs/DEVELOPMENT.md)).
+To build manually, including on other distributions, install the equivalent development packages. You need Rust 1.89 or newer, a C toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development packages ([full list](docs/DEVELOPMENT.md)).
 
 ```bash
 cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui
 ```
 
-Then press <kbd>Space</kbd>. The starter song plays through the built-in synth. [First session guide](docs/GETTING_STARTED.md) · [Desktop install](docs/RUSTY_DESKTOP_INSTALL.md)
+Rusty opens an empty project unless you’ve chosen a default template. To hear the built-in starter song, choose **File → open demo song**, then press <kbd>Space</kbd>. From the repository directory, you can also launch it with `./target/release/daw-ui --demo`.
+
+*Afterburn* is a separate downloadable project. Unzip it and open `Afterburn.rusty` in Rusty. [First session guide](docs/GETTING_STARTED.md) · [Desktop install](docs/RUSTY_DESKTOP_INSTALL.md)
 
 <details>
 <summary><b>Run the checks</b></summary>

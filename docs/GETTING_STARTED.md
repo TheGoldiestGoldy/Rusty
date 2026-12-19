@@ -1,20 +1,16 @@
-# Slate Studio • Desktop prototype
+# Getting started with Rusty
 
 ## Starting the app
 
-Open GNOME Activities and search for **Slate Studio (Native DAW)**. Or launch it with:
-
-```bash
-~/Projects/rust-daw/scripts/start-slate-studio.sh
-```
-
-The launcher uses the optimized release binary if present, or the debug binary.
+Open your app menu and search for **Rusty**. If you built it from source, launch `./target/release/daw-ui` from the repository directory. See the [build instructions](../README.md#build-and-run) or [desktop install guide](RUSTY_DESKTOP_INSTALL.md) if you haven’t installed it yet.
 
 ## Playing music
 
-The first launch includes eight notes of an original demo melody on the built-in sine synthesizer. Press **Play** or **Space** to hear it, and **Stop** or **Space** to rewind.
+Rusty opens an empty project unless you’ve chosen a default template. To hear the built-in starter song, choose **File → open demo song**, then press **Space**. From the repository directory, you can also run `./target/release/daw-ui --demo`. Press **Space** again to stop or **Home** to return to the start.
 
-On the initial Linux test workstation, **ALSA · Low latency** is now the preferred default, with fixed 128-frame requests. PulseAudio can also be selected, but its buffering performed poorly in timing tests. The AIR 192|6 is configured for Analog Stereo Duplex, and its analog output is the PulseAudio default. The separate PipeWire/JACK graph has no connected physical speaker ports.
+[*Afterburn*](https://thegoldiestgoldy.github.io/Rusty/#listen) is a separate downloadable project. Unzip it and open `Afterburn.rusty` in Rusty.
+
+If the starter song doesn’t play after you open it, check your output in **Settings → Audio → Devices**.
 
 ## Audio files
 
