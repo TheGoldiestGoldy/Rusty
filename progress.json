@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "08028fdcf4658e7fa81c20101bf6955911a42d93ecacdd739777bb8a9683a9aa",
-  "as_of": "2026-12-19T00:11:17+00:00",
+  "snapshot_sha256": "91bf6e18c1fdf6a21768a9d4c168a71d1a2c3c3608deb4597fe4805af3a09659",
+  "as_of": "2026-12-19T00:19:38+00:00",
   "main": "4462a7d2d9453f0814f7a6084511f49adde68c14",
   "legend": [
     [
@@ -314,6 +314,10 @@
     ],
     [
       "Dec 19 00:11",
+      "#F589AC"
+    ],
+    [
+      "Dec 19 00:19",
       "#FF9B54"
     ]
   ],
@@ -323,7 +327,7 @@
       "title": "Identify the actual audio route",
       "now": 100,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "credited",
       "segments": {
         "0": 100
@@ -334,7 +338,7 @@
       "title": "Open the AIR through direct ALSA",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -345,7 +349,7 @@
       "title": "Connect Rusty to standalone JACK",
       "now": 100,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "credited",
       "segments": {
         "0": 75,
@@ -436,7 +440,7 @@
       "title": "Route physical channels in ALSA and JACK",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "1": 25,
@@ -511,7 +515,7 @@
       "title": "Finish plug-in manager and chain editing",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "16": 75
@@ -660,7 +664,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "reviewed",
       "segments": {
         "29": 25,
@@ -694,7 +698,7 @@
       "title": "Host LV2 audio, MIDI and parameters",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "30": 70,
@@ -706,7 +710,7 @@
       "title": "Complete LV2 state, editors and export",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "40": 75
