@@ -708,7 +708,10 @@ fn fit_multisample_phrase(phrase: &mut DemoPhrase, set: &MultiSampleSet) -> Resu
     for zone in &set.zones {
         let region = &zone.region;
         if region.on_cc64.is_some()
-            || region.locc64 != 0
+            || region.cc_conditions.iter().any(|&(controller, lo, hi)| {
+                let value = set.default_cc(controller);
+                value < lo || value > hi
+            })
             || region
                 .sw_last
                 .is_some_and(|switch| Some(switch) != set.sw_default)

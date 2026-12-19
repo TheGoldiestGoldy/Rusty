@@ -3,11 +3,11 @@
 //!
 //! It understands the headers `<control>`, `<global>`, `<master>`, `<group>`
 //! and `<region>`, `#define` and `#include`, and the opcodes listed in
-//! [`SUPPORTED_OPCODES`]. Every other opcode is counted in
-//! [`SfzInstrument::unsupported`] so the UI can say what a file uses that
-//! Rusty ignores, instead of pretending to play it faithfully. Regions with
-//! a condition Rusty cannot evaluate (for example a CC range other than the
-//! sustain pedal) are kept but reported.
+//! [`SUPPORTED_OPCODES`] plus the numbered families [`is_supported_opcode`]
+//! accepts (`loccN`/`hiccN` conditions, `set_ccN` defaults and
+//! `amplitude_onccN`/`pan_onccN` modulation). Every other opcode is counted
+//! in [`SfzInstrument::unsupported`] so the UI can say what a file uses that
+//! Rusty ignores, instead of pretending to play it faithfully.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -86,6 +86,28 @@ pub const SUPPORTED_OPCODES: &[&str] = &[
     "on_hicc64",
 ];
 
+/// The controller number of a numbered opcode family like `locc74`, when the
+/// suffix is a valid MIDI controller number.
+fn cc_opcode(name: &str, family: &str) -> Option<u8> {
+    name.strip_prefix(family)?
+        .parse::<u8>()
+        .ok()
+        .filter(|number| *number < 128)
+}
+
+/// Whether Rusty plays `name`: an exact entry in [`SUPPORTED_OPCODES`] or a
+/// numbered family it implements (`loccN`, `hiccN`, `set_ccN`,
+/// `amplitude_onccN`, `pan_onccN`, `amp_velcurve_N`, `label_ccN`).
+/// `tools/content/rusty_catalogue.py` mirrors the families for its static scan.
+pub fn is_supported_opcode(name: &str) -> bool {
+    SUPPORTED_OPCODES.contains(&name)
+        || name.starts_with("amp_velcurve_")
+        || name.starts_with("label_cc")
+        || ["locc", "hicc", "set_cc", "amplitude_oncc", "pan_oncc"]
+            .iter()
+            .any(|family| cc_opcode(name, family).is_some())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LoopMode {
     /// Not given: loop if the file has loop points, else play through.
@@ -160,8 +182,16 @@ pub struct SfzRegion {
     pub rt_decay: f32,
     /// The last keyswitch pressed must be this key.
     pub sw_last: Option<u8>,
-    pub locc64: u8,
-    pub hicc64: u8,
+    /// `loccN`/`hiccN` MIDI conditions: (controller, low, high). The region
+    /// plays only while every controller is inside its range.
+    pub cc_conditions: Vec<(u8, u8, u8)>,
+    /// `amplitude_onccN`: (controller, percent). Each one scales the zone
+    /// gain by `controller / 127 * percent / 100`, like sfizz's
+    /// multiplicative amplitude target; a controller at 0 silences it.
+    pub amplitude_oncc: Vec<(u8, f32)>,
+    /// `pan_onccN`: (controller, percent). Added to `pan`, then clamped to
+    /// -100..=100 (sfizz's additive pan target).
+    pub pan_oncc: Vec<(u8, f32)>,
     /// MIDI channel range, 1..=16.
     /// Pitch-bend range in cents up and down (`bend_down` is negative).
     pub bend_up: f32,
@@ -174,9 +204,6 @@ pub struct SfzRegion {
     /// `amp_velcurve_N` points (velocity, gain 0..=1); replaces
     /// `amp_veltrack` when present.
     pub velcurve: Vec<(u8, f32)>,
-    /// Region uses a condition Rusty cannot evaluate; it plays as if the
-    /// condition were met. Listed in `SfzInstrument::approximations`.
-    pub approximate: bool,
 }
 
 impl Default for SfzRegion {
@@ -221,15 +248,15 @@ impl Default for SfzRegion {
             pitch_random: 0.0,
             rt_decay: 0.0,
             sw_last: None,
-            locc64: 0,
-            hicc64: 127,
+            cc_conditions: Vec::new(),
+            amplitude_oncc: Vec::new(),
+            pan_oncc: Vec::new(),
             bend_up: 200.0,
             bend_down: -200.0,
             lochan: 1,
             hichan: 16,
             on_cc64: None,
             velcurve: Vec::new(),
-            approximate: false,
         }
     }
 }
@@ -297,6 +324,9 @@ pub struct SfzInstrument {
     pub sw_default: Option<u8>,
     /// Maximum simultaneous voices the file asks for.
     pub polyphony: Option<u32>,
+    /// Initial MIDI controller values from `set_ccN`, in file order (a later
+    /// value for the same controller wins).
+    pub set_cc: Vec<(u8, u8)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -556,6 +586,13 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                 continue;
             }
             *used_opcodes.entry(name.to_string()).or_default() += 1;
+            // `set_ccN` is an instrument setting wherever it appears: it gives
+            // a controller its value when the instrument loads.
+            if let Some(controller) = cc_opcode(name, "set_cc") {
+                let value = value.parse::<i32>().unwrap_or(0).clamp(0, 127) as u8;
+                inst.set_cc.push((controller, value));
+                continue;
+            }
             match current {
                 Level::Control => match name {
                     "default_path" => default_path = value.replace('\\', "/"),
@@ -566,11 +603,8 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                     }
                     // Knob names for a host UI; no effect on sound.
                     other if other.starts_with("label_cc") => {}
-                    other if other.starts_with("set_cc") => {
-                        *inst.unsupported.entry(other.to_string()).or_default() += 1;
-                    }
                     other => {
-                        if !SUPPORTED_OPCODES.contains(&other) {
+                        if !is_supported_opcode(other) {
                             *inst.unsupported.entry(other.to_string()).or_default() += 1;
                         }
                     }
@@ -603,16 +637,9 @@ fn parse_expanded(text: &str) -> SfzInstrument {
         );
     }
     for (name, count) in used_opcodes {
-        let known = SUPPORTED_OPCODES.contains(&name.as_str())
-            || name.starts_with("amp_velcurve_")
-            || name.starts_with("label_cc");
-        if !known && !inst.unsupported.contains_key(&name) {
+        if !is_supported_opcode(&name) && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
-    }
-    if inst.regions.iter().any(|r| r.approximate) {
-        inst.approximations
-            .push("Some regions depend on MIDI controllers other than the sustain pedal; they play as if the controller were at its default.".into());
     }
     inst
 }
@@ -730,8 +757,6 @@ fn apply(
         "hichan" => r.hichan = vel().clamp(1, 16),
         "on_locc64" => r.on_cc64 = Some((vel(), r.on_cc64.map_or(127, |c| c.1))),
         "on_hicc64" => r.on_cc64 = Some((r.on_cc64.map_or(0, |c| c.0), vel())),
-        "locc64" => r.locc64 = vel(),
-        "hicc64" => r.hicc64 = vel(),
         "sw_lokey" | "sw_hikey" | "sw_default" | "polyphony" => {}
         other if other.starts_with("amp_velcurve_") => {
             if let Ok(v) = other["amp_velcurve_".len()..].parse::<u8>() {
@@ -740,13 +765,33 @@ fn apply(
                 r.velcurve.sort_by_key(|p| p.0);
             }
         }
-        // Other opcodes are counted as unsupported in parse_expanded. A CC
-        // condition Rusty cannot evaluate marks the region as approximate.
+        // Other opcodes are counted as unsupported in parse_expanded.
         other => {
-            if other.starts_with("locc") || other.starts_with("hicc") {
-                r.approximate = true;
+            if let Some(cc) = cc_opcode(other, "locc") {
+                set_cc_condition(&mut r.cc_conditions, cc, Some(vel()), None);
+            } else if let Some(cc) = cc_opcode(other, "hicc") {
+                set_cc_condition(&mut r.cc_conditions, cc, None, Some(vel()));
+            } else if let Some(cc) = cc_opcode(other, "amplitude_oncc") {
+                r.amplitude_oncc.push((cc, f().clamp(-100.0, 100.0)));
+            } else if let Some(cc) = cc_opcode(other, "pan_oncc") {
+                r.pan_oncc.push((cc, f().clamp(-100.0, 100.0)));
             }
         }
+    }
+}
+
+/// Set the low or high bound of a controller's condition, creating it with
+/// the SFZ defaults (0 and 127) when it is first seen.
+fn set_cc_condition(list: &mut Vec<(u8, u8, u8)>, cc: u8, lo: Option<u8>, hi: Option<u8>) {
+    if let Some(entry) = list.iter_mut().find(|entry| entry.0 == cc) {
+        if let Some(lo) = lo {
+            entry.1 = lo;
+        }
+        if let Some(hi) = hi {
+            entry.2 = hi;
+        }
+    } else {
+        list.push((cc, lo.unwrap_or(0), hi.unwrap_or(127)));
     }
 }
 
@@ -844,6 +889,43 @@ mod tests {
         assert!(r.velcurve_gain(24).unwrap() > 0.708);
         assert_eq!(inst.regions[1].on_cc64, Some((64, 127)));
         assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
+    }
+
+    #[test]
+    fn cc_conditions_cover_every_controller() {
+        let inst = parse(
+            "<region> sample=a.wav locc1=10 hicc1=20 locc74=30 hicc74=100\n\
+             <region> sample=b.wav hicc64=63\n\
+             <region> sample=c.wav locc91=1",
+        );
+        assert_eq!(
+            inst.regions[0].cc_conditions,
+            vec![(1, 10, 20), (74, 30, 100)]
+        );
+        assert_eq!(
+            inst.regions[1].cc_conditions,
+            vec![(64, 0, 63)],
+            "a lone hiccN keeps the loccN default of 0"
+        );
+        assert_eq!(inst.regions[2].cc_conditions, vec![(91, 1, 127)]);
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
+        // The sustain pedal region trigger is separate from the condition.
+        assert_eq!(inst.regions[1].on_cc64, None);
+    }
+
+    #[test]
+    fn set_cc_and_amplitude_pan_modulation() {
+        let inst = parse(
+            "<control> set_cc7=100 set_cc91=127\n\
+             <region> sample=a.wav amplitude_oncc91=100 pan_oncc10=-100 amplitude_oncc200=5 loccfoo=1",
+        );
+        assert_eq!(inst.set_cc, vec![(7, 100), (91, 127)]);
+        let r = &inst.regions[0];
+        assert_eq!(r.amplitude_oncc, vec![(91, 100.0)]);
+        assert_eq!(r.pan_oncc, vec![(10, -100.0)]);
+        // A numbered family needs a valid controller number.
+        assert_eq!(inst.unsupported.get("amplitude_oncc200"), Some(&1));
+        assert_eq!(inst.unsupported.get("loccfoo"), Some(&1));
     }
 
     #[test]
