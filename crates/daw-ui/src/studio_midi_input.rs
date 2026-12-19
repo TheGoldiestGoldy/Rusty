@@ -149,26 +149,6 @@ impl ComputerKeyboardPrefs {
     }
 }
 
-/// Paired release for every held computer note: a note-off on the node that
-/// received the note-on, then sustain-off on each such node so a pedal cannot
-/// keep the released chord ringing.
-fn computer_release_messages(
-    held: &HashMap<egui::Key, (u8, u8, u32)>,
-) -> Vec<(u32, u8, LiveMidiMessage)> {
-    let mut messages = Vec::with_capacity(held.len() + 1);
-    let mut nodes = Vec::new();
-    for &(note, _, node) in held.values() {
-        messages.push((node, 0, LiveMidiMessage::NoteOff(note)));
-        if !nodes.contains(&node) {
-            nodes.push(node);
-        }
-    }
-    for node in nodes {
-        messages.push((node, 0, LiveMidiMessage::Sustain(0)));
-    }
-    messages
-}
-
 /// What the input thread did with one message: the UI's copy, for held
 /// notes, hardware throw, mapping dispatch and recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1489,11 +1469,35 @@ impl Studio {
         });
     }
 
+    /// Release every held computer note through the normal routed release
+    /// path, so hardware throw, MIDI take recording and held-node ownership
+    /// all see the release. After the notes, lift sustain once per node.
     fn computer_keyboard_release_all(&mut self) {
         let held = std::mem::take(&mut self.computer_keyboard_held);
-        for (node, channel, message) in computer_release_messages(&held) {
-            let _ = self.midi_send(node, channel, message);
+        let mut nodes: Vec<u32> = Vec::new();
+        for &(note, _, node) in held.values() {
+            self.computer_keyboard_note(node, note, 0, false);
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
         }
+        for node in nodes {
+            self.computer_keyboard_sustain_release(node);
+        }
+    }
+
+    /// Sustain-off for one node through the same mirror the input thread
+    /// updates, so an external instrument and a MIDI take see it too.
+    fn computer_keyboard_sustain_release(&mut self, node: u32) {
+        let time_ns = live_clock_ns();
+        let delivered = self.midi_send(node, 0, LiveMidiMessage::Sustain(0));
+        self.apply_routed_midi(RoutedMidi {
+            port: "Computer keyboard".into(),
+            event: MidiInputEvent::Sustain { channel: 0, value: 0 },
+            time_ns,
+            node: Some(node),
+            delivered,
+        });
     }
 
     /// Mirror what the input thread did with one message: held notes,
@@ -2066,22 +2070,39 @@ mod computer_keyboard_tests {
     }
 
     #[test]
-    fn release_messages_pair_every_note_and_lift_sustain_once_per_node() {
-        let mut held = HashMap::new();
-        held.insert(egui::Key::A, (60, 100, 7));
-        held.insert(egui::Key::S, (62, 90, 7));
-        held.insert(egui::Key::D, (64, 80, 8));
-        let messages = computer_release_messages(&held);
-        assert_eq!(messages.iter().filter(|(_, _, message)| matches!(message, LiveMidiMessage::NoteOff(60))).count(), 1);
-        assert_eq!(messages.iter().filter(|(_, _, message)| matches!(message, LiveMidiMessage::NoteOff(62))).count(), 1);
-        assert_eq!(messages.iter().filter(|(_, _, message)| matches!(message, LiveMidiMessage::NoteOff(64))).count(), 1);
-        let sustain: Vec<u32> = messages.iter()
-            .filter(|(_, _, message)| matches!(message, LiveMidiMessage::Sustain(0)))
-            .map(|(node, _, _)| *node)
-            .collect();
-        assert_eq!(sustain.len(), 2, "one sustain-off per node");
-        assert!(sustain.contains(&7) && sustain.contains(&8));
-        assert!(messages.iter().all(|(node, channel, _)| (*node == 7 || *node == 8) && *channel == 0));
+    fn release_all_routes_note_offs_to_hardware_throw_and_midi_take_and_lifts_sustain() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.selected_track.unwrap();
+        let node_a = Studio::track_midi_node(track_id).unwrap();
+        let node_b = node_a + 1;
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, node_a));
+        studio.computer_keyboard_held.insert(egui::Key::S, (62, 90, node_a));
+        studio.computer_keyboard_held.insert(egui::Key::D, (64, 80, node_b));
+        studio.midi_held.insert((0, 60), node_a);
+        studio.midi_held.insert((0, 62), node_a);
+        studio.midi_held.insert((0, 64), node_b);
+        studio.midi_sustain_node[0] = Some(node_a);
+        for note in [60u8, 62, 64] {
+            studio.midi_external_held.insert(
+                (Arc::from("Computer keyboard"), 0, note),
+                (format!("UX18 missing output {}-{note}", std::process::id()), 0),
+            );
+        }
+        let mut take = MidiTake::new(track_id, 0, 48_000, studio.project.tempo_map.clone());
+        take.note_on(0, 60, 100, 0);
+        take.note_on(0, 62, 90, 0);
+        take.note_on(0, 64, 80, 0);
+        studio.midi_take = Some(take);
+        studio.computer_keyboard_release_all();
+        assert!(studio.computer_keyboard_held.is_empty());
+        assert!(studio.midi_held.is_empty(), "all routed held notes are released");
+        assert!(studio.midi_external_held.is_empty(), "hardware throw receives its NoteOffs");
+        assert_eq!(studio.midi_sustain_node[0], None, "sustain is lifted on the held node");
+        let take = studio.midi_take.as_ref().unwrap();
+        assert!(take.held.is_empty(), "the MIDI take records NoteOff for every released computer note");
+        let mut pitches: Vec<u8> = take.notes.iter().map(|note| note.pitch).collect();
+        pitches.sort_unstable();
+        assert_eq!(pitches, [60, 62, 64]);
     }
 
     #[test]
