@@ -69,6 +69,53 @@ fn module_list(kinds: &[BuiltinEffectKind]) -> String {
         .join(" → ")
 }
 
+/// Show the same resolved track order that insertion preserves.
+fn recipe_preview_order(project: &Project, plan: &daw_core::mastering::RecipePlan) -> String {
+    let RecipeTarget::Track(id) = plan.target else {
+        return module_list(&plan.final_order);
+    };
+    let Some(track) = project.tracks.iter().find(|track| track.id == id) else {
+        return module_list(&plan.final_order);
+    };
+    let mut names = Vec::new();
+    for slot in track.effect_slots() {
+        match slot {
+            daw_core::model::TrackEffectSlot::Builtin(index) => {
+                let effect = &track.effects[index];
+                if !(plan.replace_limiters
+                    && plan.duplicate_limiter
+                    && effect.kind == BuiltinEffectKind::Limiter)
+                {
+                    names.push(effect.kind.label().to_uppercase());
+                }
+            }
+            daw_core::model::TrackEffectSlot::Plugin(index) => {
+                let plugin = &track.live_inserts[index];
+                let name = plugin
+                    .bundle
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("plug-in");
+                names.push(name.to_owned());
+            }
+            daw_core::model::TrackEffectSlot::Rack(_) => names.push("RACK".to_owned()),
+        }
+    }
+    names.extend(plan.added.iter().map(|kind| kind.label().to_uppercase()));
+    names.join(" → ")
+}
+
+fn recipe_target_has_existing_effects(project: &Project, target: RecipeTarget) -> bool {
+    match target {
+        RecipeTarget::Master => !project.master.effects.is_empty(),
+        RecipeTarget::Track(id) => project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .is_some_and(|track| !track.effect_slots().is_empty()),
+    }
+}
+
 fn recipe_effects_label(recipe: MasteringRecipe) -> String {
     let kinds: Vec<_> = recipe
         .def()
@@ -408,12 +455,15 @@ impl Studio {
         };
         let plan = match daw_core::plan_recipe(&self.project, target, recipe, false) {
             Ok(plan) => plan,
-            Err(error) => {
-                self.error = Some(error);
-                return;
-            }
+            Err(error) => match daw_core::plan_recipe(&self.project, target, recipe, true) {
+                Ok(plan) if plan.duplicate_limiter && !plan.removed.is_empty() => plan,
+                _ => {
+                    self.error = Some(error);
+                    return;
+                }
+            },
         };
-        if plan.existing.is_empty() && !plan.duplicate_limiter {
+        if !recipe_target_has_existing_effects(&self.project, target) && !plan.duplicate_limiter {
             self.apply_recipe_now(recipe, target, false);
         } else {
             self.mastering.pending = Some(PendingMasteringApply::Recipe { recipe, target });
@@ -425,7 +475,12 @@ impl Studio {
         }
     }
 
-    fn apply_recipe_now(&mut self, recipe: MasteringRecipe, target: RecipeTarget, replace_limiters: bool) -> bool {
+    fn apply_recipe_now(
+        &mut self,
+        recipe: MasteringRecipe,
+        target: RecipeTarget,
+        replace_limiters: bool,
+    ) -> bool {
         if self.mastering_capture_active() || self.read_only.is_some() {
             self.status = if self.read_only.is_some() {
                 "this project is open read-only; save a copy to edit its master chain".into()
@@ -615,19 +670,27 @@ impl Studio {
                     ui.label(egui::RichText::new(format!("when: {}", def.when)).color(EG_ASH).size(10.0));
                     ui.label(egui::RichText::new(format!("listen: {}", def.listen)).color(EG_ASH).size(10.0));
                     ui.add_space(4.0);
-                    match daw_core::plan_recipe(&self.project, *target, *recipe, false) {
+                    let unmodified = daw_core::plan_recipe(&self.project, *target, *recipe, false);
+                    let replacement = daw_core::plan_recipe(&self.project, *target, *recipe, true);
+                    let display = match (&unmodified, &replacement) {
+                        (Err(_), Ok(plan)) if plan.duplicate_limiter && !plan.removed.is_empty() => Ok(plan.clone()),
+                        _ => unmodified,
+                    };
+                    match display {
                         Err(error) => {
                             ui.label(egui::RichText::new(error).color(EG_EMBER_HI));
                         }
                         Ok(plan) if plan.duplicate_limiter => {
-                            let replace_plan = daw_core::plan_recipe(&self.project, *target, *recipe, true)
-                                .unwrap_or(plan.clone());
+                            let Ok(replace_plan) = replacement else {
+                                ui.label(egui::RichText::new("replacement exceeds the insert limit").color(EG_EMBER_HI));
+                                return;
+                            };
                             ui.label(egui::RichText::new("existing limiter found").font(eg_mono(9.5)).color(EG_REC));
                             ui.label(format!(
                                 "replacing removes {} existing limiter{}; the chain becomes: {}",
                                 replace_plan.removed.len(),
                                 if replace_plan.removed.len() == 1 { "" } else { "s" },
-                                module_list(&replace_plan.final_order)
+                                recipe_preview_order(&self.project, &replace_plan)
                             ));
                             if replace_plan.affected_automation_lanes > 0 || replace_plan.affected_midi_mappings > 0 {
                                 ui.label(
@@ -649,7 +712,7 @@ impl Studio {
                             });
                         }
                         Ok(plan) => {
-                            ui.label(format!("chain becomes: {}", module_list(&plan.final_order)))
+                            ui.label(format!("chain becomes: {}", recipe_preview_order(&self.project, &plan)))
                                 .help("COMBINED ORDER", "existing devices first, then the recipe's built-in effects. nothing is removed.");
                             ui.horizontal(|ui| {
                                 confirm = ui.button("append chain").help(
@@ -1453,11 +1516,15 @@ mod mastering_ui_tests {
         let selection = studio.editor_selection();
         studio.history.observe(&mut studio.project, selection, false);
         studio.history_step(false);
-        assert_eq!(studio.project, before, "one undo restores device, automation and mapping");
+        assert_eq!(
+            studio.project, before,
+            "one undo restores device, automation and mapping"
+        );
         studio.history_step(true);
         assert_eq!(studio.project, after, "redo restores the recipe chain");
         // Save/reopen preserves every inserted module and dead automation.
-        let json = String::from_utf8(daw_core::project_to_json(&studio.project, false).unwrap()).unwrap();
+        let json =
+            String::from_utf8(daw_core::project_to_json(&studio.project, false).unwrap()).unwrap();
         let reopened: Project = serde_json::from_str(&json).unwrap();
         assert_eq!(reopened.master, studio.project.master);
         assert_eq!(reopened.midi_mappings, studio.project.midi_mappings);
@@ -1468,13 +1535,22 @@ mod mastering_ui_tests {
         let mut studio = studio_with_master();
         let track = Track::new(1, "Drums", TrackKind::Group);
         studio.project.tracks.push(track);
-        studio.apply_library_drop(Some(1), LibraryItem::MasteringRecipe(MasteringRecipe::DrumGlue));
+        studio.apply_library_drop(
+            Some(1),
+            LibraryItem::MasteringRecipe(MasteringRecipe::DrumGlue),
+        );
         assert_eq!(studio.project.tracks[0].effects.len(), 1);
-        assert_eq!(studio.project.tracks[0].effects[0].kind, BuiltinEffectKind::Glue);
+        assert_eq!(
+            studio.project.tracks[0].effects[0].kind,
+            BuiltinEffectKind::Glue
+        );
         assert!(studio.project.master.effects.is_empty());
         let before = studio.project.clone();
         studio.request_recipe(MasteringRecipe::CleanFinish, Some(RecipeTarget::Track(1)));
-        assert_eq!(studio.project, before, "a master chain dropped on a track is refused");
+        assert_eq!(
+            studio.project, before,
+            "a master chain dropped on a track is refused"
+        );
         studio.apply_master_drop(LibraryItem::MasteringRecipe(MasteringRecipe::CleanFinish));
         assert_eq!(studio.project.master.effects.len(), 3);
         // Gap drops exclude recipe rows (see library_effect_drop_on); the
@@ -1487,7 +1563,12 @@ mod mastering_ui_tests {
         let master = LibraryItem::MasteringRecipe(MasteringRecipe::CleanFinish);
         let bus = LibraryItem::MasteringRecipe(MasteringRecipe::DrumGlue);
         assert!(library_item_accepts(&master, Some(TrackKind::Master)));
-        for kind in [TrackKind::Audio, TrackKind::Midi, TrackKind::Group, TrackKind::Return] {
+        for kind in [
+            TrackKind::Audio,
+            TrackKind::Midi,
+            TrackKind::Group,
+            TrackKind::Return,
+        ] {
             assert!(!library_item_accepts(&master, Some(kind)));
         }
         for kind in [TrackKind::Audio, TrackKind::Midi, TrackKind::Group] {
@@ -1614,5 +1695,80 @@ mod mastering_ui_tests {
         assert!(latency > 0);
         studio.request_recipe(MasteringRecipe::CleanFinish, None);
         assert!(chain_latency_frames(&studio.project.master.effects, 48_000) > 0);
+    }
+
+    #[test]
+    fn replacement_is_offered_when_only_the_replaced_chain_fits() {
+        let mut studio = studio_with_master();
+        for kind in [
+            BuiltinEffectKind::Eq3,
+            BuiltinEffectKind::Compressor,
+            BuiltinEffectKind::Utility,
+            BuiltinEffectKind::Eq3,
+            BuiltinEffectKind::Compressor,
+            BuiltinEffectKind::Limiter,
+        ] {
+            studio.project.master.effects.push(BuiltinEffect::new(kind));
+        }
+        let before = studio.project.clone();
+        assert!(
+            daw_core::plan_recipe(
+                &studio.project,
+                RecipeTarget::Master,
+                MasteringRecipe::CleanFinish,
+                false
+            )
+            .is_err()
+        );
+        let replacement = daw_core::plan_recipe(
+            &studio.project,
+            RecipeTarget::Master,
+            MasteringRecipe::CleanFinish,
+            true,
+        )
+        .unwrap();
+        assert_eq!(replacement.final_order.len(), 8);
+        studio.request_recipe(MasteringRecipe::CleanFinish, None);
+        assert_eq!(studio.project, before);
+        assert!(
+            studio.mastering.pending.is_some(),
+            "offer the valid replacement"
+        );
+    }
+
+    #[test]
+    fn bus_recipe_previews_existing_plugin_order_before_applying() {
+        let mut studio = studio_with_master();
+        let mut track = Track::new(1, "Bus", TrackKind::Audio);
+        track.live_inserts.push(daw_core::ClapLiveInsert {
+            uid: 42,
+            bundle: "/tmp/TestEffect.clap".into(),
+            class_id: "test".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        });
+        track.racks.push(daw_core::device_rack::DeviceRack {
+            uid: 43,
+            kind: daw_core::device_rack::RackKind::Audio,
+            selector: 0,
+            chains: vec![daw_core::device_rack::RackChain::new(44)],
+            macros: Default::default(),
+        });
+        studio.project.tracks.push(track);
+        let before = studio.project.clone();
+        let plan = daw_core::plan_recipe(
+            &studio.project,
+            RecipeTarget::Track(1),
+            MasteringRecipe::DrumGlue,
+            false,
+        )
+        .unwrap();
+        let display = recipe_preview_order(&studio.project, &plan);
+        assert!(display.starts_with("TestEffect → RACK → "), "{display}");
+        studio.request_recipe(MasteringRecipe::DrumGlue, Some(RecipeTarget::Track(1)));
+        assert_eq!(studio.project, before, "preview must precede mutation");
+        assert!(studio.mastering.pending.is_some());
     }
 }

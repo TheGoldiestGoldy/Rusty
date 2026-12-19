@@ -983,6 +983,27 @@ impl MasterMonitor {
         {
             self.active = false;
         }
+        self.apply_with_mix(wet, dry, before, mono)
+    }
+
+    #[inline]
+    fn apply(&self, wet: StereoFrame, dry: StereoFrame) -> StereoFrame {
+        self.apply_with_mix(
+            wet,
+            dry,
+            self.before.clamp(0.0, 1.0),
+            self.mono.clamp(0.0, 1.0),
+        )
+    }
+
+    #[inline]
+    fn apply_with_mix(
+        &self,
+        wet: StereoFrame,
+        dry: StereoFrame,
+        before: f32,
+        mono: f32,
+    ) -> StereoFrame {
         if before == 0.0 && mono == 0.0 && self.gain == 1.0 {
             return wet;
         }
@@ -1044,6 +1065,8 @@ pub struct RenderEngine {
     fade_left: u32,
     /// Output of one rendered block.
     block: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    meter_wet: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
+    meter_dry: Box<[StereoFrame; crate::graph::MAX_BLOCK]>,
     /// Direct pairs for the per-frame path, including any live graph fade.
     aux_frame: [StereoFrame; crate::graph::MAX_OUTPUT_PAIRS],
     aux_pairs: usize,
@@ -1162,6 +1185,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         fading: None,
         fade_left: 0,
         block: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        meter_wet: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
+        meter_dry: Box::new([StereoFrame::ZERO; crate::graph::MAX_BLOCK]),
         aux_frame: [StereoFrame::ZERO; crate::graph::MAX_OUTPUT_PAIRS],
         aux_pairs: 0,
         pool: None,
@@ -2098,58 +2123,71 @@ impl RenderEngine {
             .aux_output_pairs()
             .max(self.fading.as_ref().map_or(0, |old| old.aux_output_pairs()));
         self.aux_frame[..self.aux_pairs].fill(StereoFrame::ZERO);
-        let sample = if self.playing {
+        let sample = if self.playing || self.monitoring {
             let frame = self.project_frame;
-            let recording = self.recording();
+            let playing = self.playing;
+            let recording = playing && self.recording();
             self.graph
-                .prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+                .prepare_plugin_transport(frame, 1, playing, recording, self.loop_range);
             if let Some(old) = &mut self.fading {
-                old.prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
+                old.prepare_plugin_transport(frame, 1, playing, recording, self.loop_range);
             }
             let fading = self.fading.is_some();
-            let mut rendered = self.graph.render_frame(frame);
-            if !fading && let Some(capture) = self.capture.as_mut() {
-                capture.frame(&self.graph, frame, rendered);
+            let wet = if playing {
+                self.graph.render_frame(frame)
+            } else {
+                self.graph.render_midi_frame_at(frame, self.engine_frame)
+            };
+            let dry = self.graph.master_dry_frame();
+            if playing
+                && !fading
+                && let Some(capture) = self.capture.as_mut()
+            {
+                capture.frame(&self.graph, frame, wet);
             }
-            if apply_monitor && !fading {
-                rendered = self
-                    .master_monitor
-                    .step(rendered, self.graph.master_dry_frame());
-            }
-            let result = self.graph.align_hardware_master(rendered);
+            let monitored = if apply_monitor {
+                self.master_monitor.step(wet, dry)
+            } else {
+                wet
+            };
+            let monitor = self.master_monitor;
+            let blend = self.fade_left as f32 / LIVE_SWAP_FADE_FRAMES as f32;
+            let mut previous = None;
+            let result = self.graph.align_hardware_master(monitored);
             self.graph
                 .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
-            let result = self.crossfade(result, |old, new| {
-                old.render_frame_lent(frame, true, new.source_frames())
-            });
-            self.advance_project_frames(1);
-            result
-        } else if self.monitoring {
-            let frame = self.project_frame;
-            self.graph
-                .prepare_plugin_transport(frame, 1, false, false, self.loop_range);
-            if let Some(old) = &mut self.fading {
-                old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
-            }
             let midi_frame = self.engine_frame;
-            let mut result = self.graph.render_midi_frame_at(frame, midi_frame);
-            if apply_monitor && self.fading.is_none() {
-                result = self
-                    .master_monitor
-                    .step(result, self.graph.master_dry_frame());
+            let result = self.crossfade(result, |old, new| {
+                let old_wet = if playing {
+                    old.render_frame_lent(frame, true, new.source_frames())
+                } else {
+                    old.render_frame_lent_at(frame, midi_frame, false, new.source_frames())
+                };
+                let old_dry = old.master_dry_frame();
+                previous = Some((old_wet, old_dry));
+                if apply_monitor {
+                    monitor.apply(old_wet, old_dry)
+                } else {
+                    old_wet
+                }
+            });
+            let mix = |old: StereoFrame, new: StereoFrame| StereoFrame {
+                left: old.left + (new.left - old.left) * (1.0 - blend),
+                right: old.right + (new.right - old.right) * (1.0 - blend),
+            };
+            self.meter_wet[0] = previous.map_or(wet, |(old, _)| mix(old, wet));
+            self.meter_dry[0] = previous.map_or(dry, |(_, old)| mix(old, dry));
+            if playing {
+                self.advance_project_frames(1);
             }
-            let result = self.graph.align_hardware_master(result);
-            self.graph
-                .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
-            self.crossfade(result, |old, new| {
-                old.render_frame_lent_at(frame, midi_frame, false, new.source_frames())
-            })
+            result
         } else {
-            // Stopped mid-fade: nothing to blend, finish the fade.
             if self.fading.is_some() {
                 self.fade_left = 1;
                 let _ = self.crossfade(StereoFrame::ZERO, |_, _| StereoFrame::ZERO);
             }
+            self.meter_wet[0] = StereoFrame::ZERO;
+            self.meter_dry[0] = StereoFrame::ZERO;
             StereoFrame::ZERO
         };
         self.engine_frame = self.engine_frame.saturating_add(1);
@@ -2451,6 +2489,12 @@ impl RenderEngine {
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
         }
+        self.meter_wet[..len].copy_from_slice(&self.block[..len]);
+        if self.playing || self.monitoring {
+            self.meter_dry[..len].copy_from_slice(self.graph.master_dry_block(len));
+        } else {
+            self.meter_dry[..len].fill(StereoFrame::ZERO);
+        }
         if (self.playing || self.monitoring) && apply_monitor && self.fading.is_none() {
             for i in 0..len {
                 let dry = self.graph.master_dry_block(len)[i];
@@ -2656,15 +2700,12 @@ impl RenderEngine {
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
-            let dry_frames = self.graph.master_dry_block(len);
+            let dry_frames = &self.meter_dry[..len];
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
-                let corr_left = if sample.left.is_finite() {
-                    sample.left
-                } else {
-                    0.0
-                };
-                let corr_right = if sample.right.is_finite() {
-                    sample.right
+                let wet = self.meter_wet[offset];
+                let corr_left = if wet.left.is_finite() { wet.left } else { 0.0 };
+                let corr_right = if wet.right.is_finite() {
+                    wet.right
                 } else {
                     0.0
                 };
@@ -2675,13 +2716,9 @@ impl RenderEngine {
                 // the same signal the offline analyser measures, so clipping
                 // and loudness readings agree with export.
                 self.live_loudness.push_frame(
-                    if sample.left.is_finite() {
-                        sample.left
-                    } else {
-                        0.0
-                    },
-                    if sample.right.is_finite() {
-                        sample.right
+                    if wet.left.is_finite() { wet.left } else { 0.0 },
+                    if wet.right.is_finite() {
+                        wet.right
                     } else {
                         0.0
                     },
@@ -2696,13 +2733,9 @@ impl RenderEngine {
                     },
                 );
                 self.live_true_peak.push_frame(
-                    if sample.left.is_finite() {
-                        sample.left
-                    } else {
-                        0.0
-                    },
-                    if sample.right.is_finite() {
-                        sample.right
+                    if wet.left.is_finite() { wet.left } else { 0.0 },
+                    if wet.right.is_finite() {
+                        wet.right
                     } else {
                         0.0
                     },
@@ -4149,6 +4182,65 @@ mod master_monitor_tests {
             "gain boosts wet by 12 LU: {delta}"
         );
         assert!(telemetry.master_dry_integrated_bits.load(Ordering::Relaxed) != 0);
+    }
+
+    #[test]
+    fn wet_loudness_is_independent_of_monitor_matching() {
+        for (before, mono) in [(false, false), (true, true)] {
+            let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+            gain.utility.gain_db = 12.0;
+            let (mut controller, mut engine) = create_engine(master_graph(&[gain], tone_source()));
+            controller
+                .immediate(EngineCommand::SetMasterMonitor {
+                    before,
+                    gain_db: -12.0,
+                    mono,
+                })
+                .unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let _ = render(&mut controller, &mut engine, 144_000);
+            let telemetry = controller.telemetry();
+            let wet = telemetry.master_loudness().integrated.unwrap();
+            let dry = telemetry.master_dry_loudness().integrated.unwrap();
+            assert!(
+                ((wet - dry) - 12.0).abs() < 1.2,
+                "before {before}, mono {mono}: wet {wet}, dry {dry}"
+            );
+        }
+    }
+
+    #[test]
+    fn monitored_before_and_gain_remain_active_during_graph_swap() {
+        for (before, mono) in [(true, false), (false, true)] {
+            let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+            gain.utility.gain_db = 12.0;
+            let build = || {
+                master_graph(
+                    std::slice::from_ref(&gain),
+                    constant_source(0.1, 0.1, 24_000),
+                )
+            };
+            let (mut controller, mut engine) = create_engine(build());
+            controller.immediate(EngineCommand::Play).unwrap();
+            controller
+                .immediate(EngineCommand::SetMasterMonitor {
+                    before,
+                    gain_db: -24.0,
+                    mono,
+                })
+                .unwrap();
+            let _ = render(&mut controller, &mut engine, 12_000);
+            assert!(controller.replace_graph_live(build(), 1).is_ok());
+            let swapped = render(&mut controller, &mut engine, 512);
+            let peak = swapped
+                .iter()
+                .map(|sample| sample.abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                peak < 0.04,
+                "before {before}, mono {mono}: monitor bypassed during swap: {peak}"
+            );
+        }
     }
 
     #[test]
