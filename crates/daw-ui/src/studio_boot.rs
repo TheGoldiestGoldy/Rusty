@@ -619,7 +619,7 @@ impl Boot {
         match poll_boot_worker(&mut self.plugin_rx) {
             Ok(Some(paths)) => {
                 self.detail(stage, format!("{} BUNDLES", paths.len()));
-                self.studio.plugin_paths = paths;
+                self.studio.install_plugin_scan(paths);
                 self.seq.finish(stage);
                 self.mark_browser_ready();
             }
@@ -1064,7 +1064,7 @@ impl BootCatalogJob {
 impl Studio {
     fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
         match BootCatalogJob::poll(&mut self.boot_plugin_catalog, BootStage::PluginScan, ctx) {
-            Ok(Some(paths)) => self.plugin_paths = paths,
+            Ok(Some(paths)) => self.install_plugin_scan(paths),
             Ok(None) => {}
             Err(()) => self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into()),
         }

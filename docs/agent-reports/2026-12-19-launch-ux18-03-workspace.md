@@ -9,7 +9,7 @@
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
 | Toolbar | `crates/daw-ui/src/studio_views.rs` | COUNT is spelled in full with its value (COUNT, COUNT 1/2/4) in a 68 px key; AUTO sits immediately beside it; PUNCH, CLICK, Loop and RE-EN keep their cells; the metrics gain `count_key`. | Working |
-| Product boundary | `studio_plugin_manager.rs`, `studio_browser.rs`, `studio_settings.rs`, `studio_plugin_render.rs`, `studio_plugins_menu.rs` | A reversible hidden-bundle policy (exact canonical bundle identity, own `plugin-visibility.json`) removes the separately installed Auto Natural bundle from the Library and plug-in pickers by default; Show/Hide lives in Plug-ins > manager; `plugin-policy.json` keeps its exact `[disabled, blocked]` shape. | Working |
+| Product boundary | `studio_plugin_manager.rs`, `studio_browser.rs`, `studio_settings.rs`, `studio_plugin_render.rs`, `studio_plugins_menu.rs` | A reversible visibility policy removes the separately installed Auto Natural bundle from the Library and plug-in pickers by default: an exact-identity predicate plus saved Show/Hide choices in their own `plugin-visibility.json`, while `plugin-policy.json` keeps its exact `[disabled, blocked]` shape. Canonical identities are resolved once per scan, so filtering a redraw does no filesystem I/O. | Working |
 | Product content | `docs/PITCH.md`, `docs/DIFFERENTIATION.md`, `docs/ROADMAP.md`, `docs/README.md`, `docs/AUTONATURAL.md` | Removed product promotion, comparison and roadmap entries; kept dated history, verification, architecture notes and the external research snapshots with an owner-decision note. | Documentation |
 | Streaming | `studio_media.rs`, `studio_media_tests.rs`, `crates/daw-engine/src/media/cache.rs`, `studio_settings_search.rs` | Removed the global Disk Streaming switch and its search entry; automatic long-file streaming stays the default; an older saved resident preference is still honoured; `RUSTIE_STREAMING=1` forces streaming for one run and the page shows the mode the loader actually uses. | Working |
 
@@ -41,13 +41,14 @@ The captures are private desktop evidence kept with the launch evidence, not pub
 | Memory pressure | 512 MB budget demotion and alias reuse (ignored test, run explicitly) | Passed in 44.62 s |
 | App launch/UI | Release app under Xvfb at 980/1280/1540/1920 with synthetic fixtures | Verified; COUNT 4 readable at 980 |
 | Audio output | Physical AIR output and listening | Not tested |
-| Regression | New toolbar, visibility, rollback, disposable-profile, streaming-note and settings tests; existing seek, starvation, underflow and export-parity suites | Verified in the workspace run |
+| Regression | New toolbar, visibility, rollback, disposable-profile (symlinked HOME, late install), identity-cache, streaming-note and settings tests; existing seek, starvation, underflow and export-parity suites | Verified in the workspace run |
 
 The 050 limits are retained: offline export still uses resident PCM, read-ahead rings and peaks stay outside the media budget, and sustained multi-track qualification plus owner listening remain pending. This brief does not claim to fix audio clicks.
 
 ## 4. Known issues and limitations
 
-- Hidden-bundle identity is the exact canonical bundle path. A bundle moved elsewhere appears again until it is hidden there.
+- Hidden-bundle identity is the exact canonical bundle path resolved at scan time. A bundle moved elsewhere appears again until it is hidden there, and the default predicate only matches the standard `~/.clap` location.
+- A project opened with an older saved resident streaming preference still loads resident by design; `RUSTIE_STREAMING=1` overrides it for one run, and the settings page states which mode the loader uses.
 - The Session L-key behaviour noted by the H11 replay (L stayed off after pointer Off) is unchanged by this brief; the toolbar captures and tests compare existing behaviour rather than claiming a fix.
 - The toolbar row is wider at some widths, so the OLED scene breakpoint moved from 1884 to a measured 1864 px; every old and new boundary width is asserted.
 - Physical audio, listening and the installed desktop check remain with the owner.

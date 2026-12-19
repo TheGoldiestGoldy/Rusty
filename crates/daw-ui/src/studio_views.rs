@@ -353,7 +353,8 @@ struct TopBarMetrics {
     /// COUNT-IN key: wide enough for the longest COUNT value at the 11 px
     /// legend without clipping or running under its LED.
     count_key: f32,
-    /// Global automation ARM key (190); the RE-ENABLE key appears below it.
+    /// Global automation ARM key (190). The RE-ENABLE key reuses the width
+    /// on the row below.
     automation_key: f32,
     position_lcd: f32,
     position_lcd_height: f32,
@@ -843,7 +844,7 @@ impl Studio {
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         // RE-EN restores lanes bypassed by a manual touch while
-                        // disarmed. It keeps the second row under AUTO.
+                        // disarmed. It keeps the second row, right of CLICK.
                         if self.automation_reenable.is_empty() {
                             return;
                         }
@@ -3624,6 +3625,24 @@ mod track_lane_context_tests {
             assert!(punch.top() > count.bottom(), "{width}: PUNCH is not below COUNT");
             assert!((punch.center().y - click.center().y).abs() < 0.5, "{width}: PUNCH and CLICK rows differ");
             assert!(punch.right() < click.left(), "{width}: PUNCH runs into CLICK");
+            // Session keeps the Loop key on the same row, after AUTO.
+            studio.view = View::Session;
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let session = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let names: Vec<_> = session.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let find = |name: &str| names.iter().find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{width}: Session missing {name}: {names:?}")).1;
+            let (session_count, session_auto, session_loop) = (find("COUNT 4"), find("AUTO"), find("⟲"));
+            assert!(session_count.right() < session_auto.left()
+                && session_auto.right() < session_loop.left(),
+                "{width}: Session COUNT/AUTO/Loop overlap");
+            // The loop glyph uses the interface face, so compare the rows by
+            // vertical overlap rather than an identical text-box center.
+            assert!(session_count.top() < session_loop.bottom() && session_loop.top() < session_count.bottom(),
+                "{width}: Session Loop left the COUNT row: count {session_count:?} loop {session_loop:?}");
         }
     }
 
