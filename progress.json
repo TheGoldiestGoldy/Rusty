@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "9c634c87c9a4492b3fd9443fe0e8d46932ef8c12ba218c1684e3ed3f9fde23ab",
-  "as_of": "2026-12-18T17:41:51+00:00",
-  "main": "d743555c8dff38df0b727542adefcb4ac108068b",
+  "snapshot_sha256": "08028fdcf4658e7fa81c20101bf6955911a42d93ecacdd739777bb8a9683a9aa",
+  "as_of": "2026-12-19T00:11:17+00:00",
+  "main": "4462a7d2d9453f0814f7a6084511f49adde68c14",
   "legend": [
     [
       "Earlier progress",
@@ -310,6 +310,10 @@
     ],
     [
       "Dec 18 17:41",
+      "#96E394"
+    ],
+    [
+      "Dec 19 00:11",
       "#FF9B54"
     ]
   ],
@@ -656,7 +660,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "29": 25,
@@ -713,7 +717,7 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "partial",
       "segments": {
         "63": 25
