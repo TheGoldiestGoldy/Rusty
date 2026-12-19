@@ -511,3 +511,31 @@ a 10 Hz DC blocker); width uses the mid/side pair, phase and swap run before
 the final gain/balance. Settings live in `BuiltinEffect::utility` and are
 written only when they differ from the defaults, so older projects still
 load.
+
+## Monitoring-only master comparison and correlation (UX18-05, 19 Dec 2026)
+
+`AudioGraph` also delays a pre-master-effects, post-master-fader tap by the
+master chain's intrinsic latency (`EffectRack::latency_samples`, currently
+LIMITER lookahead, SATURATOR halfband and GATE lookahead). The block and frame
+paths fill the same aligned dry block, so `Before` and `After` line up sample
+for sample even with a transparent lookahead limiter present. The normal master
+output and export graphs are unchanged; the dry tap costs one delay line and
+one block buffer allocated at graph build.
+
+`RenderEngine::process_interleaved_impl` feeds a second preallocated
+`LiveLoudness` from that dry tap and publishes its momentary/short-term/
+integrated values beside the wet master meter. `EngineTelemetry::
+master_dry_loudness()` exposes them for Match level; the UI attenuates whichever
+audition is louder (integrated loudness first, short-term/momentary fallback),
+clamped to 0..-24 dB. It never boosts. `EngineCommand::SetMasterMonitor {
+before, gain_db, mono }` drives a 12 ms one-pole monitor stage applied after the
+master node and before the hardware write. `process_interleaved_at` applies the
+stage; `process_interleaved_unclamped` and `process_export_interleaved` (and
+offline renderers) never do. During a live graph-swap crossfade the same monitoring settings apply to both
+graphs. Wet and dry loudness, true peak and correlation use pre-monitor mix
+signals and exclude the separately mixed count-in click. Output peak telemetry
+and the clip latch still include the count-in. Callback work is fixed-size and
+covered by `rt_no_alloc`. The same callback computes a per-callback stereo
+correlation (clamped -1..+1) into `EngineTelemetry::master_correlation_bits`,
+used for the Stereo Check / Clear Centre warning and master readout. It is a
+display/audition aid, not an offline certification.

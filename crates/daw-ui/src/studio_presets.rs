@@ -978,6 +978,13 @@ impl Studio {
         path: Option<PathBuf>,
     ) {
         if matches!(preset.family(), Some(daw_core::preset::PresetFamily::Rack(_))) {
+            if self.master_selected()
+                && matches!(preset.family(), Some(daw_core::preset::PresetFamily::Rack(
+                    daw_core::device_rack::RackKind::Audio)))
+            {
+                self.request_master_variation(preset.clone(), id, path);
+                return;
+            }
             if let Err(error) = self.insert_rack_from_library(preset, id, path) {
                 self.error = Some(error);
             }

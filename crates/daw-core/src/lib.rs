@@ -13,6 +13,7 @@ pub mod groove;
 pub mod instruments;
 pub mod library_index;
 pub mod lnf1_params;
+pub mod mastering;
 pub mod meter;
 pub mod midi_file;
 pub mod midi_map;
@@ -61,6 +62,13 @@ pub use instruments::{
     BuiltinInstrument, DEFAULT_PRESET, EPN1_BANK, FM1_BANK, InstrumentCategory, InstrumentPreset,
     LNF1_BANK, NATIVE_DEVICES, NativeDeviceInfo, PNO1_BANK, PRESETS, SYN1_BANK, native_device,
     resolve_preset,
+};
+pub use mastering::{
+    AppliedRecipe, MAX_SERIAL_EFFECTS, MasteringRecipe, MasteringRecipeDef, RecipeControlDef,
+    RecipeDestination, RecipeMapping, RecipeModuleDef, RecipePlan, RecipeTarget,
+    apply_master_variation, apply_recipe, apply_recipe_control, destination_label,
+    master_chain_preset, master_variation_effects, plan_recipe, read_recipe_control,
+    recipe_effects,
 };
 pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
 pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};

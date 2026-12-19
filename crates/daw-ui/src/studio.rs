@@ -131,6 +131,8 @@ enum BrowserSection {
     All,
     Instruments,
     Effects,
+    Mixing,
+    Mastering,
     MidiFx,
     Plugins,
     Presets,
@@ -683,6 +685,9 @@ pub struct Studio {
     /// Device presets, A/B comparison and the preset save dialog
     /// (studio_presets.rs). The comparison slots are session state.
     presets: PresetUi,
+    /// Mastering recipe control surface, preview dialog and master chain
+    /// variations (studio_mastering.rs). Never saved with the project.
+    mastering: MasteringUi,
     dirty: bool,
 }
 
@@ -1546,6 +1551,7 @@ impl Studio {
             last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
             presets: PresetUi::default(),
+            mastering: MasteringUi::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -4704,6 +4710,7 @@ impl Studio {
         self.last_autosave = Instant::now();
         self.project = project;
         self.presets.reset_session_state();
+        self.mastering = MasteringUi::default();
         self.midi_fx_editor.reset();
         self.plugin_windows.picker = false;
         self.plugin_windows.picker_rack = None;
@@ -5382,6 +5389,7 @@ impl eframe::App for Studio {
         if self.meters_need_repaint {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        self.push_master_monitor();
         // Apply queued hardware Record commands before any New/Discard guard.
         self.poll_midi_events();
         self.editor_shortcuts(ctx);
@@ -5419,6 +5427,7 @@ impl eframe::App for Studio {
         self.template_window(ctx);
         self.new_project_window(ctx);
         self.history_panel(ctx);
+        self.mastering_windows(ctx);
         self.missing_media_window(ctx);
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
@@ -5889,6 +5898,7 @@ include!("studio_tap_tempo.rs");
 include!("studio_beats.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
+include!("studio_mastering.rs");
 include!("studio_take_lanes.rs");
 
 #[cfg(test)]
