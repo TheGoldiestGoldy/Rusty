@@ -282,16 +282,21 @@ The first cold reopen converts the WAV in bounded chunks into the canonical
 whole-file SHA-256 cache. Later opens reuse the verified cache. Offline export
 keeps its bounded resident fallback.
 
-Settings > AUDIO stores disk streaming and the media budget, which defaults
-to 2048 MB. Before a live graph is published, preparation counts unique
+Disk streaming is automatic: long files stream from disk, files under 30
+seconds stay resident, and Settings > AUDIO stores only the media budget,
+which defaults to 2048 MB. An older saved resident preference
+(`media-streaming` = 0) is still honoured; run with `RUSTIE_STREAMING=1` or
+remove that preference to return to automatic streaming.
+`RUSTIE_STREAMING=0` keeps everything resident for one run. Before a live
+graph is published, preparation counts unique
 resident PCM and the exact shared head, offset and seam windows. It demotes
 the longest resident assets when the budget is exceeded, prepares their
 validated cache if needed, and replaces every path alias of each asset
 together. Earlier demotions can reuse the cached PCM when reopened at a
 different budget. If the candidate still exceeds the limit, playback reports
 the required space. A prior-rate cache is released if keeping it would exceed
-the budget. Turning off Disk streaming or launching with `RUSTIE_STREAMING=0`
-uses the resident decoder and disables demotion.
+the budget. A saved resident preference or `RUSTIE_STREAMING=0` uses the
+resident decoder and disables demotion.
 
 Audio RAM reports retained resident PCM and prepared windows. The budget and
 readout use binary MB. Read-ahead rings, cached peaks, plug-ins, decoding and

@@ -100,12 +100,11 @@ const PLUGIN_EXTENSIONS: [&str; 4] = ["clap", "vst3", "lv2", "so"];
 /// folders, CLAP_PATH, then the user's own folders. The single list used by
 /// the boot scan, Rescan and the scan report.
 fn plugin_scan_roots(user_folders: &[PathBuf]) -> Vec<PluginScanRoot> {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    plugin_scan_roots_from(&home, std::env::var_os("CLAP_PATH"), user_folders)
+    plugin_scan_roots_from(home_directory().as_deref(), std::env::var_os("CLAP_PATH"), user_folders)
 }
 
 fn plugin_scan_roots_from(
-    home: &Path,
+    home: Option<&Path>,
     clap_path: Option<std::ffi::OsString>,
     user_folders: &[PathBuf],
 ) -> Vec<PluginScanRoot> {
@@ -116,8 +115,10 @@ fn plugin_scan_roots_from(
         ("lv2", &["lv2"][..]),
         ("vst", &["so"][..]),
     ] {
+        if let Some(home) = home {
+            roots.push(PluginScanRoot { path: home.join(format!(".{format_dir}")), extensions, user: false });
+        }
         for path in [
-            home.join(format!(".{format_dir}")),
             Path::new("/usr/lib").join(format_dir),
             Path::new("/usr/local/lib").join(format_dir),
         ] {
@@ -479,7 +480,7 @@ impl Studio {
                     .request_focus();
                     let query = self.plugin_windows.picker_query.trim().to_lowercase();
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for path in self.plugin_paths.iter().filter(|path| {
+                        for path in self.visible_plugin_paths().filter(|path| {
                             live_plugin_format(path).is_some()
                                 && path
                                     .file_stem()

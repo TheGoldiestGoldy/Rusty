@@ -71,12 +71,11 @@ mod media_budget_tests {
         let cached = media.waveform_peaks(1280, 1791, 24).unwrap();
         assert!(Arc::ptr_eq(&zoomed.peaks, &cached.peaks));
         studio.settings.save("media-budget-mb", "512\n").unwrap();
-        studio.set_media_streaming(false).unwrap();
-        assert!(matches!(
-            studio.media[&source].asset.as_ref(),
-            AudioAsset::Resident(_)
-        ));
-        assert!(!studio.media_loader.streaming_enabled());
+        // Streaming is automatic by default; an explicit older preference
+        // is still honoured rather than silently erased.
+        let automatic = AppSettings::load(Some(config.clone()));
+        assert!(automatic.media_streaming);
+        studio.settings.save("media-streaming", "0\n").unwrap();
         let reopened = AppSettings::load(Some(config));
         assert_eq!(reopened.media_budget_bytes(), 512 * 1024 * 1024);
         assert!(!reopened.media_streaming);
@@ -333,5 +332,45 @@ mod media_budget_tests {
             "source_sha256={source_id:02x?} frames={FRAMES} import_pcm_bytes={before} compiled_pcm_bytes={after} overview_bucket_frames={} zoom_bucket_frames={}",
             overview.bucket_frames, zoomed.bucket_frames
         );
+    }
+
+    #[test]
+    fn streaming_notes_follow_the_active_loader_mode() {
+        use std::ffi::OsStr;
+        // Automatic is quiet, and the note never contradicts the loader.
+        assert_eq!(streaming_note(None, true, true), StreamingNote::None);
+        assert_eq!(streaming_note(None, false, false), StreamingNote::LegacyResident);
+        assert_eq!(streaming_note(Some(OsStr::new("0")), false, true), StreamingNote::ForcedResident);
+        // Uppercase RUSTIE_STREAMING=1 streams over an older resident save.
+        assert_eq!(streaming_note(Some(OsStr::new("1")), true, false), StreamingNote::ForcedStreaming);
+        assert_eq!(streaming_note(Some(OsStr::new("1")), true, true), StreamingNote::None);
+    }
+
+    #[test]
+    fn settings_show_no_streaming_switch_and_explain_an_older_resident_choice() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(RATE);
+        let labels = |studio: &mut Studio| {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.settings_media(ui));
+            });
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let automatic = labels(&mut studio);
+        assert!(!automatic.iter().any(|label| label.starts_with("DISK STREAMING")), "{automatic:?}");
+        assert!(automatic.iter().any(|label| label.contains("audio ram")), "{automatic:?}");
+        // An explicit older preference keeps its behaviour and says how to
+        // return to automatic streaming without offering a switch. The note
+        // follows the mode the loader actually runs.
+        studio.settings.media_streaming = false;
+        studio.media_loader = MediaLoader::new(std::env::temp_dir().join("rusty-settings-streaming"), false);
+        let resident = labels(&mut studio);
+        assert!(resident.iter().any(|label| label.contains("resident audio from an older setting")), "{resident:?}");
+        assert!(resident.iter().any(|label| label.contains("RUSTIE_STREAMING=1")), "{resident:?}");
+        assert!(!resident.iter().any(|label| label.starts_with("DISK STREAMING")), "{resident:?}");
     }
 }

@@ -62,7 +62,7 @@ impl Studio {
     fn refresh_library(&mut self) {
         self.boot_plugin_catalog = None;
         self.rescan_library();
-        self.plugin_paths = scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders));
+        self.install_plugin_scan(scan_plugin_roots(&plugin_scan_roots(&self.settings.plugin_folders)));
         self.browser_ready = true;
     }
 
@@ -153,7 +153,7 @@ impl Studio {
                     None,
                     Some(BUILTIN_EFFECTS.len()),
                     Some(MIDI_FX_DEVICES.len()),
-                    Some(self.plugin_paths.len()),
+                    Some(self.visible_plugin_paths().count()),
                     Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
                     Some(self.sample_count()),
                     Some(self.library_roots().len()),
@@ -325,8 +325,8 @@ impl Studio {
                             ui.add_space(10.0);
                         }
                         if show_plugins {
-                            eg_group_row(ui, "plug-ins", Some(self.plugin_paths.len()));
-                            let mut matches = self.plugin_paths.iter().filter(|p| self.library_matches(
+                            eg_group_row(ui, "plug-ins", Some(self.visible_plugin_paths().count()));
+                            let mut matches = self.visible_plugin_paths().filter(|p| self.library_matches(
                                 &format!("plugin:{}", p.display()),
                                 &p.file_name().unwrap_or_default().to_string_lossy(), &query));
                             for path in matches.by_ref().take(200) {
@@ -354,8 +354,12 @@ impl Studio {
                                 ui.label(egui::RichText::new("first 200 shown. type to narrow it down.")
                                     .font(eg_ui(11.0)).color(EG_ASH));
                             }
-                            if self.plugin_paths.is_empty() {
-                                eg_empty_state(ui, EgGlyph::Plug, "no clap, vst3 or lv2 plug-ins found. install some, then rescan.", None);
+                            if self.visible_plugin_paths().next().is_none() {
+                                if self.plugin_paths.is_empty() {
+                                    eg_empty_state(ui, EgGlyph::Plug, "no clap, vst3 or lv2 plug-ins found. install some, then rescan.", None);
+                                } else {
+                                    eg_empty_state(ui, EgGlyph::Plug, "every found plug-in is hidden. show them in plug-ins > manager.", None);
+                                }
                             }
                             ui.add_space(10.0);
                         }

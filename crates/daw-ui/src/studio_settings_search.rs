@@ -32,8 +32,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (Audio, "sample rate", "choose auto or a fixed rate: 44100, 48000, 88200 or 96000 Hz. jack sets its own rate."),
         (Audio, "buffer size", "choose the audio buffer in frames. smaller buffers lower latency but may cause dropouts (xruns)."),
         (Audio, "restart audio", "close and reopen the audio device. your project is unchanged."),
-        (Audio, "disk streaming", "stream long clips from disk or keep their decoded audio in ram."),
-        (Audio, "media budget", "choose the limit for resident audio and prepared heads."),
+        (Audio, "media budget", "choose the limit for resident audio and prepared heads. long clips use automatic streaming; short clips stay in ram."),
         (Audio, "audio ram", "read the amount of shared resident audio and streaming heads."),
         (Audio, "stream status", "check the live backend, sample rate, buffer, output delay and dropouts (xruns)."),
         (Audio, "measure latency", "measure a recording loopback or set a manual input offset for the selected route."),
@@ -323,6 +322,16 @@ mod tests {
                 entry.title == title && entry.body == expected
             }), "missing concrete help for {query}");
         }
+    }
+
+    #[test]
+    fn streaming_is_described_without_the_removed_switch() {
+        assert!(!SEARCH.entries.iter().any(|entry| entry.title == "disk streaming"));
+        assert!(SEARCH.find("streaming").iter().any(|&i| {
+            let entry = SEARCH.entries[i];
+            entry.title == "media budget"
+                && entry.destination == Destination::Setting(SettingsSection::Audio, Some("media budget"))
+        }));
     }
 
     #[test]

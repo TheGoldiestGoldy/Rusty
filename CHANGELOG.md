@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 19 December 2026 · COUNT beside AUTO and automatic streaming
+
+- The transport now spells COUNT in full, with its value (COUNT 1, 2 or 4), and AUTO sits immediately beside it. PUNCH, CLICK, Loop and RE-EN keep their places and hit regions.
+- Auto Natural is not part of Rusty's offering. Its locally installed CLAP bundle stays out of the Library and the plug-in pickers by default; show or hide it again in Plug-ins → manager, and projects that already use it still open.
+- Long audio streams from disk automatically. The Disk Streaming switch is gone from Settings → Audio; the media budget stays. An older saved resident preference is still honoured, and `RUSTIE_STREAMING=1` or removing that preference returns to automatic streaming.
+
 ## 18 December 2026 · Recover Session
 
 - Select an interrupted session to see its project, path, age and available actions. If the newest autosave is damaged, Rusty identifies the earlier valid copy before you recover.

@@ -280,9 +280,9 @@ impl Studio {
         ui.label(egui::RichText::new(
             "choose a bundle to inspect its classes and assign a track insert, or render a selected clip to wav."
         ).size(10.0).color(STUDIO_DIM));
-        let plugins = self.plugin_paths.iter().filter(|p|
-            p.extension().is_some_and(|e| e == "vst3" || e == "so" || e == "clap" || e == "lv2"));
-        if plugins.clone().next().is_none() {
+        let plugins: Vec<_> = self.visible_plugin_paths().filter(|p|
+            p.extension().is_some_and(|e| e == "vst3" || e == "so" || e == "clap" || e == "lv2")).collect();
+        if plugins.is_empty() {
             ui.colored_label(SUNSET, "no loadable bundles indexed. use rescan.");
         }
         let mut choice = None;

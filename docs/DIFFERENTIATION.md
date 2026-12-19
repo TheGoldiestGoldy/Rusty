@@ -8,14 +8,11 @@ Rusty's Arrangement, Session grid, piano roll, browser and mixer use familiar mu
 |---|---|---|---|
 | Linux workflow | Native Rust/egui app; native audio paths; Rusty does not require Wine | Compiled desktop application and Linux device probes | Reliable installation, device recovery and low-friction recording across machines |
 | Recording clarity | Physical channel choices, input signal before REC, capture-driven track feedback | 22 November mic workflow, native captures and PCM checks | Repeated owner listening and first-use success without coaching |
-| Vocal expression | Autonatural applies region-level pitch offsets with a tolerance band | Separate offline Lab, synthetic render/import and unchanged-source checks | Level-matched real-vocal listening, preservation/artifact gates and useful workflow studies |
 | Implementation | Rust core, bounded command/capture paths, isolated plug-in workers | Source and targeted tests, named plug-in and fault probes | Measured deadlines/latency and long-session recovery across supported systems |
 | Development transparency | Publish evidence and unresolved gates with the source | Reports, screenshots, NO-GO decision and verification ledger | Continued accuracy and reproducible results over releases |
 | Interface | Original Midnight Ember visual language with familiar conventions | Actual native screenshots | Musicians completing tasks faster and with fewer errors |
 
 These are design choices and opportunities, not exclusive features. Native Linux support, open development and process isolation are not unique industry-wide. Rust does not automatically guarantee glitch-free audio. A distinctive appearance does not establish a better recording workflow.
-
-Autonatural's focus on pitch centers is also not a claim of first invention. Melodyne explicitly provides independent editing of [pitch center](https://helpcenter.celemony.com/M5/doc/melodyneStudio5/en/M5tour_ToolPitch_2?env=cubase) and [modulation/drift](https://helpcenter.celemony.com/M5/doc/melodyneAssistant5/en/M5tour_ToolModulationDrift_2). Rusty's opportunity is the quality and convenience of the complete experience if the research succeeds.
 
 ## Compared with the idea of a “vibe-coded project”
 

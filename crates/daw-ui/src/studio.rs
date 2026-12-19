@@ -536,6 +536,9 @@ pub struct Studio {
     /// .mid / .midi files found in the Library folders.
     midi_paths: Vec<PathBuf>,
     plugin_paths: Vec<PathBuf>,
+    /// Canonical identity per discovered bundle, resolved once per scan so
+    /// library filtering never touches the filesystem.
+    plugin_identities: HashMap<PathBuf, PathBuf>,
     boot_plugin_catalog: Option<BootCatalogJob>,
     boot_soundfont_catalog: Option<BootCatalogJob>,
     plugin_selected: Option<PathBuf>,
@@ -1433,6 +1436,7 @@ impl Studio {
             sample_paths: Vec::new(),
             midi_paths: Vec::new(),
             plugin_paths: Vec::new(),
+            plugin_identities: HashMap::new(),
             boot_plugin_catalog: None,
             boot_soundfont_catalog: None,
             plugin_selected: None,
