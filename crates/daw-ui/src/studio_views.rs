@@ -779,68 +779,98 @@ impl Studio {
                         } else {
                             "record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
-                    // COUNT, AUTO and PUNCH share one block. AUTO always sits
-                    // immediately beside COUNT: in Arrangement that is the
-                    // square the Session Loop key uses, so AUTO and Loop swap
-                    // places by view and every other key keeps its cell.
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = metrics.spacing;
-                            ui.add_enabled_ui(!recording, |ui| {
-                                let bars = self.count_in_bars();
-                                let label = if bars == 0 { "COUNT".into() } else { format!("COUNT {bars}") };
-                                if eg_key(ui, "record_count_in", Vec2::new(metrics.count_key, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
-                                    .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
-                                {
-                                    self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
-                                    self.dirty = true;
-                                }
-                            });
-                            if self.view == View::Session {
-                                self.automation_arm_key(ui, metrics.automation_key);
-                            }
+                    // COUNT, AUTO, PUNCH and CLICK form one contiguous
+                    // two-row block; Session adds Loop on the upper row.
+                    let block_plan = plan_transport_block(ui, &metrics, self.view);
+                    let (_, block_rect) = ui.allocate_space(block_plan.size());
+                    let block_layout = block_plan.layout(block_rect);
+                    let count_bars = self.count_in_bars();
+                    let count_label = if count_bars == 0 { "COUNT".to_owned() } else { format!("COUNT {count_bars}") };
+                    let punch_active = self.project.punch_range.is_some_and(|range| range.active());
+                    let loop_active = self.project.arrangement_loop.is_some_and(|range| range.active());
+                    let click_enabled = !self.waiting_for_record_start();
+                    let mut specs = vec![
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Count,
+                            label: count_label,
+                            on: count_bars != 0,
+                            style: EgKeyStyle::Toggle,
+                            enabled: !recording,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Punch,
+                            label: "PUNCH".to_owned(),
+                            on: punch_active,
+                            style: EgKeyStyle::Toggle,
+                            enabled: !recording,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Auto,
+                            label: "AUTO".to_owned(),
+                            on: self.automation_armed,
+                            style: if self.automation_armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle },
+                            enabled: true,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Click,
+                            label: "CLICK".to_owned(),
+                            on: self.project.metronome_enabled,
+                            style: EgKeyStyle::Toggle,
+                            enabled: click_enabled,
+                        },
+                    ];
+                    if self.view == View::Session {
+                        specs.push(TransportBlockKeySpec {
+                            id: TransportKeyId::Loop,
+                            label: "⟲".to_owned(),
+                            on: loop_active,
+                            style: EgKeyStyle::Toggle,
+                            enabled: true,
                         });
-                        ui.add_enabled_ui(!recording, |ui| {
-                            let punch = self.project.punch_range.is_some_and(|range| range.active());
-                            if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
-                                .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
-                            {
-                                let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                                    || self.playhead_bar_range(1),
-                                    |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                                );
-                                self.project.punch_range = Some(range);
-                                self.dirty = true;
-                            }
-                        });
+                    }
+                    let block = transport_block_ui(ui, &block_layout, &specs);
+                    let count = block.count.help("COUNT-IN", "cycle off, one, two or four bars before recording.");
+                    if count.clicked() {
+                        self.project.count_in_bars = if count_bars == 0 { 1 } else if count_bars == 4 { 0 } else { count_bars * 2 };
+                        self.dirty = true;
+                    }
+                    let auto = block.auto.help("AUTOMATION ARM", if self.automation_armed {
+                        "armed: while playing, knob moves write into their automation lanes."
+                    } else {
+                        "arm to record knob moves into automation lanes while playing."
                     });
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let key = Vec2::new(metrics.click_key, 19.0);
-                        if self.view == View::Session {
-                            self.arrangement_loop_key(ui, key, "⟲");
-                        } else {
-                            // Beside COUNT while LOOP lives in the Session transport.
-                            self.automation_arm_key(ui, metrics.automation_key);
-                        }
+                    if auto.clicked() {
+                        self.toggle_automation_arm();
+                    }
+                    let punch = block.punch.help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.");
+                    if punch.clicked() {
+                        let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
+                            || self.playhead_bar_range(1),
+                            |range| ArrangementLoop { enabled: !range.enabled, ..range },
+                        );
+                        self.project.punch_range = Some(range);
+                        self.dirty = true;
+                    }
+                    let click = block.click.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
+                        self.project.metronome_volume * 100.0));
+                    if click.clicked() {
                         let click_on = self.project.metronome_enabled;
-                        let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
-                            eg_key(ui, "click", key, "CLICK", click_on, EgKeyStyle::Toggle)
-                        }).inner.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
-                                self.project.metronome_volume * 100.0));
-                        if click.clicked() {
-                            self.project.metronome_enabled = !click_on;
-                            self.dirty = true;
-                            self.ramp_metronome();
+                        self.project.metronome_enabled = !click_on;
+                        self.dirty = true;
+                        self.ramp_metronome();
+                    }
+                    let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+                    if scroll != 0.0 {
+                        self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
+                        self.dirty = true;
+                        self.ramp_metronome();
+                    }
+                    if let Some(loop_key) = block.loop_key {
+                        let loop_key = loop_key.help("LOOP", "set whether the bracket repeats during arrangement playback.");
+                        if loop_key.clicked() {
+                            self.toggle_arrangement_loop();
                         }
-                        let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-                        if scroll != 0.0 {
-                            self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
-                            self.dirty = true;
-                            self.ramp_metronome();
-                        }
-                    });
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         // RE-EN restores lanes bypassed by a manual touch while
@@ -1554,22 +1584,6 @@ impl Studio {
         if eg_key(ui, "grid_mode", Vec2::new(56.0, 22.0), "ADAPT", adaptive, EgKeyStyle::Toggle)
             .help("ADAPTIVE GRID", "on: the grid follows zoom and shows the finest readable division. off: it stays at the chosen division. the chosen division is kept.").clicked() {
             self.set_arrange_grid_mode(self.arrange_grid_mode.toggled());
-        }
-    }
-
-    /// Automation ARM (190): knob moves write into their lanes while armed
-    /// and playing.
-    fn automation_arm_key(&mut self, ui: &mut egui::Ui, width: f32) {
-        let armed = self.automation_armed;
-        if eg_key(ui, "automation_arm", Vec2::new(width, 19.0), "AUTO", armed,
-            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
-            .help("AUTOMATION ARM", if armed {
-                "armed: while playing, knob moves write into their automation lanes."
-            } else {
-                "arm to record knob moves into automation lanes while playing."
-            }).clicked()
-        {
-            self.toggle_automation_arm();
         }
     }
 
@@ -4826,3 +4840,6 @@ mod marker_navigation_tests {
         assert!(studio.pending_arrange_scroll.is_some());
     }
 }
+
+include!("studio_transport_layout.rs");
+include!("studio_transport_tests.rs");
