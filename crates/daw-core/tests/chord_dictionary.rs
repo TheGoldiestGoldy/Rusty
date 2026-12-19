@@ -2786,3 +2786,502 @@ fn generated_inversion_aliases_parse_for_all_roots_and_qualities() {
         "no generated double-accidental slash bass aliases covered"
     );
 }
+
+#[test]
+fn altered_major_symbols_disambiguate_root_accidentals_and_round_trip() {
+    let c_sharp_five = resolve(&s("C", ChordQuality::Major).with_alteration(Alteration::Sharp5));
+    assert_valid(&c_sharp_five);
+    assert_pitches(&c_sharp_five, &[60, 64, 68]);
+    assert_eq!(c_sharp_five.name.as_deref(), Some("Cmaj♯5"));
+    assert!(
+        c_sharp_five.aliases.iter().any(|alias| alias == "Cmaj#5"),
+        "{:?}",
+        c_sharp_five.aliases
+    );
+    for symbol in ["Cmaj♯5", "Cmaj#5"] {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(
+            parsed,
+            s("C", ChordQuality::Major).with_alteration(Alteration::Sharp5),
+            "{symbol}"
+        );
+        let resolution = resolve(&parsed);
+        assert_valid(&resolution);
+        assert_pitches(&resolution, &[60, 64, 68]);
+        assert_eq!(resolution.recipe_id, c_sharp_five.recipe_id, "{symbol}");
+        assert_eq!(resolution.name, c_sharp_five.name, "{symbol}");
+    }
+
+    let c_flat_five = resolve(&s("C", ChordQuality::Major).with_alteration(Alteration::Flat5));
+    assert_valid(&c_flat_five);
+    assert_eq!(c_flat_five.name.as_deref(), Some("Cmaj♭5"));
+    assert_pitches(&c_flat_five, &[60, 64, 66]);
+    for symbol in ["Cmaj♭5", "Cmajb5"] {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(
+            parsed,
+            s("C", ChordQuality::Major).with_alteration(Alteration::Flat5),
+            "{symbol}"
+        );
+        let resolution = resolve(&parsed);
+        assert_valid(&resolution);
+        assert_pitches(&resolution, &[60, 64, 66]);
+        assert_eq!(resolution.recipe_id, c_flat_five.recipe_id, "{symbol}");
+    }
+
+    // Unaltered power shapes keep their accidental-root symbols and never
+    // collide with a natural-root major triad alteration.
+    let c_power = resolve(&s("C", ChordQuality::Power));
+    assert_valid(&c_power);
+    assert_eq!(c_power.name.as_deref(), Some("C5"));
+    assert_pitches(&c_power, &[60, 67]);
+    let c_sharp_power = resolve(&s("C♯", ChordQuality::Power));
+    assert_valid(&c_sharp_power);
+    assert_eq!(c_sharp_power.name.as_deref(), Some("C♯5"));
+    assert_pitches(&c_sharp_power, &[61, 68]);
+    assert_ne!(c_sharp_power.recipe_id, c_sharp_five.recipe_id);
+    for symbol in ["C♯5", "C#5"] {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(parsed, s("C♯", ChordQuality::Power), "{symbol}");
+        assert_pitches(&resolve(&parsed), &[61, 68]);
+    }
+
+    // Every built-in root spelling and alteration renders a disambiguated
+    // primary symbol plus ASCII/enharmonic aliases that parse exactly.
+    for root_spelling in Root::ALL_SPELLED {
+        for alteration in Alteration::ALL {
+            let spec =
+                ChordSpec::new(root_spelling, ChordQuality::Major).with_alteration(alteration);
+            let resolution = resolve(&spec);
+            assert_valid(&resolution);
+            let name = resolution.name.as_deref().unwrap_or_default();
+            let prefix = format!("{}maj", root_spelling.name());
+            assert!(name.starts_with(&prefix), "{name} for {spec:?}");
+            let parsed = parse_symbol(name).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(parsed, spec, "{name}");
+            assert_eq!(resolve(&parsed), resolution, "{name}");
+            for alias in &resolution.aliases {
+                if alias.chars().any(char::is_whitespace) {
+                    continue;
+                }
+                let parsed_alias = parse_symbol(alias)
+                    .unwrap_or_else(|error| panic!("{alias} of {name}: {error}"));
+                let alias_resolution = resolve(&parsed_alias);
+                assert_valid(&alias_resolution);
+                assert_eq!(
+                    alias_resolution.pitches, resolution.pitches,
+                    "{alias} of {name}"
+                );
+                assert_eq!(
+                    alias_resolution.pitch_classes, resolution.pitch_classes,
+                    "{alias} of {name}"
+                );
+                if parsed_alias.root == root_spelling {
+                    assert_eq!(parsed_alias, spec, "{alias} of {name}");
+                    assert_eq!(alias_resolution, resolution, "{alias} of {name}");
+                } else {
+                    assert_eq!(
+                        Some(parsed_alias.root),
+                        root_spelling.enharmonic(),
+                        "{alias} of {name}"
+                    );
+                    let mut expected = spec.clone();
+                    expected.root = parsed_alias.root;
+                    assert_eq!(parsed_alias, expected, "{alias} of {name}");
+                    assert_eq!(alias_resolution, resolve(&expected), "{alias} of {name}");
+                }
+            }
+        }
+    }
+
+    // Alterations stay disambiguated with additions, omissions and slash bass
+    // on natural and accidental roots.
+    let modified_specs: &[(&str, ChordSpec)] = &[
+        (
+            "Cmaj♯5add13(no3)",
+            s("C", ChordQuality::Major)
+                .with_alteration(Alteration::Sharp5)
+                .with_addition(AddedTone::Add13)
+                .with_omission(Degree::Third),
+        ),
+        (
+            "Cmaj♭9/D",
+            s("C", ChordQuality::Major)
+                .with_alteration(Alteration::Flat9)
+                .with_bass(SpelledPitchClass::parse("D").unwrap()),
+        ),
+        (
+            "C♯maj♯5/E",
+            s("C♯", ChordQuality::Major)
+                .with_alteration(Alteration::Sharp5)
+                .with_bass(SpelledPitchClass::parse("E").unwrap()),
+        ),
+        (
+            "D♭maj♭5add9",
+            s("D♭", ChordQuality::Major)
+                .with_alteration(Alteration::Flat5)
+                .with_addition(AddedTone::Add9),
+        ),
+    ];
+    for (expected_name, spec) in modified_specs {
+        let resolution = resolve(spec);
+        assert_valid(&resolution);
+        assert_eq!(resolution.name.as_deref(), Some(*expected_name));
+        let parsed =
+            parse_symbol(expected_name).unwrap_or_else(|error| panic!("{expected_name}: {error}"));
+        assert_eq!(&parsed, spec, "{expected_name}");
+        let parsed_resolution = resolve(&parsed);
+        assert_eq!(parsed_resolution, resolution, "{expected_name}");
+        for alias in &resolution.aliases {
+            if alias.chars().any(char::is_whitespace) {
+                continue;
+            }
+            let parsed_alias = parse_symbol(alias)
+                .unwrap_or_else(|error| panic!("{alias} of {expected_name}: {error}"));
+            let alias_resolution = resolve(&parsed_alias);
+            assert_valid(&alias_resolution);
+            assert_eq!(
+                alias_resolution.pitches, resolution.pitches,
+                "{alias} of {expected_name}"
+            );
+            assert_eq!(
+                alias_resolution.pitch_classes, resolution.pitch_classes,
+                "{alias} of {expected_name}"
+            );
+        }
+    }
+
+    // Every unaltered power shape across all built-in root spellings remains
+    // unambiguous and parses to the same power recipe.
+    for root_spelling in Root::ALL_SPELLED {
+        let spec = ChordSpec::new(root_spelling, ChordQuality::Power);
+        let resolution = resolve(&spec);
+        assert_valid(&resolution);
+        let expected_name = format!("{}5", root_spelling.name());
+        assert_eq!(resolution.name.as_deref(), Some(expected_name.as_str()));
+        let parsed =
+            parse_symbol(&expected_name).unwrap_or_else(|error| panic!("{expected_name}: {error}"));
+        assert_eq!(parsed, spec, "{expected_name}");
+        assert_eq!(resolve(&parsed), resolution, "{expected_name}");
+    }
+}
+
+#[test]
+fn omitted_and_altered_extensions_preserve_requested_extension_round_trip() {
+    let cases: &[(&str, ChordSpec, &[u8])] = &[
+        (
+            "C9(no9)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_omission(Degree::Ninth),
+            &[60, 64, 67, 70],
+        ),
+        (
+            "C11(no11)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_omission(Degree::Eleventh),
+            &[60, 64, 67, 70, 74],
+        ),
+        (
+            "C13(no13)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Thirteenth),
+            &[60, 64, 67, 70, 74, 77],
+        ),
+        (
+            "C11(no9)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_omission(Degree::Ninth),
+            &[60, 64, 67, 70, 77],
+        ),
+        (
+            "C13(no9)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Ninth),
+            &[60, 64, 67, 70, 77, 81],
+        ),
+        (
+            "C13(no11)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Eleventh),
+            &[60, 64, 67, 70, 74, 81],
+        ),
+        (
+            "C9♯9",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Sharp9),
+            &[60, 64, 67, 70, 75],
+        ),
+        (
+            "C9♭9",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Flat9),
+            &[60, 64, 67, 70, 73],
+        ),
+        (
+            "C11♯11",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_alteration(Alteration::Sharp11),
+            &[60, 64, 67, 70, 74, 78],
+        ),
+        (
+            "C13♭13",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_alteration(Alteration::Flat13),
+            &[60, 64, 67, 70, 74, 77, 80],
+        ),
+        (
+            "Cmaj9♯9",
+            s("C", ChordQuality::MajorSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Sharp9),
+            &[60, 64, 67, 71, 75],
+        ),
+        (
+            "Cm11♯11",
+            s("C", ChordQuality::MinorSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_alteration(Alteration::Sharp11),
+            &[60, 63, 67, 70, 74, 78],
+        ),
+        (
+            "Cm(maj9)♭9",
+            s("C", ChordQuality::MinorMajorSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Flat9),
+            &[60, 63, 67, 71, 73],
+        ),
+        (
+            "Cm13♭5(no13)",
+            s("C", ChordQuality::HalfDiminishedSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Thirteenth),
+            &[60, 63, 66, 70, 74, 77],
+        ),
+        (
+            "Cdim13(no13)",
+            s("C", ChordQuality::DiminishedSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Thirteenth),
+            &[60, 63, 66, 69, 74, 77],
+        ),
+        (
+            "C13♭9(no13)",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_alteration(Alteration::Flat9)
+                .with_omission(Degree::Thirteenth),
+            &[60, 64, 67, 70, 73, 77],
+        ),
+        (
+            "C9(no9)/E",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_omission(Degree::Ninth)
+                .with_bass(SpelledPitchClass::parse("E").unwrap()),
+            &[64, 67, 70, 72],
+        ),
+        (
+            "C13(no13)/A",
+            s("C", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_omission(Degree::Thirteenth)
+                .with_bass(SpelledPitchClass::parse("A").unwrap()),
+            &[57, 60, 64, 67, 70, 74, 77],
+        ),
+        (
+            "C♯9(no9)",
+            s("C♯", ChordQuality::DominantSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_omission(Degree::Ninth),
+            &[61, 65, 68, 71],
+        ),
+    ];
+    for (expected_name, spec, pitches) in cases {
+        let resolution = resolve(spec);
+        assert_valid(&resolution);
+        assert_eq!(resolution.pitches, *pitches, "{expected_name}");
+        assert_eq!(resolution.name.as_deref(), Some(*expected_name), "{spec:?}");
+        let parsed =
+            parse_symbol(expected_name).unwrap_or_else(|error| panic!("{expected_name}: {error}"));
+        assert_eq!(&parsed, spec, "{expected_name}");
+        let parsed_resolution = resolve(&parsed);
+        assert_valid(&parsed_resolution);
+        assert_eq!(parsed_resolution, resolution, "{expected_name}");
+        for alias in &resolution.aliases {
+            if alias.chars().any(char::is_whitespace) {
+                continue;
+            }
+            let parsed_alias = parse_symbol(alias)
+                .unwrap_or_else(|error| panic!("{alias} of {expected_name}: {error}"));
+            let alias_resolution = resolve(&parsed_alias);
+            assert_valid(&alias_resolution);
+            assert_eq!(
+                alias_resolution.pitches, resolution.pitches,
+                "{alias} of {expected_name}"
+            );
+            assert_eq!(
+                alias_resolution.pitch_classes, resolution.pitch_classes,
+                "{alias} of {expected_name}"
+            );
+            if parsed_alias.root == spec.root {
+                assert_eq!(parsed_alias, *spec, "{alias} of {expected_name}");
+                assert_eq!(alias_resolution, resolution, "{alias} of {expected_name}");
+            } else {
+                assert_eq!(
+                    Some(parsed_alias.root),
+                    spec.root.enharmonic(),
+                    "{alias} of {expected_name}"
+                );
+                let mut expected = spec.clone();
+                expected.root = parsed_alias.root;
+                assert_eq!(parsed_alias, expected, "{alias} of {expected_name}");
+                assert_eq!(
+                    alias_resolution,
+                    resolve(&expected),
+                    "{alias} of {expected_name}"
+                );
+            }
+        }
+    }
+
+    // Exhaust the explicit seventh qualities across all built-in roots,
+    // extensions, top-degree omissions and top-degree alterations. Some
+    // combinations remain genuinely impossible (for example a duplicate
+    // sounding pitch class); those must stay invalid, while every valid one
+    // must render a symbol that parses back to the same recipe and result.
+    let seventh_qualities = [
+        ChordQuality::DominantSeventh,
+        ChordQuality::MajorSeventh,
+        ChordQuality::MinorSeventh,
+        ChordQuality::MinorMajorSeventh,
+        ChordQuality::HalfDiminishedSeventh,
+        ChordQuality::DiminishedSeventh,
+    ];
+    let mut round_tripped = 0_usize;
+    let mut rejected = 0_usize;
+    for root_spelling in Root::ALL_SPELLED {
+        for quality in seventh_qualities {
+            for extension in ChordExtension::ALL {
+                let base = ChordSpec::new(root_spelling, quality).with_extension(Some(extension));
+                let top_degree = extension.degrees().last().copied().unwrap_or(Degree::Ninth);
+                let top_alteration = match extension {
+                    ChordExtension::Ninth => Alteration::Flat9,
+                    ChordExtension::Eleventh => Alteration::Sharp11,
+                    ChordExtension::Thirteenth => Alteration::Flat13,
+                };
+                let variants = [
+                    base.clone().with_omission(top_degree),
+                    base.with_alteration(top_alteration),
+                ];
+                for spec in variants {
+                    let resolution = resolve(&spec);
+                    if !resolution.is_valid() {
+                        assert!(
+                            !resolution.conflicts().is_empty(),
+                            "invalid resolution must explain {spec:?}"
+                        );
+                        rejected += 1;
+                        continue;
+                    }
+                    let name = resolution.name.as_deref().unwrap_or_default();
+                    let parsed = parse_symbol(name)
+                        .unwrap_or_else(|error| panic!("{name} for {spec:?}: {error}"));
+                    assert_eq!(parsed, spec, "{name}");
+                    let parsed_resolution = resolve(&parsed);
+                    assert_eq!(parsed_resolution, resolution, "{name}");
+                    for alias in &resolution.aliases {
+                        if alias.chars().any(char::is_whitespace) {
+                            continue;
+                        }
+                        let parsed_alias = parse_symbol(alias).unwrap_or_else(|error| {
+                            panic!("{alias} of {name} for {spec:?}: {error}")
+                        });
+                        let alias_resolution = resolve(&parsed_alias);
+                        assert_valid(&alias_resolution);
+                        assert_eq!(
+                            alias_resolution.pitches, resolution.pitches,
+                            "{alias} of {name}"
+                        );
+                        assert_eq!(
+                            alias_resolution.pitch_classes, resolution.pitch_classes,
+                            "{alias} of {name}"
+                        );
+                        if parsed_alias.root == root_spelling {
+                            assert_eq!(parsed_alias, spec, "{alias} of {name}");
+                            assert_eq!(alias_resolution, resolution, "{alias} of {name}");
+                        } else {
+                            assert_eq!(
+                                Some(parsed_alias.root),
+                                root_spelling.enharmonic(),
+                                "{alias} of {name}"
+                            );
+                            let mut expected = spec.clone();
+                            expected.root = parsed_alias.root;
+                            assert_eq!(parsed_alias, expected, "{alias} of {name}");
+                            assert_eq!(alias_resolution, resolve(&expected), "{alias} of {name}");
+                        }
+                    }
+                    round_tripped += 1;
+                }
+            }
+        }
+    }
+    assert!(round_tripped > 100, "round-tripped only {round_tripped}");
+    assert!(rejected > 0, "expected some impossible alteration variants");
+
+    // Triads with implied sevenths keep the requested extension number and
+    // round-trip semantically (the parser normalizes the implied seventh
+    // quality to the explicit major/minor seventh token).
+    let implied_cases: &[(&str, ChordSpec)] = &[
+        (
+            "Cmaj9(no9)",
+            s("C", ChordQuality::Major)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_omission(Degree::Ninth),
+        ),
+        (
+            "Cmaj9♯9",
+            s("C", ChordQuality::Major)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Sharp9),
+        ),
+        (
+            "Cm9♭9",
+            s("C", ChordQuality::Minor)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Flat9),
+        ),
+    ];
+    for (expected_name, spec) in implied_cases {
+        let resolution = resolve(spec);
+        assert_valid(&resolution);
+        assert_eq!(resolution.name.as_deref(), Some(*expected_name));
+        let parsed =
+            parse_symbol(expected_name).unwrap_or_else(|error| panic!("{expected_name}: {error}"));
+        let parsed_resolution = resolve(&parsed);
+        assert_valid(&parsed_resolution);
+        assert_eq!(
+            parsed_resolution.pitches, resolution.pitches,
+            "{expected_name}"
+        );
+        assert_eq!(
+            parsed_resolution.spelled_notes, resolution.spelled_notes,
+            "{expected_name}"
+        );
+        assert_eq!(parsed_resolution.name, resolution.name, "{expected_name}");
+    }
+
+    // An omission on a recipe that never includes that degree stays invalid.
+    let c7_no9 = resolve(&parse_symbol("C7(no9)").unwrap());
+    assert_invalid(&c7_no9, ConflictCode::OmissionNotIncluded);
+}

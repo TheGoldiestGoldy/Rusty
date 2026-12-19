@@ -2408,16 +2408,11 @@ fn expected_bass_pitch_class(spec: &ChordSpec, base_notes: &[SpelledNote]) -> Op
         .map(|note| note.spelled_pitch_class().pitch_class())
 }
 
-fn natural_extension_number(spec: &ChordSpec, recipe: &Recipe) -> Option<u8> {
-    let extension = spec.extension?;
-    let degrees = extension.degrees();
-    degrees.iter().rev().find_map(|&degree| {
-        let natural = recipe
-            .tones
-            .iter()
-            .any(|tone| tone.degree == degree && tone.accidental == Accidental::Natural);
-        natural.then_some(degree.number())
-    })
+/// Requested extension degree number, independent of whether that tone is
+/// altered or omitted in the sounding recipe. Rendering it keeps the
+/// requested extension, omission and alteration identity on round-trip.
+fn requested_extension_number(spec: &ChordSpec) -> Option<u8> {
+    spec.extension.map(ChordExtension::number)
 }
 
 fn is_six_nine(spec: &ChordSpec) -> bool {
@@ -2428,24 +2423,24 @@ fn is_six_nine(spec: &ChordSpec) -> bool {
         && spec.additions.contains(&AddedTone::Add9)
 }
 
-fn quality_suffix(spec: &ChordSpec, recipe: &Recipe) -> String {
-    let natural_ext = natural_extension_number(spec, recipe);
+fn quality_suffix(spec: &ChordSpec) -> String {
+    let extension_number = requested_extension_number(spec);
     let six_nine = is_six_nine(spec);
     match spec.quality {
         ChordQuality::Major => {
-            if let Some(number) = natural_ext {
+            if let Some(number) = extension_number {
                 format!("maj{number}")
-            } else if spec.extension.is_some() {
-                "maj7".to_owned()
+            } else if !spec.alterations.is_empty() {
+                // A leading alteration would otherwise merge with a following
+                // accidental root or turn into an accidental on this root.
+                "maj".to_owned()
             } else {
                 String::new()
             }
         }
         ChordQuality::Minor => {
-            if let Some(number) = natural_ext {
+            if let Some(number) = extension_number {
                 format!("m{number}")
-            } else if spec.extension.is_some() {
-                "m7".to_owned()
             } else {
                 "m".to_owned()
             }
@@ -2470,28 +2465,28 @@ fn quality_suffix(spec: &ChordSpec, recipe: &Recipe) -> String {
             }
         }
         ChordQuality::DominantSeventh => {
-            natural_ext.map_or_else(|| "7".to_owned(), |n| n.to_string())
+            extension_number.map_or_else(|| "7".to_owned(), |n| n.to_string())
         }
         ChordQuality::MajorSeventh => {
-            natural_ext.map_or_else(|| "maj7".to_owned(), |n| format!("maj{n}"))
+            extension_number.map_or_else(|| "maj7".to_owned(), |n| format!("maj{n}"))
         }
         ChordQuality::MinorSeventh => {
-            natural_ext.map_or_else(|| "m7".to_owned(), |n| format!("m{n}"))
+            extension_number.map_or_else(|| "m7".to_owned(), |n| format!("m{n}"))
         }
         ChordQuality::MinorMajorSeventh => {
-            natural_ext.map_or_else(|| "m(maj7)".to_owned(), |n| format!("m(maj{n})"))
+            extension_number.map_or_else(|| "m(maj7)".to_owned(), |n| format!("m(maj{n})"))
         }
         ChordQuality::HalfDiminishedSeventh => {
-            natural_ext.map_or_else(|| "m7♭5".to_owned(), |n| format!("m{n}♭5"))
+            extension_number.map_or_else(|| "m7♭5".to_owned(), |n| format!("m{n}♭5"))
         }
         ChordQuality::DiminishedSeventh => {
-            natural_ext.map_or_else(|| "dim7".to_owned(), |n| format!("dim{n}"))
+            extension_number.map_or_else(|| "dim7".to_owned(), |n| format!("dim{n}"))
         }
     }
 }
 
-fn symbol_suffix(spec: &ChordSpec, recipe: &Recipe, parenthesize_additions: bool) -> String {
-    let mut suffix = quality_suffix(spec, recipe);
+fn symbol_suffix(spec: &ChordSpec, parenthesize_additions: bool) -> String {
+    let mut suffix = quality_suffix(spec);
     for alteration in &spec.alterations {
         suffix.push_str(alteration.label());
     }
@@ -2532,7 +2527,6 @@ fn symbol_suffix(spec: &ChordSpec, recipe: &Recipe, parenthesize_additions: bool
 
 fn render_symbol_with_root(
     spec: &ChordSpec,
-    recipe: &Recipe,
     root: Root,
     bass: SpelledPitchClass,
     parenthesize_additions: bool,
@@ -2540,7 +2534,7 @@ fn render_symbol_with_root(
     let mut symbol = format!(
         "{}{}",
         root.name(),
-        symbol_suffix(spec, recipe, parenthesize_additions)
+        symbol_suffix(spec, parenthesize_additions)
     );
     if bass.pitch_class() != root.pitch_class() {
         symbol.push('/');
@@ -2557,8 +2551,8 @@ fn ascii_symbol(symbol: &str) -> String {
         .replace('♯', "#")
 }
 
-fn quality_words(spec: &ChordSpec, recipe: &Recipe) -> String {
-    let natural_ext = natural_extension_number(spec, recipe);
+fn quality_words(spec: &ChordSpec) -> String {
+    let extension_number = requested_extension_number(spec);
     if is_six_nine(spec) {
         return match spec.quality {
             ChordQuality::MinorSixth => "minor 6/9".to_owned(),
@@ -2567,42 +2561,36 @@ fn quality_words(spec: &ChordSpec, recipe: &Recipe) -> String {
     }
     match spec.quality {
         ChordQuality::Major => {
-            if let Some(number) = natural_ext {
+            if let Some(number) = extension_number {
                 format!("major {number}")
-            } else if spec.extension.is_some() {
-                "major 7".to_owned()
             } else {
                 "major".to_owned()
             }
         }
         ChordQuality::Minor => {
-            if let Some(number) = natural_ext {
+            if let Some(number) = extension_number {
                 format!("minor {number}")
-            } else if spec.extension.is_some() {
-                "minor 7".to_owned()
             } else {
                 "minor".to_owned()
             }
         }
-        ChordQuality::DominantSeventh => natural_ext.map_or_else(
+        ChordQuality::DominantSeventh => extension_number.map_or_else(
             || "dominant 7".to_owned(),
             |number| format!("dominant {number}"),
         ),
-        ChordQuality::MajorSeventh => {
-            natural_ext.map_or_else(|| "major 7".to_owned(), |number| format!("major {number}"))
-        }
-        ChordQuality::MinorSeventh => {
-            natural_ext.map_or_else(|| "minor 7".to_owned(), |number| format!("minor {number}"))
-        }
-        ChordQuality::MinorMajorSeventh => natural_ext.map_or_else(
+        ChordQuality::MajorSeventh => extension_number
+            .map_or_else(|| "major 7".to_owned(), |number| format!("major {number}")),
+        ChordQuality::MinorSeventh => extension_number
+            .map_or_else(|| "minor 7".to_owned(), |number| format!("minor {number}")),
+        ChordQuality::MinorMajorSeventh => extension_number.map_or_else(
             || "minor-major 7".to_owned(),
             |number| format!("minor-major {number}"),
         ),
-        ChordQuality::HalfDiminishedSeventh => natural_ext.map_or_else(
+        ChordQuality::HalfDiminishedSeventh => extension_number.map_or_else(
             || "half-diminished 7".to_owned(),
             |number| format!("half-diminished {number}"),
         ),
-        ChordQuality::DiminishedSeventh => natural_ext.map_or_else(
+        ChordQuality::DiminishedSeventh => extension_number.map_or_else(
             || "diminished 7".to_owned(),
             |number| format!("diminished {number}"),
         ),
@@ -2616,13 +2604,7 @@ fn quality_words(spec: &ChordSpec, recipe: &Recipe) -> String {
     }
 }
 
-fn readable_name(
-    spec: &ChordSpec,
-    recipe: &Recipe,
-    root: Root,
-    bass: SpelledPitchClass,
-    ascii: bool,
-) -> String {
+fn readable_name(spec: &ChordSpec, root: Root, bass: SpelledPitchClass, ascii: bool) -> String {
     let mut text = format!(
         "{} {}",
         if ascii {
@@ -2630,7 +2612,7 @@ fn readable_name(
         } else {
             root.name()
         },
-        quality_words(spec, recipe)
+        quality_words(spec)
     );
     for alteration in &spec.alterations {
         text.push(' ');
@@ -2691,12 +2673,8 @@ fn alternate_quality_suffix(spec: &ChordSpec) -> Option<&'static str> {
     }
 }
 
-fn build_names(
-    spec: &ChordSpec,
-    recipe: &Recipe,
-    bass: SpelledPitchClass,
-) -> (String, Vec<String>) {
-    let symbol = render_symbol_with_root(spec, recipe, spec.root, bass, false);
+fn build_names(spec: &ChordSpec, bass: SpelledPitchClass) -> (String, Vec<String>) {
+    let symbol = render_symbol_with_root(spec, spec.root, bass, false);
     let mut aliases = Vec::new();
     let push = |candidate: String, aliases: &mut Vec<String>| {
         if !candidate.is_empty() && candidate != symbol && !aliases.contains(&candidate) {
@@ -2704,14 +2682,8 @@ fn build_names(
         }
     };
     push(ascii_symbol(&symbol), &mut aliases);
-    push(
-        readable_name(spec, recipe, spec.root, bass, false),
-        &mut aliases,
-    );
-    push(
-        readable_name(spec, recipe, spec.root, bass, true),
-        &mut aliases,
-    );
+    push(readable_name(spec, spec.root, bass, false), &mut aliases);
+    push(readable_name(spec, spec.root, bass, true), &mut aliases);
     if let Some(alternate) = alternate_quality_suffix(spec) {
         let slash = if bass.pitch_class() != spec.root.pitch_class() {
             format!("/{}", bass.name())
@@ -2729,24 +2701,18 @@ fn build_names(
         && spec.omissions.is_empty()
         && !is_six_nine(spec)
     {
-        let parenthesized = render_symbol_with_root(spec, recipe, spec.root, bass, true);
+        let parenthesized = render_symbol_with_root(spec, spec.root, bass, true);
         push(parenthesized, &mut aliases);
     }
     if let Some(enharmonic) = spec.root.enharmonic() {
         push(
-            render_symbol_with_root(spec, recipe, enharmonic, bass, false),
+            render_symbol_with_root(spec, enharmonic, bass, false),
             &mut aliases,
         );
-        let enh_symbol = render_symbol_with_root(spec, recipe, enharmonic, bass, false);
+        let enh_symbol = render_symbol_with_root(spec, enharmonic, bass, false);
         push(ascii_symbol(&enh_symbol), &mut aliases);
-        push(
-            readable_name(spec, recipe, enharmonic, bass, false),
-            &mut aliases,
-        );
-        push(
-            readable_name(spec, recipe, enharmonic, bass, true),
-            &mut aliases,
-        );
+        push(readable_name(spec, enharmonic, bass, false), &mut aliases);
+        push(readable_name(spec, enharmonic, bass, true), &mut aliases);
     }
     (symbol, aliases)
 }
@@ -2839,7 +2805,7 @@ pub fn resolve(spec: &ChordSpec) -> ChordResolution {
             )],
         );
     };
-    let (name, aliases) = build_names(spec, &recipe, bass_pitch);
+    let (name, aliases) = build_names(spec, bass_pitch);
     let out_of_range = notes
         .iter()
         .find(|note| note.checked_midi().is_none())
