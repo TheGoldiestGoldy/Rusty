@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "1c395fccd6db55fea40884646c8d87bfbc23e745536a3ca8c4d1c5a5cb94a22a",
-  "as_of": "2026-12-19T05:45:25+00:00",
+  "snapshot_sha256": "2f6417c06fbd3b8c2de0c4a76d4bf4586f82f34c1ca6c2dcd3268d76f99ce462",
+  "as_of": "2026-12-19T06:03:26+00:00",
   "main": "a5939ab8e21d7f45ce4a31d988fa3fe151ee1d28",
   "legend": [
     [
@@ -326,6 +326,10 @@
     ],
     [
       "Dec 19 05:45",
+      "#E49FF5"
+    ],
+    [
+      "Dec 19 06:03",
       "#FF9B54"
     ]
   ],
@@ -855,7 +859,7 @@
       "title": "Qualify clock sync, Link and MPE",
       "now": 50,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "56": 25,
