@@ -117,7 +117,7 @@ Implemented in `crates/daw-core/src/sfz.rs` and `crates/daw-engine/src/multisamp
 
 ## Slice 7 - 400-D review repair (19 December 2026): controller defaults, overrides and extended amounts
 
-Implemented at commit `a1e140c6d25de2d8e933673cac18ed5a89c566ff` on draft PR #208, repairing the three independent-review findings. `rusty-sfz-check` was rebuilt at that commit and all 379 catalogued patches were rerun with the same fixed phrase (no phrase change, no `--render`).
+Implemented at commit `1c953b1174d39d247ecb9863c4de17cb6e0e3ab6` on top of current main `14329d562b85f4c0aff6f44a795413c5a35db71a` (PR #208 had merged old slice 1 at `9107890` before this repair arrived; the repair commits are preserved on the old branch and rebased onto current main for the follow-up draft PR). `rusty-sfz-check` was rebuilt at that commit and all 379 catalogued patches were rerun with the same fixed phrase (no phrase change, no `--render`).
 
 - **Transport controller defaults:** transport Stop/Seek now restores the loaded SFZ `set_ccN` state after the graph's rest-controller pass, so controller-gated and amplitude-modulated regions keep playing. Arrangement controller chase still overrides any controller lane it owns at the playhead; tested through real engine Stop and Seek plus a chasing arrangement lane.
 - **Modulation inheritance:** repeated or inherited `amplitude_onccN`/`pan_onccN` declarations replace the earlier amount for the same controller instead of stacking a second source (matching sfizz's `processGenericCc` connection lookup).
