@@ -1116,7 +1116,7 @@ mod settings_tests {
     fn plugin_roots_are_shared_and_deduplicated() {
         let home = Path::new("/home/test");
         let user = vec![PathBuf::from("/home/test/.clap"), PathBuf::from("/opt/plugins")];
-        let roots = plugin_scan_roots_from(home, Some("/x/clap".into()), &user);
+        let roots = plugin_scan_roots_from(Some(home), Some("/x/clap".into()), &user);
         assert_eq!(roots.iter().filter(|root| root.path == Path::new("/home/test/.clap")).count(), 1);
         assert!(roots.iter().any(|root| root.path == Path::new("/x/clap") && !root.user));
         let opt = roots.iter().find(|root| root.path == Path::new("/opt/plugins")).unwrap();

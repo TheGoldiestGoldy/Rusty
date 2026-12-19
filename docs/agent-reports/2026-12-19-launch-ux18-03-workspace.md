@@ -48,6 +48,7 @@ The 050 limits are retained: offline export still uses resident PCM, read-ahead 
 ## 4. Known issues and limitations
 
 - Hidden-bundle identity is the exact canonical bundle path resolved at scan time. A bundle moved elsewhere appears again until it is hidden there, and the default predicate only matches the standard `~/.clap` location.
+- With HOME unset, empty or relative, the home-relative plug-in folders are skipped instead of resolving against the working directory; `CLAP_PATH` and user folders still scan, and no default exclusion is invented.
 - A project opened with an older saved resident streaming preference still loads resident by design; `RUSTIE_STREAMING=1` overrides it for one run, and the settings page states which mode the loader uses.
 - The Session L-key behaviour noted by the H11 replay (L stayed off after pointer Off) is unchanged by this brief; the toolbar captures and tests compare existing behaviour rather than claiming a fix.
 - The toolbar row is wider at some widths, so the OLED scene breakpoint moved from 1884 to a measured 1864 px; every old and new boundary width is asserted.

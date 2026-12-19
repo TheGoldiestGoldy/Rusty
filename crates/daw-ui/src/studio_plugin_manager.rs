@@ -29,6 +29,18 @@ fn separate_bundle_identity(home: &Path) -> PathBuf {
     PluginManager::key(&home.join(".clap").join("Autonatural.clap"))
 }
 
+/// A home directory value: always absolute, or absent. A missing, empty or
+/// relative HOME must never make `.clap` relative to the current directory.
+fn home_path(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let home = PathBuf::from(value?);
+    home.is_absolute().then_some(home)
+}
+
+/// The one home resolution shared by plug-in policy, scan roots and rescan.
+fn home_directory() -> Option<PathBuf> {
+    home_path(std::env::var_os("HOME").as_deref())
+}
+
 #[derive(Default)]
 struct PluginManager {
     open: bool,
@@ -40,6 +52,8 @@ struct PluginManager {
     /// blocklist so an older build can still read `plugin-policy.json`.
     hidden: HiddenBundles,
     shown: HiddenBundles,
+    /// Home resolved once at load. Scan-time identity uses this same value.
+    home: Option<PathBuf>,
     /// Exact identity of the separate expansion's bundle, refreshed from
     /// each installed scan so aliases and later installs stay consistent.
     separate_identity: Option<PathBuf>,
@@ -53,13 +67,12 @@ struct PluginManager {
 
 impl PluginManager {
     fn load(config_dir: Option<&Path>) -> Self {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        Self::load_for(config_dir, &home)
+        Self::load_for(config_dir, home_directory().as_deref())
     }
 
     /// Load both preferences for an explicit home directory, so a
     /// disposable profile is testable without changing the process.
-    fn load_for(config_dir: Option<&Path>, home: &Path) -> Self {
+    fn load_for(config_dir: Option<&Path>, home: Option<&Path>) -> Self {
         let (disabled, blocked) = read_pref(config_dir, PLUGIN_POLICY_PREF)
             .and_then(|text| serde_json::from_str::<(DisabledBundles, BlockedBundles)>(&text).ok())
             .unwrap_or_default();
@@ -72,7 +85,8 @@ impl PluginManager {
             blocked,
             hidden,
             shown,
-            separate_identity: Some(separate_bundle_identity(home)),
+            home: home.map(Path::to_owned),
+            separate_identity: home.map(separate_bundle_identity),
             ..Self::default()
         }
     }
@@ -183,15 +197,19 @@ impl Studio {
             .collect();
         self.plugin_paths = paths;
         // The separate bundle's identity follows the same aliases as the
-        // scan, so a bundle installed later in this run is still excluded.
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let installed = home.join(".clap").join("Autonatural.clap");
-        self.plugin_manager.separate_identity = Some(
-            self.plugin_identities
-                .get(&installed)
-                .cloned()
-                .unwrap_or_else(|| PluginManager::key(&installed)),
-        );
+        // scan, from the home resolved at load, so a bundle installed later
+        // in this run is still excluded.
+        self.plugin_manager.separate_identity = self
+            .plugin_manager
+            .home
+            .clone()
+            .map(|home| home.join(".clap").join("Autonatural.clap"))
+            .map(|installed| {
+                self.plugin_identities
+                    .get(&installed)
+                    .cloned()
+                    .unwrap_or_else(|| PluginManager::key(&installed))
+            });
     }
 
     /// Cached exact identity of a discovered bundle. Never canonicalizes.
@@ -485,7 +503,7 @@ mod plugin_manager_tests {
                 studio.sample_roots.clear();
                 studio.settings.config_dir = Some(config.to_owned());
                 // A fresh process reads the policy from this profile.
-                studio.plugin_manager = PluginManager::load_for(Some(config), &home);
+                studio.plugin_manager = PluginManager::load_for(Some(config), Some(&home));
                 studio.refresh_library();
                 studio
             };
@@ -575,6 +593,24 @@ mod plugin_manager_tests {
     }
 
     #[test]
+    fn no_home_keeps_plugin_paths_absolute_and_excludes_nothing() {
+        use std::ffi::OsStr;
+        // Unset, empty and relative HOME values are not a home.
+        assert_eq!(home_path(None), None);
+        assert_eq!(home_path(Some(OsStr::new(""))), None);
+        assert_eq!(home_path(Some(OsStr::new("relative/home"))), None);
+        assert_eq!(home_path(Some(OsStr::new("/home/someone"))), Some(PathBuf::from("/home/someone")));
+        // The standard folders are skipped, while CLAP_PATH still scans and
+        // no root ever becomes relative to the current directory.
+        let roots = plugin_scan_roots_from(None, Some("/private/clap".into()), &[]);
+        assert!(roots.iter().all(|root| root.path.is_absolute()), "{roots:?}");
+        assert!(roots.iter().any(|root| root.path == Path::new("/private/clap")));
+        // No default exclusion is invented from the current directory.
+        let manager = PluginManager::load_for(None, None);
+        assert!(manager.visible(Path::new("/private/clap/Anything.clap")));
+    }
+
+    #[test]
     fn hiding_keeps_the_rollback_policy_readable_and_is_reversible() {
         let root = std::env::temp_dir().join(format!("rusty-plugin-visibility-prefs-{}", std::process::id()));
         let home = root.join("home");
@@ -587,7 +623,7 @@ mod plugin_manager_tests {
             [(crashed.clone(), "worker exited".to_owned())].into_iter().collect::<BlockedBundles>(),
         )).unwrap();
         fs::write(root.join(PLUGIN_POLICY_PREF), &pair).unwrap();
-        let mut manager = PluginManager::load_for(Some(&root), &home);
+        let mut manager = PluginManager::load_for(Some(&root), Some(&home));
         let separate = home.join(".clap/Autonatural.clap");
         assert!(!manager.visible(&separate), "excluded by default");
         manager.set_hidden(&separate, false);
@@ -599,11 +635,11 @@ mod plugin_manager_tests {
         assert_eq!(rollback_disabled, [disabled].into_iter().collect::<DisabledBundles>());
         assert_eq!(rollback_blocked.get(&crashed).map(String::as_str), Some("worker exited"));
         // Show and Hide both persist.
-        let mut restored = PluginManager::load_for(Some(&root), &home);
+        let mut restored = PluginManager::load_for(Some(&root), Some(&home));
         assert!(restored.visible(&separate));
         restored.set_hidden(&separate, true);
         restored.save_visibility(Some(&root)).unwrap();
-        assert!(!PluginManager::load_for(Some(&root), &home).visible(&separate));
+        assert!(!PluginManager::load_for(Some(&root), Some(&home)).visible(&separate));
         fs::remove_dir_all(&root).unwrap();
     }
 
