@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "4417db747f9f70c868e77cdfdd9e58a26d6cb6256c27eccac98d5bca8815618b",
-  "as_of": "2026-12-19T18:18:01+00:00",
+  "snapshot_sha256": "13eba477cb7562beaf47b7b02bd1891a49016f56f1f222fad99ec6307ba2d385",
+  "as_of": "2026-12-19T18:40:24+00:00",
   "main": "a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f",
   "legend": [
     [
@@ -342,6 +342,10 @@
     ],
     [
       "Dec 19 18:18",
+      "#E37FC1"
+    ],
+    [
+      "Dec 19 18:40",
       "#FF9B54"
     ]
   ],
@@ -701,7 +705,7 @@
       "now": 75,
       "delta": 0,
       "updated": true,
-      "stage": "draft",
+      "stage": "issue",
       "segments": {
         "39": 75
       }
@@ -871,7 +875,7 @@
       "title": "Qualify clock sync, Link and MPE",
       "now": 50,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "56": 25,
@@ -918,7 +922,7 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {}
     },
