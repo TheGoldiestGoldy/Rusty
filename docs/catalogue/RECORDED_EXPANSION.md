@@ -6,7 +6,7 @@ Why so few of the new patches count: 19 of the 22 packs use SFZ opcodes the mult
 
 ## Verified baseline
 
-`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and candidate and rejected patch counts. It also lists the nine excluded rows (five rejected by the 400-A audit, four skipped because upstream ships no samples) with their reasons. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`. 
+`docs/catalogue/recorded-baseline-v1.json` lists every installed pack with its pinned revision, licence, `pack.json` and `index.json` SHA-256, installed bytes, and candidate and rejected patch counts. It also lists every non-candidate row with its reasons (currently 89 non-candidate patches plus four skipped upstream instruments) as derived from the current catalogue and acceptance files. Regenerate or check it with `python3 tools/content/rusty_baseline_ledger.py --check docs/catalogue/recorded-baseline-v1.json`.
 
 ## Gaps by family (candidate patches)
 
