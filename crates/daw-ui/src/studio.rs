@@ -4412,6 +4412,12 @@ impl Studio {
     /// Return whether the project opened writable.
     /// Nonfatal repair warnings still go to the footer.
     fn load_project_path(&mut self, path: PathBuf) -> bool {
+        self.open_project_for_viewing(path) && self.read_only.is_none()
+    }
+
+    /// The recovery dialog must close after a successful read-only open too.
+    /// Return whether the project was installed, independently of writability.
+    fn open_project_for_viewing(&mut self, path: PathBuf) -> bool {
         if self.new_project_prompt.is_some() || self.project_save_in_progress() {
             return false;
         }
@@ -4453,7 +4459,6 @@ impl Studio {
         }
         self.install_project(path, project, media, missing);
         self.write_own_lock();
-        let opened_writable = read_only.is_none();
         if let Some(reason) = read_only {
             let mut shown = reason.clone();
             for warning in &warnings {
@@ -4469,7 +4474,7 @@ impl Studio {
                 None => warnings,
             });
         }
-        opened_writable
+        true
     }
 
     /// Resolve portable frozen media and the earlier writer's project-prefixed paths.

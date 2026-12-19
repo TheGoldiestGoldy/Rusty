@@ -1,5 +1,11 @@
 # Rusty changelog
 
+## 18 December 2026 · Recover Session
+
+- Select an interrupted session to see its project, path, age and available actions. If the newest autosave is damaged, Rusty identifies the earlier valid copy before you recover.
+- Tab moves between rows and actions. Enter selects the focused row or activates the focused key. Escape closes the list for this run.
+- Recover & Save As requires a fresh project destination. Cancelling leaves the selected session available. Opening a copy returns to the editor and leaves other sessions recoverable.
+
 ## 18 December 2026 · A first song from an empty start
 
 - Without a configured default template, launch opens an empty project: no demo tracks, clips or notes, with Master ready. The demo song is an explicit choice (File → open demo song, or `--demo`), and a default template selected in Settings → General still opens at launch.

@@ -156,6 +156,202 @@ mod backup_tests {
         fs::write(dir.join("session.lock"), serde_json::to_vec(&lock.to_json()).unwrap()).unwrap();
     }
 
+    fn recovery_frame(studio: &mut Studio, ctx: &egui::Context, key: Option<egui::Key>) -> Vec<String> {
+        let events = key.into_iter().map(|key| egui::Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }).collect();
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            events, ..Default::default()
+        }, |ctx| studio.sessions_window(ctx));
+        output.shapes.into_iter().filter_map(|s| match s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn recovery_dialog_reports_older_valid_copy_and_escape_preserves_both_files() {
+        let root = profile("recovery-damaged");
+        let mut studio = studio_in(&root);
+        let dir = studio.autosaves_root().join("broken");
+        write_lock_file(&dir, &lock(u32::MAX, 1, "Sketch", None));
+        let valid = bytes_of(&project_named("Sketch", 2));
+        let path = write_autosave(&dir, &valid, 100, 5).unwrap();
+        let broken = dir.join("autosave-200.rusty");
+        fs::write(&broken, b"partial").unwrap();
+        let original_lock = fs::read(dir.join("session.lock")).unwrap();
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        recovery_frame(&mut studio, &ctx, None);
+        let labels = recovery_frame(&mut studio, &ctx, None);
+        assert!(labels.iter().any(|s| s == "newest damaged"), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("earlier valid autosave")), "{labels:?}");
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
+        assert!(!studio.show_sessions);
+        assert_eq!(fs::read(path).unwrap(), valid);
+        assert_eq!(fs::read(broken).unwrap(), b"partial");
+        assert_eq!(fs::read(dir.join("session.lock")).unwrap(), original_lock);
+        studio.refresh_sessions();
+        assert!(studio.show_sessions);
+        assert_eq!(studio.pending_sessions[0].newest.as_ref().unwrap().written, 100);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_dialog_tabs_between_sessions_without_acting_on_the_previous_one() {
+        let root = profile("recovery-keyboard");
+        let mut studio = studio_in(&root);
+        let stale = studio.autosaves_root().join("closed");
+        let live = studio.autosaves_root().join("running");
+        let mut old = lock(u32::MAX, 1, "Closed", None);
+        old.written = 200;
+        write_lock_file(&stale, &old);
+        let backup = write_autosave(&stale, &bytes_of(&project_named("Closed", 1)), 200, 5).unwrap();
+        let parent = std::os::unix::process::parent_id();
+        let mut owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
+        owner.written = 100;
+        write_lock_file(&live, &owner);
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        let previous = egui::Id::new("workspace");
+        ctx.memory_mut(|m| m.request_focus(previous));
+        recovery_frame(&mut studio, &ctx, None);
+        recovery_frame(&mut studio, &ctx, None);
+        let first = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first, previous);
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Tab));
+        assert_ne!(ctx.memory(|m| m.focused()), Some(first));
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Enter));
+        let labels = recovery_frame(&mut studio, &ctx, None);
+        assert!(labels.iter().any(|s| s == "open in another window"), "{labels:?}");
+        assert!(!labels.iter().any(|s| matches!(s.as_str(), "RECOVER" | "DISCARD" | "OPEN READ-ONLY")));
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Escape));
+        assert!(!studio.show_sessions);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(previous));
+        assert_eq!(read_session_lock(&stale), Some(old));
+        assert_eq!(read_session_lock(&live), Some(owner));
+        assert!(backup.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_dialog_keeps_focus_in_the_modal_and_enter_dismisses_only_its_row() {
+        let root = profile("recovery-key-dismiss");
+        let mut studio = studio_in(&root);
+        let parent = std::os::unix::process::parent_id();
+        let owner = lock(parent, process_start_time(parent).unwrap(), "Live", None);
+        let live = studio.autosaves_root().join("live");
+        write_lock_file(&live, &owner);
+        studio.refresh_sessions();
+        let ctx = eg_test_context();
+        recovery_frame(&mut studio, &ctx, None);
+        recovery_frame(&mut studio, &ctx, None);
+        let row = ctx.memory(|m| m.focused()).unwrap();
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Tab));
+        let dismiss = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(dismiss, row);
+        recovery_frame(&mut studio, &ctx, Some(egui::Key::Enter));
+        assert!(!studio.show_sessions);
+        assert!(studio.pending_sessions.is_empty());
+        assert_eq!(read_session_lock(&live), Some(owner));
+        studio.refresh_sessions();
+        assert_eq!(studio.pending_sessions.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_save_as_never_overwrites_the_current_project_or_releases_its_live_lock() {
+        let root = profile("recovery-protect-current");
+        let target = root.join("Live/Live.rusty");
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        let original = bytes_of(&project_named("Live", 1));
+        fs::write(&target, &original).unwrap();
+        let mut studio = studio_in(&root);
+        let live = studio.autosaves_root().join("live");
+        let pid = std::os::unix::process::parent_id();
+        let owner = lock(pid, process_start_time(pid).unwrap(), "Live", Some(target.clone()));
+        write_lock_file(&live, &owner);
+        let old_dir = studio.autosaves_root().join("interrupted");
+        let old = lock(u32::MAX, 1, "Sketch", None);
+        write_lock_file(&old_dir, &old);
+        let backup = bytes_of(&project_named("Sketch", 3));
+        let path = write_autosave(&old_dir, &backup, 100, 5).unwrap();
+        let sessions = scan_sessions(&studio.autosaves_root());
+        studio.open_session_read_only(sessions.iter().find(|s| s.live).unwrap());
+        assert_eq!(studio.project_path.as_ref(), Some(&target));
+        assert!(studio.read_only.is_some());
+        let interrupted = sessions.iter().find(|s| !s.live).unwrap();
+        studio.recover_session_to(interrupted, &root.join("Live.rusty"));
+        studio.wait_for_save();
+        assert_eq!(fs::read(&target).unwrap(), original, "the current live file changed");
+        assert_eq!(read_session_lock(&live), Some(owner));
+        assert_eq!(read_session_lock(&old_dir), Some(old));
+        assert_eq!(fs::read(&path).unwrap(), backup);
+        assert!(studio.error.as_deref().is_some_and(|e| e.contains("new project folder")));
+        assert!(studio.read_only.is_some());
+        assert_eq!(studio.project.name, "Live");
+        // A writable project supplied at startup must also be protected.
+        studio.read_only = None;
+        assert!(!studio.recover_session_to(interrupted, &target));
+        assert_eq!(studio.project_path.as_ref(), Some(&target));
+        assert_eq!(fs::read(&target).unwrap(), original);
+        assert!(studio.recover_session_to(interrupted, &root.join("Safe.rusty")));
+        studio.wait_for_save();
+        assert_eq!(studio.project.name, "Sketch");
+        assert!(root.join("Safe/Safe.rusty").is_file());
+        assert_eq!(fs::read(target).unwrap(), original);
+        assert_eq!(fs::read(path).unwrap(), backup);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn future_session(root: &Path) -> (Studio, StaleSession, Vec<u8>) {
+        let studio = studio_in(root);
+        let mut data: serde_json::Value = serde_json::from_slice(&bytes_of(&project_named("Future", 1))).unwrap();
+        data["schema_version"] = 99.into();
+        data["future_field"] = "preserve".into();
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let target = root.join("Future.rusty");
+        fs::write(&target, &bytes).unwrap();
+        let dir = studio.autosaves_root().join("foreign");
+        write_lock_file(&dir, &lock(u32::MAX, 1, "Future", Some(target)));
+        write_autosave(&dir, &bytes, 200, 5).unwrap();
+        let session = scan_sessions(&studio.autosaves_root()).pop().unwrap();
+        (studio, session, bytes)
+    }
+
+    #[test]
+    fn recovery_newer_saved_project_opens_read_only_without_losing_the_live_lock() {
+        let root = profile("future-owner");
+        let (mut studio, mut session, bytes) = future_session(&root);
+        let parent = std::os::unix::process::parent_id();
+        session.lock.pid = parent;
+        session.lock.start_time = process_start_time(parent).unwrap();
+        session.live = true;
+        write_lock_file(&session.dir, &session.lock);
+        assert!(studio.open_session_read_only(&session), "viewing must close the modal");
+        assert!(studio.read_only.as_deref().unwrap().contains("newer Rusty"));
+        assert_eq!(fs::read(session.lock.path.as_ref().unwrap()).unwrap(), bytes);
+        assert_eq!(read_session_lock(&session.dir).as_ref(), Some(&session.lock));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recovery_newer_backup_can_be_viewed_without_saving_or_forgetting_it() {
+        let root = profile("future-backup");
+        let (mut studio, session, bytes) = future_session(&root);
+        assert!(session.can_recover() && !session.can_save_as());
+        assert!(session.recovery_detail(300).1.contains("read-only"));
+        assert!(studio.recover_session_to(&session, &root.join("Other.rusty")));
+        assert!(studio.save_job.is_none());
+        assert!(!root.join("Other/Other.rusty").exists());
+        assert_eq!(studio.project.name, "Future");
+        assert!(studio.read_only.as_deref().unwrap().contains("newer Rusty"));
+        assert_eq!(read_session_lock(&session.dir).as_ref(), Some(&session.lock));
+        assert_eq!(fs::read(&session.newest.as_ref().unwrap().path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_stale_lock_is_recoverable_and_a_live_one_is_not() {
         let root = profile("locks");
@@ -520,7 +716,7 @@ mod backup_tests {
         probe.project_path = Some(saved.clone());
         let dir = probe.autosave_dir();
         write_lock_file(&dir, &owner);
-        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, live: true };
+        let session = StaleSession { dir: dir.clone(), lock: owner.clone(), newest: None, newer_damaged: false, live: true };
         studio.open_session_read_only(&session);
         assert!(studio.error.as_deref().unwrap().contains("key range 80..=72"));
         assert!(studio.error.as_deref().unwrap().contains("unavailable"));
