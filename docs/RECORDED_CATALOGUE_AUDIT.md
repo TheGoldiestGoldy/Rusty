@@ -105,3 +105,12 @@ All three files are committed under `docs/catalogue/`, contain no host paths and
 3. Decoded bytes are an estimate (header duration x channels x 2 bytes); the checker's measured `memory_mb` is in the acceptance file's `measured` block for comparison. The Rust loader may resample.
 4. The 3-patch guitars family and the absence of strings or winds beyond VSCO and VCSL are content gaps to report, not to hide.
 5. No independent review has been run yet; no merge or install has happened; no one has listened to any patch.
+
+## Slice 6 - 400-D slice 1 (19 December 2026): CC conditions and amp/pan
+
+Implemented in `crates/daw-core/src/sfz.rs` and `crates/daw-engine/src/multisample.rs`: `loccN`/`hiccN` conditions for every MIDI controller, `set_ccN` starting values, and `amplitude_onccN`/`pan_onccN` modulation at block boundaries, allocation free. Checker revision `9798f203939a7935423c25ff78da0b9aa8f82811`; all 379 catalogued patches were rerun with the same fixed phrase (no phrase change, no `--render`).
+
+- **`rusty-sfz-check`:** 374 ok / 5 failed -> **371 ok / 8 failed**. The three new failures are silence, not load errors: `karoryfer-pastabass/combo_platter.sfz`, `karoryfer-pastabass/spaghetti_combo.sfz` and `ixox-flute/Ixox Flute.sfz`. Their regions are gated by `loccN=1` conditions on controllers (CC91-96, flute CC vol) that the phrase never sends and that no `set_ccN` initialises, so the honest result is mapped silence. Previously Rusty ignored the condition and played them.
+- **Catalogue:** `patches_with_unsupported_opcodes` 84 -> **81**; 82 patch rows lost only CC-family names from their unsupported list. Static/checker opcode-list mismatches stayed at 72 patches (pre-existing scanner differences, none new).
+- **Acceptance:** 290 candidate / 61 needs_review / 28 rejected -> **290 candidate / 58 needs_review / 31 rejected**. No patch was recovered; no candidate was lost. `combo_platter` and `spaghetti_combo` were the only patches whose entire unsupported list was this family, and they cannot sound at default controller values.
+- **Limits:** the amplitude semantics follow sfizz (amplitude sources multiply; a controller at 0 silences the zone) and pan is additive. Controller modulation is applied per render block with no smoothing; `*_curveccN`/`*_smoothccN` remain unsupported. This is opcode support, not audible fidelity: no patch was listened to, and D-RI6 still applies.
