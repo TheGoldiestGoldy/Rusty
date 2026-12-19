@@ -34,7 +34,7 @@ silently**: the device panel lists every ignored opcode with how often it appear
 | Keyswitches | `sw_last`, `sw_lokey`, `sw_hikey`, `sw_default` | Supported |
 | Sustain pedal | `locc64`/`hicc64`, `on_locc64`/`on_hicc64` (pedal noises), CC64 hold | Supported |
 | CC conditions and defaults | `loccN`/`hiccN` for every controller (a region plays only while each controller is in range), `set_ccN` starting values (also feed CC7 volume, CC11 expression and the pedal state; restored on transport Stop/Seek, then an arrangement controller lane overrides any controller it chases) | Supported |
-| CC modulation | `amplitude_onccN` (sources multiply, like sfizz; a controller at 0 silences the zone), `pan_onccN`; a repeated or inherited declaration for the same controller and target replaces the earlier amount | Supported at block rate; `*_curveccN`, `*_smoothccN`, `*_stepccN` and other modulation targets are not |
+| CC modulation | `amplitude_onccN` (sources multiply, like sfizz; a controller at 0 silences the zone; negative amounts invert polarity), `pan_onccN`; a repeated or inherited declaration for the same controller and target replaces the earlier amount. Pathological combined amplitude modulation is limited to ±1,000,000× unity to keep its gain finite; it can still exceed full scale | Supported at block rate; `*_curveccN`, `*_smoothccN`, `*_stepccN` and other modulation targets are not |
 | Labels | `sw_label`, `group_label`, `region_label`, `master_label`, `global_label`, `label_ccN` | Accepted (names only, no effect on sound) |
 | Envelope mode | `ampeg_dynamic` | Accepted: envelopes never follow controllers here, so it changes nothing |
 | Polyphony | `polyphony` (instrument-wide, 8-144 voices) | Supported |
