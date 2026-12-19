@@ -66,7 +66,7 @@ All product edits are in the exclusive browser / dedicated cue paths; no reserve
 
 ## 6. Git and files
 
-- Branch `codex/rusty75-460`, base `14329d562b85f4c0aff6f44a795413c5a35db71a`, clean at pickup; tested commit/tree/PR recorded in `460/HANDOFF.md` and numbered brief at exit. No merge, install, chart write, owner message, successor dispatch, force push or chart change.
+- Branch `codex/rusty75-460`, base `14329d562b85f4c0aff6f44a795413c5a35db71a`, clean at pickup. Tested source commit `db36ac36211315dd0ed8e9293172134b25cd756f` (tree `3e08116b03797ca74fb73ee44bf7ee5406ee1674`), pushed and opened as draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/214 (later report-only commit may advance the head; product files unchanged). No merge, install, chart write, owner message, successor dispatch or force push.
 - Changed source files: `crates/daw-ui/src/{studio_browser.rs,studio_factory.rs,studio_library_dnd.rs,studio_library_index.rs,studio_native_devices.rs,studio_instruments.rs}`; report file this path; evidence under `master-plan-75-2026-12-19/460/evidence/`; handoff `460/HANDOFF.md`; brief resume handoff updated.
 - Independent review remains blocked by workspace credit exhaustion; **not retried or rotated**. Supervisor owns reviewer slot after capacity returns.
 
