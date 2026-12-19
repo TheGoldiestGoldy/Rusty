@@ -31,7 +31,7 @@ The captures are private desktop evidence kept with the launch evidence, not pub
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo +1.97.0 fmt --all -- --check` | Passed |
-| Rust tests | `xvfb-run cargo +1.97.0 test --workspace --locked` (private null ALSA, no Pulse/JACK, `RUST_MIN_STACK=16777216`) | 1895 passed / 0 failed / 52 ignored across 39 binaries |
+| Rust tests | `xvfb-run cargo +1.97.0 test --workspace --locked` (private null ALSA, no Pulse/JACK, `RUST_MIN_STACK=16777216`) | 1895 passed on the first head and 1896 passed on the repair head / 0 failed / 52 ignored across 39 binaries |
 | Clippy | `cargo +1.97.0 clippy --workspace --all-targets --locked -- -D warnings` | Passed |
 | Release | `cargo +1.97.0 build --release --locked -p daw-ui` | Passed |
 | Realtime allocation | `cargo +1.97.0 test -p daw-engine --release --locked --test rt_no_alloc` | 78 passed / 1 ignored |
