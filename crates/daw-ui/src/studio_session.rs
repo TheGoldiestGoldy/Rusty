@@ -485,7 +485,6 @@ impl Studio {
             enter,
             enter_down,
             shift,
-            digits,
         ) = ui.input(|input| {
             (
                 input.key_pressed(egui::Key::ArrowLeft),
@@ -495,20 +494,22 @@ impl Studio {
                 input.key_pressed(egui::Key::Enter),
                 input.key_down(egui::Key::Enter),
                 input.modifiers.shift,
-                [
-                    egui::Key::Num1,
-                    egui::Key::Num2,
-                    egui::Key::Num3,
-                    egui::Key::Num4,
-                    egui::Key::Num5,
-                    egui::Key::Num6,
-                    egui::Key::Num7,
-                    egui::Key::Num8,
-                    egui::Key::Num9,
-                ]
-                .map(|key| input.key_pressed(key)),
             )
         });
+        // A digit remapped to a computer-MIDI note is a performance key, not
+        // a scene launch.
+        let digits = [
+            egui::Key::Num1,
+            egui::Key::Num2,
+            egui::Key::Num3,
+            egui::Key::Num4,
+            egui::Key::Num5,
+            egui::Key::Num6,
+            egui::Key::Num7,
+            egui::Key::Num8,
+            egui::Key::Num9,
+        ]
+        .map(|key| ui.input(|input| input.key_pressed(key)) && !self.computer_keyboard_owns_key(key));
         if left {
             self.move_session_slot(-1, 0);
         }
@@ -1682,6 +1683,20 @@ mod piano_tests {
             studio.session_scene.map(|(scene, _)| scene),
             Some(3),
             "number keys launch scenes 1-9"
+        );
+        // Remapping a note to the 3 key makes it a performance key: it must
+        // not also launch scene 3 while computer MIDI keys are on.
+        studio.computer_keyboard = true;
+        studio.computer_keyboard_assign(0, egui::Key::Num3).unwrap();
+        studio.session_scene = None;
+        frame(&mut studio, vec![key_event(egui::Key::Num3, plain, true)]);
+        assert_eq!(studio.session_scene, None, "a remapped note digit is not a scene launch");
+        studio.computer_keyboard = false;
+        frame(&mut studio, vec![key_event(egui::Key::Num3, plain, true)]);
+        assert_eq!(
+            studio.session_scene.map(|(scene, _)| scene),
+            Some(3),
+            "digits launch scenes again when computer keys are off"
         );
     }
 

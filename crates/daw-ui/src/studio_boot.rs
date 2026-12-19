@@ -1516,6 +1516,7 @@ impl eframe::App for RustyApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         // A Save still running on its thread finishes before the app quits.
         if let AppPhase::Running(studio) = &mut self.phase {
+            studio.computer_keyboard_release_all();
             studio.midi_close_outputs();
             // A New Project waiting on a save must not start while quitting.
             studio.pending_after_save = None;

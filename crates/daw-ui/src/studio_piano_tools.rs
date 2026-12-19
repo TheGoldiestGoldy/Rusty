@@ -700,7 +700,7 @@ impl Studio {
             Key::Num9,
         ]
         .into_iter()
-        .position(held);
+        .position(|key| held(key) && !self.computer_keyboard_owns_key(key));
         let command = modifiers.command && !modifiers.alt;
         // Ctrl/Cmd with either arrow pair moves by an octave; plain Up/Down by a semitone.
         // Alt keeps the established arrow time nudge, and Shift keeps its
@@ -719,7 +719,10 @@ impl Studio {
         let delete = !modifiers.any() && (held(Key::Delete) || held(Key::Backspace));
         let delete_key = !modifiers.command && (held(Key::Delete) || held(Key::Backspace));
         let select_all = command && !modifiers.shift && held(Key::A);
-        let duplicate = plain && held(Key::D);
+        // A computer-MIDI performance key (for example default D) plays its
+        // note instead of opening quantize or duplicating the selection.
+        let duplicate = plain && held(Key::D) && !self.computer_keyboard_owns_key(Key::D);
+        let quantize = plain && held(Key::Q) && !self.computer_keyboard_owns_key(Key::Q);
         let note_command = delete_key
             || select_all
             || duplicate
@@ -728,7 +731,7 @@ impl Studio {
             || transpose != 0
             || time_nudge
             || plain && velocity.is_some()
-            || plain && held(Key::Q)
+            || quantize
             || plain && held(Key::Escape) && self.piano_stamp.is_some();
         // Floating windows leave an exposed, focused MIDI editor owning its
         // destructive keys so raw Cut/Delete cannot reach the parent clip.
@@ -769,7 +772,7 @@ impl Studio {
             self.piano_stamp = None;
             return true;
         }
-        if plain && held(Key::Q) {
+        if quantize {
             self.open_piano_tool(
                 clip_id,
                 PianoToolDialog::Transform(PianoTool::Quantize(self.piano_quantize)),
@@ -2240,6 +2243,42 @@ mod piano_tool_tests {
             studio.piano_tool_dialog,
             Some((4, PianoToolDialog::Transform(PianoTool::Quantize(_))))
         ));
+    }
+
+    #[test]
+    fn computer_midi_keys_keep_d_and_remapped_q_for_performance_in_the_piano_roll() {
+        use egui::{Key, Modifiers};
+        let mut studio = studio_with_open_clips();
+        studio.piano_keyboard_focus = true;
+        studio.select_note(FIRST, false);
+        let before = studio.project.clone();
+        studio.computer_keyboard = true;
+        let press = |studio: &mut Studio, key: Key| {
+            let ctx = eg_test_context();
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers: Modifiers::NONE,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| assert!(!studio.handle_piano_shortcut(ctx)),
+            );
+        };
+        // Default D plays E; it must not duplicate the selected note.
+        press(&mut studio, Key::D);
+        assert_eq!(studio.project, before);
+        assert!(studio.piano_tool_dialog.is_none());
+        // Remap one note to Q; quantize must not open while Q is a note key.
+        studio.computer_keyboard_assign(5, Key::Q).unwrap();
+        press(&mut studio, Key::Q);
+        assert_eq!(studio.project, before);
+        assert!(studio.piano_tool_dialog.is_none());
     }
 
     #[test]

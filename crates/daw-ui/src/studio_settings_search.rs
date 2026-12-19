@@ -41,6 +41,11 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (Devices, "midi input", "choose or disconnect the midi keyboard used for live input."),
         (Devices, "all notes off", "release every held midi note."),
         (Devices, "open device window", "open the instrument editors, including soundfont and LNF-1."),
+        (Midi, "computer keyboard", "play the selected midi track from the computer keys: white a s d f g h j k, black w e t y u. z/x octave, c/v velocity. k turns it on, and plays the top c while it is on."),
+        (Midi, "octave", "shift the computer keyboard one octave with z and x, or the buttons on the midi page."),
+        (Midi, "velocity", "set the strength of new computer-key notes with c and v, or the control on the midi page."),
+        (Midi, "key layout", "reassign which computer key plays each note for a non-us layout, or reset it."),
+        (Midi, "midi learn", "arm a target, move a hardware control on a remote-enabled port, then unlearn or change it in the mapping list."),
         (Plugins, "scan now", "rescan configured folders for clap, vst3, vst2 and lv2 plug-ins."),
         (Plugins, "add folder", "add your own folder to the plug-in scan."),
         (Plugins, "scan report", "check the number of plug-ins found, by format."),
@@ -74,6 +79,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("piano roll 1–9", "set the selected notes to 10–90% of maximum midi velocity."),
     ("piano roll ctrl+a / delete", "select all visible editable notes / delete selected notes."),
     ("[ / ]", "change the octave of the instrument rack's typing keyboard."),
+    ("k / z x / c v", "computer midi keyboard: turn it on (k) / octave / velocity while it is on."),
     ("escape", "close the startup page or cancel an open editor dialog."),
 ];
 
@@ -332,6 +338,20 @@ mod tests {
             entry.title == "media budget"
                 && entry.destination == Destination::Setting(SettingsSection::Audio, Some("media budget"))
         }));
+    }
+
+    #[test]
+    fn settings_search_finds_the_midi_computer_keyboard_page() {
+        let entry = SEARCH.entries[SEARCH.find("computer keyboard")[0]];
+        assert_eq!(
+            entry.destination,
+            Destination::Setting(SettingsSection::Midi, Some("computer keyboard"))
+        );
+        let layout = SEARCH.entries[SEARCH.find("key layout")[0]];
+        assert_eq!(
+            layout.destination,
+            Destination::Setting(SettingsSection::Midi, Some("key layout"))
+        );
     }
 
     #[test]
