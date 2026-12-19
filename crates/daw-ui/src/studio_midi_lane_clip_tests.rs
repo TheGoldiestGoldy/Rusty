@@ -1357,6 +1357,473 @@ mod midi_lane_clip_tests {
         }
     }
 
+    /// Exhausted-ID fixture with an existing clip in bar 3. `select_existing`
+    /// seeds a non-default selection so refusals can be checked against it;
+    /// double-click uses an unselected lane because its first click is a
+    /// normal empty-lane click that deselects before creation is decided.
+    fn seeded_exhausted_studio(tag: &str, select_existing: bool) -> Studio {
+        let mut studio = lane_studio(tag, TimeSignature::default());
+        studio.project.tracks[0].clips.push(Clip {
+            id: 5,
+            start: MusicalTime::from_ticks(8 * PPQ),
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::default()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.next_id = u64::MAX;
+        studio.selected_track = Some(1);
+        if select_existing {
+            studio.selected_clip = Some(5);
+            studio.arrangement_selection = vec![5];
+        } else {
+            studio.selected_clip = None;
+            studio.arrangement_selection.clear();
+        }
+        studio.dirty = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio
+    }
+
+    fn assert_exhausted_id_refusal(
+        studio: &Studio,
+        before: &daw_core::Project,
+        before_playhead: u64,
+        expected_selected: Option<u64>,
+    ) {
+        assert_eq!(
+            studio.next_id,
+            u64::MAX,
+            "the exhausted id counter must neither panic nor wrap"
+        );
+        assert_eq!(
+            &studio.project, before,
+            "a refused creation must not insert or alter any clip"
+        );
+        assert!(!studio.dirty, "a refusal must not dirty the project");
+        assert_eq!(
+            studio.history.revision(),
+            0,
+            "a refusal must not record a history edit"
+        );
+        assert_eq!(studio.history.undo_len(), 0);
+        assert_eq!(studio.selected_track, Some(1));
+        assert_eq!(
+            studio.selected_clip, expected_selected,
+            "a refusal must not change the selection"
+        );
+        let expected_selection: Vec<u64> = expected_selected.into_iter().collect();
+        assert_eq!(studio.arrangement_selection, expected_selection);
+        assert_eq!(
+            studio.playhead_frame, before_playhead,
+            "a refused creation must not trigger a late single-click seek"
+        );
+        assert_eq!(studio.arrangement_seek_revision, 0);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(
+            studio.error.as_deref(),
+            Some("no clip ids available"),
+            "one-bar creation must refuse with the same message as drag creation"
+        );
+    }
+
+    #[test]
+    fn exhausted_ids_wrapper_preflight_preserves_selection_and_allows_last_safe_id() {
+        let mut studio = seeded_exhausted_studio("exhaust-wrapper", true);
+        let before = studio.project.clone();
+        assert!(!studio.create_midi_clip_from_lane(1, 224.0));
+        assert_exhausted_id_refusal(&studio, &before, 0, Some(5));
+
+        // One safe id remains: the validated wrapper allocates it, consumes the
+        // counter to u64::MAX and clears the stale refusal state.
+        studio.next_id = u64::MAX - 1;
+        assert!(studio.create_midi_clip_from_lane(1, 224.0));
+        assert_eq!(studio.project.tracks[0].clips.len(), 2);
+        let created = studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.id != 5)
+            .expect("last safe id creates a clip");
+        assert_eq!(created.id, u64::MAX - 1);
+        assert_eq!(
+            (created.start.ticks(), created.duration.ticks()),
+            (4 * PPQ, 4 * PPQ)
+        );
+        assert_eq!(studio.next_id, u64::MAX);
+        assert!(studio.dirty);
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+        assert_eq!(studio.arrangement_selection, vec![u64::MAX - 1]);
+        assert!(
+            studio.error.is_none(),
+            "a successful allocation clears the refusal: {:?}",
+            studio.error
+        );
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 1);
+        // Exhausted again: the wrapper still refuses without touching the clip.
+        let before_again = studio.project.clone();
+        studio.dirty = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        assert!(!studio.create_midi_clip_from_lane(1, 672.0));
+        assert_eq!(studio.next_id, u64::MAX);
+        assert_eq!(studio.project, before_again);
+        assert!(!studio.dirty);
+        assert_eq!(studio.error.as_deref(), Some("no clip ids available"));
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+    }
+
+    #[test]
+    fn exhausted_ids_refuse_double_click_and_the_last_safe_id_still_allocates() {
+        let ctx = eg_test_context();
+        let mut studio = seeded_exhausted_studio("exhaust-double", false);
+        let before = studio.project.clone();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let pos = Pos2::new(lane.left() + 224.0, lane.center().y);
+        double_click_lane(&ctx, &mut studio, pos, 0.10, 0.15, 0.20, 0.25);
+        // Advance well past the single-click deadline: no deferred seek may fire.
+        timed_frame(&ctx, &mut studio, vec![], 0.60);
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_exhausted_id_refusal(&studio, &before, 0, None);
+
+        // One safe id remains: the same gesture succeeds, consumes that id and
+        // clears the stale refusal message.
+        studio.next_id = u64::MAX - 1;
+        let ctx = eg_test_context();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let pos = Pos2::new(lane.left() + 224.0, lane.center().y);
+        double_click_lane(&ctx, &mut studio, pos, 0.10, 0.15, 0.20, 0.25);
+        let created = studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.id != 5)
+            .expect("double-click allocates the last safe id");
+        assert_eq!(created.id, u64::MAX - 1);
+        assert_eq!(
+            (created.start.ticks(), created.duration.ticks()),
+            (4 * PPQ, 4 * PPQ)
+        );
+        assert_eq!(studio.next_id, u64::MAX);
+        assert!(studio.dirty);
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+        assert_eq!(studio.arrangement_selection, vec![u64::MAX - 1]);
+        assert!(
+            studio.error.is_none(),
+            "a successful allocation clears the refusal: {:?}",
+            studio.error
+        );
+        assert!(studio.pending_empty_lane_seek.is_none());
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 1);
+        // The next double-click has no id left and leaves this created clip alone.
+        let before_again = studio.project.clone();
+        studio.dirty = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.selected_clip = None;
+        studio.arrangement_selection.clear();
+        let ctx = eg_test_context();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let pos = Pos2::new(lane.left() + 728.0, lane.center().y);
+        double_click_lane(&ctx, &mut studio, pos, 0.10, 0.15, 0.20, 0.25);
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_eq!(studio.next_id, u64::MAX);
+        assert_eq!(studio.project, before_again);
+        assert!(!studio.dirty);
+        assert_eq!(studio.error.as_deref(), Some("no clip ids available"));
+        assert_eq!(studio.selected_clip, None);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.arrangement_seek_revision, 0);
+    }
+
+    #[test]
+    fn exhausted_ids_refuse_menu_and_keyboard_without_side_effects() {
+        // Right-click lane menu creation.
+        let ctx = eg_test_context();
+        let mut studio = seeded_exhausted_studio("exhaust-menu", true);
+        let before = studio.project.clone();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let pos = Pos2::new(lane.left() + 224.0, lane.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), secondary_button(pos, true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![secondary_button(pos, false)], 0.12);
+        let output = timed_frame(&ctx, &mut studio, vec![], 0.16);
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "create midi clip here" =>
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("midi lane menu offers create midi clip here");
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(label),
+                button(label, true, egui::Modifiers::NONE),
+            ],
+            0.20,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![button(label, false, egui::Modifiers::NONE)],
+            0.24,
+        );
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_exhausted_id_refusal(&studio, &before, 0, Some(5));
+
+        // The same menu still allocates the one remaining safe id later.
+        studio.next_id = u64::MAX - 1;
+        let ctx = eg_test_context();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let pos = Pos2::new(lane.left() + 224.0, lane.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), secondary_button(pos, true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![secondary_button(pos, false)], 0.12);
+        let output = timed_frame(&ctx, &mut studio, vec![], 0.16);
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text() == "create midi clip here" =>
+                {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("midi lane menu offers create midi clip here");
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(label),
+                button(label, true, egui::Modifiers::NONE),
+            ],
+            0.20,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![button(label, false, egui::Modifiers::NONE)],
+            0.24,
+        );
+        let created = studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.id != 5)
+            .expect("menu allocates the last safe id");
+        assert_eq!(created.id, u64::MAX - 1);
+        assert_eq!(
+            (created.start.ticks(), created.duration.ticks()),
+            (4 * PPQ, 4 * PPQ)
+        );
+        assert_eq!(studio.next_id, u64::MAX);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+
+        // Ctrl+I at the playhead (with a stale pending seek that must be dropped).
+        let ctx = eg_test_context();
+        let mut studio = seeded_exhausted_studio("exhaust-keyboard", true);
+        let before = studio.project.clone();
+        studio.playhead_frame = studio.tick_to_frame(2 * PPQ);
+        let before_playhead = studio.playhead_frame;
+        studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+            frame: 1234,
+            deadline: 99.0,
+            track: 1,
+            position: Pos2::ZERO,
+        });
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![key_event(egui::Key::I, true, egui::Modifiers::COMMAND)],
+            0.05,
+        );
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_exhausted_id_refusal(&studio, &before, before_playhead, Some(5));
+
+        // The last safe id still allocates through Ctrl+I and clears the error.
+        studio.next_id = u64::MAX - 1;
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![key_event(egui::Key::I, true, egui::Modifiers::COMMAND)],
+            0.30,
+        );
+        let created = studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.id != 5)
+            .expect("ctrl+i allocates the last safe id");
+        assert_eq!(created.id, u64::MAX - 1);
+        assert_eq!(
+            (created.start.ticks(), created.duration.ticks()),
+            (2 * PPQ, 4 * PPQ)
+        );
+        assert_eq!(studio.next_id, u64::MAX);
+        assert!(
+            studio.error.is_none(),
+            "ctrl+i clears the stale refusal: {:?}",
+            studio.error
+        );
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+    }
+
+    #[test]
+    fn exhausted_ids_refuse_drag_span_and_the_last_safe_span_still_allocates() {
+        // The guarded drag path refuses at the exhausted boundary.
+        let ctx = eg_test_context();
+        let mut studio = seeded_exhausted_studio("exhaust-drag", true);
+        let before = studio.project.clone();
+        timed_frame(&ctx, &mut studio, vec![], 0.20);
+        let lane = lane_rect(&ctx, 1);
+        let y = lane.center().y;
+        let start = Pos2::new(lane.left() + 224.0, y);
+        let end = Pos2::new(lane.left() + 448.0, y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, true, egui::Modifiers::NONE),
+            ],
+            0.30,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(end)],
+            0.34,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![button(end, false, egui::Modifiers::NONE)],
+            0.38,
+        );
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_exhausted_id_refusal(&studio, &before, 0, Some(5));
+
+        // The last safe id still creates a custom-length drag clip and clears
+        // the stale refusal.
+        studio.next_id = u64::MAX - 1;
+        let ctx = eg_test_context();
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = lane_rect(&ctx, 1);
+        let y = lane.center().y;
+        let start = Pos2::new(lane.left() + 224.0, y);
+        let end = Pos2::new(lane.left() + 448.0, y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, true, egui::Modifiers::NONE),
+            ],
+            0.10,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(end)],
+            0.14,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![button(end, false, egui::Modifiers::NONE)],
+            0.18,
+        );
+        let created = studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|clip| clip.id != 5)
+            .expect("drag span allocates the last safe id");
+        assert_eq!(created.id, u64::MAX - 1);
+        assert_eq!(
+            (created.start.ticks(), created.duration.ticks()),
+            (4 * PPQ, 4 * PPQ)
+        );
+        assert_eq!(studio.next_id, u64::MAX);
+        assert!(
+            studio.error.is_none(),
+            "drag creation clears the stale refusal: {:?}",
+            studio.error
+        );
+        assert_eq!(studio.selected_clip, Some(u64::MAX - 1));
+        assert!(studio.dirty);
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), 1);
+        // The next drag refuses without wrapping or inserting.
+        let before_again = studio.project.clone();
+        studio.dirty = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.selected_clip = None;
+        studio.arrangement_selection.clear();
+        let start = Pos2::new(lane.left() + 728.0, y);
+        let end = Pos2::new(lane.left() + 840.0, y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![
+                egui::Event::PointerMoved(start),
+                button(start, true, egui::Modifiers::NONE),
+            ],
+            0.30,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(end)],
+            0.34,
+        );
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![button(end, false, egui::Modifiers::NONE)],
+            0.38,
+        );
+        timed_frame(&ctx, &mut studio, vec![], 1.20);
+        assert_eq!(studio.next_id, u64::MAX);
+        assert_eq!(studio.project, before_again);
+        assert!(!studio.dirty);
+        assert_eq!(studio.error.as_deref(), Some("no clip ids available"));
+        assert_eq!(studio.selected_clip, None);
+    }
+
     #[test]
     fn formatting_helpers_cover_meter_positions_and_durations() {
         let sig = TimeSignature::new(4, 4).unwrap();

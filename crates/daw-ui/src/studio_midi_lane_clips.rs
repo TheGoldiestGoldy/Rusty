@@ -405,6 +405,7 @@ impl Studio {
                 || message == "stop the current take before adding a midi clip."
                 || message.starts_with("select a midi track to create a midi clip")
                 || message.starts_with("unfreeze '")
+                || message == "no clip ids available"
         }) {
             self.error = None;
         }
@@ -504,6 +505,35 @@ impl Studio {
             return false;
         }
         let before = track.clips.len();
+        let frozen_name = if track.frozen.is_some() {
+            Some(track.name.clone())
+        } else {
+            None
+        };
+        if let Some(name) = frozen_name {
+            self.error = Some(format!(
+                "unfreeze '{}' before editing its arrangement clips",
+                name
+            ));
+            return false;
+        }
+        let clip_count: usize = self
+            .project
+            .tracks
+            .iter()
+            .map(|track| track.clips.len())
+            .sum();
+        if clip_count.saturating_add(1) > MAX_CLIPS {
+            self.error = Some(format!("maximum {MAX_CLIPS} clips"));
+            return false;
+        }
+        // Check the id counter before the inherited one-bar creator so an
+        // exhausted counter never reaches its increment, matching the drag
+        // path's refusal message and preflight order.
+        if self.next_id.checked_add(1).is_none() {
+            self.error = Some("no clip ids available".into());
+            return false;
+        }
         self.create_empty_midi_clip_at(track_id, x_offset);
         let created = self
             .project
