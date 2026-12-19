@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "91bf6e18c1fdf6a21768a9d4c168a71d1a2c3c3608deb4597fe4805af3a09659",
-  "as_of": "2026-12-19T00:19:38+00:00",
-  "main": "4462a7d2d9453f0814f7a6084511f49adde68c14",
+  "snapshot_sha256": "5be3ac9834d3b9f901daffbc1100410410b39cdd3ab4bcc5fdbdf503aaf2c520",
+  "as_of": "2026-12-19T03:56:41+00:00",
+  "main": "a5939ab8e21d7f45ce4a31d988fa3fe151ee1d28",
   "legend": [
     [
       "Earlier progress",
@@ -318,6 +318,10 @@
     ],
     [
       "Dec 19 00:19",
+      "#62A7D1"
+    ],
+    [
+      "Dec 19 03:56",
       "#FF9B54"
     ]
   ],
@@ -327,7 +331,7 @@
       "title": "Identify the actual audio route",
       "now": 100,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "credited",
       "segments": {
         "0": 100
@@ -338,7 +342,7 @@
       "title": "Open the AIR through direct ALSA",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -349,7 +353,7 @@
       "title": "Connect Rusty to standalone JACK",
       "now": 100,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "credited",
       "segments": {
         "0": 75,
@@ -372,7 +376,7 @@
       "title": "Stream long clips in Arrangement",
       "now": 100,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "credited",
       "segments": {
         "0": 75,
@@ -406,7 +410,7 @@
       "title": "Qualify streaming under load and during export",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -440,7 +444,7 @@
       "title": "Route physical channels in ALSA and JACK",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "1": 25,
@@ -565,7 +569,7 @@
       "title": "Record and edit automation gestures",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "34": 75
@@ -626,7 +630,7 @@
       "title": "Finish backup recovery, templates and history",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "44": 75
@@ -664,7 +668,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "29": 25,
@@ -698,7 +702,7 @@
       "title": "Host LV2 audio, MIDI and parameters",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "30": 70,
@@ -710,7 +714,7 @@
       "title": "Complete LV2 state, editors and export",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "40": 75
@@ -721,7 +725,7 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "63": 25
@@ -883,7 +887,7 @@
       "title": "Index the user library and search it",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "reviewed",
       "segments": {
         "69": 75
