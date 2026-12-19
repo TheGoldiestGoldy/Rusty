@@ -532,7 +532,9 @@ before, gain_db, mono }` drives a 12 ms one-pole monitor stage applied after the
 master node and before the hardware write. `process_interleaved_at` applies the
 stage; `process_interleaved_unclamped` and `process_export_interleaved` (and
 offline renderers) never do. During a live graph-swap crossfade the same monitoring settings apply to both
-graphs. Wet and dry loudness, true peak and correlation use pre-monitor signals. Callback work is fixed-size and
+graphs. Wet and dry loudness, true peak and correlation use pre-monitor mix
+signals and exclude the separately mixed count-in click. Output peak telemetry
+and the clip latch still include the count-in. Callback work is fixed-size and
 covered by `rt_no_alloc`. The same callback computes a per-callback stereo
 correlation (clamped -1..+1) into `EngineTelemetry::master_correlation_bits`,
 used for the Stereo Check / Clear Centre warning and master readout. It is a

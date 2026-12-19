@@ -811,7 +811,7 @@ impl Studio {
                 Self::lufs_text(loudness.integrated),
             )).font(eg_mono(8.5)).color(EG_BONE))
                 .help("MASTER READOUTS",
-                    "gain reduction is the deepest limiter/compressor reduction in the latest audio block; integrated loudness uses EBU R128; true peak is the live 4x estimate (the bounce is measured independently); peak margin compares the live estimate with the last enabled limiter's sample ceiling or 0 dBFS without a limiter; correlation is the latest callback's stereo correlation (+1 mono/in phase, negative anti-phase); latency is the master chain's intrinsic delay before the fader.");
+                    "gain reduction is the deepest limiter/compressor reduction in the latest audio block; integrated loudness uses EBU R128; true peak is the live 4x estimate of the master mix before audition and count-in (the bounce is measured independently); output peak meters include count-in; peak margin compares the live estimate with the last enabled limiter's sample ceiling or 0 dBFS without a limiter; correlation is the latest callback's stereo correlation (+1 mono/in phase, negative anti-phase); latency is the master chain's intrinsic delay before the fader.");
         } else {
             ui.label(egui::RichText::new(format!(
                 "gain reduction {gain_reduction:.1} dB · chain latency {latency_ms:.1} ms"

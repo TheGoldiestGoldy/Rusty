@@ -2389,6 +2389,9 @@ impl RenderEngine {
     }
 
     fn mix_count_in(&mut self, len: usize) {
+        // The count-in is a monitoring aid outside the exported master mix.
+        // Output peak telemetry sees it, but mix analysis must not feed it
+        // into the wet/dry level-match measurement.
         if let Some(count) = &self.count_in {
             let remaining = count.end.saturating_sub(self.engine_frame);
             let frames = count.spec.frames();
@@ -4082,6 +4085,37 @@ mod master_monitor_tests {
                 "repeating before={before} gain_db={gain_db} mono={mono} changed the monitored signal: {actual:?} vs {expected:?}"
             );
         }
+    }
+
+    #[test]
+    fn count_in_is_metered_at_output_without_affecting_mastering_analysis() {
+        let (_, mut engine) = create_engine(master_graph(&[], constant_source(0.0, 0.0, 1_000)));
+        engine.count_in = Some(ActiveCountIn {
+            spec: CountIn {
+                frames_per_beat: 100.0,
+                beats_per_bar: 4,
+                bars: 1,
+                metronome_node: 1,
+                gain: 8.0,
+                playback_click: false,
+            },
+            end: 400,
+            playback_start: 400,
+            click_started: false,
+        });
+        let mut output = [0.0; 512];
+        engine.process_interleaved(&mut output, 2);
+        let telemetry = &engine.telemetry;
+        assert!(output.iter().any(|sample| sample.abs() > 0.1));
+        assert_eq!(
+            f32::from_bits(telemetry.master_true_peak_bits.load(Ordering::Relaxed)),
+            0.0
+        );
+        assert_eq!(
+            f32::from_bits(telemetry.current_peak_bits.load(Ordering::Relaxed)),
+            1.0
+        );
+        assert!(telemetry.master_clip.load(Ordering::Relaxed));
     }
 
     #[test]
