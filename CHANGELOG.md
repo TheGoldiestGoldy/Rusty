@@ -1,5 +1,14 @@
 # Rusty changelog
 
+## 19 December 2026 · One-drop mastering chains (UX18-05)
+
+- The Library has **mixing** and **mastering** categories next to effects. Mixing groups bus chains, measurement tools that do not change sound, and processing effects with role labels; Mastering offers Clean Finish, Punch and Acoustic first, then Warm Finish, Bass Control, Smooth Top and Stereo Check. Bus chains are Drum Glue, Even Level and Clear Centre.
+- Drag a chain onto the master strip or its channel, or double-click a row or press Enter while the pointer is over the Library (Ctrl+Enter anywhere). Each chain inserts ordinary built-in effects with fresh IDs in one undo step; open devices below to edit every module. When a destination already has processing, a preview shows the combined order and flags an existing limiter; replacing it is explicit, and automation and MIDI mappings stay in the project (dormant until undo restores the old limiter).
+- Master chains can be saved as variations using the existing `.rustypreset` rack format and recalled with the master selected. No project schema or grouping format changed.
+- The master channel shows gain reduction, integrated loudness, the live true-peak estimate, peak margin, stereo correlation and chain latency. **before / after** plays a latency-aligned pre-chain tap or the chain output; **match** attenuates whichever audition is louder from live loudness; **mono** folds the live monitor. All three are monitoring-only and never affect exports.
+- Export still defaults to unchanged gain. If a master chain is active and you turn normalization on, the dialog warns that extra gain applies after the chain and requires explicit confirmation; the exported file is measured again after resampling, dithering and encoding.
+- Peak Guard is withheld: sample-peak dBFS limiting is offered, but true-peak control and dBTP guarantees have not been qualified. Bass Control keeps its multiband splits static at 200 Hz and 2.5 kHz.
+
 ## 19 December 2026 · COUNT beside AUTO and automatic streaming
 
 - The transport now spells COUNT in full, with its value (COUNT 1, 2 or 4), and AUTO sits immediately beside it. PUNCH, CLICK, Loop and RE-EN keep their places and hit regions.

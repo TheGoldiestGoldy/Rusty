@@ -5352,3 +5352,41 @@ fn native_dynamics_sweeps_render_without_allocations() {
         }
     });
 }
+
+#[test]
+fn master_monitor_before_after_match_mono_and_dry_meters_never_allocate() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+    eq.gains_db[0] = 4.0;
+    let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.4,
+        },
+    ));
+    let mut master = NodeSpec::master(2);
+    master.effects = daw_engine::effects::EffectRack::prepare(&[eq, limiter], 48_000);
+    builder.add_node(master);
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    control
+        .immediate(EngineCommand::SetMasterMonitor {
+            before: true,
+            gain_db: -6.0,
+            mono: true,
+        })
+        .unwrap();
+    let mut small = [0.0_f32; 2];
+    let mut block = [0.0_f32; 257 * 2];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut small, 2);
+            engine.process_interleaved(&mut block, 2);
+        }
+    });
+    assert!(block.iter().any(|sample| sample.abs() > 0.001));
+}

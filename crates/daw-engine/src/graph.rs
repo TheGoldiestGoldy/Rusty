@@ -1694,6 +1694,12 @@ pub struct AudioGraph {
     hardware_outputs: Vec<(usize, usize)>,
     hardware_master_delay: DelayLine,
     hardware_output_delays: Vec<DelayLine>,
+    /// Pre-effects master signal delayed by the master chain's intrinsic
+    /// latency, aligned to the wet master output for monitoring-only
+    /// Before/After comparison. Never exported.
+    master_dry_delay: DelayLine,
+    /// One block of aligned dry master frames written by the last render.
+    master_dry_block: Vec<StereoFrame>,
     /// Set by `Controller::replace_graph_live`: adopt without stopping the
     /// transport, crossfading from the old graph. Carries the arrangement
     /// revision the UI uses to recognise the rebase point.
@@ -2850,6 +2856,7 @@ impl AudioGraph {
                 midi_start + done as u64,
                 span,
                 with_audio,
+                done,
             );
             for level in &self.levels {
                 for &index in level {
@@ -2865,18 +2872,16 @@ impl AudioGraph {
     }
 
     /// Raw view of the per-node state one block touches. See [`BlockJob`].
-    pub(crate) fn block_job(&mut self, start: u64, len: usize, with_audio: bool) -> BlockJob {
-        self.block_job_at(start, start, len, with_audio)
-    }
-
     pub(crate) fn block_job_at(
         &mut self,
         start: u64,
         midi_start: u64,
         len: usize,
         with_audio: bool,
+        dry_base: usize,
     ) -> BlockJob {
         self.prepare_live_latency(len.min(MAX_BLOCK));
+        let dry_base = dry_base.min(MAX_BLOCK.saturating_sub(1));
         BlockJob {
             nodes: self.nodes.as_mut_ptr(),
             midi_rack_blocks: self.midi_rack_blocks.as_mut_ptr(),
@@ -2902,6 +2907,10 @@ impl AudioGraph {
             gain_curves: self.gain_curves.as_ptr(),
             pan_curves: self.pan_curves.as_ptr(),
             curve_flags: self.curve_flags.as_ptr(),
+            master_dry_delay: &mut self.master_dry_delay as *mut DelayLine,
+            // SAFETY: dry_base is clamped below MAX_BLOCK and the block buffer
+            // outlives the job; only the single master node writes this range.
+            master_dry_out: unsafe { self.master_dry_block.as_mut_ptr().add(dry_base) },
             sample_rate: self.sample_rate,
             start,
             midi_start,
@@ -2920,6 +2929,16 @@ impl AudioGraph {
         let len = out.len().min(MAX_BLOCK);
         let master = self.master * MAX_BLOCK;
         out[..len].copy_from_slice(&self.node_out[master..master + len]);
+    }
+
+    /// Aligned pre-effects master frames from the last render block.
+    pub(crate) fn master_dry_block(&self, len: usize) -> &[StereoFrame] {
+        &self.master_dry_block[..len.min(MAX_BLOCK)]
+    }
+
+    /// Aligned pre-effects master frame from the last single-frame render.
+    pub(crate) fn master_dry_frame(&self) -> StereoFrame {
+        self.master_dry_block[0]
     }
 
     pub fn required_output_channels(&self) -> usize {
@@ -3017,7 +3036,13 @@ impl AudioGraph {
         let mut done = 0;
         while done < len {
             let span = self.limit_latency_span(len - done);
-            let job = self.block_job(project_frame + done as u64, span, true);
+            let job = self.block_job_at(
+                project_frame + done as u64,
+                project_frame + done as u64,
+                span,
+                true,
+                done,
+            );
             for level in &self.levels {
                 for &index in level {
                     let started = std::time::Instant::now();
@@ -3194,6 +3219,14 @@ impl AudioGraph {
             &mut self.hardware_master_delay,
             &mut old.hardware_master_delay,
         );
+        if self.master_dry_delay.delay_samples() == old.master_dry_delay.delay_samples() {
+            if inherit_timing {
+                self.master_dry_delay
+                    .inherit_timing_from(&mut old.master_dry_delay);
+            } else {
+                self.master_dry_delay.copy_state_from(&old.master_dry_delay);
+            }
+        }
         for (&(pair, node), delay) in self
             .hardware_outputs
             .iter()
@@ -3391,7 +3424,8 @@ impl AudioGraph {
                 self.pre_fx_out_index[index] != NO_KEY,
             );
             keys.frames = [StereoFrame::ZERO; KEY_SLOTS];
-            let pre_fx = pre_fx.scaled(gate);
+            let dry_pre_fx = pre_fx.scaled(gate);
+            let pre_fx = dry_pre_fx;
             result = post_fx.scaled(gate);
             // Sidechain tap: post-effects, pre-fader, so a muted or quiet
             // key track still drives the compressor it keys.
@@ -3402,8 +3436,17 @@ impl AudioGraph {
             // The same tap feeds pre-fader sends.
             let pre_fader = result;
             let (gain, pan) = node.fader_at(project_frame, node.gain, node.pan);
-            result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
-            result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
+            let left_gain = gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
+            let right_gain = gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
+            result.left *= left_gain;
+            result.right *= right_gain;
+            if index == self.master {
+                let dry = StereoFrame {
+                    left: dry_pre_fx.left * left_gain,
+                    right: dry_pre_fx.right * right_gain,
+                };
+                self.master_dry_block[0] = self.master_dry_delay.process(dry);
+            }
             self.scratch[index] = result;
             self.node_energy[index] += f64::from(result.left) * f64::from(result.left)
                 + f64::from(result.right) * f64::from(result.right);
@@ -3490,6 +3533,8 @@ pub(crate) struct BlockJob {
     gain_curves: *const f32,
     pan_curves: *const f32,
     curve_flags: *const u8,
+    master_dry_delay: *mut DelayLine,
+    master_dry_out: *mut StereoFrame,
     sample_rate: u32,
     start: u64,
     midi_start: u64,
@@ -3623,9 +3668,10 @@ impl BlockJob {
                 }
                 let (pre_fx, post_fx) = node.effects.process_tapped(result, &keys);
                 node.observe_live_monitor(source, pre_fx, post_fx, own_pre_fx != NO_KEY);
+                let dry_pre_fx = pre_fx.scaled(gate);
                 result = post_fx.scaled(gate);
                 if own_pre_fx != NO_KEY {
-                    *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = pre_fx.scaled(gate);
+                    *self.pre_fx_out.add(own_pre_fx * MAX_BLOCK + i) = dry_pre_fx;
                 }
                 if own_key != NO_KEY {
                     *self.key_out.add(own_key * MAX_BLOCK + i) = result;
@@ -3643,8 +3689,17 @@ impl BlockJob {
                     node.pan
                 };
                 let (gain, pan) = node.fader_at(project_frame, gain, pan);
-                result.left *= gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
-                result.right *= gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
+                let left_gain = gain * if pan > 0.0 { 1.0 - pan } else { 1.0 };
+                let right_gain = gain * if pan < 0.0 { 1.0 + pan } else { 1.0 };
+                result.left *= left_gain;
+                result.right *= right_gain;
+                if node.kind == NodeKind::Master {
+                    let dry = StereoFrame {
+                        left: dry_pre_fx.left * left_gain,
+                        right: dry_pre_fx.right * right_gain,
+                    };
+                    *self.master_dry_out.add(i) = (*self.master_dry_delay).process_at(dry, i);
+                }
                 *self.node_out.add(base + i) = result;
                 energy += f64::from(result.left) * f64::from(result.left)
                     + f64::from(result.right) * f64::from(result.right);
@@ -4330,6 +4385,7 @@ impl GraphBuilder {
                 session_curve_capacity += capacity;
             }
         }
+        let master_dry_latency = self.nodes[master].effects.latency_samples();
         let mut graph = AudioGraph {
             rack_macros: self.rack_macros,
             spatial_reservation: 0,
@@ -4385,6 +4441,8 @@ impl GraphBuilder {
             hardware_outputs,
             hardware_master_delay,
             hardware_output_delays,
+            master_dry_delay: DelayLine::new(master_dry_latency),
+            master_dry_block: vec![StereoFrame::ZERO; MAX_BLOCK],
             live_swap: None,
             live_arrangement_loop: None,
             sequencer: None,

@@ -192,11 +192,11 @@ impl MasteringRecipe {
     }
 
     pub fn accepts_target(self, target: RecipeTarget) -> bool {
-        match (self.destination(), target) {
-            (RecipeDestination::Master, RecipeTarget::Master) => true,
-            (RecipeDestination::Bus, RecipeTarget::Track(_)) => true,
-            _ => false,
-        }
+        matches!(
+            (self.destination(), target),
+            (RecipeDestination::Master, RecipeTarget::Master)
+                | (RecipeDestination::Bus, RecipeTarget::Track(_))
+        )
     }
 }
 
@@ -1468,7 +1468,7 @@ pub fn master_chain_preset(
     if effects.iter().any(|effect| effect.sidechain.is_some()) {
         return Err("a keyed effect cannot be saved as a portable master variation".into());
     }
-    let mut rack = DeviceRack {
+    let rack = DeviceRack {
         uid: fresh_effect_uid(),
         kind: RackKind::Audio,
         selector: 0,

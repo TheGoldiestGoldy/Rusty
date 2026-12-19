@@ -35,6 +35,9 @@ struct ExportOptions {
     target_lufs: f64,
     mp3_bitrate: u16,
     until_silence: bool,
+    /// Explicit acknowledgement that normalization after an active master
+    /// chain can exceed a mastered ceiling. Session-only; never saved.
+    confirm_master_normalize: bool,
 }
 
 impl Default for ExportOptions {
@@ -51,6 +54,7 @@ impl Default for ExportOptions {
             target_lufs: -14.0,
             mp3_bitrate: 320,
             until_silence: false,
+            confirm_master_normalize: false,
         }
     }
 }
@@ -60,7 +64,7 @@ struct ExportOutput {
     name: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ExportMeasurement {
     peak: f32,
     lufs: Option<f64>,
@@ -136,6 +140,52 @@ impl Studio {
             tracks: direct.map(|track| track.id).collect(),
             ..ExportOptions::default()
         });
+    }
+
+    /// Whether an export includes the active master channel's devices/fader.
+    fn export_includes_master(&self, options: &ExportOptions) -> bool {
+        if options.format == ExportFormat::Midi {
+            return false;
+        }
+        match options.content {
+            ExportContent::Mix => true,
+            ExportContent::Stems | ExportContent::Selected => options.with_master,
+        }
+    }
+
+    /// Surface normalization that would change gain after an active master
+    /// chain and may exceed a limiter ceiling. Selection, not a new default:
+    /// the dialog always opens with normalization off.
+    fn export_master_normalize_conflict(&self, options: &ExportOptions) -> Option<String> {
+        if options.normalize == ExportNormalize::Off || !self.export_includes_master(options) {
+            return None;
+        }
+        let active = self.project.master.effects.iter().any(|effect| effect.enabled)
+            || (self.project.master.volume - 1.0).abs() > 1.0e-4;
+        if !active {
+            return None;
+        }
+        Some(
+            "the master chain is active and already sets the final level. normalization applies extra gain after the chain (and after its limiter), so the finished file can exceed the ceiling you chose. keep normalization off, or confirm extra gain below."
+                .into(),
+        )
+    }
+
+    fn export_normalization_selection(&mut self, options: &mut ExportOptions) {
+        // Changing the mode always requires a fresh acknowledgement.
+        options.confirm_master_normalize = false;
+    }
+
+    fn confirm_extra_master_normalization(&self, options: &ExportOptions) -> Result<(), String> {
+        if self.export_master_normalize_conflict(options).is_some()
+            && !options.confirm_master_normalize
+        {
+            return Err(
+                "the master chain is active: keep normalization off, or confirm extra normalization after the master chain."
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn arrangement_export_window(&mut self, ctx: &egui::Context) {
@@ -280,13 +330,23 @@ impl Studio {
                 }
                 ui.horizontal(|ui| {
                     ui.label("normalize");
-                    eg_tab(ui, &mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level.");
-                    eg_tab(ui, &mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("TRUE PEAK", "set an estimated true peak of −0.1 dbtp.");
-                    eg_tab(ui, &mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS", "match an integrated loudness target within the true-peak ceiling.");
+                    let before_normalize = options.normalize;
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Off, "off").help("NORMALIZE OFF", "keep the rendered level; the default for every export, including a mastered mix.");
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Peak, "−0.1 dBTP").help("PEAK NORMALIZE", "raise or lower the finished file to an estimated true peak of −0.1 dbtp after resampling.");
+                    eg_tab(ui, &mut options.normalize, ExportNormalize::Loudness, eg_legend("LUFS")).help("LOUDNESS NORMALIZE", "match an integrated loudness target, limited by the true-peak ceiling, after resampling.");
+                    if options.normalize != before_normalize {
+                        self.export_normalization_selection(&mut options);
+                    }
                     if options.normalize == ExportNormalize::Loudness {
-                        ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "set the target integrated loudness.");
+                        ui.add(egui::DragValue::new(&mut options.target_lufs).range(-70.0..=0.0).speed(0.1).suffix(" LUFS")).help("LOUDNESS TARGET", "set the target integrated loudness; no universal target is assumed.");
                     }
                 });
+                if let Some(warning) = self.export_master_normalize_conflict(&options) {
+                    ui.add(egui::Label::new(egui::RichText::new(warning).color(EG_EMBER_HI).size(10.0)).wrap());
+                    ui.add_enabled(options.normalize != ExportNormalize::Off,
+                        egui::Checkbox::new(&mut options.confirm_master_normalize, "confirm extra gain after the master chain anyway"))
+                        .help("EXTRA MASTER GAIN", "must be ticked explicitly when normalization is on and the master chain is active. the finished file is measured again after encoding.");
+                }
             }
             export = ui.button(if options.format == ExportFormat::Midi { "save midi…" } else { "choose folder and export…" }).help("START EXPORT", "choose where to save the exported files.").clicked();
         });
@@ -339,6 +399,7 @@ impl Studio {
             return Err("finish recording or the current render first".into());
         }
         options.until_silence &= options.range == ExportRange::Song;
+        self.confirm_extra_master_normalization(&options)?;
         let (start, end) = match options.range {
             ExportRange::Song => {
                 let paths = self
@@ -748,5 +809,68 @@ mod export_job_tests {
             }
         }
         fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod master_export_guard_tests {
+    use super::*;
+
+    fn mastered_studio() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("master guard", Tempo::default());
+        daw_core::apply_recipe(
+            &mut studio.project,
+            daw_core::RecipeTarget::Master,
+            daw_core::MasteringRecipe::CleanFinish,
+            false,
+        )
+        .unwrap();
+        studio
+    }
+
+    #[test]
+    fn mastered_export_defaults_to_unchanged_gain_and_requires_explicit_extra_normalization() {
+        let mut studio = mastered_studio();
+        studio.open_arrangement_export();
+        let options = studio.export_dialog.clone().expect("export dialog open");
+        assert!(matches!(options.normalize, ExportNormalize::Off), "mastered export opens with unchanged gain");
+        assert!(!options.confirm_master_normalize);
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        studio.export_dialog = None;
+
+        let mut peak = ExportOptions {
+            normalize: ExportNormalize::Peak,
+            ..ExportOptions::default()
+        };
+        assert!(studio.export_master_normalize_conflict(&peak).is_some());
+        assert!(studio.confirm_extra_master_normalization(&peak).is_err(), "extra gain is blocked without explicit confirmation");
+        // Explicit confirm allows it; a default (Off) never warns.
+        peak.confirm_master_normalize = true;
+        assert!(studio.confirm_extra_master_normalization(&peak).is_ok());
+        let off = ExportOptions::default();
+        assert!(studio.confirm_extra_master_normalization(&off).is_ok());
+
+        // A limiter stem with master excluded has no master conflict.
+        let mut stem_without_master = ExportOptions {
+            content: ExportContent::Stems,
+            normalize: ExportNormalize::Peak,
+            ..ExportOptions::default()
+        };
+        assert!(studio.export_master_normalize_conflict(&stem_without_master).is_none());
+        stem_without_master.with_master = true;
+        assert!(studio.export_master_normalize_conflict(&stem_without_master).is_some());
+    }
+
+    #[test]
+    fn changing_normalize_clears_a_previous_master_confirmation() {
+        let mut studio = mastered_studio();
+        let mut options = ExportOptions {
+            normalize: ExportNormalize::Peak,
+            confirm_master_normalize: true,
+            ..ExportOptions::default()
+        };
+        studio.export_normalization_selection(&mut options);
+        assert!(!options.confirm_master_normalize);
     }
 }

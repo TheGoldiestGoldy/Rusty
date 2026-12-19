@@ -90,6 +90,14 @@ pub enum EngineCommand {
     Stop,
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
+    /// Monitoring-only master comparison: play the chain's aligned dry
+    /// (Before) or wet (After) signal, attenuate by 0..-24 dB for level
+    /// matching, or fold to mono. Never changes the project or exports.
+    SetMasterMonitor {
+        before: bool,
+        gain_db: f32,
+        mono: bool,
+    },
     Seek {
         project_frame: u64,
     },
@@ -408,6 +416,14 @@ pub struct EngineTelemetry {
     pub master_short_term_bits: AtomicU32,
     pub master_integrated_bits: AtomicU32,
     pub master_true_peak_bits: AtomicU32,
+    /// Live loudness of the latency-aligned pre-master-chain tap, for fair
+    /// level matching against the processed master. Never exported.
+    pub master_dry_momentary_bits: AtomicU32,
+    pub master_dry_short_term_bits: AtomicU32,
+    pub master_dry_integrated_bits: AtomicU32,
+    /// Live stereo correlation of the last callback (-1 anti-phase .. +1
+    /// mono/in phase), for the Stereo Check / Clear Centre listening warning.
+    pub master_correlation_bits: AtomicU32,
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
     pub node_gain_reduction: NodePeaks,
@@ -454,6 +470,30 @@ impl EngineTelemetry {
             short_term: read(&self.master_short_term_bits),
             integrated: read(&self.master_integrated_bits),
             true_peak: f32::from_bits(self.master_true_peak_bits.load(Ordering::Relaxed)),
+        }
+    }
+
+    /// Live stereo correlation of the last callback, if audio has rendered.
+    pub fn master_correlation(&self) -> Option<f32> {
+        let bits = self.master_correlation_bits.load(Ordering::Relaxed);
+        (bits != 0)
+            .then(|| f32::from_bits(bits))
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(-1.0, 1.0))
+    }
+
+    /// Live loudness of the aligned pre-master-chain tap (monitoring only).
+    pub fn master_dry_loudness(&self) -> crate::loudness::LiveLoudnessSnapshot {
+        let read = |word: &AtomicU32| {
+            let bits = word.load(Ordering::Relaxed);
+            (bits != 0)
+                .then(|| f32::from_bits(bits))
+                .filter(|value| value.is_finite())
+        };
+        crate::loudness::LiveLoudnessSnapshot {
+            momentary: read(&self.master_dry_momentary_bits),
+            short_term: read(&self.master_dry_short_term_bits),
+            integrated: read(&self.master_dry_integrated_bits),
         }
     }
     /// The latest callback's live MIDI clock, or None before the first
@@ -864,6 +904,103 @@ fn put_stereo_pair(frame: &mut [f32], first: usize, sample: StereoFrame) {
     }
 }
 
+/// Monitoring-only master comparison stage. The graph supplies an aligned
+/// pre-effects master tap delayed by the master chain's intrinsic latency;
+/// blending, attenuation and mono fold happen before the hardware write and
+/// only for live output (never for export or offline renders). All changes
+/// glide with a 12 ms one-pole, so toggles never click.
+#[derive(Clone, Copy, Debug)]
+struct MasterMonitor {
+    before: f32,
+    gain: f32,
+    mono: f32,
+    target_before: f32,
+    target_gain: f32,
+    target_mono: f32,
+    alpha: f32,
+    active: bool,
+}
+
+impl MasterMonitor {
+    const TAU_S: f32 = 0.012;
+
+    fn new(sample_rate: u32) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        Self {
+            before: 0.0,
+            gain: 1.0,
+            mono: 0.0,
+            target_before: 0.0,
+            target_gain: 1.0,
+            target_mono: 0.0,
+            alpha: 1.0 - (-1.0 / (Self::TAU_S * rate)).exp(),
+            active: false,
+        }
+    }
+
+    fn set_target(&mut self, before: bool, gain_db: f32, mono: bool) {
+        let gain_db = if gain_db.is_finite() {
+            gain_db.clamp(-24.0, 0.0)
+        } else {
+            0.0
+        };
+        self.target_before = if before { 1.0 } else { 0.0 };
+        self.target_gain = 10.0_f32.powf(gain_db / 20.0);
+        self.target_mono = if mono { 1.0 } else { 0.0 };
+        self.active = self.before != self.target_before
+            || self.gain != self.target_gain
+            || self.mono != self.target_mono;
+    }
+
+    #[inline]
+    fn step(&mut self, wet: StereoFrame, dry: StereoFrame) -> StereoFrame {
+        if !self.active {
+            return wet;
+        }
+        let alpha = self.alpha;
+        self.before += (self.target_before - self.before) * alpha;
+        self.gain += (self.target_gain - self.gain) * alpha;
+        self.mono += (self.target_mono - self.mono) * alpha;
+        const SNAP: f32 = 1.0e-4;
+        if (self.target_before - self.before).abs() < SNAP {
+            self.before = self.target_before;
+        }
+        if (self.target_gain - self.gain).abs() < SNAP {
+            self.gain = self.target_gain;
+        }
+        if (self.target_mono - self.mono).abs() < SNAP {
+            self.mono = self.target_mono;
+        }
+        let before = self.before.clamp(0.0, 1.0);
+        let mono = self.mono.clamp(0.0, 1.0);
+        let settled = self.before == self.target_before
+            && self.gain == self.target_gain
+            && self.mono == self.target_mono;
+        if settled
+            && self.target_before == 0.0
+            && self.target_gain == 1.0
+            && self.target_mono == 0.0
+        {
+            self.active = false;
+        }
+        if before == 0.0 && mono == 0.0 && self.gain == 1.0 {
+            return wet;
+        }
+        let mut out = StereoFrame {
+            left: wet.left + (dry.left - wet.left) * before,
+            right: wet.right + (dry.right - wet.right) * before,
+        };
+        if mono > 0.0 {
+            let mid = (out.left + out.right) * 0.5;
+            out.left += (mid - out.left) * mono;
+            out.right += (mid - out.right) * mono;
+        }
+        out.left *= self.gain;
+        out.right *= self.gain;
+        out
+    }
+}
+
 pub struct RenderEngine {
     graph: Box<AudioGraph>,
     /// Longest device callback seen on this stream, 0 away from a device.
@@ -927,7 +1064,10 @@ pub struct RenderEngine {
     /// Live master EBU R128 and true-peak measurements (preallocated and
     /// boxed so the engine value stays small on a test or UI thread stack).
     live_loudness: Box<crate::loudness::LiveLoudness>,
+    live_loudness_dry: Box<crate::loudness::LiveLoudness>,
     live_true_peak: Box<crate::loudness::LiveTruePeak>,
+    /// Monitoring-only Before/After, level and mono stage.
+    master_monitor: MasterMonitor,
     count_in: Option<ActiveCountIn>,
     session_recording_ticket: u32,
 }
@@ -1033,7 +1173,9 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         timeline_frame: 0,
         scope_phase: 0,
         live_loudness: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
+        live_loudness_dry: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
         live_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
+        master_monitor: MasterMonitor::new(sample_rate),
         count_in: None,
         session_recording_ticket: 0,
     };
@@ -1467,6 +1609,7 @@ impl RenderEngine {
             }
             // Play from stop starts a new integrated-loudness take.
             self.live_loudness.reset_integration();
+            self.live_loudness_dry.reset_integration();
         }
         self.playing = true;
     }
@@ -1547,6 +1690,11 @@ impl RenderEngine {
                 }
             }
             EngineCommand::SetMonitoring(enabled) => self.monitoring = enabled,
+            EngineCommand::SetMasterMonitor {
+                before,
+                gain_db,
+                mono,
+            } => self.master_monitor.set_target(before, gain_db, mono),
             EngineCommand::ResetClipMeters => {
                 self.telemetry.master_clip.store(false, Ordering::Relaxed);
                 self.graph.reset_clip_meters();
@@ -1942,7 +2090,7 @@ impl RenderEngine {
         }
     }
 
-    fn next_stereo_frame(&mut self) -> StereoFrame {
+    fn next_stereo_frame(&mut self, apply_monitor: bool) -> StereoFrame {
         self.dispatch_due();
         self.advance_gain_ramps();
         self.aux_pairs = self
@@ -1959,9 +2107,14 @@ impl RenderEngine {
                 old.prepare_plugin_transport(frame, 1, true, recording, self.loop_range);
             }
             let fading = self.fading.is_some();
-            let rendered = self.graph.render_frame(frame);
+            let mut rendered = self.graph.render_frame(frame);
             if !fading && let Some(capture) = self.capture.as_mut() {
                 capture.frame(&self.graph, frame, rendered);
+            }
+            if apply_monitor && !fading {
+                rendered = self
+                    .master_monitor
+                    .step(rendered, self.graph.master_dry_frame());
             }
             let result = self.graph.align_hardware_master(rendered);
             self.graph
@@ -1979,7 +2132,12 @@ impl RenderEngine {
                 old.prepare_plugin_transport(frame, 1, false, false, self.loop_range);
             }
             let midi_frame = self.engine_frame;
-            let result = self.graph.render_midi_frame_at(frame, midi_frame);
+            let mut result = self.graph.render_midi_frame_at(frame, midi_frame);
+            if apply_monitor && self.fading.is_none() {
+                result = self
+                    .master_monitor
+                    .step(result, self.graph.master_dry_frame());
+            }
             let result = self.graph.align_hardware_master(result);
             self.graph
                 .auxiliary_frame(&mut self.aux_frame[..self.aux_pairs]);
@@ -2046,7 +2204,9 @@ impl RenderEngine {
             }
             return;
         };
-        let job = self.graph.block_job_at(start, midi_start, len, with_audio);
+        let job = self
+            .graph
+            .block_job_at(start, midi_start, len, with_audio, 0);
         for level in self.graph.levels() {
             if level.len() >= crate::parallel::MIN_PARALLEL_NODES {
                 // SAFETY: `job` is this graph's; level nodes are distinct and
@@ -2216,7 +2376,7 @@ impl RenderEngine {
         }
     }
 
-    fn next_block(&mut self, limit: usize) -> usize {
+    fn next_block(&mut self, limit: usize, apply_monitor: bool) -> usize {
         self.dispatch_due();
         self.dispatch_session_scene();
         if let Some((playback_start, end)) = self
@@ -2275,7 +2435,7 @@ impl RenderEngine {
         }
         let len = self.block_len(limit);
         if len == 1 {
-            self.block[0] = self.next_stereo_frame();
+            self.block[0] = self.next_stereo_frame(apply_monitor);
             self.mix_count_in(len);
             return 1;
         }
@@ -2290,6 +2450,13 @@ impl RenderEngine {
             self.render_graph_block(len, false);
         } else {
             self.block[..len].fill(StereoFrame::ZERO);
+        }
+        if (self.playing || self.monitoring) && apply_monitor && self.fading.is_none() {
+            for i in 0..len {
+                let dry = self.graph.master_dry_block(len)[i];
+                let wet = self.block[i];
+                self.block[i] = self.master_monitor.step(wet, dry);
+            }
         }
         if self.playing || self.monitoring {
             self.graph.align_hardware_block(&mut self.block[..len]);
@@ -2386,7 +2553,7 @@ impl RenderEngine {
     /// [`Self::process_interleaved`] for a callback that started at
     /// `now_ns` on the [`live_clock_ns`] clock, which places live MIDI.
     pub fn process_interleaved_at(&mut self, data: &mut [f32], channels: usize, now_ns: u64) {
-        self.process_interleaved_impl(data, channels, now_ns, true, None);
+        self.process_interleaved_impl(data, channels, now_ns, true, None, true);
     }
 
     /// Offline-only [`Self::process_interleaved`]: the same block path, but
@@ -2396,7 +2563,7 @@ impl RenderEngine {
     /// Playback and mixdown export never use this path; they keep the clamp
     /// so export stays identical to what the listener hears.
     pub fn process_interleaved_unclamped(&mut self, data: &mut [f32], channels: usize) {
-        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None);
+        self.process_interleaved_impl(data, channels, live_clock_ns(), false, None, false);
     }
 
     pub(crate) fn process_export_interleaved(
@@ -2405,7 +2572,7 @@ impl RenderEngine {
         latency: &mut [u64],
         clamp: bool,
     ) {
-        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency));
+        self.process_interleaved_impl(data, 2, live_clock_ns(), clamp, Some(latency), false);
     }
 
     fn process_interleaved_impl(
@@ -2415,6 +2582,7 @@ impl RenderEngine {
         now_ns: u64,
         clamp: bool,
         mut latency: Option<&mut [u64]>,
+        apply_monitor: bool,
     ) {
         if channels == 0 {
             data.fill(0.0);
@@ -2476,8 +2644,11 @@ impl RenderEngine {
         let mut chunks = data.chunks_exact_mut(channels);
         let total = chunks.len();
         let mut done = 0;
+        let mut corr_lr = 0.0_f64;
+        let mut corr_l2 = 0.0_f64;
+        let mut corr_r2 = 0.0_f64;
         while done < total {
-            let len = self.next_block(total - done);
+            let len = self.next_block(total - done, apply_monitor);
             if let Some(latency) = &mut latency {
                 self.graph
                     .copy_master_latency(&mut latency[done..done + len]);
@@ -2485,7 +2656,21 @@ impl RenderEngine {
             done += len;
             let master = self.graph.master_output_pair() * 2;
             let rendering = self.playing || self.monitoring;
+            let dry_frames = self.graph.master_dry_block(len);
             for (offset, (sample, frame)) in self.block[..len].iter().zip(&mut chunks).enumerate() {
+                let corr_left = if sample.left.is_finite() {
+                    sample.left
+                } else {
+                    0.0
+                };
+                let corr_right = if sample.right.is_finite() {
+                    sample.right
+                } else {
+                    0.0
+                };
+                corr_lr += f64::from(corr_left) * f64::from(corr_right);
+                corr_l2 += f64::from(corr_left) * f64::from(corr_left);
+                corr_r2 += f64::from(corr_right) * f64::from(corr_right);
                 // The live analysers see the graph's pre-clamp stereo output,
                 // the same signal the offline analyser measures, so clipping
                 // and loudness readings agree with export.
@@ -2497,6 +2682,15 @@ impl RenderEngine {
                     },
                     if sample.right.is_finite() {
                         sample.right
+                    } else {
+                        0.0
+                    },
+                );
+                let dry = dry_frames[offset];
+                self.live_loudness_dry.push_frame(
+                    if dry.left.is_finite() { dry.left } else { 0.0 },
+                    if dry.right.is_finite() {
+                        dry.right
                     } else {
                         0.0
                     },
@@ -2563,6 +2757,14 @@ impl RenderEngine {
             }
         }
         chunks.into_remainder().fill(0.0);
+        let correlation = if corr_l2 > 0.0 && corr_r2 > 0.0 {
+            (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        self.telemetry
+            .master_correlation_bits
+            .store(correlation.to_bits(), Ordering::Relaxed);
         let peak = peak_left.max(peak_right);
         self.telemetry
             .output_peak_bits
@@ -2594,6 +2796,16 @@ impl RenderEngine {
         self.telemetry
             .master_integrated_bits
             .store(lufs_bits(loudness.integrated), Ordering::Relaxed);
+        let dry_loudness = self.live_loudness_dry.snapshot();
+        self.telemetry
+            .master_dry_momentary_bits
+            .store(lufs_bits(dry_loudness.momentary), Ordering::Relaxed);
+        self.telemetry
+            .master_dry_short_term_bits
+            .store(lufs_bits(dry_loudness.short_term), Ordering::Relaxed);
+        self.telemetry
+            .master_dry_integrated_bits
+            .store(lufs_bits(dry_loudness.integrated), Ordering::Relaxed);
         let true_peak = self.live_true_peak.take_block_peak();
         self.telemetry
             .master_true_peak_bits
@@ -3752,5 +3964,245 @@ mod graph_swap_tests {
         assert!(controller.replace_graph(silent_graph()).is_ok());
         assert!(controller.replace_graph(silent_graph()).is_ok());
         assert!(controller.replace_graph(silent_graph()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod master_monitor_tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec, Source, StereoFrame};
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use std::sync::Arc;
+
+    const RATE: u32 = 48_000;
+
+    fn master_graph(effects: &[BuiltinEffect], source: Source) -> crate::graph::AudioGraph {
+        let mut builder = GraphBuilder::new(RATE);
+        let tones = NodeSpec::audio(1, source);
+        let mut master = NodeSpec::master(10);
+        master.effects = crate::effects::EffectRack::prepare(effects, RATE);
+        builder.add_node(tones).add_node(master);
+        builder.route(1, 10, 1.0);
+        builder.build().unwrap()
+    }
+
+    fn constant_source(left: f32, right: f32, frames: usize) -> Source {
+        let data: Vec<StereoFrame> = (0..frames).map(|_| StereoFrame { left, right }).collect();
+        Source::Samples {
+            frames: Arc::from(data),
+            start_frame: 0,
+        }
+    }
+
+    fn tone_source() -> Source {
+        Source::Tone {
+            frequency_hz: 1_000.0,
+            phase: 0.5,
+        }
+    }
+
+    fn render(_controller: &mut Controller, engine: &mut RenderEngine, frames: usize) -> Vec<f32> {
+        let mut data = vec![0.0_f32; frames * 2];
+        let mut done = 0;
+        while done < frames {
+            let take = (frames - done).min(4096);
+            let slice = &mut data[done * 2..(done + take) * 2];
+            engine.process_interleaved(slice, 2);
+            done += take;
+        }
+        data
+    }
+
+    #[test]
+    fn before_is_latency_aligned_dry_after_is_wet_and_toggles_are_smooth() {
+        let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        gain.utility.gain_db = -6.0;
+        let graph = master_graph(&[gain], constant_source(0.2, -0.1, 24_000));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _ = render(&mut controller, &mut engine, 64);
+
+        controller
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let changed = render(&mut controller, &mut engine, 4096);
+        let peak = changed[changed.len() - 512..]
+            .chunks_exact(2)
+            .map(|p| p[0].abs().max(p[1].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (peak - 0.2).abs() < 0.002,
+            "before is the aligned dry signal: {peak}"
+        );
+
+        controller
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: false,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let wet = render(&mut controller, &mut engine, 4096);
+        let wet_peak = wet[wet.len() - 512..]
+            .chunks_exact(2)
+            .map(|p| p[0].abs().max(p[1].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (wet_peak - 0.2 * 10.0_f32.powf(-6.0 / 20.0)).abs() < 0.002,
+            "after is the wet chain: {wet_peak}"
+        );
+        let max_step = |channel: usize| {
+            wet.chunks_exact(2)
+                .map(|pair| pair[channel])
+                .collect::<Vec<_>>()
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(
+            max_step(0) < 0.01 && max_step(1) < 0.01,
+            "the toggle glides, no click: left {} right {}",
+            max_step(0),
+            max_step(1)
+        );
+
+        // Extreme match attenuation can only reduce, and mono folds both
+        // channels to their average without changing the project.
+        controller
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: -24.0,
+                mono: true,
+            })
+            .unwrap();
+        let folded = render(&mut controller, &mut engine, 4096);
+        let tail = &folded[folded.len() - 64..];
+        let expected = (0.2 + -0.1) * 0.5 * 10.0_f32.powf(-24.0 / 20.0);
+        for pair in tail.chunks_exact(2) {
+            assert!((pair[0] - expected).abs() < 0.001, "{:?}", pair);
+            assert!((pair[1] - expected).abs() < 0.001, "{:?}", pair);
+        }
+    }
+
+    #[test]
+    fn dry_tap_matches_a_transparent_limiter_latency_sample_for_sample() {
+        let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        let frames: Arc<[StereoFrame]> = (0..30_000)
+            .map(|i| {
+                let value = ((i % 31) as f32 - 15.0) * 0.02;
+                StereoFrame {
+                    left: value,
+                    right: -value,
+                }
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let source = || Source::Samples {
+            frames: Arc::clone(&frames),
+            start_frame: 0,
+        };
+        let (mut after_ui, mut after) =
+            create_engine(master_graph(std::slice::from_ref(&limiter), source()));
+        let (mut before_ui, mut before) =
+            create_engine(master_graph(std::slice::from_ref(&limiter), source()));
+        after_ui.immediate(EngineCommand::Play).unwrap();
+        before_ui.immediate(EngineCommand::Play).unwrap();
+        before_ui
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let after_out = render(&mut after_ui, &mut after, 20_000);
+        let before_out = render(&mut before_ui, &mut before, 20_000);
+        // The limiter adds lookahead delay. The dry tap is delayed by the same
+        // amount; after the 12 ms monitor glide and lookahead settle they
+        // match sample for sample even on this non-periodic sequence.
+        let start = 4000 * 2;
+        for (a, b) in after_out[start..].iter().zip(&before_out[start..]) {
+            assert!((a - b).abs() < 1e-5, "{a} != {b}");
+        }
+        assert!(after_out[start..].iter().any(|sample| sample.abs() > 0.05));
+    }
+
+    #[test]
+    fn dry_and_wet_loudness_telemetry_allow_level_matching() {
+        let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        gain.utility.gain_db = 12.0;
+        let graph = master_graph(&[gain], tone_source());
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _ = render(&mut controller, &mut engine, 48_000);
+        let telemetry = controller.telemetry();
+        let dry = telemetry.master_dry_loudness();
+        let wet = telemetry.master_loudness();
+        assert!(dry.integrated.is_some(), "dry meter fed: {dry:?}");
+        assert!(wet.integrated.is_some(), "wet meter fed: {wet:?}");
+        let delta = wet.integrated.unwrap() - dry.integrated.unwrap();
+        assert!(
+            (delta - 12.0).abs() < 1.2,
+            "gain boosts wet by 12 LU: {delta}"
+        );
+        assert!(telemetry.master_dry_integrated_bits.load(Ordering::Relaxed) != 0);
+    }
+
+    #[test]
+    fn master_correlation_reports_in_phase_and_anti_phase_signals() {
+        let (mut controller, mut engine) =
+            create_engine(master_graph(&[], constant_source(0.2, 0.2, 2048)));
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _ = render(&mut controller, &mut engine, 256);
+        let in_phase = controller.telemetry().master_correlation().unwrap();
+        assert!(in_phase > 0.99, "in-phase correlation {in_phase}");
+        let (mut controller, mut engine) =
+            create_engine(master_graph(&[], constant_source(0.2, -0.2, 2048)));
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _ = render(&mut controller, &mut engine, 256);
+        let anti_phase = controller.telemetry().master_correlation().unwrap();
+        assert!(anti_phase < -0.99, "anti-phase correlation {anti_phase}");
+    }
+
+    #[test]
+    fn export_path_never_applies_monitoring_comparison_or_compensation() {
+        let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        gain.utility.gain_db = -6.0;
+        let graph = master_graph(&[gain], constant_source(0.2, -0.1, 20_000));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        controller
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: -24.0,
+                mono: true,
+            })
+            .unwrap();
+        let mut latency = vec![0_u64; 256];
+        let mut data = vec![0.0_f32; 512];
+        engine.process_export_interleaved(&mut data, &mut latency, true);
+        let scale = 10.0_f32.powf(-6.0 / 20.0);
+        for pair in data.chunks_exact(2) {
+            assert!((pair[0] - 0.2 * scale).abs() < 0.002, "left {:?}", pair);
+            assert!((pair[1] - -0.1 * scale).abs() < 0.002, "right {:?}", pair);
+        }
+        // The live path would have applied before + mono + -24 dB.
+        let live = render(&mut controller, &mut engine, 6000);
+        // The transition itself glides from the exported wet level; after
+        // settling the live monitor is attenuated and mono-folded.
+        let tail = &live[4000 * 2..];
+        let max_live = tail
+            .chunks_exact(2)
+            .map(|p| p[0].abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_live < 0.01,
+            "monitor active live tail: max {max_live}, playing {}, monitor {:?}",
+            engine.playing,
+            engine.master_monitor
+        );
     }
 }

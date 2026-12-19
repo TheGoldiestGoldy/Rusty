@@ -66,8 +66,9 @@ pub use instruments::{
 pub use mastering::{
     AppliedRecipe, MAX_SERIAL_EFFECTS, MasteringRecipe, MasteringRecipeDef, RecipeControlDef,
     RecipeDestination, RecipeMapping, RecipeModuleDef, RecipePlan, RecipeTarget,
-    apply_master_variation, apply_recipe, apply_recipe_control, master_chain_preset,
-    master_variation_effects, plan_recipe, read_recipe_control, recipe_effects,
+    apply_master_variation, apply_recipe, apply_recipe_control, destination_label,
+    master_chain_preset, master_variation_effects, plan_recipe, read_recipe_control,
+    recipe_effects,
 };
 pub use midi_file::{ExportMidiTrack, ImportedMidi, ImportedMidiTrack, export_midi, import_midi};
 pub use migrate::{CURRENT_SCHEMA_VERSION, LoadedProject, load_project_bytes, project_to_json};

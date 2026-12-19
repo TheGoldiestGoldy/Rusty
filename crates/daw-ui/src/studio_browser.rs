@@ -2,10 +2,12 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
-const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 9] = [
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 11] = [
     (BrowserSection::Factory, "factory", "show the factory sound library in the list below."),
     (BrowserSection::Instruments, "synths", "show instruments in the list below."),
     (BrowserSection::Effects, "fx", "show effects in the list below."),
+    (BrowserSection::Mixing, "mixing", "show mixing tools, bus chains and role-labelled effects: what measures, what processes and where it belongs."),
+    (BrowserSection::Mastering, "mastering", "show one-drop master chains, withheld recipes and role-labelled master tools."),
     (BrowserSection::MidiFx, "midi fx", "show midi effects in the list below."),
     (BrowserSection::Plugins, "plug-ins", "show plugins in the list below."),
     (BrowserSection::Presets, "presets", "show factory and user device presets."),
@@ -20,6 +22,8 @@ fn browser_section_glyph(section: BrowserSection) -> EgGlyph {
         BrowserSection::Factory => EgGlyph::Crate,
         BrowserSection::Instruments => EgGlyph::Keys,
         BrowserSection::Effects => EgGlyph::Circle,
+        BrowserSection::Mixing => EgGlyph::Sliders,
+        BrowserSection::Mastering => EgGlyph::Ceiling,
         BrowserSection::MidiFx => EgGlyph::Dots,
         BrowserSection::Plugins => EgGlyph::Plug,
         BrowserSection::Presets => EgGlyph::Stack,
@@ -152,6 +156,8 @@ impl Studio {
                     self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
+                    Some(BUILTIN_EFFECTS.len() + MasteringRecipe::BUS.len()),
+                    Some(MasteringRecipe::MASTER.len() + 8),
                     Some(MIDI_FX_DEVICES.len()),
                     Some(self.visible_plugin_paths().count()),
                     Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
@@ -159,7 +165,7 @@ impl Studio {
                     Some(self.library_roots().len()),
                     None,
                 ];
-                // Nine category keys on a 3 x 3 grid: glyph, name, real count.
+                // Category keys on a 3-column grid: glyph, name, real count.
                 // The selected key is lit like a hardware key; nothing else is.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
@@ -221,6 +227,8 @@ impl Studio {
                 let marks_only = self.library.filter.marks_only();
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
+                let show_mixing = matches!(section, BrowserSection::Mixing);
+                let show_mastering = matches!(section, BrowserSection::Mastering);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
                 let show_midi_fx = matches!(section, BrowserSection::All | BrowserSection::MidiFx);
                 let show_plugins = matches!(section, BrowserSection::All | BrowserSection::Plugins);
@@ -280,6 +288,14 @@ impl Studio {
                                 &mut rescan_soundfonts,
                                 &mut mark,
                             );
+                            ui.add_space(10.0);
+                        }
+                        if show_mixing {
+                            self.mixing_browser(ui, &query);
+                            ui.add_space(10.0);
+                        }
+                        if show_mastering {
+                            self.mastering_browser(ui, &query);
                             ui.add_space(10.0);
                         }
                         if show_fx {
@@ -571,6 +587,7 @@ impl Studio {
             self.slice_dialog = Some(SliceDialog::new(SliceTarget::Sample(path)));
         }
         if let Some(path) = import { self.import_audio(path); }
+        self.library_mastering_keyboard(ctx);
     }
 }
 
@@ -683,16 +700,15 @@ mod browser_geometry_tests {
 
     #[test]
     fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
-        assert_eq!(BROWSER_SECTIONS.len(), 9, "nine Library category tiles");
-        assert!(
-            matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
-            "MIDI effects sit beside the other device categories"
-        );
-        assert_eq!(BROWSER_SECTIONS[3].1, "midi fx");
-        assert!(
-            matches!(BROWSER_SECTIONS[5].0, BrowserSection::Presets),
-            "device presets have their own Library category"
-        );
+        assert_eq!(BROWSER_SECTIONS.len(), 11, "eleven Library category tiles");
+        let index = |section: BrowserSection| BROWSER_SECTIONS.iter()
+            .position(|(candidate, _, _)| *candidate == section).expect("category tile");
+        assert!(index(BrowserSection::Mixing) < index(BrowserSection::Mastering));
+        assert!(index(BrowserSection::Mastering) < index(BrowserSection::MidiFx));
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::MidiFx)].1, "midi fx");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Mixing)].1, "mixing");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Mastering)].1, "mastering");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Presets)].1, "presets");
         assert_eq!(MIDI_FX_DEVICES.len(), 7);
 
         let ctx = eg_test_context();
