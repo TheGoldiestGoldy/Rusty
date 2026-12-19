@@ -2661,6 +2661,7 @@ fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
             inst.render(&mut l, &mut r);
         }
         inst.all_notes_off();
+        inst.reset_performance();
         inst.reset();
     });
 }

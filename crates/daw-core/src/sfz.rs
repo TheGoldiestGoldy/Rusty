@@ -188,9 +188,12 @@ pub struct SfzRegion {
     /// `amplitude_onccN`: (controller, percent). Each one scales the zone
     /// gain by `controller / 127 * percent / 100`, like sfizz's
     /// multiplicative amplitude target; a controller at 0 silences it.
+    /// Amounts above 100 (for example 200 for a doubled layer) are kept.
     pub amplitude_oncc: Vec<(u8, f32)>,
-    /// `pan_onccN`: (controller, percent). Added to `pan`, then clamped to
-    /// -100..=100 (sfizz's additive pan target).
+    /// `pan_onccN`: (controller, percent). Added to `pan`, then the final pan
+    /// is clamped to -100..=100 (sfizz's additive pan target). Amounts wider
+    /// than 100 are kept so a region at `pan=-100` plus `pan_oncc10=200` can
+    /// sweep the full range.
     pub pan_oncc: Vec<(u8, f32)>,
     /// MIDI channel range, 1..=16.
     /// Pitch-bend range in cents up and down (`bend_down` is negative).
@@ -772,11 +775,28 @@ fn apply(
             } else if let Some(cc) = cc_opcode(other, "hicc") {
                 set_cc_condition(&mut r.cc_conditions, cc, None, Some(vel()));
             } else if let Some(cc) = cc_opcode(other, "amplitude_oncc") {
-                r.amplitude_oncc.push((cc, f().clamp(-100.0, 100.0)));
+                set_cc_modulation(&mut r.amplitude_oncc, cc, finite(f()));
             } else if let Some(cc) = cc_opcode(other, "pan_oncc") {
-                r.pan_oncc.push((cc, f().clamp(-100.0, 100.0)));
+                set_cc_modulation(&mut r.pan_oncc, cc, finite(f()));
             }
         }
+    }
+}
+
+/// A non-finite opcode value (only possible for literal `nan`/`inf`) becomes
+/// 0 instead of poisoning the DSP.
+fn finite(value: f32) -> f32 {
+    if value.is_finite() { value } else { 0.0 }
+}
+
+/// Set a controller modulation amount. An opcode at a lower scope, or a
+/// repeated declaration, replaces the amount for the same controller; it does
+/// not stack a second modulation source.
+fn set_cc_modulation(list: &mut Vec<(u8, f32)>, cc: u8, percent: f32) {
+    if let Some(entry) = list.iter_mut().find(|entry| entry.0 == cc) {
+        entry.1 = percent;
+    } else {
+        list.push((cc, percent));
     }
 }
 
@@ -926,6 +946,58 @@ mod tests {
         // A numbered family needs a valid controller number.
         assert_eq!(inst.unsupported.get("amplitude_oncc200"), Some(&1));
         assert_eq!(inst.unsupported.get("loccfoo"), Some(&1));
+    }
+
+    #[test]
+    fn inherited_and_repeated_modulation_opcodes_override() {
+        let inst = parse(
+            "<global> amplitude_oncc1=100 pan_oncc10=-100 amplitude_oncc74=25 locc1=10 hicc1=100\n\
+             <group> amplitude_oncc1=50 pan_oncc10=200 locc1=20\n\
+             <region> sample=a.wav amplitude_oncc1=75 amplitude_oncc1=80 pan_oncc10=-50 hicc1=90\n\
+             <region> sample=b.wav",
+        );
+        assert_eq!(
+            inst.regions[0].amplitude_oncc,
+            vec![(1, 80.0), (74, 25.0)],
+            "the last declaration of the same opcode wins, not appends"
+        );
+        assert_eq!(
+            inst.regions[0].pan_oncc,
+            vec![(10, -50.0)],
+            "a region pan_oncc overrides the inherited one"
+        );
+        assert_eq!(
+            inst.regions[0].cc_conditions,
+            vec![(1, 20, 90)],
+            "loccN and hiccN inherit and override independently"
+        );
+        assert_eq!(
+            inst.regions[1].amplitude_oncc,
+            vec![(1, 50.0), (74, 25.0)],
+            "each controller keeps one entry at the inherited amount"
+        );
+        assert_eq!(inst.regions[1].pan_oncc, vec![(10, 200.0)]);
+        assert_eq!(inst.regions[1].cc_conditions, vec![(1, 20, 100)]);
+        assert!(inst.unsupported.is_empty(), "{:?}", inst.unsupported);
+    }
+
+    #[test]
+    fn extended_modulation_amounts_are_kept() {
+        let inst = parse(
+            "<region> sample=a.wav amplitude_oncc1=200 pan=-100 pan_oncc10=200 \
+             amplitude_oncc2=10000 pan_oncc11=-300",
+        );
+        let r = &inst.regions[0];
+        assert_eq!(
+            r.amplitude_oncc,
+            vec![(1, 200.0), (2, 10_000.0)],
+            "extended amplitude modulation amounts are not clamped to 100"
+        );
+        assert_eq!(
+            r.pan_oncc,
+            vec![(10, 200.0), (11, -300.0)],
+            "pan modulation amounts wider than the final pan range are kept"
+        );
     }
 
     #[test]
