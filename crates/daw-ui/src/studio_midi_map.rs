@@ -25,14 +25,30 @@ impl MidiPortSetting {
     }
 }
 
-/// One pending MIDI-learn capture: the target a hardware control will drive,
-/// and the row being re-learned (None creates a new mapping). A re-learned
-/// row is remembered by value, never by a volatile index, so removing or
-/// inserting mappings while waiting cannot redirect the edit.
+/// A unique mapping can move while learn is armed. For identical copies,
+/// keep the selected slot only while the project mapping list is unchanged.
+#[derive(Clone)]
+enum MidiEditRow {
+    Unique(MidiMapping),
+    Duplicate { index: usize, snapshot: std::sync::Arc<[MidiMapping]> },
+}
+
+impl MidiEditRow {
+    fn capture(rows: &[MidiMapping], index: usize) -> Self {
+        let original = &rows[index];
+        if rows.iter().enumerate().any(|(i, m)| i != index && m == original) {
+            Self::Duplicate { index, snapshot: rows.into() }
+        } else {
+            Self::Unique(original.clone())
+        }
+    }
+}
+
+/// One pending MIDI-learn capture. None creates a new mapping.
 #[derive(Clone)]
 struct MidiLearnArm {
     target: MidiTarget,
-    edit: Option<MidiMapping>,
+    edit: Option<MidiEditRow>,
     global: bool,
 }
 
@@ -590,19 +606,20 @@ impl Studio {
         }
     }
 
-    /// Locate the project row a re-learn arm names, by its original value.
-    /// Returns `Err` when that row was removed or changed after arming.
+    /// Cancel rather than redirect a pending edit when its identity is ambiguous.
     fn midi_edit_row_index(&self, arm: &MidiLearnArm) -> Result<Option<usize>, ()> {
-        if arm.global {
-            return Ok(None);
+        let rows = &self.project.midi_mappings;
+        match &arm.edit {
+            None => Ok(None),
+            Some(MidiEditRow::Duplicate { index, snapshot }) => {
+                (rows.as_slice() == snapshot.as_ref()).then_some(Some(*index)).ok_or(())
+            }
+            Some(MidiEditRow::Unique(original)) => {
+                let mut matches = rows.iter().enumerate().filter(|(_, mapping)| *mapping == original);
+                let (index, _) = matches.next().ok_or(())?;
+                matches.next().is_none().then_some(Some(index)).ok_or(())
+            }
         }
-        let Some(original) = &arm.edit else { return Ok(None) };
-        self.project
-            .midi_mappings
-            .iter()
-            .position(|mapping| mapping == original)
-            .map(Some)
-            .ok_or(())
     }
 
     /// Mappings that currently listen to the captured source, in both scopes.
@@ -666,12 +683,10 @@ impl Studio {
             self.status = format!("midi learn conflict on {source}: replace, add alongside or cancel");
             return;
         }
-        self.midi_apply_learn(arm, port, channel, control, false);
+        self.midi_apply_learn(arm, port, channel, control, false, edit_row);
     }
 
-    /// Write a captured source into its scoped mapping list. A re-learned
-    /// project row is found again by its original value, so any insertions,
-    /// removals or reorders while armed or conflicted cannot hit another row.
+    /// Apply the row resolved before any conflict removals.
     fn midi_apply_learn(
         &mut self,
         arm: MidiLearnArm,
@@ -679,6 +694,7 @@ impl Studio {
         channel: u8,
         control: MidiControl,
         keep_existing: bool,
+        edit_row: Option<usize>,
     ) {
         if arm.global {
             self.midi_global_mappings.push(MidiMapping {
@@ -693,14 +709,8 @@ impl Studio {
             });
             self.save_global_midi_mappings();
         } else {
-            match arm.edit.as_ref() {
-                Some(original) => {
-                    let Some(index) = self.project.midi_mappings.iter()
-                        .position(|mapping| mapping == original)
-                    else {
-                        self.status = "midi learn canceled: the mapping being changed is no longer there".into();
-                        return;
-                    };
+            match edit_row {
+                Some(index) => {
                     if let Some(mapping) = self.project.midi_mappings.get_mut(index) {
                         mapping.port = port.clone();
                         mapping.channel = Some(channel);
@@ -751,68 +761,58 @@ impl Studio {
     /// rows while the conflict is shown can never remove an unrelated row.
     fn midi_resolve_conflict(&mut self, choice: MidiConflictChoice) {
         let Some(conflict) = self.midi_learn_conflict.take() else { return };
-        match choice {
-            MidiConflictChoice::Cancel => {
-                self.status = "midi learn canceled; existing mappings unchanged".into();
-            }
-            MidiConflictChoice::AddAlongside => {
-                self.midi_apply_learn(
-                    conflict.arm,
-                    conflict.port,
-                    conflict.channel,
-                    conflict.control,
-                    true,
-                );
-            }
-            MidiConflictChoice::Replace => {
-                let edit_row = match self.midi_edit_row_index(&conflict.arm) {
-                    Ok(row) => row,
-                    Err(()) => {
-                        self.status = "midi learn canceled: the mapping being changed is no longer there".into();
-                        return;
-                    }
-                };
-                let mut project_rows: Vec<usize> = self.project.midi_mappings.iter()
-                    .enumerate()
-                    .filter(|(index, mapping)| {
-                        Some(*index) != edit_row
-                            && mapping.matches(&conflict.port, conflict.channel, conflict.control)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                let mut global_rows: Vec<usize> = self.midi_global_mappings.iter()
-                    .enumerate()
-                    .filter(|(_, mapping)| {
-                        mapping.matches(&conflict.port, conflict.channel, conflict.control)
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                project_rows.sort_unstable();
-                global_rows.sort_unstable();
-                // Remove later rows first so earlier indices stay valid.
-                for index in project_rows.iter().rev() {
-                    if *index < self.project.midi_mappings.len() {
-                        self.project.midi_mappings.remove(*index);
-                        self.dirty = true;
-                    }
-                }
-                for index in global_rows.iter().rev() {
-                    if *index < self.midi_global_mappings.len() {
-                        self.midi_global_mappings.remove(*index);
-                    }
-                }
-                if !global_rows.is_empty() {
-                    self.save_global_midi_mappings();
-                }
-                self.midi_apply_learn(
-                    conflict.arm,
-                    conflict.port,
-                    conflict.channel,
-                    conflict.control,
-                    false,
-                );
-            }
+        if choice == MidiConflictChoice::Cancel {
+            self.status = "midi learn canceled; existing mappings unchanged".into();
+            return;
         }
+        let Ok(edit_row) = self.midi_edit_row_index(&conflict.arm) else {
+            self.status = "midi learn canceled: mapping changed or ambiguous".into();
+            return;
+        };
+        let mut destination = edit_row;
+        if choice == MidiConflictChoice::Replace {
+            let mut project_rows: Vec<usize> = self.project.midi_mappings.iter()
+                .enumerate()
+                .filter(|(index, mapping)| {
+                    Some(*index) != edit_row
+                        && mapping.matches(&conflict.port, conflict.channel, conflict.control)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            let mut global_rows: Vec<usize> = self.midi_global_mappings.iter()
+                .enumerate()
+                .filter(|(_, mapping)| {
+                    mapping.matches(&conflict.port, conflict.channel, conflict.control)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            project_rows.sort_unstable();
+            global_rows.sort_unstable();
+            // Remove later rows first so earlier indices stay valid.
+            for index in project_rows.iter().rev() {
+                if *index < self.project.midi_mappings.len() {
+                    self.project.midi_mappings.remove(*index);
+                    self.dirty = true;
+                }
+            }
+            for index in global_rows.iter().rev() {
+                if *index < self.midi_global_mappings.len() {
+                    self.midi_global_mappings.remove(*index);
+                }
+            }
+            if !global_rows.is_empty() {
+                self.save_global_midi_mappings();
+            }
+            destination = edit_row.map(|index| index - project_rows.partition_point(|&i| i < index));
+        }
+        self.midi_apply_learn(
+            conflict.arm,
+            conflict.port,
+            conflict.channel,
+            conflict.control,
+            choice == MidiConflictChoice::AddAlongside,
+            destination,
+        );
     }
 
     /// Forget every mapping in one scope. Project rows are undoable project
@@ -1128,7 +1128,7 @@ impl Studio {
         {
             self.midi_arm_target(MidiLearnArm {
                 target: mapping.target,
-                edit: Some(mapping),
+                edit: Some(MidiEditRow::capture(&self.project.midi_mappings, index)),
                 global: false,
             });
             self.status = "move a control on a remote port to replace the learned source".into();
@@ -1670,6 +1670,56 @@ mod midi_map_ui_tests {
     }
 
     #[test]
+    fn relearn_second_identical_mapping_preserves_first() {
+        let mut studio = studio();
+        let original = volume_mapping("Keys", None);
+        studio.project.midi_mappings = vec![original.clone(), original.clone()];
+        let arm = MidiLearnArm {
+            target: original.target,
+            edit: Some(MidiEditRow::capture(&studio.project.midi_mappings, 1)),
+            global: false,
+        };
+        studio.midi_learn_capture(arm, "Keys", MidiControl::Cc(9), 2);
+        assert_eq!(studio.project.midi_mappings[0], original);
+        assert_eq!(studio.project.midi_mappings[1].control, MidiControl::Cc(9));
+    }
+
+    #[test]
+    fn duplicate_relearn_resolves_before_removing_conflicts_or_cancels_on_list_changes() {
+        for choice in [MidiConflictChoice::Replace, MidiConflictChoice::AddAlongside] {
+            for changed in [false, true] {
+                let mut studio = studio();
+                let original = volume_mapping("Keys", None);
+                let mut other = original.clone();
+                other.control = MidiControl::Cc(9);
+                studio.project.midi_mappings = vec![other.clone(), original.clone(), original.clone()];
+                let arm = MidiLearnArm {
+                    target: original.target,
+                    edit: Some(MidiEditRow::capture(&studio.project.midi_mappings, 2)),
+                    global: false,
+                };
+                studio.midi_learn_capture(arm, "Keys", other.control, 2);
+                assert!(studio.midi_learn_conflict.is_some());
+                if changed {
+                    studio.project.midi_mappings.remove(1);
+                }
+                let before = studio.project.midi_mappings.clone();
+                studio.midi_resolve_conflict(choice);
+                let rows = &studio.project.midi_mappings;
+                if changed {
+                    assert_eq!(*rows, before);
+                } else {
+                    let offset = usize::from(choice == MidiConflictChoice::AddAlongside);
+                    assert_eq!(rows.len(), 2 + offset);
+                    assert_eq!(rows[offset], original);
+                    assert_eq!(rows[1 + offset].control, other.control);
+                    assert_eq!(rows[1 + offset].channel, Some(2));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn relearn_row_is_found_by_value_after_an_earlier_row_is_removed_while_waiting() {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
@@ -1683,7 +1733,7 @@ mod midi_map_ui_tests {
         studio.project.midi_mappings.push(second.clone());
         studio.midi_arm_target(MidiLearnArm {
             target: second.target,
-            edit: Some(second.clone()),
+            edit: Some(MidiEditRow::capture(&studio.project.midi_mappings, 1)),
             global: false,
         });
         // The armed row was second; removing the first row makes index 1 out
