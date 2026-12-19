@@ -350,7 +350,10 @@ struct TopBarMetrics {
     transport_key: f32,
     play_key: f32,
     click_key: f32,
-    /// Global automation ARM key (190); the RE-ENABLE key appears beside it.
+    /// COUNT-IN key: wide enough for the longest COUNT value at the 11 px
+    /// legend without clipping or running under its LED.
+    count_key: f32,
+    /// Global automation ARM key (190); the RE-ENABLE key appears below it.
     automation_key: f32,
     position_lcd: f32,
     position_lcd_height: f32,
@@ -405,7 +408,7 @@ impl TopBarMetrics {
         if row_width >= TOP_BAR_COMPACT_BELOW {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
-                automation_key: 44.0,
+                count_key: 68.0, automation_key: 44.0,
                 position_lcd: 268.0, position_lcd_height: 46.0, position_pitch: 3.2, clock_pitch: 2.4,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
@@ -413,7 +416,7 @@ impl TopBarMetrics {
         } else if row_width >= TOP_BAR_NARROW_BELOW {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
-                automation_key: 40.0,
+                count_key: 68.0, automation_key: 40.0,
                 position_lcd: 216.0, position_lcd_height: 38.0, position_pitch: 2.6, clock_pitch: 2.0,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
@@ -421,7 +424,7 @@ impl TopBarMetrics {
         } else {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
-                automation_key: 30.0,
+                count_key: 68.0, automation_key: 30.0,
                 position_lcd: 180.0, position_lcd_height: 32.0, position_pitch: 2.2, clock_pitch: 1.65,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
@@ -775,36 +778,50 @@ impl Studio {
                         } else {
                             "record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
-                    ui.add_enabled_ui(!recording, |ui| ui.vertical(|ui| {
+                    // COUNT, AUTO and PUNCH share one block. AUTO always sits
+                    // immediately beside COUNT: in Arrangement that is the
+                    // square the Session Loop key uses, so AUTO and Loop swap
+                    // places by view and every other key keeps its cell.
+                    ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let bars = self.count_in_bars();
-                        let label = if bars == 0 { "CNT".into() } else { format!("CNT {bars}") };
-                        if eg_key(ui, "record_count_in", Vec2::new(44.0, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
-                            .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
-                        {
-                            self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
-                            self.dirty = true;
-                        }
-                        let punch = self.project.punch_range.is_some_and(|range| range.active());
-                        if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
-                            .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
-                        {
-                            let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                                || self.playhead_bar_range(1),
-                                |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                            );
-                            self.project.punch_range = Some(range);
-                            self.dirty = true;
-                        }
-                    }));
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = metrics.spacing;
+                            ui.add_enabled_ui(!recording, |ui| {
+                                let bars = self.count_in_bars();
+                                let label = if bars == 0 { "COUNT".into() } else { format!("COUNT {bars}") };
+                                if eg_key(ui, "record_count_in", Vec2::new(metrics.count_key, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
+                                    .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
+                                {
+                                    self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
+                                    self.dirty = true;
+                                }
+                            });
+                            if self.view == View::Session {
+                                self.automation_arm_key(ui, metrics.automation_key);
+                            }
+                        });
+                        ui.add_enabled_ui(!recording, |ui| {
+                            let punch = self.project.punch_range.is_some_and(|range| range.active());
+                            if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
+                                .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
+                            {
+                                let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
+                                    || self.playhead_bar_range(1),
+                                    |range| ArrangementLoop { enabled: !range.enabled, ..range },
+                                );
+                                self.project.punch_range = Some(range);
+                                self.dirty = true;
+                            }
+                        });
+                    });
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let key = Vec2::new(metrics.click_key, 19.0);
                         if self.view == View::Session {
                             self.arrangement_loop_key(ui, key, "⟲");
                         } else {
-                            // Keep CLICK on the same row when LOOP moves to the ruler.
-                            ui.allocate_space(key);
+                            // Beside COUNT while LOOP lives in the Session transport.
+                            self.automation_arm_key(ui, metrics.automation_key);
                         }
                         let click_on = self.project.metronome_enabled;
                         let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
@@ -825,24 +842,16 @@ impl Studio {
                     });
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        // Automation ARM (190): knob moves write into their
-                        // lanes while armed and playing; RE-EN restores lanes
-                        // bypassed by a manual touch while disarmed.
-                        let armed = self.automation_armed;
-                        if eg_key(ui, "automation_arm", Vec2::new(metrics.automation_key, 19.0), "AUTO", armed,
-                            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
-                            .help("AUTOMATION ARM", if armed {
-                                "armed: while playing, knob moves write into their automation lanes."
-                            } else {
-                                "arm to record knob moves into automation lanes while playing."
-                            }).clicked() {
-                            self.toggle_automation_arm();
+                        // RE-EN restores lanes bypassed by a manual touch while
+                        // disarmed. It keeps the second row under AUTO.
+                        if self.automation_reenable.is_empty() {
+                            return;
                         }
-                        if !self.automation_reenable.is_empty()
-                            && eg_key(ui, "automation_reenable", Vec2::new(metrics.automation_key, 19.0),
-                                "RE-EN", false, EgKeyStyle::Record)
-                                .help("RE-ENABLE AUTOMATION", "restore the automation lane(s) bypassed by a manual touch.")
-                                .clicked()
+                        ui.allocate_space(Vec2::new(metrics.automation_key, 19.0));
+                        if eg_key(ui, "automation_reenable", Vec2::new(metrics.automation_key, 19.0),
+                            "RE-EN", false, EgKeyStyle::Record)
+                            .help("RE-ENABLE AUTOMATION", "restore the automation lane(s) bypassed by a manual touch.")
+                            .clicked()
                         {
                             self.reenable_automation();
                         }
@@ -1544,6 +1553,22 @@ impl Studio {
         if eg_key(ui, "grid_mode", Vec2::new(56.0, 22.0), "ADAPT", adaptive, EgKeyStyle::Toggle)
             .help("ADAPTIVE GRID", "on: the grid follows zoom and shows the finest readable division. off: it stays at the chosen division. the chosen division is kept.").clicked() {
             self.set_arrange_grid_mode(self.arrange_grid_mode.toggled());
+        }
+    }
+
+    /// Automation ARM (190): knob moves write into their lanes while armed
+    /// and playing.
+    fn automation_arm_key(&mut self, ui: &mut egui::Ui, width: f32) {
+        let armed = self.automation_armed;
+        if eg_key(ui, "automation_arm", Vec2::new(width, 19.0), "AUTO", armed,
+            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
+            .help("AUTOMATION ARM", if armed {
+                "armed: while playing, knob moves write into their automation lanes."
+            } else {
+                "arm to record knob moves into automation lanes while playing."
+            }).clicked()
+        {
+            self.toggle_automation_arm();
         }
     }
 
@@ -3514,26 +3539,190 @@ mod track_lane_context_tests {
     fn count_in_cycles_four_states_and_punch_creates_its_own_bracket() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
-        let output = ctx.run(egui::RawInput {
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
             ..Default::default()
         }, |ctx| studio.studio_transport(ctx));
-        let center = |label| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            // A key paints its label before its click handler runs, so one
+            // more frame shows the new state.
+            run(studio, vec![])
+        };
+        let center = |output: &egui::FullOutput, find: &dyn Fn(&str) -> bool| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if find(text.galley.text()) => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no label matched. labels: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>()));
+        let count = |output: &egui::FullOutput| center(output, &|label| label.starts_with("COUNT"));
+        let first = run(&mut studio, vec![]);
+        // The count key always spells COUNT in full: no abbreviation.
+        let count_label = |output: &egui::FullOutput| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text().starts_with("COUNT") => Some(text.galley.text().to_owned()),
             _ => None,
         }).unwrap();
-        let (count, punch) = (center("CNT"), center("PUNCH"));
+        assert_eq!(count_label(&first), "COUNT");
+        assert!(!first.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text().starts_with("CNT"))));
+        let mut output = first;
         for bars in [1, 2, 4, 0] {
-            top_bar_click(&ctx, &mut studio, count);
+            output = click(&mut studio, count(&output));
             assert_eq!(studio.project.count_in_bars, bars);
+            let expected = if bars == 0 { "COUNT".to_owned() } else { format!("COUNT {bars}") };
+            assert_eq!(count_label(&output), expected);
         }
-        top_bar_click(&ctx, &mut studio, punch);
+        let punch = center(&output, &|label| label == "PUNCH");
+        let punch_output = click(&mut studio, punch);
         let range = studio.project.punch_range.unwrap();
         assert!(range.active());
         assert_eq!(range.end.ticks() - range.start.ticks(), studio.bar_ticks());
         assert!(studio.project.arrangement_loop.is_none());
-        top_bar_click(&ctx, &mut studio, punch);
+        assert!(punch_output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == "PUNCH")));
+        click(&mut studio, punch);
         assert!(!studio.project.punch_range.unwrap().enabled);
+    }
+
+    #[test]
+    fn count_and_auto_are_adjacent_with_full_labels_at_every_width() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        for width in [980.0_f32, 1280.0, 1459.0, 1460.0, 1499.0, 1500.0, 1639.0, 1640.0, 1920.0] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project.count_in_bars = 4;
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                ..Default::default()
+            };
+            // TopBottomPanel learns the toolbar height on the first frame.
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let label = |name: &str| labels.iter().find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{width}: missing {name}: {labels:?}")).1;
+            let count = label("COUNT 4");
+            let auto = label("AUTO");
+            let metrics = TopBarMetrics::for_width(width);
+            // The full label sits inside its key, clear of the LED corner,
+            // and AUTO starts after it on the same row.
+            assert!(count.width() + 12.0 <= metrics.count_key,
+                "{width}: COUNT 4 {count:?} does not fit a {} px key", metrics.count_key);
+            assert!(count.right() < auto.left(), "{width}: COUNT runs into AUTO");
+            assert!((count.center().y - auto.center().y).abs() < 0.5, "{width}: AUTO is not beside COUNT");
+            let punch = label("PUNCH");
+            let click = label("CLICK");
+            assert!(punch.top() > count.bottom(), "{width}: PUNCH is not below COUNT");
+            assert!((punch.center().y - click.center().y).abs() < 0.5, "{width}: PUNCH and CLICK rows differ");
+            assert!(punch.right() < click.left(), "{width}: PUNCH runs into CLICK");
+        }
+    }
+
+    #[test]
+    fn toolbar_neighbours_keep_their_hit_regions() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(48_000);
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            run(studio, vec![])
+        };
+        let center = |output: &egui::FullOutput, name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {name}"));
+        // The first frame only sizes the toolbar panel.
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        // Transport keys keep their own hit regions to the left of COUNT.
+        let play = center(&output, "▶");
+        let stop = center(&output, "■");
+        let count = center(&output, "COUNT");
+        assert!(stop.x < play.x && play.x < count.x);
+        assert!((play.y - stop.y).abs() < 0.5);
+        // Metronome and automation keys still toggle.
+        let metronome = studio.project.metronome_enabled;
+        let output = click(&mut studio, center(&output, "CLICK"));
+        assert_ne!(studio.project.metronome_enabled, metronome);
+        let armed = studio.automation_armed;
+        let _ = click(&mut studio, center(&output, "AUTO"));
+        assert_ne!(studio.automation_armed, armed);
+        // The Session Loop key still sets and clears the bracket.
+        studio.view = View::Session;
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        let output = click(&mut studio, center(&output, "⟲"));
+        assert!(studio.project.arrangement_loop.is_some_and(|range| range.active()));
+        let _ = click(&mut studio, center(&output, "⟲"));
+        assert!(!studio.project.arrangement_loop.unwrap().active());
+    }
+
+    #[test]
+    fn count_stays_full_at_high_dpi_and_auto_works_while_recording() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.count_in_bars = 4;
+        ctx.set_pixels_per_point(2.0);
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 900.0))),
+            events,
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            // A key paints its label before its click handler runs, so one
+            // more frame shows the new state.
+            run(studio, vec![])
+        };
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            _ => None,
+        }).collect();
+        let label = |name: &str| labels.iter().find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("2x: missing {name}: {labels:?}")).1;
+        let count = label("COUNT 4");
+        assert!(count.width() + 12.0 <= TopBarMetrics::for_width(980.0).count_key);
+        // While a take records COUNT is disabled but AUTO stays usable.
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        studio.automation_armed = false;
+        let output = run(&mut studio, vec![]);
+        let find = |output: &egui::FullOutput, find: &dyn Fn(&str) -> bool| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if find(text.galley.text()) => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        });
+        let auto = find(&output, &|label| label == "AUTO").expect("AUTO stays visible during a take");
+        let count_before = studio.project.count_in_bars;
+        click(&mut studio, auto);
+        assert!(studio.automation_armed, "AUTO is still actionable during a take");
+        let output = run(&mut studio, vec![]);
+        let count = find(&output, &|label| label.starts_with("COUNT")).unwrap();
+        click(&mut studio, count);
+        assert_eq!(studio.project.count_in_bars, count_before, "COUNT is disabled during a take");
     }
 
     #[test]

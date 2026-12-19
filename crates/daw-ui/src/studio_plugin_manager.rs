@@ -2,10 +2,27 @@
 // App-scoped policy for starting isolated plug-in workers.
 
 const PLUGIN_POLICY_PREF: &str = "plugin-policy.json";
+/// Visibility is its own preference so an older build rolling back still
+/// reads the exact `[disabled, blocked]` pair it expects.
+const PLUGIN_VISIBILITY_PREF: &str = "plugin-visibility.json";
 const PLUGIN_CRASH_LIMIT: u8 = 3;
 
 type DisabledBundles = BTreeSet<PathBuf>;
 type BlockedBundles = BTreeMap<PathBuf, String>;
+/// Bundles left out of the Library and every plug-in picker. A hidden bundle
+/// is still fully usable by an existing project and can be shown again.
+type HiddenBundles = BTreeSet<PathBuf>;
+
+/// Owner direction, 18 December 2026: the separate Auto Natural expansion is
+/// not part of Rusty's offering, so its locally installed bundle is excluded
+/// from normal discovery until the user shows it again. This is the exact
+/// canonical bundle identity, never a name match.
+fn default_hidden_bundles(home: &Path) -> HiddenBundles {
+    [home.join(".clap/Autonatural.clap")]
+        .into_iter()
+        .map(|path| PluginManager::key(&path))
+        .collect()
+}
 
 #[derive(Default)]
 struct PluginManager {
@@ -14,6 +31,7 @@ struct PluginManager {
     selected: Option<PathBuf>,
     disabled: DisabledBundles,
     blocked: BlockedBundles,
+    hidden: HiddenBundles,
     last_crashes: BTreeMap<PathBuf, String>,
     crash_counts: HashMap<PathBuf, u8>,
     scan_errors: BTreeMap<PathBuf, String>,
@@ -24,14 +42,22 @@ struct PluginManager {
 
 impl PluginManager {
     fn load(config_dir: Option<&Path>) -> Self {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+        Self::load_for(config_dir, &home)
+    }
+
+    /// Load both preferences for an explicit home directory, so a
+    /// disposable profile is testable without changing the process.
+    fn load_for(config_dir: Option<&Path>, home: &Path) -> Self {
         let (disabled, blocked) = read_pref(config_dir, PLUGIN_POLICY_PREF)
             .and_then(|text| serde_json::from_str::<(DisabledBundles, BlockedBundles)>(&text).ok())
             .unwrap_or_default();
-        Self {
-            disabled,
-            blocked,
-            ..Self::default()
-        }
+        // No visibility file yet: start from the owner-directed default. A
+        // saved file, including an empty one after Show, wins.
+        let hidden = read_pref(config_dir, PLUGIN_VISIBILITY_PREF)
+            .and_then(|text| serde_json::from_str::<HiddenBundles>(&text).ok())
+            .unwrap_or_else(|| default_hidden_bundles(home));
+        Self { disabled, blocked, hidden, ..Self::default() }
     }
 
     fn save(&self, config_dir: Option<&Path>) -> Result<(), String> {
@@ -40,6 +66,29 @@ impl PluginManager {
             .map_err(|error| error.to_string())?;
         fs::create_dir_all(dir).map_err(|error| error.to_string())?;
         atomic_save_project(&dir.join(PLUGIN_POLICY_PREF), &bytes)
+    }
+
+    fn save_visibility(&self, config_dir: Option<&Path>) -> Result<(), String> {
+        let Some(dir) = config_dir else { return Ok(()) };
+        let bytes = serde_json::to_vec_pretty(&self.hidden).map_err(|error| error.to_string())?;
+        fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+        atomic_save_project(&dir.join(PLUGIN_VISIBILITY_PREF), &bytes)
+    }
+
+    /// Whether a bundle appears in the Library and the plug-in pickers.
+    /// Exclusion is an exact canonical identity: a similar name never hides
+    /// an unrelated bundle.
+    fn visible(&self, path: &Path) -> bool {
+        self.hidden.is_empty() || !self.hidden.contains(&Self::key(path))
+    }
+
+    fn set_hidden(&mut self, path: &Path, hidden: bool) {
+        let key = Self::key(path);
+        if hidden {
+            self.hidden.insert(key);
+        } else {
+            self.hidden.remove(&key);
+        }
     }
 
     fn key(path: &Path) -> PathBuf {
@@ -92,6 +141,13 @@ impl PluginManager {
 }
 
 impl Studio {
+    /// Discovered bundles that appear in the Library and the plug-in
+    /// pickers. Hidden bundles stay in `plugin_paths` for the manager and for
+    /// projects that already use them.
+    fn visible_plugin_paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.plugin_paths.iter().filter(|path| self.plugin_manager.visible(path))
+    }
+
     fn save_plugin_policy(&mut self) {
         self.plugin_manager.persist_pending = false;
         if let Err(error) = self
@@ -99,6 +155,15 @@ impl Studio {
             .save(self.settings.config_dir.as_deref())
         {
             self.error = Some(format!("save plug-in preferences: {error}"));
+        }
+    }
+
+    fn save_plugin_visibility(&mut self) {
+        if let Err(error) = self
+            .plugin_manager
+            .save_visibility(self.settings.config_dir.as_deref())
+        {
+            self.error = Some(format!("save plug-in visibility: {error}"));
         }
     }
 
@@ -188,6 +253,7 @@ impl Studio {
         let mut open = true;
         let mut inspect = None;
         let mut set_enabled = None;
+        let mut set_hidden = None;
         let mut reload = None;
         let mut reset = false;
         let editable = self.plugin_graph_editable();
@@ -204,6 +270,7 @@ impl Studio {
                 }
                 for key in self.plugin_manager.disabled.iter()
                     .chain(self.plugin_manager.blocked.keys())
+                    .chain(self.plugin_manager.hidden.iter())
                     .chain(self.plugin_manager.scan_errors.keys())
                     .chain(self.plugin_manager.last_crashes.keys())
                 {
@@ -218,6 +285,8 @@ impl Studio {
                         let format = plugin_format(bundle).unwrap_or("unknown format");
                         let label = if self.plugin_manager.blocked.contains_key(key) {
                             format!("{name} · {format} · blocked")
+                        } else if self.plugin_manager.hidden.contains(key) {
+                            format!("{name} · {format} · hidden")
                         } else if self.plugin_manager.disabled.contains(key) {
                             format!("{name} · {format} · disabled")
                         } else {
@@ -266,6 +335,13 @@ impl Studio {
                         {
                             set_enabled = Some((selected.clone(), !enabled));
                         }
+                        let hidden = self.plugin_manager.hidden.contains(selected);
+                        if ui.button(if hidden { "show in library" } else { "hide from library" })
+                            .help("VISIBILITY", "leave this bundle out of the library and the plug-in pickers. projects that already use it still load it, and this is reversible.")
+                            .clicked()
+                        {
+                            set_hidden = Some((selected.clone(), !hidden));
+                        }
                         let failed = self.live_plugin_runtimes.values().any(|runtime| {
                             runtime.failure.get().is_some() && PluginManager::key(&runtime.bundle) == *selected
                         });
@@ -293,6 +369,15 @@ impl Studio {
         if let Some((path, enabled)) = set_enabled {
             self.set_plugin_bundle_enabled(&path, enabled);
         }
+        if let Some((path, hidden)) = set_hidden {
+            self.plugin_manager.set_hidden(&path, hidden);
+            self.save_plugin_visibility();
+            self.status = if hidden {
+                "plug-in hidden from the library. existing projects can still load it.".into()
+            } else {
+                "plug-in shown in the library again".into()
+            };
+        }
         if let Some(path) = reload {
             self.reload_plugin_bundle(&path);
         }
@@ -307,6 +392,172 @@ impl Studio {
 #[cfg(test)]
 mod plugin_manager_tests {
     use super::*;
+
+    #[test]
+    fn disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it() {
+        // The child reruns this exact test with a disposable HOME, so no
+        // assertion depends on the real profile and the real separate
+        // bundle is never loaded: the fixtures are empty files.
+        const CHILD: &str = "RUSTY_UX18_03_PROFILE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let home = root.join("home");
+            let config = root.join("config");
+            let separate = home.join(".clap/Autonatural.clap");
+            let similar = home.join(".clap/Autonatural Companion.clap");
+            let other = home.join(".vst3/Room.vst3");
+            let open = |config: &Path| {
+                let mut studio = Studio::with_sample_rate(48_000);
+                studio.sample_roots.clear();
+                studio.settings.config_dir = Some(config.to_owned());
+                // A fresh process reads the policy from this profile.
+                studio.plugin_manager = PluginManager::load_for(Some(config), &home);
+                studio.refresh_library();
+                studio
+            };
+            let visible = |studio: &Studio| studio.visible_plugin_paths().cloned().collect::<Vec<_>>();
+            let mut studio = open(&config);
+            // A fresh profile discovers all three, but normal discovery
+            // leaves out exactly the separate identity.
+            for path in [&separate, &similar, &other] {
+                assert!(studio.plugin_paths.contains(path), "scan keeps {}", path.display());
+            }
+            assert!(!visible(&studio).contains(&separate));
+            assert!(visible(&studio).contains(&similar), "no name matching");
+            assert!(visible(&studio).contains(&other));
+            // Rescan keeps the same split, and Show then Hide persist.
+            studio.refresh_library();
+            assert!(!visible(&studio).contains(&separate));
+            // With the separate bundle absent nothing else disappears.
+            fs::remove_file(&separate).unwrap();
+            studio.refresh_library();
+            assert!(!studio.plugin_paths.contains(&separate));
+            assert!(visible(&studio).contains(&similar));
+            assert!(visible(&studio).contains(&other));
+            fs::write(&separate, b"fixture").unwrap();
+            studio.refresh_library();
+            studio.plugin_manager.set_hidden(&separate, false);
+            studio.save_plugin_visibility();
+            let mut restarted = open(&config);
+            assert!(visible(&restarted).contains(&separate), "Show survives a restart");
+            restarted.plugin_manager.set_hidden(&separate, true);
+            restarted.save_plugin_visibility();
+            let hidden_again = open(&config);
+            assert!(!visible(&hidden_again).contains(&separate), "Hide survives a restart");
+            assert!(visible(&hidden_again).contains(&similar));
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("rusty-ux18-03-profile-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let home = root.join("home");
+        fs::create_dir_all(home.join(".clap")).unwrap();
+        fs::create_dir_all(home.join(".vst3")).unwrap();
+        for name in ["Autonatural.clap", "Autonatural Companion.clap"] {
+            fs::write(home.join(".clap").join(name), b"fixture").unwrap();
+        }
+        fs::write(home.join(".vst3").join("Room.vst3"), b"fixture").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "studio::plugin_manager_tests::disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it"])
+            .env(CHILD, &root)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
+            .env("XDG_CACHE_HOME", root.join("xdg-cache"))
+            .env("XDG_DATA_HOME", root.join("xdg-data"))
+            .env_remove("CLAP_PATH")
+            .output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn default_visibility_is_the_exact_separate_identity_not_a_name_match() {
+        let home = Path::new("/home/someone");
+        let defaults = default_hidden_bundles(home);
+        assert!(defaults.contains(&PluginManager::key(&home.join(".clap/Autonatural.clap"))));
+        assert!(!defaults.contains(&PluginManager::key(&home.join(".clap/Autonatural Companion.clap"))));
+        assert!(!defaults.contains(&PluginManager::key(&home.join(".clap/Room.vst3"))));
+    }
+
+    #[test]
+    fn hiding_keeps_the_rollback_policy_readable_and_is_reversible() {
+        let root = std::env::temp_dir().join(format!("rusty-plugin-visibility-prefs-{}", std::process::id()));
+        let home = root.join("home");
+        fs::create_dir_all(&home).unwrap();
+        let disabled = root.join("Old.vst3");
+        let crashed = root.join("Old.clap");
+        // What the installed predecessor wrote: exactly [disabled, blocked].
+        let pair = serde_json::to_vec_pretty(&(
+            [disabled.clone()].into_iter().collect::<DisabledBundles>(),
+            [(crashed.clone(), "worker exited".to_owned())].into_iter().collect::<BlockedBundles>(),
+        )).unwrap();
+        fs::write(root.join(PLUGIN_POLICY_PREF), &pair).unwrap();
+        let mut manager = PluginManager::load_for(Some(&root), &home);
+        let separate = home.join(".clap/Autonatural.clap");
+        assert!(!manager.visible(&separate), "excluded by default");
+        manager.set_hidden(&separate, false);
+        manager.save_visibility(Some(&root)).unwrap();
+        // A rollback to the previous build still reads its own pair.
+        let text = fs::read_to_string(root.join(PLUGIN_POLICY_PREF)).unwrap();
+        let (rollback_disabled, rollback_blocked) =
+            serde_json::from_str::<(DisabledBundles, BlockedBundles)>(&text).unwrap();
+        assert_eq!(rollback_disabled, [disabled].into_iter().collect::<DisabledBundles>());
+        assert_eq!(rollback_blocked.get(&crashed).map(String::as_str), Some("worker exited"));
+        // Show and Hide both persist.
+        let mut restored = PluginManager::load_for(Some(&root), &home);
+        assert!(restored.visible(&separate));
+        restored.set_hidden(&separate, true);
+        restored.save_visibility(Some(&root)).unwrap();
+        assert!(!PluginManager::load_for(Some(&root), &home).visible(&separate));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn hiding_a_bundle_keeps_its_neighbours_and_its_saved_projects() {
+        let root = std::env::temp_dir().join(format!("rusty-plugin-visibility-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let separate = root.join("Autonatural.clap");
+        let similar_name = root.join("Autonatural Companion.clap");
+        let unrelated = root.join("Room.vst3");
+        for path in [&separate, &similar_name, &unrelated] {
+            fs::write(path, b"fixture").unwrap();
+        }
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.plugin_paths = vec![separate.clone(), similar_name.clone(), unrelated.clone()];
+        studio.plugin_manager.set_hidden(&separate, true);
+        // Exclusion is the exact bundle identity, never a name substring.
+        assert_eq!(
+            studio.visible_plugin_paths().cloned().collect::<Vec<_>>(),
+            [similar_name.clone(), unrelated.clone()]
+        );
+        // A project that already uses the hidden bundle still opens and
+        // keeps its insert, so older sessions are not broken.
+        let mut track = Track::new(1, "Vocal", TrackKind::Audio);
+        track.live_inserts.push(ClapLiveInsert {
+            uid: 1,
+            bundle: separate.clone(),
+            class_id: "org.example.separate".into(),
+            enabled: true,
+            state: None,
+            last_touched: None,
+            sidechain: None,
+        });
+        studio.project.tracks = vec![track];
+        let path = root.join("song.rusty");
+        fs::write(&path, daw_core::project_to_json(&studio.project, false).unwrap()).unwrap();
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.plugin_manager.set_hidden(&separate, true);
+        assert!(reopened.load_project_path(path), "{:?}", reopened.error);
+        assert_eq!(reopened.project.tracks[0].live_inserts.len(), 1);
+        assert_eq!(reopened.project.tracks[0].live_inserts[0].bundle, separate);
+        studio.plugin_manager.set_hidden(&separate, false);
+        assert_eq!(studio.visible_plugin_paths().count(), 3);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn blocklist_persists_but_reset_preserves_manual_disable_and_last_crash() {

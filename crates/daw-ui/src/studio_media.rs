@@ -362,48 +362,34 @@ impl Studio {
         Ok(bytes.saturating_add(resident.bytes()))
     }
 
-    fn set_media_streaming(&mut self, streaming: bool) -> Result<(), String> {
-        if streaming == self.settings.media_streaming {
-            return Ok(());
-        }
-        let mut loader = Self::new_media_loader(streaming);
-        let mut media = HashMap::new();
-        // Stage reloads before changing the preference or the running graph.
-        for path in self.media.keys() {
-            media.insert(
-                path.clone(),
-                Self::prepare_audio_file(&mut loader, path, self.sample_rate)?,
-            );
-        }
-        self.settings
-            .save("media-streaming", if streaming { "1\n" } else { "0\n" })?;
-        self.settings.media_streaming = streaming;
-        self.media_loader = loader;
-        self.media = media;
-        self.media_other_rate = None;
-        self.restart_for_edit();
-        Ok(())
-    }
-
     fn settings_media(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "media", None);
         ui.add_space(4.0);
         let recording = self.recorder.is_some() || self.midi_take.is_some();
-        let forced_resident = std::env::var_os("RUSTIE_STREAMING").as_deref() == Some("0".as_ref());
         let active = self.media_loader.streaming_enabled();
-        let streaming = ui.add_enabled_ui(!forced_resident && !recording, |ui| {
-            eg_key(ui, "settings-streaming", Vec2::new(150.0, 28.0),
-                if active { "DISK STREAMING ON" } else { "DISK STREAMING OFF" }, active, EgKeyStyle::Toggle)
-                .help("DISK STREAMING", "stream long files and demote resident media at the budget. turning this off keeps decoded audio in ram.")
-        }).inner;
-        self.settings_anchor(ui, "disk streaming", streaming.rect);
-        if streaming.clicked()
-            && let Err(error) = self.set_media_streaming(!active)
-        {
-            self.error = Some(error);
-        }
-        if forced_resident {
-            ui.label("rustie_streaming=0 forces resident audio.");
+        // Long files stream automatically; only an explicit older
+        // preference or a troubleshooting override can change that. Neither
+        // is a normal switch, so the page states the active mode instead of
+        // offering a toggle.
+        let note = streaming_note(
+            std::env::var_os("RUSTIE_STREAMING").as_deref(),
+            active,
+            self.settings.media_streaming,
+        );
+        let (text, color) = match note {
+            StreamingNote::ForcedResident => (
+                "RUSTIE_STREAMING=0 forces resident audio for this run.", EG_ASH,
+            ),
+            StreamingNote::LegacyResident => (
+                "resident audio from an older setting. run with RUSTIE_STREAMING=1 or remove the media-streaming preference to return to automatic streaming.", EG_AMBER,
+            ),
+            StreamingNote::ForcedStreaming => (
+                "RUSTIE_STREAMING=1 streams this run; the older resident preference is still saved.", EG_ASH,
+            ),
+            StreamingNote::None => ("", EG_ASH),
+        };
+        if note != StreamingNote::None {
+            ui.label(egui::RichText::new(text).font(eg_mono(9.5)).color(color));
         }
         let mut budget = self.settings.media_budget_mb;
         let budget_response = ui.add_enabled_ui(self.media_loader.streaming_enabled() && !recording, |ui| {
@@ -438,6 +424,29 @@ impl Studio {
         let ram = ui.label(egui::RichText::new(usage).font(eg_mono(11.0)))
             .help("AUDIO RAM", "unique resident pcm and prepared streaming windows. read-ahead rings, effects and offline renders are separate.");
         self.settings_anchor(ui, "audio ram", ram.rect);
+    }
+}
+
+/// What the media section says about the active streaming mode. `active`
+/// is the loader's actual choice, never the saved preference alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamingNote {
+    ForcedResident,
+    LegacyResident,
+    ForcedStreaming,
+    None,
+}
+
+fn streaming_note(
+    override_value: Option<&std::ffi::OsStr>,
+    active: bool,
+    saved_automatic: bool,
+) -> StreamingNote {
+    match override_value {
+        Some(value) if value == "0" => StreamingNote::ForcedResident,
+        Some(value) if value == "1" && !saved_automatic => StreamingNote::ForcedStreaming,
+        _ if !active => StreamingNote::LegacyResident,
+        _ => StreamingNote::None,
     }
 }
 

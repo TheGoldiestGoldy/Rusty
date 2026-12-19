@@ -479,7 +479,7 @@ impl Studio {
                     .request_focus();
                     let query = self.plugin_windows.picker_query.trim().to_lowercase();
                     egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for path in self.plugin_paths.iter().filter(|path| {
+                        for path in self.visible_plugin_paths().filter(|path| {
                             live_plugin_format(path).is_some()
                                 && path
                                     .file_stem()

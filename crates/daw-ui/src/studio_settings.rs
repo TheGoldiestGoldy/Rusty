@@ -786,10 +786,11 @@ impl Studio {
 
     fn settings_plugins(&mut self, ui: &mut egui::Ui) {
         let mut counts = BTreeMap::<&str, usize>::new();
-        for path in &self.plugin_paths {
+        for path in self.visible_plugin_paths() {
             *counts.entry(plugin_format(path).unwrap_or("other")).or_default() += 1;
         }
         let formats = counts.iter().map(|(format, count)| format!("{count} {format}")).collect::<Vec<_>>();
+        let hidden = self.plugin_paths.len().saturating_sub(self.visible_plugin_paths().count());
         let (scan, add) = ui.horizontal(|ui| {
             let scan = eg_key(ui, "settings-scan", Vec2::new(104.0, 28.0), "SCAN NOW", false, EgKeyStyle::Toggle)
                 .help("SCAN NOW", "look again in every folder below for clap, vst3, vst2 and lv2 plug-ins.");
@@ -809,10 +810,11 @@ impl Studio {
         self.settings_anchor(ui, "scan now", scan);
         self.settings_anchor(ui, "add folder", add);
         ui.add_space(4.0);
-        let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}", self.plugin_paths.len(),
-            if formats.is_empty() { "" } else { ": " }, formats.join(", ")))
+        let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}{}", self.visible_plugin_paths().count(),
+            if formats.is_empty() { "" } else { ": " }, formats.join(", "),
+            if hidden == 0 { String::new() } else { format!(" · {hidden} hidden in plug-ins > manager") }))
             .font(eg_mono(10.0)).color(EG_BONE))
-            .help("SCAN REPORT", "what the last scan found, by format. lv2 bundles are listed but cannot be loaded yet.");
+            .help("SCAN REPORT", "what the last scan found, by format. hidden plug-ins stay usable by projects that already use them. lv2 bundles are listed but cannot be loaded yet.");
         self.settings_anchor(ui, "scan report", report.rect);
         ui.label(egui::RichText::new("lv2 bundles are listed but cannot be loaded yet.").font(eg_mono(9.5)).color(EG_ASH));
         ui.add_space(6.0);
@@ -821,7 +823,7 @@ impl Studio {
         let mut remove = None;
         let mut first_remove = None;
         for root in plugin_scan_roots(&self.settings.plugin_folders) {
-            let found = self.plugin_paths.iter().filter(|path| path.starts_with(&root.path)).count();
+            let found = self.visible_plugin_paths().filter(|path| path.starts_with(&root.path)).count();
             let exists = root.path.is_dir();
             ui.horizontal(|ui| {
                 let color = if root.user { EG_BONE } else if exists { EG_ASH } else { EG_SMOKE };

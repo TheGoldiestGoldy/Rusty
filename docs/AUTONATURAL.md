@@ -1,5 +1,7 @@
 # Autonatural: the vocal research lane
 
+> **Owner decision · 18 December 2026.** Auto Natural is separate commercial expansion work. It is not part of Rusty's offering now or at release: no built-in device, demo, menu entry, template, preset or upsell. This page and the research snapshots below remain for accurate historical attribution and describe external projects, not shipped Rusty features.
+
 Autonatural explores pitch correction that moves a contiguous vocal note's center toward a musical target while retaining expression around that center. A tolerance band is intended to avoid unnecessary correction. Unvoiced or low-confidence material is intended to stay dry.
 
 ## What exists

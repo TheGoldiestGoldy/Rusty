@@ -7,7 +7,6 @@ The roadmap has acceptance gates, not a promised v1 date. Rusty does not need co
 | Beta 1 — make and save a song | Core recording, MIDI/audio editing, Session, effects, save/reopen and export work together | Resolve startup failures; complete physical input/output, listening and alignment; confirm supported live-insert print workflow; finish packaging and notices |
 | Beta 2 — make it dependable | Repeatable creator workflows across supported environments | Device/rate recovery, measured latency and underruns, long audio streaming, long Session/plugin runs, clean install/upgrade and at least two Linux hardware/distro combinations |
 | v1 — usable production release | A documented, supportable workflow for real music projects | Automation, practical warp/time stretch, sends/returns and usable PDC, MIDI/stem interchange, migrations/recovery, versioned packages and compatibility evidence |
-| Research alongside the DAW | Determine whether Autonatural earns an integrated role | Real-vocal listening and quality gates, reversible workflow testing and measured time-to-result |
 
 ## Development update — 12 December 2026
 
@@ -32,4 +31,4 @@ Later work includes device racks, expanded sampler and drum workflows, MIDI cloc
 
 Produce, record, edit, mix, reopen and export a real project longer than ten minutes with supported hardware and plug-ins, without data loss. Publish measured latency and deadline/underrun results, verify old-project migration and missing-device recovery, exercise plug-in faults, and reproduce installation and regression checks.
 
-The detailed engineering plan remains in [Beta 1 roadmap](beta-plan/00-ROADMAP.md) and [post-Beta path to v1](beta-plan/09-POST-BETA-TO-V1.md). Some planned items now have implementations; the acceptance gates, not unchecked historical lists, determine release status. Autonatural remains a separate research alpha outside the documented v1 gate.
+The detailed engineering plan remains in [Beta 1 roadmap](beta-plan/00-ROADMAP.md) and [post-Beta path to v1](beta-plan/09-POST-BETA-TO-V1.md). Some planned items now have implementations; the acceptance gates, not unchecked historical lists, determine release status.
