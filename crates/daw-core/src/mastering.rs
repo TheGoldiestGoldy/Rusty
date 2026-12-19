@@ -1031,8 +1031,7 @@ fn used_device_uids(project: &Project) -> HashSet<u64> {
     let mut used = HashSet::new();
     used.extend(project.master.effects.iter().map(|effect| effect.uid));
     for track in &project.tracks {
-        used.extend(track.effects.iter().map(|effect| effect.uid));
-        used.extend(track.midi_effects.iter().map(|effect| effect.uid));
+        used.extend(track.native_device_uids());
         used.extend(track.live_inserts.iter().map(|insert| insert.uid));
         used.extend(track.racks.iter().flat_map(|rack| {
             let mut ids = Vec::new();
@@ -1041,6 +1040,39 @@ fn used_device_uids(project: &Project) -> HashSet<u64> {
         }));
     }
     used
+}
+
+// Device references and automation use IDs, so a zero or shared limiter ID
+// cannot be removed safely without also changing the meaning of those references.
+fn validate_limiter_replacement(
+    project: &Project,
+    effects: &[BuiltinEffect],
+) -> Result<(), String> {
+    let mut counts = std::collections::HashMap::<u64, usize>::new();
+    let mut count = |uid| *counts.entry(uid).or_default() += 1;
+    for effect in &project.master.effects {
+        count(effect.uid);
+    }
+    for track in &project.tracks {
+        for uid in track.native_device_uids() {
+            count(uid);
+        }
+        for insert in &track.live_inserts {
+            count(insert.uid);
+        }
+        for rack in &track.racks {
+            rack.visit_ids(&mut count);
+        }
+    }
+    for effect in effects
+        .iter()
+        .filter(|effect| effect.kind == BuiltinEffectKind::Limiter)
+    {
+        if effect.uid == 0 || counts.get(&effect.uid).copied() != Some(1) {
+            return Err("cannot replace a limiter with a missing or duplicate device ID; repair device identities first".into());
+        }
+    }
+    Ok(())
 }
 
 /// Build fresh editable effects for a recipe, in signal order, with its
@@ -1315,6 +1347,7 @@ pub fn plan_recipe(
     let has_limiter = recipe.has_limiter();
     let mut removed_uids = Vec::new();
     if has_limiter && replace_limiters {
+        validate_limiter_replacement(project, &existing)?;
         removed_uids.extend(
             existing
                 .iter()
@@ -1568,6 +1601,9 @@ pub fn apply_master_variation(
         .collect();
     if has_limiter && !existing_limiters.is_empty() && !replace_limiters {
         return Err("the master chain already has a limiter. replace it or cancel.".into());
+    }
+    if has_limiter && replace_limiters {
+        validate_limiter_replacement(project, &project.master.effects)?;
     }
     let removed: HashSet<u64> = if has_limiter && replace_limiters {
         existing_limiters.into_iter().collect()
@@ -1828,6 +1864,95 @@ mod tests {
             "touched modules save and reopen"
         );
         assert_eq!(opened, project);
+    }
+
+    #[test]
+    fn ambiguous_limiter_ids_cannot_remove_other_master_devices() {
+        for id in [0, 42] {
+            let mut project = sine_project(48_000);
+            let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+            eq.uid = id;
+            let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+            limiter.uid = id;
+            project.master.effects = vec![eq, limiter];
+            let before = project.clone();
+            let result = apply_recipe(
+                &mut project,
+                RecipeTarget::Master,
+                MasteringRecipe::CleanFinish,
+                true,
+            );
+            assert!(result.is_err(), "ambiguous limiter ID {id} must be refused");
+            assert_eq!(project, before, "refusal must not change any project data");
+
+            let preset =
+                master_chain_preset(&recipe_effects(MasteringRecipe::Punch), "punch").unwrap();
+            let result = apply_master_variation(&mut project, &preset, true);
+            assert!(
+                result.is_err(),
+                "ambiguous variation limiter ID {id} must be refused"
+            );
+            assert_eq!(
+                project, before,
+                "variation refusal must not change any project data"
+            );
+        }
+    }
+
+    #[test]
+    fn limiter_id_colliding_with_other_track_is_refused_without_mutation() {
+        let mut project = sine_project(48_000);
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        limiter.uid = 42;
+        project.master.effects.push(limiter);
+        let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        eq.uid = 42;
+        project.tracks[0].effects.push(eq);
+        let before = project.clone();
+        assert!(
+            plan_recipe(
+                &project,
+                RecipeTarget::Master,
+                MasteringRecipe::CleanFinish,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            apply_recipe(
+                &mut project,
+                RecipeTarget::Master,
+                MasteringRecipe::CleanFinish,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn limiter_id_colliding_with_native_instrument_is_refused_without_mutation() {
+        let mut project = sine_project(48_000);
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        limiter.uid = 42;
+        project.master.effects.push(limiter);
+        let mut instrument = crate::BuiltinInstrument::native(crate::SYN1_BANK, "test", vec![0.4]);
+        instrument.uid = 42;
+        project.tracks[0].instrument = Some(instrument);
+        let mut instrument_only = project.clone();
+        instrument_only.master.effects.clear();
+        assert!(used_device_uids(&instrument_only).contains(&42));
+        let before = project.clone();
+        assert!(
+            apply_recipe(
+                &mut project,
+                RecipeTarget::Master,
+                MasteringRecipe::CleanFinish,
+                true
+            )
+            .is_err()
+        );
+        assert_eq!(project, before);
     }
 
     #[test]
