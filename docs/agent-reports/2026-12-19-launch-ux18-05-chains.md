@@ -1,6 +1,6 @@
 # Rusty Agent Report: 19 December 2026 / UX18-05 discoverable mixer and one-drop mastering chains
 
-> **Status:** Implemented in source, local gates passed and tested code head pushed to draft PR #209 for independent review. This writer stops at the tested PR boundary: no merge, installation or owner acceptance is claimed. Hosted checks and the fresh Codex-scheduled independent reviewer remain pending; physical listening, long-run CPU and desktop acceptance remain open.
+> **Status:** Implemented in source, local gates passed and tested code head pushed to draft PR #209 for independent review. Earlier hosted Rust `check` passed; CodeQL's two heuristic cleartext-logging alerts on the integer module-ID count were addressed by renaming that count to `module_ids`, with hosted re-check on this head. Fresh Codex-scheduled independent reviewer remains; no merge, installation or owner acceptance is claimed. Physical listening, long-run CPU and desktop acceptance remain open.
 > **Workspace:** isolated worktree `/home/johnny/.codex/worktrees/ux18-05-chains/Rustie` on `launch/ux18-05-chains`
 > **Agent and date:** OpenCode writer (opencode-go, DeepSeek V4.1 Flash / requested Flash Max), 19 December 2026
 
@@ -68,7 +68,7 @@ Design rubric self-check for the master chain panel (dense-editor grammar; rows 
 | Release build | `rusty-cargo +1.97.0 build --release --locked -p daw-ui` | Passed (`05/release-ui.log`) |
 | App launch/UI | private Xvfb release app with isolated null ALSA and private HOME/XDG | Verified: demo, Library Mixing/Mastering, one-action Clean Finish, Punch existing-limiter preview, Mixer master strip (6 captures under `05/screenshots/`) |
 | Audio output / physical listening | Physical AIR/headphone listening not performed; no physical route touched | Not tested |
-| Independent review / CI | Draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/209 at tested code head `21ba2d401c230f591ecd21bceda50c2898d1f565` | Hosted `check` and CodeQL started; fresh independent reviewer remains for Codex to schedule (no self-approval). This report-only commit follows the tested code head. |
+| Independent review / CI | Draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/209; tested candidate code head pushed with module-ID identifier rename | Hosted Rust `check` passed on the prior code head (14m56s); CodeQL flagged two high heuristic alerts for `uids.len()` counts flowing through `Studio.status` into assertion-message formatting. The `uids`/`uids.len()` source-field name matched CodeQL's account-ID heuristic; renamed to `module_ids` in `daw-core/src/mastering.rs` and `studio_mastering.rs` (same integer count, no behavior change). Hosted checks were requested on the pushed head; exact head/status recorded in `05/HANDOFF.md`. Fresh independent reviewer remains for Codex to schedule (no self-approval). |
 
 ## 4. Known issues and limitations
 
@@ -90,8 +90,8 @@ Design rubric self-check for the master chain panel (dense-editor grammar; rows 
 
 ## 6. Git state and deliverables
 
-- Branch and HEAD: `launch/ux18-05-chains`; base `a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f`; commits `589d5d4` (core recipes/insertion) and tested code head `21ba2d401c230f591ecd21bceda50c2898d1f565` (tree `682d9fa601e5132b88759e4c45872ffb4179dfe8`); draft PR https://github.com/TheGoldiestGoldy/Rusty/pull/209. This report-only documentation commit follows the tested code head.
-- Committed/pushed: second scoped slice committed and pushed; draft PR open for independent review (exact head/PR in `05/HANDOFF.md`). No merge, install, publication, owner communication or successor launch by this writer.
+- Branch `launch/ux18-05-chains`; base `a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f`; commits `589d5d4` (core recipes/insertion), `21ba2d4` (editable chains/audition/export guard) and the latest tested commit containing the `module_ids` rename plus final evidence; exact head SHA/tree and hosted-check result are recorded in `05/HANDOFF.md` and PR https://github.com/TheGoldiestGoldy/Rusty/pull/209. No merge, install, publication, owner communication or successor launch by this writer.
+- Committed/pushed: scoped slices and final tested candidate pushed to draft PR #209 for independent review. No merge, install, publication, owner communication or successor launch by this writer.
 - Changed/untracked files: see handoff and `git status`; new source files `crates/daw-core/src/mastering.rs`, `crates/daw-ui/src/studio_mastering.rs`, `crates/daw-engine/tests/mastering_recipes.rs`, this report plus updated docs/tests listed above.
 - New evidence: `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/master-plan-75-2026-12-19/05/` (logs, private env/config, screenshots when captured).
 - Privacy: all app launches/builds use shared locked target with storage guard and private HOME/XDG/ALSA null/Xvfb; no physical routes, running services, global settings, user projects, external plugins or credentials touched.

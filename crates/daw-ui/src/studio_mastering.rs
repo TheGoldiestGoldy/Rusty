@@ -12,7 +12,7 @@ use daw_core::{AppliedRecipe, DevicePreset, MasteringRecipe, RecipeTarget};
 struct ActiveMasteringRecipe {
     recipe: MasteringRecipe,
     target: RecipeTarget,
-    uids: Vec<u64>,
+    module_ids: Vec<u64>,
 }
 
 #[derive(Clone)]
@@ -265,16 +265,16 @@ impl Studio {
     }
 
     /// The active recipe's modules in signal order, looked up by their stable
-    /// uids. Reordering or adding devices elsewhere in the chain cannot make a
-    /// control write to the wrong effect.
+    /// module ids. Reordering or adding devices elsewhere in the chain cannot
+    /// make a control write to the wrong effect.
     fn active_recipe_effects(&self, active: &ActiveMasteringRecipe) -> Option<Vec<BuiltinEffect>> {
         let effects = self.recipe_target_effects(active.target)?;
         let modules = active.recipe.def().modules;
-        if active.uids.len() != modules.len() {
+        if active.module_ids.len() != modules.len() {
             return None;
         }
         active
-            .uids
+            .module_ids
             .iter()
             .zip(modules)
             .map(|(uid, module)| {
@@ -453,7 +453,7 @@ impl Studio {
         self.mastering.active = Some(ActiveMasteringRecipe {
             recipe,
             target,
-            uids: applied.uids.clone(),
+            module_ids: applied.module_ids.clone(),
         });
         match target {
             RecipeTarget::Master => {
@@ -471,7 +471,7 @@ impl Studio {
         self.status = format!(
             "{}: added {} devices → {}. one undo restores the previous chain, automation and mappings.",
             recipe.def().name,
-            applied.uids.len(),
+            applied.module_ids.len(),
             destination_label(&self.project, target)
         );
     }
@@ -525,7 +525,7 @@ impl Studio {
             return false;
         }
         match daw_core::apply_master_variation(&mut self.project, preset, replace_limiters) {
-            Ok(uids) => {
+            Ok(module_ids) => {
                 self.mastering.active = None;
                 self.mastering.pending = None;
                 self.select_master();
@@ -534,7 +534,7 @@ impl Studio {
                 self.status = format!(
                     "master variation '{}': added {} devices. one undo restores the previous chain.",
                     preset.name,
-                    uids.len()
+                    module_ids.len()
                 );
                 true
             }

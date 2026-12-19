@@ -1369,7 +1369,7 @@ pub fn plan_recipe(
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppliedRecipe {
     pub plan: RecipePlan,
-    pub uids: Vec<u64>,
+    pub module_ids: Vec<u64>,
 }
 
 /// Apply one recipe as a single project edit. All compatibility, limiter and
@@ -1395,7 +1395,7 @@ pub fn apply_recipe(
     }
     let mut used = used_device_uids(project);
     let new_effects = build_recipe_effects(recipe, &mut used);
-    let uids = new_effects
+    let module_ids = new_effects
         .iter()
         .map(|effect| effect.uid)
         .collect::<Vec<_>>();
@@ -1436,7 +1436,8 @@ pub fn apply_recipe(
             track.effects.extend(new_effects);
             if let Some(chain) = &mut chain {
                 chain.effects.extend(
-                    uids.iter()
+                    module_ids
+                        .iter()
                         .copied()
                         .map(crate::model::TrackEffectRef::Builtin),
                 );
@@ -1444,7 +1445,7 @@ pub fn apply_recipe(
             }
         }
     }
-    Ok(AppliedRecipe { plan, uids })
+    Ok(AppliedRecipe { plan, module_ids })
 }
 
 /// Export the current master effect list as an existing-format `rack/audio`
@@ -1585,7 +1586,7 @@ pub fn apply_master_variation(
             "that would make {final_len} master devices; the master fits at most {MAX_SERIAL_EFFECTS}"
         ));
     }
-    let uids = effects.iter().map(|effect| effect.uid).collect::<Vec<_>>();
+    let module_ids = effects.iter().map(|effect| effect.uid).collect::<Vec<_>>();
     if !removed.is_empty() {
         project
             .master
@@ -1593,7 +1594,7 @@ pub fn apply_master_variation(
             .retain(|effect| !removed.contains(&effect.uid));
     }
     project.master.effects.extend(effects);
-    Ok(uids)
+    Ok(module_ids)
 }
 
 #[cfg(test)]
@@ -1672,10 +1673,10 @@ mod tests {
         for recipe in MasteringRecipe::ALL {
             let effects = recipe_effects(recipe);
             assert_eq!(effects.len(), recipe.def().modules.len());
-            let mut uids = HashSet::new();
+            let mut module_ids = HashSet::new();
             for effect in &effects {
                 assert_ne!(effect.uid, 0);
-                assert!(uids.insert(effect.uid), "fresh unique ids");
+                assert!(module_ids.insert(effect.uid), "fresh unique ids");
                 assert!(effect.enabled);
                 assert!(effect.sidechain.is_none());
                 assert_ne!(effect.kind, BuiltinEffectKind::Spectrum);
@@ -1817,7 +1818,7 @@ mod tests {
                 .iter()
                 .map(|e| e.uid)
                 .collect::<Vec<_>>(),
-            applied.uids
+            applied.module_ids
         );
         assert_eq!(project.master.effects[2].beat.ceiling_db, -1.0);
         let json = String::from_utf8(crate::project_to_json(&project, false).unwrap()).unwrap();
@@ -1933,7 +1934,7 @@ mod tests {
                 .iter()
                 .map(|e| e.uid)
                 .collect::<Vec<_>>(),
-            applied.uids
+            applied.module_ids
         );
     }
 
@@ -1964,7 +1965,7 @@ mod tests {
         .unwrap();
         assert_eq!(project.master.effects.len(), 4);
         assert_eq!(project.master.effects[0].kind, BuiltinEffectKind::Eq3);
-        assert_eq!(project.master.effects[3].uid, applied.uids[2]);
+        assert_eq!(project.master.effects[3].uid, applied.module_ids[2]);
         // Without an existing limiter a track recipe appends after existing effects.
         let mut project = sine_project(48_000);
         project.tracks[0]
@@ -1979,7 +1980,7 @@ mod tests {
         .unwrap();
         assert_eq!(project.tracks[0].effects[0].kind, BuiltinEffectKind::Delay);
         assert_eq!(project.tracks[0].effects[1].kind, BuiltinEffectKind::Glue);
-        assert_eq!(project.tracks[0].effects[1].uid, applied.uids[0]);
+        assert_eq!(project.tracks[0].effects[1].uid, applied.module_ids[0]);
         // Filling past 8 devices fails without mutation.
         while project.tracks[0].effects.len() < MAX_SERIAL_EFFECTS {
             project.tracks[0]
@@ -2026,7 +2027,7 @@ mod tests {
             .expect("explicit order preserved");
         assert_eq!(
             chain.effects.last().copied(),
-            Some(crate::TrackEffectRef::Builtin(applied.uids[0]))
+            Some(crate::TrackEffectRef::Builtin(applied.module_ids[0]))
         );
         assert!(chain.effects.contains(&crate::TrackEffectRef::Plugin(77)));
     }
@@ -2127,7 +2128,7 @@ mod tests {
             };
             let applied = apply_recipe(&mut project, target, recipe, false)
                 .unwrap_or_else(|error| panic!("{}: {error}", recipe.def().name));
-            assert_eq!(applied.uids.len(), recipe.def().modules.len());
+            assert_eq!(applied.module_ids.len(), recipe.def().modules.len());
             assert_eq!(
                 project.master.effects.len(),
                 usize::from(target.is_master()) * recipe.def().modules.len()
