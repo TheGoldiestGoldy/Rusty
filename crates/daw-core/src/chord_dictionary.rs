@@ -56,7 +56,9 @@
 //!   (C4 E4 G4 → C4 E5 G5).
 //! - `Manual(ManualVoicing)` uses the exact stored spelled notes and octave
 //!   doubles; it must contain every recipe pitch class, no foreign pitch
-//!   classes, and a bass matching the declared inversion/slash bass/root.
+//!   classes, and a bass matching the declared inversion/slash bass/root. An
+//!   explicitly requested non-chord slash bass pitch class (for example D in
+//!   manual `C/D` with D3 C4 E4 G4) is allowed as the added bass tone.
 //!
 //! An inversion rotates the first `k` base voices up one octave and sorts
 //! (C4 major first inversion is E4 G4 C5, MIDI 64 67 72). An explicit slash
@@ -2019,7 +2021,9 @@ pub struct ChordResolution {
     pub name: Option<String>,
     /// Readable name, or the custom voicing description with spelled notes.
     pub description: String,
-    /// Searchable aliases (ASCII symbol, readable name, enharmonic search form).
+    /// Searchable aliases (symbolic forms, readable names, enharmonic search
+    /// forms). Symbolic aliases without whitespace parse with [`parse_symbol`];
+    /// readable phrase aliases are search-only descriptions.
     pub aliases: Vec<String>,
     pub spelled_notes: Vec<SpelledNote>,
     pub pitch_classes: PitchClassSet,
@@ -2330,11 +2334,15 @@ fn validate_manual_for_recipe(
             ),
         ));
     }
+    let allowed_non_chord_bass = spec
+        .bass
+        .map(|bass| bass.pitch_class())
+        .filter(|pitch| !recipe.pitch_classes.contains(*pitch));
     let mut extra_names = Vec::new();
     for note in notes {
         if let Some(midi) = note.checked_midi() {
             let pc = PitchClass::from_midi(midi);
-            if !recipe.pitch_classes.contains(pc) {
+            if !recipe.pitch_classes.contains(pc) && allowed_non_chord_bass != Some(pc) {
                 let name = note.spelled_pitch_class().name();
                 if !extra_names.contains(&name) {
                     extra_names.push(name);
@@ -3664,11 +3672,19 @@ fn base_token_table() -> &'static [(&'static str, ChordQuality, Option<ChordExte
         ("dim11", DiminishedSeventh, Some(Eleventh)),
         ("dim9", DiminishedSeventh, Some(Ninth)),
         ("dim7", DiminishedSeventh, None),
+        ("°7", DiminishedSeventh, None),
         ("maj13", MajorSeventh, Some(Thirteenth)),
         ("maj11", MajorSeventh, Some(Eleventh)),
         ("maj9", MajorSeventh, Some(Ninth)),
         ("maj7", MajorSeventh, None),
+        ("maj6", MajorSixth, None),
         ("maj", Major, None),
+        ("min13", MinorSeventh, Some(Thirteenth)),
+        ("min11", MinorSeventh, Some(Eleventh)),
+        ("min9", MinorSeventh, Some(Ninth)),
+        ("min7", MinorSeventh, None),
+        ("min6", MinorSixth, None),
+        ("min", Minor, None),
         ("m13", MinorSeventh, Some(Thirteenth)),
         ("m11", MinorSeventh, Some(Eleventh)),
         ("m9", MinorSeventh, Some(Ninth)),
@@ -3678,6 +3694,8 @@ fn base_token_table() -> &'static [(&'static str, ChordQuality, Option<ChordExte
         ("6/9", MajorSixth, None),
         ("6", MajorSixth, None),
         ("dim", Diminished, None),
+        ("°", Diminished, None),
+        ("ø7", HalfDiminishedSeventh, None),
         ("aug", Augmented, None),
         ("sus2", Sus2, None),
         ("sus4", Sus4, None),
@@ -3693,11 +3711,38 @@ fn base_token_table() -> &'static [(&'static str, ChordQuality, Option<ChordExte
     ]
 }
 
+/// Lowercase a suffix for token matching while preserving uppercase major
+/// shorthand (`M7`/`M9`/`M11`/`M13`) and `mM7`/`mM9`/`mM11`/`mM13` even when
+/// alterations, omissions or slash bass follow them.
+fn normalize_symbol_suffix(remainder: &str) -> String {
+    for (prefix, replacement) in [
+        ("mM13", "mmaj13"),
+        ("mM11", "mmaj11"),
+        ("mM9", "mmaj9"),
+        ("mM7", "mmaj7"),
+        ("M13", "maj13"),
+        ("M11", "maj11"),
+        ("M9", "maj9"),
+        ("M7", "maj7"),
+    ] {
+        if let Some(rest) = remainder.strip_prefix(prefix) {
+            return format!("{replacement}{}", rest.to_ascii_lowercase());
+        }
+    }
+    remainder.to_ascii_lowercase()
+}
+
 /// Parse a chord symbol into a typed [`ChordSpec`].
 ///
 /// Supports root spellings with `♯`/`♭` or ASCII `#`/`b`, primary quality and
 /// extension symbols, additions, alterations, `(no…)` omissions and slash
-/// bass. Unsupported symbols return an actionable [`SymbolError`].
+/// bass. Uppercase major shorthand `M7`/`M9`/`M11`/`M13` stays major in
+/// composite suffixes with alterations, omissions or slash bass (for example
+/// `CM7/E` and `CM9♯11`, contrasting `Cm7/E♭` and `Cm9♯11`), as does `mM7` for
+/// minor-major. Symbolic aliases such as `min`, `min7`, `maj6`, `min6`, `°`,
+/// `°7`, `mM7` and `ø7` parse in every root spelling; readable alias phrases
+/// containing whitespace are search-only. Unsupported symbols return an
+/// actionable [`SymbolError`].
 pub fn parse_symbol(symbol: &str) -> Result<ChordSpec, SymbolError> {
     let trimmed = symbol.trim();
     if trimmed.is_empty() {
@@ -3742,13 +3787,7 @@ pub fn parse_symbol(symbol: &str) -> Result<ChordSpec, SymbolError> {
             ),
         ));
     }
-    let suffix_lower = match remainder.strip_prefix('M') {
-        Some("7") => "maj7".to_owned(),
-        Some("9") => "maj9".to_owned(),
-        Some("11") => "maj11".to_owned(),
-        Some("13") => "maj13".to_owned(),
-        _ => remainder.to_ascii_lowercase(),
-    };
+    let suffix_lower = normalize_symbol_suffix(remainder);
     let mut rest: &str = &suffix_lower;
     let mut spec = ChordSpec::new(root, ChordQuality::Major);
     let mut matched = false;

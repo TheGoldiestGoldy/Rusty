@@ -2097,3 +2097,422 @@ fn deterministic_results_and_ordering() {
     assert!(emptied.is_empty());
     assert_eq!(PitchClassSet::from_mask(0xFFFF).bits(), 0x0FFF);
 }
+
+#[test]
+fn uppercase_major_shorthand_survives_composite_suffixes() {
+    let e = SpelledPitchClass::parse("E").unwrap();
+    let e_flat = SpelledPitchClass::parse("E♭").unwrap();
+    let cases: &[(&str, ChordSpec)] = &[
+        ("CM7/E", s("C", ChordQuality::MajorSeventh).with_bass(e)),
+        (
+            "CM9♯11",
+            s("C", ChordQuality::MajorSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Sharp11),
+        ),
+        (
+            "CM11/E",
+            s("C", ChordQuality::MajorSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_bass(e),
+        ),
+        (
+            "CM13♭9/E",
+            s("C", ChordQuality::MajorSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_alteration(Alteration::Flat9)
+                .with_bass(e),
+        ),
+        (
+            "CM9",
+            s("C", ChordQuality::MajorSeventh).with_extension(Some(ChordExtension::Ninth)),
+        ),
+        (
+            "CM11",
+            s("C", ChordQuality::MajorSeventh).with_extension(Some(ChordExtension::Eleventh)),
+        ),
+        (
+            "CM13",
+            s("C", ChordQuality::MajorSeventh).with_extension(Some(ChordExtension::Thirteenth)),
+        ),
+        (
+            "Cm7/E♭",
+            s("C", ChordQuality::MinorSeventh).with_bass(e_flat),
+        ),
+        (
+            "Cm9♯11",
+            s("C", ChordQuality::MinorSeventh)
+                .with_extension(Some(ChordExtension::Ninth))
+                .with_alteration(Alteration::Sharp11),
+        ),
+        (
+            "Cm11/E♭",
+            s("C", ChordQuality::MinorSeventh)
+                .with_extension(Some(ChordExtension::Eleventh))
+                .with_bass(e_flat),
+        ),
+        (
+            "Cm13♭9/E♭",
+            s("C", ChordQuality::MinorSeventh)
+                .with_extension(Some(ChordExtension::Thirteenth))
+                .with_alteration(Alteration::Flat9)
+                .with_bass(e_flat),
+        ),
+    ];
+    for (symbol, expected) in cases {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(&parsed, expected, "{symbol}");
+        let resolution = resolve(&parsed);
+        let expected_resolution = resolve(expected);
+        assert_valid(&resolution);
+        assert_eq!(
+            resolution.recipe_id, expected_resolution.recipe_id,
+            "{symbol}"
+        );
+        assert_eq!(resolution.pitches, expected_resolution.pitches, "{symbol}");
+        assert_eq!(
+            resolution.spelled_notes, expected_resolution.spelled_notes,
+            "{symbol}"
+        );
+        assert_eq!(resolution.name, expected_resolution.name, "{symbol}");
+    }
+
+    let cm7_over_e = resolve(&parse_symbol("CM7/E").unwrap());
+    assert_pitches(&cm7_over_e, &[64, 67, 71, 72]);
+    assert_eq!(names(&cm7_over_e), ["E4", "G4", "B4", "C5"]);
+    assert_eq!(cm7_over_e.name.as_deref(), Some("Cmaj7/E"));
+    assert_eq!(
+        cm7_over_e.recipe_id,
+        s("C", ChordQuality::MajorSeventh).with_bass(e).recipe_id()
+    );
+    let cm7_over_eb = resolve(&parse_symbol("Cm7/E♭").unwrap());
+    assert_pitches(&cm7_over_eb, &[63, 67, 70, 72]);
+    assert_eq!(names(&cm7_over_eb), ["E♭4", "G4", "B♭4", "C5"]);
+    assert_eq!(cm7_over_eb.name.as_deref(), Some("Cm7/E♭"));
+    assert_ne!(cm7_over_e.recipe_id, cm7_over_eb.recipe_id);
+
+    let cm9_sharp11 = resolve(&parse_symbol("CM9♯11").unwrap());
+    assert_pitches(&cm9_sharp11, &[60, 64, 67, 71, 74, 78]);
+    assert_eq!(names(&cm9_sharp11), ["C4", "E4", "G4", "B4", "D5", "F♯5"]);
+    let cm9_sharp11_minor = resolve(&parse_symbol("Cm9♯11").unwrap());
+    assert_pitches(&cm9_sharp11_minor, &[60, 63, 67, 70, 74, 78]);
+    assert_eq!(
+        names(&cm9_sharp11_minor),
+        ["C4", "E♭4", "G4", "B♭4", "D5", "F♯5"]
+    );
+    assert_ne!(cm9_sharp11.recipe_id, cm9_sharp11_minor.recipe_id);
+
+    let cm11_over_e = resolve(&parse_symbol("CM11/E").unwrap());
+    assert_pitches(&cm11_over_e, &[64, 67, 71, 72, 74, 77]);
+    assert_eq!(names(&cm11_over_e), ["E4", "G4", "B4", "C5", "D5", "F5"]);
+    let cm11_over_eb = resolve(&parse_symbol("Cm11/E♭").unwrap());
+    assert_pitches(&cm11_over_eb, &[63, 67, 70, 72, 74, 77]);
+    assert_eq!(names(&cm11_over_eb), ["E♭4", "G4", "B♭4", "C5", "D5", "F5"]);
+    assert_ne!(cm11_over_e.recipe_id, cm11_over_eb.recipe_id);
+
+    let cm13_flat9_over_e = resolve(&parse_symbol("CM13♭9/E").unwrap());
+    assert_pitches(&cm13_flat9_over_e, &[64, 67, 71, 72, 73, 77, 81]);
+    assert_eq!(
+        names(&cm13_flat9_over_e),
+        ["E4", "G4", "B4", "C5", "D♭5", "F5", "A5"]
+    );
+    let cm13_flat9_over_eb = resolve(&parse_symbol("Cm13♭9/E♭").unwrap());
+    assert_pitches(&cm13_flat9_over_eb, &[63, 67, 70, 72, 73, 77, 81]);
+    assert_eq!(
+        names(&cm13_flat9_over_eb),
+        ["E♭4", "G4", "B♭4", "C5", "D♭5", "F5", "A5"]
+    );
+    assert_ne!(cm13_flat9_over_e.recipe_id, cm13_flat9_over_eb.recipe_id);
+}
+
+#[test]
+fn manual_voicing_accepts_requested_non_chord_slash_bass() {
+    let c_over_d = s("C", ChordQuality::Major).with_bass(SpelledPitchClass::parse("D").unwrap());
+    let manual = ManualVoicing::from_midis(&[50, 60, 64, 67]);
+    let resolution = resolve(&c_over_d.clone().with_voicing(Voicing::Manual(manual)));
+    assert_valid(&resolution);
+    assert_pitches(&resolution, &[50, 60, 64, 67]);
+    assert_eq!(names(&resolution), ["D3", "C4", "E4", "G4"]);
+    assert_eq!(resolution.name.as_deref(), Some("C/D"));
+    assert_eq!(resolution.bass.unwrap().display_name(), "D3");
+    assert_eq!(resolution.recipe_id, c_over_d.recipe_id());
+    assert_eq!(resolution.pitch_classes.semitones(), [0, 2, 4, 7]);
+
+    // Wrong bass: the requested D is present but not lowest.
+    let wrong_bass = resolve(&c_over_d.clone().with_voicing(Voicing::Manual(
+        ManualVoicing::from_midis(&[60, 62, 64, 67]),
+    )));
+    let conflict = assert_invalid(&wrong_bass, ConflictCode::ManualBassMismatch);
+    assert!(conflict.message.contains("D"), "{}", conflict.message);
+
+    // Wrong bass: a different low note replaces the requested slash bass.
+    let wrong_bass_absent = resolve(&c_over_d.clone().with_voicing(Voicing::Manual(
+        ManualVoicing::from_midis(&[52, 55, 60, 64]),
+    )));
+    assert_invalid(&wrong_bass_absent, ConflictCode::ManualBassMismatch);
+
+    // Arbitrary extra tones remain rejected even for a non-chord slash bass.
+    let extra = resolve(&c_over_d.clone().with_voicing(Voicing::Manual(
+        ManualVoicing::from_midis(&[50, 60, 64, 65, 67]),
+    )));
+    let conflict = assert_invalid(&extra, ConflictCode::ManualExtraTone);
+    assert!(conflict.message.contains("F"), "{}", conflict.message);
+
+    // Missing required chord tones remain rejected.
+    let missing = resolve(
+        &c_over_d
+            .clone()
+            .with_voicing(Voicing::Manual(ManualVoicing::from_midis(&[50, 60, 64]))),
+    );
+    let conflict = assert_invalid(&missing, ConflictCode::ManualMissingTone);
+    assert!(conflict.message.contains("G"), "{}", conflict.message);
+
+    // Omitting the explicitly requested non-chord bass is a bass mismatch.
+    let omitted_bass = resolve(
+        &c_over_d
+            .clone()
+            .with_voicing(Voicing::Manual(ManualVoicing::from_midis(&[60, 64, 67]))),
+    );
+    assert_invalid(&omitted_bass, ConflictCode::ManualBassMismatch);
+
+    // A chord-tone slash bass does not permit unrelated extra tones.
+    let c_over_e = s("C", ChordQuality::Major).with_bass(SpelledPitchClass::parse("E").unwrap());
+    let extra_chord_slash = resolve(&c_over_e.with_voicing(Voicing::Manual(
+        ManualVoicing::from_midis(&[64, 67, 72, 74]),
+    )));
+    let conflict = assert_invalid(&extra_chord_slash, ConflictCode::ManualExtraTone);
+    assert!(conflict.message.contains("D"), "{}", conflict.message);
+
+    // Out-of-range manual notes still fail validation instead of clipping.
+    let out_of_range_value = serde_json::json!({
+        "notes": [
+            {"letter": "D", "accidental": "Natural", "octave": 10},
+            {"letter": "C", "accidental": "Natural", "octave": 4},
+            {"letter": "E", "accidental": "Natural", "octave": 4},
+            {"letter": "G", "accidental": "Natural", "octave": 4}
+        ]
+    });
+    let out_of_range: ManualVoicing = serde_json::from_value(out_of_range_value).unwrap();
+    let range_resolution = resolve(&c_over_d.with_voicing(Voicing::Manual(out_of_range)));
+    assert_invalid(&range_resolution, ConflictCode::ManualInvalidPitch);
+}
+
+#[test]
+fn generated_symbolic_aliases_parse_and_round_trip_for_all_roots() {
+    let catalog = ChordCatalog::builtin();
+    let mut parsed_symbolic = 0_usize;
+    let mut readable_phrases = 0_usize;
+    let mut saw_degree = Vec::new();
+    let mut saw_minor_major = Vec::new();
+    let mut saw_half_diminished = Vec::new();
+    for entry in catalog.entries() {
+        let entry_resolution = resolve(&entry.spec);
+        assert_valid(&entry_resolution);
+        for alias in &entry.aliases {
+            if alias.chars().any(char::is_whitespace) {
+                readable_phrases += 1;
+                continue;
+            }
+            parsed_symbolic += 1;
+            let parsed = parse_symbol(alias).unwrap_or_else(|error| {
+                panic!("alias '{alias}' of {} failed to parse: {error}", entry.name)
+            });
+            let parsed_resolution = resolve(&parsed);
+            assert_valid(&parsed_resolution);
+            assert_eq!(
+                parsed_resolution.pitches, entry_resolution.pitches,
+                "alias '{alias}' of {}",
+                entry.name
+            );
+            assert_eq!(
+                parsed_resolution.pitch_classes, entry_resolution.pitch_classes,
+                "alias '{alias}' of {}",
+                entry.name
+            );
+            assert_eq!(
+                parsed_resolution
+                    .intervals
+                    .iter()
+                    .map(|interval| interval.semitones)
+                    .collect::<Vec<_>>(),
+                entry_resolution
+                    .intervals
+                    .iter()
+                    .map(|interval| interval.semitones)
+                    .collect::<Vec<_>>(),
+                "alias '{alias}' of {}",
+                entry.name
+            );
+            if parsed.root == entry.spec.root {
+                assert_eq!(parsed, entry.spec, "alias '{alias}' of {}", entry.name);
+                assert_eq!(
+                    parsed_resolution, entry_resolution,
+                    "alias '{alias}' of {}",
+                    entry.name
+                );
+            } else {
+                assert_eq!(
+                    Some(parsed.root),
+                    entry.spec.root.enharmonic(),
+                    "alias '{alias}' of {}",
+                    entry.name
+                );
+                let mut expected = entry.spec.clone();
+                expected.root = parsed.root;
+                assert_eq!(parsed, expected, "alias '{alias}' of {}", entry.name);
+                assert_eq!(
+                    parsed_resolution,
+                    resolve(&expected),
+                    "alias '{alias}' of {}",
+                    entry.name
+                );
+            }
+            if alias.contains('°') {
+                let root = format!("{}°", entry.spec.root.name());
+                if *alias == root {
+                    saw_degree.push(entry.spec.root);
+                }
+            }
+            if alias.contains("mM7") {
+                let root = format!("{}mM7", entry.spec.root.name());
+                if *alias == root {
+                    saw_minor_major.push(entry.spec.root);
+                }
+            }
+            if alias.contains("ø7") {
+                let root = format!("{}ø7", entry.spec.root.name());
+                if *alias == root {
+                    saw_half_diminished.push(entry.spec.root);
+                }
+            }
+        }
+    }
+    assert!(parsed_symbolic > 0, "no symbolic aliases covered");
+    assert!(
+        readable_phrases > 0,
+        "readable phrases should remain searchable"
+    );
+    assert_eq!(saw_degree.len(), Root::ALL_SPELLED.len());
+    assert_eq!(saw_minor_major.len(), Root::ALL_SPELLED.len());
+    assert_eq!(saw_half_diminished.len(), Root::ALL_SPELLED.len());
+    for root in Root::ALL_SPELLED {
+        assert!(saw_degree.contains(&root), "missing ° alias for {root:?}");
+        assert!(
+            saw_minor_major.contains(&root),
+            "missing mM7 alias for {root:?}"
+        );
+        assert!(
+            saw_half_diminished.contains(&root),
+            "missing ø7 alias for {root:?}"
+        );
+    }
+
+    // Explicit parse and semantic round-trip of the three special aliases on
+    // every built-in root spelling.
+    for root in Root::ALL_SPELLED {
+        let root_name = root.name();
+        let degree_spec = parse_symbol(&format!("{root_name}°")).unwrap();
+        assert_eq!(degree_spec, ChordSpec::new(root, ChordQuality::Diminished));
+        let degree_resolution = resolve(&degree_spec);
+        assert_eq!(
+            degree_resolution,
+            resolve(&ChordSpec::new(root, ChordQuality::Diminished))
+        );
+        assert_eq!(
+            degree_resolution.recipe_id,
+            ChordSpec::new(root, ChordQuality::Diminished).recipe_id()
+        );
+
+        let minor_major_spec = parse_symbol(&format!("{root_name}mM7")).unwrap();
+        assert_eq!(
+            minor_major_spec,
+            ChordSpec::new(root, ChordQuality::MinorMajorSeventh)
+        );
+        let minor_major_resolution = resolve(&minor_major_spec);
+        assert_eq!(
+            minor_major_resolution,
+            resolve(&ChordSpec::new(root, ChordQuality::MinorMajorSeventh))
+        );
+        assert_eq!(
+            minor_major_resolution.recipe_id,
+            ChordSpec::new(root, ChordQuality::MinorMajorSeventh).recipe_id()
+        );
+
+        let half_diminished_spec = parse_symbol(&format!("{root_name}ø7")).unwrap();
+        assert_eq!(
+            half_diminished_spec,
+            ChordSpec::new(root, ChordQuality::HalfDiminishedSeventh)
+        );
+        let half_diminished_resolution = resolve(&half_diminished_spec);
+        assert_eq!(
+            half_diminished_resolution,
+            resolve(&ChordSpec::new(root, ChordQuality::HalfDiminishedSeventh))
+        );
+        assert_eq!(
+            half_diminished_resolution.recipe_id,
+            ChordSpec::new(root, ChordQuality::HalfDiminishedSeventh).recipe_id()
+        );
+    }
+
+    // Exact identity, spelling and pitches for the C forms called out in review.
+    let c_degree = resolve(&parse_symbol("C°").unwrap());
+    assert_pitches(&c_degree, &[60, 63, 66]);
+    assert_eq!(names(&c_degree), ["C4", "E♭4", "G♭4"]);
+    assert_eq!(
+        c_degree.recipe_id,
+        s("C", ChordQuality::Diminished).recipe_id()
+    );
+    let c_minor_major = resolve(&parse_symbol("CmM7").unwrap());
+    assert_pitches(&c_minor_major, &[60, 63, 67, 71]);
+    assert_eq!(names(&c_minor_major), ["C4", "E♭4", "G4", "B4"]);
+    assert_eq!(
+        c_minor_major.recipe_id,
+        s("C", ChordQuality::MinorMajorSeventh).recipe_id()
+    );
+    let c_half_diminished = resolve(&parse_symbol("Cø7").unwrap());
+    assert_pitches(&c_half_diminished, &[60, 63, 66, 70]);
+    assert_eq!(names(&c_half_diminished), ["C4", "E♭4", "G♭4", "B♭4"]);
+    assert_eq!(
+        c_half_diminished.recipe_id,
+        s("C", ChordQuality::HalfDiminishedSeventh).recipe_id()
+    );
+
+    // Alternate-quality alias tokens also compose with slash bass on inversions.
+    let slash_specs = [
+        (ChordQuality::Major, "Cmaj/E"),
+        (ChordQuality::Minor, "Cmin/E♭"),
+        (ChordQuality::Diminished, "C°/E♭"),
+        (ChordQuality::MinorSeventh, "Cmin7/E♭"),
+        (ChordQuality::MinorMajorSeventh, "CmM7/E♭"),
+        (ChordQuality::HalfDiminishedSeventh, "Cø7/E♭"),
+        (ChordQuality::DiminishedSeventh, "C°7/E♭"),
+        (ChordQuality::MajorSixth, "Cmaj6/E"),
+        (ChordQuality::MinorSixth, "Cmin6/E♭"),
+    ];
+    for (quality, alias_symbol) in slash_specs {
+        let inverted = resolve(&s("C", quality).with_inversion(1));
+        assert_valid(&inverted);
+        assert!(
+            inverted.aliases.iter().any(|alias| alias == alias_symbol),
+            "{quality:?} aliases {:?}",
+            inverted.aliases
+        );
+        let parsed =
+            parse_symbol(alias_symbol).unwrap_or_else(|error| panic!("{alias_symbol}: {error}"));
+        let parsed_resolution = resolve(&parsed);
+        assert_valid(&parsed_resolution);
+        assert_eq!(
+            parsed_resolution.pitches, inverted.pitches,
+            "{alias_symbol}"
+        );
+        assert_eq!(
+            parsed_resolution.spelled_notes, inverted.spelled_notes,
+            "{alias_symbol}"
+        );
+        assert_eq!(parsed_resolution.bass, inverted.bass, "{alias_symbol}");
+        assert_eq!(
+            parsed_resolution.pitch_classes, inverted.pitch_classes,
+            "{alias_symbol}"
+        );
+    }
+}
