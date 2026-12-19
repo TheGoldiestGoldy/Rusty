@@ -947,7 +947,10 @@ impl MasterMonitor {
         self.target_before = if before { 1.0 } else { 0.0 };
         self.target_gain = 10.0_f32.powf(gain_db / 20.0);
         self.target_mono = if mono { 1.0 } else { 0.0 };
-        self.active = self.before != self.target_before
+        self.active = self.target_before != 0.0
+            || self.target_gain != 1.0
+            || self.target_mono != 0.0
+            || self.before != self.target_before
             || self.gain != self.target_gain
             || self.mono != self.target_mono;
     }
@@ -4044,6 +4047,41 @@ mod master_monitor_tests {
             done += take;
         }
         data
+    }
+
+    #[test]
+    fn repeating_settled_non_neutral_monitor_settings_keeps_them_active() {
+        let wet = StereoFrame {
+            left: 0.3,
+            right: 0.1,
+        };
+        let dry = StereoFrame {
+            left: 0.05,
+            right: 0.07,
+        };
+        for (before, gain_db, mono) in [
+            (true, 0.0, false),
+            (false, -12.0, false),
+            (false, 0.0, true),
+        ] {
+            let mut monitor = MasterMonitor::new(RATE);
+            monitor.set_target(before, gain_db, mono);
+            for _ in 0..12_000 {
+                monitor.step(wet, dry);
+            }
+            let expected = monitor.step(wet, dry);
+            assert!(
+                (expected.left - wet.left).abs() > 0.01
+                    || (expected.right - wet.right).abs() > 0.01
+            );
+            monitor.set_target(before, gain_db, mono);
+            let actual = monitor.step(wet, dry);
+            assert!(
+                (actual.left - expected.left).abs() < 1.0e-6
+                    && (actual.right - expected.right).abs() < 1.0e-6,
+                "repeating before={before} gain_db={gain_db} mono={mono} changed the monitored signal: {actual:?} vs {expected:?}"
+            );
+        }
     }
 
     #[test]
