@@ -91,6 +91,50 @@ mod transport_layout_tests {
             self.raw(vec![button(false)]);
         }
 
+        /// A real press frame, a separate release frame and the following
+        /// empty frame, returning the state after each frame. A click that
+        /// fires on release must not be overwritten by the empty next frame.
+        fn press_release_next(&mut self, pos: Pos2) -> [TransportState; 3] {
+            self.time += 0.5;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = self.raw(vec![egui::Event::PointerMoved(pos), button(true)]);
+            let after_press = snapshot(&self.studio);
+            let _ = self.raw(vec![button(false)]);
+            let after_release = snapshot(&self.studio);
+            let _ = self.raw(vec![]);
+            let after_next = snapshot(&self.studio);
+            [after_press, after_release, after_next]
+        }
+
+        fn tab(&mut self, shift: bool) {
+            self.time += 0.5;
+            self.ctx.set_pixels_per_point(self.ppp);
+            let modifiers = egui::Modifiers { shift, ..Default::default() };
+            let width = self.width;
+            let time = self.time;
+            let _ = self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                    time: Some(time),
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| self.studio.studio_transport(ctx),
+            );
+        }
+
         fn hover_help_at(&mut self, pos: Pos2) -> Option<(String, String)> {
             for index in 0..4 {
                 self.time += 0.2 + f64::from(index) * 0.01;
@@ -358,6 +402,9 @@ mod transport_layout_tests {
         loop_state: Option<(i64, i64, bool)>,
         playhead: u64,
         playing: bool,
+        midi_take: bool,
+        status: String,
+        dirty: bool,
     }
 
     fn snapshot(studio: &Studio) -> TransportState {
@@ -373,6 +420,48 @@ mod transport_layout_tests {
             }),
             playhead: studio.playhead_frame,
             playing: studio.playing,
+            midi_take: studio.midi_take.is_some(),
+            status: studio.status.clone(),
+            dirty: studio.dirty,
+        }
+    }
+
+    fn describe_change(before: &TransportState, after: &TransportState) -> String {
+        let mut changes = Vec::new();
+        if before.count != after.count {
+            changes.push(format!("count {}->{}", before.count, after.count));
+        }
+        if before.armed != after.armed {
+            changes.push(format!("armed {}->{}", before.armed, after.armed));
+        }
+        if before.punch != after.punch {
+            changes.push(format!("punch {:?}->{:?}", before.punch, after.punch));
+        }
+        if before.click != after.click {
+            changes.push(format!("click {}->{}", before.click, after.click));
+        }
+        if before.loop_state != after.loop_state {
+            changes.push(format!("loop {:?}->{:?}", before.loop_state, after.loop_state));
+        }
+        if before.playhead != after.playhead {
+            changes.push(format!("playhead {}->{}", before.playhead, after.playhead));
+        }
+        if before.playing != after.playing {
+            changes.push(format!("playing {}->{}", before.playing, after.playing));
+        }
+        if before.midi_take != after.midi_take {
+            changes.push(format!("midi_take {}->{}", before.midi_take, after.midi_take));
+        }
+        if before.status != after.status {
+            changes.push(format!("status {:?}->{:?}", before.status, after.status));
+        }
+        if before.dirty != after.dirty {
+            changes.push(format!("dirty {}->{}", before.dirty, after.dirty));
+        }
+        if changes.is_empty() {
+            "no tracked field changed".into()
+        } else {
+            changes.join(", ")
         }
     }
 
@@ -618,63 +707,412 @@ mod transport_layout_tests {
                 assert_ne!(after.click, before.click, "{context}: CLICK stays usable while recording");
             }
         }
-        // Waiting-style disabled CLICK: the helper used with enabled=false ignores clicks.
-        let ctx = eg_test_context();
-        install_midnight_ember_theme(&ctx);
-        let mut origin_layout: Option<TransportBlockLayout> = None;
-        let mut disabled_clicked = true;
-        for frame in 0..4 {
-            let click_pos = origin_layout.as_ref().map(|layout| layout.click.center());
-            let events = match frame {
-                1 => vec![
-                    egui::Event::PointerMoved(click_pos.expect("layout")),
-                    egui::Event::PointerButton {
-                        pos: click_pos.unwrap(),
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                2 => vec![egui::Event::PointerButton {
-                    pos: click_pos.unwrap(),
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                _ => vec![],
-            };
-            let output = ctx.run(
+    }
+
+    /// A 2 pt inset point just inside every edge midpoint and corner, plus
+    /// physical-pixel-centre points inside each edge and corner, all inside
+    /// `rect`. Used to probe disabled faces near neighbours at any scale.
+    fn probe_points_inside(rect: Rect, ppp: f32) -> Vec<(String, Pos2)> {
+        let mut points = vec![("centre".to_owned(), rect.center())];
+        let inset = 2.0_f32;
+        let left = rect.left() + inset;
+        let right = rect.right() - inset;
+        let top = rect.top() + inset;
+        let bottom = rect.bottom() - inset;
+        let mid_x = rect.center().x;
+        let mid_y = rect.center().y;
+        for (name, pos) in [
+            ("2pt left edge", Pos2::new(left, mid_y)),
+            ("2pt right edge", Pos2::new(right, mid_y)),
+            ("2pt top edge", Pos2::new(mid_x, top)),
+            ("2pt bottom edge", Pos2::new(mid_x, bottom)),
+            ("2pt top-left corner", Pos2::new(left, top)),
+            ("2pt top-right corner", Pos2::new(right, top)),
+            ("2pt bottom-left corner", Pos2::new(left, bottom)),
+            ("2pt bottom-right corner", Pos2::new(right, bottom)),
+        ] {
+            points.push((name.to_owned(), pos));
+        }
+        let px_left = pixel_center_inside_left(rect.left(), ppp);
+        let px_right = pixel_center_inside_right(rect.right(), ppp);
+        let px_top = pixel_center_inside_left(rect.top(), ppp);
+        let px_bottom = pixel_center_inside_right(rect.bottom(), ppp);
+        for (name, pos) in [
+            ("pixel left edge", Pos2::new(px_left, mid_y)),
+            ("pixel right edge", Pos2::new(px_right, mid_y)),
+            ("pixel top edge", Pos2::new(mid_x, px_top)),
+            ("pixel bottom edge", Pos2::new(mid_x, px_bottom)),
+            ("pixel top-left corner", Pos2::new(px_left, px_top)),
+            ("pixel top-right corner", Pos2::new(px_right, px_top)),
+            ("pixel bottom-left corner", Pos2::new(px_left, px_bottom)),
+            ("pixel bottom-right corner", Pos2::new(px_right, px_bottom)),
+        ] {
+            points.push((name.to_owned(), pos));
+        }
+        for (name, pos) in &points {
+            assert!(rect.contains(*pos), "{name} {pos:?} is outside {rect:?}");
+        }
+        points
+    }
+
+    fn install_recording_fixture(harness: &mut TransportHarness) {
+        harness.studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        harness.studio.automation_armed = false;
+        harness.studio.project.count_in_bars = 0;
+        harness.studio.project.punch_range = None;
+        harness.studio.project.metronome_enabled = false;
+        harness.studio.project.arrangement_loop = None;
+        harness.studio.playhead_frame = 0;
+        harness.studio.playing = false;
+        harness.studio.dirty = false;
+        harness.studio.status = "ready".into();
+        let _ = harness.settle();
+    }
+
+    /// Finding 1 (High): while recording, COUNT and PUNCH are disabled. egui's
+    /// disabled hit test drops their click sense and steals a press 2 pt
+    /// inside their edges for AUTO, CLICK or the neighbouring RECORD key.
+    /// Every interior edge/corner press must leave the whole state untouched
+    /// on press, release and the next frame.
+    #[test]
+    fn disabled_recording_cells_do_not_click_through_to_neighbors_or_record() {
+        let mut failures = Vec::new();
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                for width in HIT_WIDTHS {
+                    let mut harness = TransportHarness::new(view, width, ppp);
+                    install_recording_fixture(&mut harness);
+                    let layout = harness.layout();
+                    let context = format!(
+                        "{} width={width} ppp={ppp}",
+                        if matches!(view, View::Arrangement) { "Arrangement" } else { "Session" }
+                    );
+                    assert!(harness.studio.midi_take.is_some(), "{context}: recording fixture active");
+                    for disabled in [TransportKeyId::Count, TransportKeyId::Punch] {
+                        let rect = layout.rect(disabled);
+                        for (kind, pos) in probe_points_inside(rect, ppp) {
+                            let before = snapshot(&harness.studio);
+                            let [press, release, next] = harness.press_release_next(pos);
+                            for (phase, after) in [("press", &press), ("release", &release), ("next", &next)] {
+                                if *after != before {
+                                    failures.push(format!(
+                                        "{context} disabled {disabled:?} {kind} at ({:.2},{:.2}) changed on {phase}: {}",
+                                        pos.x, pos.y, describe_change(&before, after),
+                                    ));
+                                }
+                            }
+                            if press != before || release != before || next != before {
+                                // Restore the recording fixture so every probe
+                                // starts from the same disabled state.
+                                install_recording_fixture(&mut harness);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "disabled cells let {} click(s) through:\n{}",
+            failures.len(),
+            failures.iter().take(80).cloned().collect::<Vec<_>>().join("\n"),
+        );
+    }
+
+    /// Enabled keys beside disabled cells must keep every edge and corner
+    /// acting on their own key, on release only, and never on the next frame.
+    #[test]
+    fn enabled_edges_and_corners_keep_their_action_beside_disabled_cells() {
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                for width in HIT_WIDTHS {
+                    let mut harness = TransportHarness::new(view, width, ppp);
+                    install_recording_fixture(&mut harness);
+                    let layout = harness.layout();
+                    let context = format!(
+                        "{} width={width} ppp={ppp}",
+                        if matches!(view, View::Arrangement) { "Arrangement" } else { "Session" }
+                    );
+                    assert!(harness.studio.midi_take.is_some(), "{context}: recording fixture active");
+                    let targets: Vec<TransportKeyId> = if matches!(view, View::Arrangement) {
+                        vec![TransportKeyId::Auto, TransportKeyId::Click]
+                    } else {
+                        vec![TransportKeyId::Auto, TransportKeyId::Loop, TransportKeyId::Click]
+                    };
+                    for target in targets {
+                        let rect = layout.rect(target);
+                        for (kind, pos) in probe_points_inside(rect, ppp) {
+                            let before = snapshot(&harness.studio);
+                            let [press, release, next] = harness.press_release_next(pos);
+                            assert_eq!(press, before, "{context} enabled {target:?} {kind} acted on press");
+                            check_only_target_changed(
+                                &before,
+                                &release,
+                                target,
+                                &format!("{context} enabled {target:?} {kind} at ({:.2},{:.2}) release", pos.x, pos.y),
+                            );
+                            assert_eq!(next, release, "{context} enabled {target:?} {kind} acted again next frame");
+                        }
+                    }
+                    // RECORD sits immediately left of the disabled block. Its
+                    // own rightmost edge and centre must still finish the take.
+                    let metrics = harness.metrics();
+                    let record = Rect::from_min_max(
+                        Pos2::new(layout.outer.left() - metrics.spacing - metrics.transport_key, layout.outer.top()),
+                        Pos2::new(layout.outer.left() - metrics.spacing, layout.outer.bottom()),
+                    );
+                    for (kind, pos) in [
+                        ("right pixel edge", Pos2::new(pixel_center_inside_right(record.right(), ppp), record.center().y)),
+                        ("centre", record.center()),
+                    ] {
+                        install_recording_fixture(&mut harness);
+                        let before = snapshot(&harness.studio);
+                        let [press, release, next] = harness.press_release_next(pos);
+                        assert_eq!(press, before, "{context} RECORD {kind} acted on press");
+                        assert!(!release.midi_take, "{context} RECORD {kind} did not finish the take on release");
+                        assert_eq!(next, release, "{context} RECORD {kind} acted again next frame");
+                    }
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct BlockFrameClicks {
+        count: bool,
+        auto: bool,
+        punch: bool,
+        click: bool,
+        loop_key: bool,
+    }
+
+    impl BlockFrameClicks {
+        fn union(self, other: Self) -> Self {
+            Self {
+                count: self.count || other.count,
+                auto: self.auto || other.auto,
+                punch: self.punch || other.punch,
+                click: self.click || other.click,
+                loop_key: self.loop_key || other.loop_key,
+            }
+        }
+
+        fn names(&self) -> Vec<&'static str> {
+            let mut names = Vec::new();
+            if self.count { names.push("COUNT"); }
+            if self.auto { names.push("AUTO"); }
+            if self.punch { names.push("PUNCH"); }
+            if self.click { names.push("CLICK"); }
+            if self.loop_key { names.push("LOOP"); }
+            names
+        }
+    }
+
+    struct WaitingBlockProbe {
+        ctx: egui::Context,
+        view: View,
+        width: f32,
+        ppp: f32,
+        time: f64,
+    }
+
+    impl WaitingBlockProbe {
+        fn new(view: View, width: f32, ppp: f32) -> Self {
+            let ctx = eg_test_context();
+            install_midnight_ember_theme(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            let mut probe = Self { ctx, view, width, ppp, time: 0.0 };
+            let _ = probe.frame(vec![]);
+            let _ = probe.frame(vec![]);
+            probe
+        }
+
+        /// Faithful waiting-for-record-start specs: COUNT, PUNCH, AUTO and
+        /// Session Loop are enabled; CLICK is disabled while the transport
+        /// waits for count-in.
+        fn frame(&mut self, events: Vec<egui::Event>) -> (TransportBlockLayout, BlockFrameClicks) {
+            self.time += 0.016;
+            self.ctx.set_pixels_per_point(self.ppp);
+            let view = self.view;
+            let width = self.width;
+            let mut captured = None;
+            let mut clicks = BlockFrameClicks::default();
+            let _ = self.ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
-                    time: Some(f64::from(frame) * 0.5),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                    time: Some(self.time),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| {
-                            let metrics = TopBarMetrics::for_width(1500.0);
-                            let plan = plan_transport_block(ui, &metrics, View::Arrangement);
-                            let (_, rect) = ui.allocate_space(plan.size());
-                            let layout = plan.layout(rect);
-                            origin_layout = Some(layout.clone());
-                            let specs = vec![
-                                TransportBlockKeySpec { id: TransportKeyId::Count, label: "COUNT".into(), on: false, style: EgKeyStyle::Toggle, enabled: false },
-                                TransportBlockKeySpec { id: TransportKeyId::Punch, label: "PUNCH".into(), on: false, style: EgKeyStyle::Toggle, enabled: false },
-                                TransportBlockKeySpec { id: TransportKeyId::Auto, label: "AUTO".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
-                                TransportBlockKeySpec { id: TransportKeyId::Click, label: "CLICK".into(), on: false, style: EgKeyStyle::Toggle, enabled: false },
-                            ];
-                            let responses = transport_block_ui(ui, &layout, &specs);
-                            disabled_clicked = responses.click.clicked();
-                        });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let metrics = TopBarMetrics::for_width(width);
+                        let plan = plan_transport_block(ui, &metrics, view);
+                        let (_, rect) = ui.allocate_space(plan.size());
+                        let layout = plan.layout(rect);
+                        captured = Some(layout.clone());
+                        let mut specs = vec![
+                            TransportBlockKeySpec { id: TransportKeyId::Count, label: "COUNT".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
+                            TransportBlockKeySpec { id: TransportKeyId::Auto, label: "AUTO".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
+                            TransportBlockKeySpec { id: TransportKeyId::Punch, label: "PUNCH".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
+                            TransportBlockKeySpec { id: TransportKeyId::Click, label: "CLICK".into(), on: false, style: EgKeyStyle::Toggle, enabled: false },
+                        ];
+                        if matches!(view, View::Session) {
+                            specs.push(TransportBlockKeySpec { id: TransportKeyId::Loop, label: "⟲".into(), on: false, style: EgKeyStyle::Toggle, enabled: true });
+                        }
+                        let responses = transport_block_ui(ui, &layout, &specs);
+                        clicks = BlockFrameClicks {
+                            count: responses.count.clicked(),
+                            auto: responses.auto.clicked(),
+                            punch: responses.punch.clicked(),
+                            click: responses.click.clicked(),
+                            loop_key: responses.loop_key.as_ref().is_some_and(|r| r.clicked()),
+                        };
+                    });
                 },
             );
-            if frame == 3 {
-                let shapes = text_shapes(&output);
-                assert!(shapes.iter().any(|(text, _)| text == "CLICK"));
+            (captured.expect("transport block layout captured"), clicks)
+        }
+
+        fn press_release_next(&mut self, pos: Pos2) -> ([BlockFrameClicks; 3], TransportBlockLayout) {
+            self.time += 0.5;
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let (_, press) = self.frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+            let (layout, release) = self.frame(vec![button(false)]);
+            let (_, next) = self.frame(vec![]);
+            ([press, release, next], layout)
+        }
+    }
+
+    /// Finding 1 + Finding 2: waiting-style disabled CLICK must not hand a
+    /// press near AUTO, PUNCH or Loop to a neighbour, and the probe must
+    /// accumulate release-frame clicks instead of overwriting them with the
+    /// empty next frame.
+    #[test]
+    fn waiting_disabled_click_blocks_neighbors_and_click_accumulates_across_frames() {
+        let mut failures = Vec::new();
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                for width in [980.0_f32, 1540.0, 1920.0] {
+                    let mut probe = WaitingBlockProbe::new(view, width, ppp);
+                    let (layout, _) = probe.frame(vec![]);
+                    let context = format!(
+                        "{} width={width} ppp={ppp}",
+                        if matches!(view, View::Arrangement) { "Arrangement" } else { "Session" }
+                    );
+                    for (kind, pos) in probe_points_inside(layout.click, ppp) {
+                        let (frames, _) = probe.press_release_next(pos);
+                        let accumulated = frames[0].union(frames[1]).union(frames[2]);
+                        let names = accumulated.names();
+                        if !names.is_empty() {
+                            failures.push(format!(
+                                "{context} disabled CLICK {kind} at ({:.2},{:.2}) fired {names:?}: press={:?} release={:?} next={:?}",
+                                pos.x, pos.y, frames[0].names(), frames[1].names(), frames[2].names(),
+                            ));
+                        }
+                    }
+                    // Positive control: an enabled neighbour click is visible
+                    // on release, false on the empty next frame, and retained
+                    // only when accumulated across frames.
+                    let (frames, _) = probe.press_release_next(layout.auto.center());
+                    let accumulated = frames[0].union(frames[1]).union(frames[2]);
+                    assert!(frames[1].auto, "{context}: AUTO responds on release frame: {:?}", frames[1].names());
+                    assert!(!frames[2].auto, "{context}: next empty frame has no click: {:?}", frames[2].names());
+                    assert!(accumulated.auto, "{context}: accumulation retains release-frame AUTO click");
+                }
             }
         }
-        assert!(!disabled_clicked, "disabled CLICK must ignore clicks");
+        assert!(
+            failures.is_empty(),
+            "waiting CLICK let {} neighbour click(s) through:\n{}",
+            failures.len(),
+            failures.iter().take(80).cloned().collect::<Vec<_>>().join("\n"),
+        );
+    }
+
+    /// Disabled shields must not add focus stops, trap shortcuts, break hover
+    /// help or change CLICK wheel volume while recording.
+    #[test]
+    fn disabled_shields_preserve_tab_focus_hover_wheel_and_shortcuts() {
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                let mut harness = TransportHarness::new(view, 1540.0, ppp);
+                install_recording_fixture(&mut harness);
+                let view_name = if matches!(view, View::Arrangement) { "Arrangement" } else { "Session" };
+                let layout = harness.layout();
+                let ids = harness.ids();
+                let enabled: Vec<egui::Id> = if matches!(view, View::Arrangement) {
+                    vec![ids[2].1, ids[3].1] // AUTO, CLICK
+                } else {
+                    vec![ids[1].1, ids[3].1, ids[4].1] // AUTO, LOOP, CLICK
+                };
+                // Tabbing forward visits only the next enabled transport key;
+                // any focusable shield would stop this sequence.
+                harness.ctx.memory_mut(|memory| memory.request_focus(enabled[0]));
+                for (step, expected) in enabled.iter().enumerate().skip(1) {
+                    harness.tab(false);
+                    assert_eq!(
+                        harness.ctx.memory(|memory| memory.focused()),
+                        Some(*expected),
+                        "{view_name} ppp={ppp}: forward Tab step {step} skipped or stopped on a disabled shield",
+                    );
+                }
+                // Tabbing backward from the first enabled key must leave the
+                // block (to the preceding toolbar key), never stop on a shield
+                // registered over a disabled face inside the block.
+                harness.ctx.memory_mut(|memory| memory.request_focus(enabled[0]));
+                harness.tab(true);
+                // egui applies Shift+Tab's previous-focus target on the next pass.
+                let _ = harness.raw(vec![]);
+                let previous = harness.ctx.memory(|memory| memory.focused());
+                if let Some(id) = previous {
+                    let rect = harness.ctx.read_response(id).map(|response| response.rect);
+                    assert!(
+                        rect.is_none_or(|rect| !layout.outer.contains_rect(rect)),
+                        "{view_name} ppp={ppp}: Shift+Tab landed on a shield inside the disabled block: {rect:?}",
+                    );
+                } else {
+                    panic!("{view_name} ppp={ppp}: Shift+Tab lost focus instead of reaching the preceding key");
+                }
+                // Disabled faces never own keyboard focus after a click.
+                harness.click(layout.count.center());
+                let focused = harness.ctx.memory(|memory| memory.focused());
+                assert!(
+                    focused.is_none_or(|id| ids.iter().any(|(_, key_id)| *key_id == id)),
+                    "{view_name} ppp={ppp}: disabled click focused a non-key widget",
+                );
+                // Hover help on enabled AUTO still works while recording.
+                let help = harness.hover_help_at(layout.auto.center()).expect("AUTO help while recording");
+                assert_eq!(help.0, "AUTOMATION ARM", "{view_name} ppp={ppp}: AUTO help while recording");
+                // CLICK remains enabled while recording; wheel volume still changes.
+                harness.studio.project.metronome_volume = 0.5;
+                let click = layout.click.center();
+                harness.time += 0.5;
+                let _ = harness.raw(vec![egui::Event::PointerMoved(click)]);
+                harness.time += 0.016;
+                let _ = harness.raw(vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, 40.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                assert!(
+                    harness.studio.project.metronome_volume > 0.5,
+                    "{view_name} ppp={ppp}: CLICK wheel volume {} while recording",
+                    harness.studio.project.metronome_volume,
+                );
+                // Pointer clicks never claim text focus, so Tab still switches views.
+                harness.click(layout.auto.center());
+                assert!(!harness.ctx.wants_keyboard_input(), "{view_name} ppp={ppp}: key click trapped shortcuts");
+            }
+        }
     }
     /// Evidence dump: run with RUSTY_UX19_GEOMETRY_LOG=1 and --nocapture to log
     /// painted rectangles, hit rectangles, label extents and pixel scale.

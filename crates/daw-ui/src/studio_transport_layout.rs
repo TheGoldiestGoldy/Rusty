@@ -439,11 +439,24 @@ fn transport_block_ui(
     });
     let mut interact = |id: TransportKeyId| {
         let spec = spec_for(id);
+        let rect = layout.rect(id);
         let widget = TransportKeyClick {
-            rect: layout.rect(id),
+            rect,
             id: key_id(id),
         };
-        ui.add_enabled(spec.enabled, widget)
+        let response = ui.add_enabled(spec.enabled, widget);
+        if !spec.enabled {
+            // egui's hit test removes a disabled widget's click sense and then
+            // falls back to the closest enabled widget within five points, so
+            // a press on a disabled face near its edge would trigger AUTO,
+            // CLICK, Loop or the neighbouring RECORD key. Shield the exact
+            // disabled rect with a locally ignored, non-focusable click sense:
+            // it resolves the hit first, keeps enabled edges and wheel/hover
+            // behavior intact, and adds no Tab stop or global setting change.
+            let shield_id = base_id.with(("transport_key_shield", id.slug()));
+            let _ = ui.interact(rect, shield_id, egui::Sense::CLICK);
+        }
+        response
     };
     // Register interactions in the same order as the previous two-column
     // layout so Tab focus order and shortcut ownership stay unchanged.
