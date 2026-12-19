@@ -14,8 +14,10 @@
 //! sustain pedal (CC64, including `locc64`/`hicc64` pedal-noise regions),
 //! keyswitches (`sw_last`), choke groups (`group`/`off_by`), loops (from the
 //! SFZ or the WAV `smpl` chunk), offsets, the DAHDSR amplitude envelope,
-//! tuning, volume, pan and velocity tracking. Everything else an SFZ asks for
-//! is listed in [`MultiSampleSet::unsupported`].
+//! tuning, volume, pan and velocity tracking, MIDI CC conditions
+//! (`loccN`/`hiccN`), `set_ccN` starting values and `amplitude_onccN` /
+//! `pan_onccN` modulation (applied at block boundaries). Everything else an
+//! SFZ asks for is listed in [`MultiSampleSet::unsupported`].
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -83,6 +85,8 @@ pub struct MultiSampleSet {
     pedal_zones: Vec<u32>,
     pub sw_range: Option<(u8, u8)>,
     pub sw_default: Option<u8>,
+    /// Starting MIDI controller values from the SFZ's `set_ccN`, in file order.
+    pub set_cc: Vec<(u8, u8)>,
     pub polyphony: usize,
     /// Bytes of decoded audio held in memory.
     pub memory_bytes: usize,
@@ -96,6 +100,16 @@ pub struct MultiSampleSet {
 impl MultiSampleSet {
     pub fn region_count(&self) -> usize {
         self.zones.len()
+    }
+
+    /// The value a controller has before any MIDI arrives: the SFZ's
+    /// `set_ccN` (last one wins), else the engine's conventional default.
+    pub fn default_cc(&self, controller: u8) -> u8 {
+        self.set_cc
+            .iter()
+            .rev()
+            .find(|(cc, _)| *cc == controller)
+            .map_or(conventional_cc(controller), |(_, value)| *value)
     }
 
     fn index(&mut self) {
@@ -152,6 +166,43 @@ impl Zone {
             pan,
         }
     }
+
+    /// Amplitude multiplier and pan gains for the current controller state.
+    /// Amplitude sources multiply (sfizz's multiplicative amplitude target),
+    /// so a controller at 0 silences the zone; pan sources add to the region
+    /// pan (sfizz's additive pan target) before clamping.
+    fn cc_modulation(&self, cc: &[u8; 128]) -> (f32, (f32, f32)) {
+        let region = &self.region;
+        if region.amplitude_oncc.is_empty() && region.pan_oncc.is_empty() {
+            return (1.0, self.pan);
+        }
+        let normalized = |controller: u8| f32::from(cc[usize::from(controller)]) / 127.0;
+        let mut amplitude = 1.0_f32;
+        for &(controller, percent) in &region.amplitude_oncc {
+            amplitude *= normalized(controller) * (percent / 100.0);
+        }
+        let mut pan = region.pan / 100.0;
+        for &(controller, percent) in &region.pan_oncc {
+            pan += normalized(controller) * (percent / 100.0);
+        }
+        (amplitude, pan_gains(pan.clamp(-1.0, 1.0)))
+    }
+}
+
+/// Controller values before any MIDI input, matching the engine's fixed
+/// state before CC support: CC7 and CC11 at unity, CC10 centred, others 0.
+fn conventional_cc(controller: u8) -> u8 {
+    match controller {
+        7 | 11 => 127,
+        10 => 64,
+        _ => 0,
+    }
+}
+
+/// Gain of a MIDI volume controller value, the engine's existing CC7/CC11 law.
+fn cc_gain(value: u8) -> f32 {
+    let normal = f32::from(value) / 127.0;
+    normal * normal
 }
 
 /// Read loop points from a WAV file's `smpl` chunk without decoding it.
@@ -431,6 +482,7 @@ pub fn load_multisample(
         polyphony: parsed
             .polyphony
             .map_or(DEFAULT_POLYPHONY, |p| (p as usize).clamp(8, SLOTS - 16)),
+        set_cc: parsed.set_cc,
         unsupported: parsed.unsupported,
         approximations: parsed.approximations,
         ..MultiSampleSet::default()
@@ -547,7 +599,6 @@ struct Voice {
     loop_sustain: bool,
     one_shot: bool,
     gain: f32,
-    pan: (f32, f32),
     env: f32,
     stage: Stage,
     stage_left: f32,
@@ -579,7 +630,10 @@ pub struct MultiSamplerInstrument {
     keys_down: u32,
     switch: Option<u8>,
     pedal: bool,
-    cc64: u8,
+    /// Current MIDI controller values; `set_ccN` gives the starting state.
+    cc: [u8; 128],
+    /// Controller state `reset` restores.
+    initial_cc: [u8; 128],
     bend: f32,
     volume: f32,
     expression: f32,
@@ -602,6 +656,10 @@ impl MultiSamplerInstrument {
     pub fn new(sample_rate: u32, set: Arc<MultiSampleSet>, shared: MultiSamplerHandle) -> Self {
         let rate = sample_rate.max(1) as f32;
         let switch = set.sw_default;
+        let mut cc = [0_u8; 128];
+        for (controller, value) in cc.iter_mut().enumerate() {
+            *value = set.default_cc(controller as u8);
+        }
         Self {
             rate,
             set,
@@ -614,11 +672,12 @@ impl MultiSamplerInstrument {
             key_on_at: [0; 128],
             keys_down: 0,
             switch,
-            pedal: false,
-            cc64: 0,
+            pedal: cc[64] >= 64,
+            cc,
+            initial_cc: cc,
             bend: 0.0,
-            volume: 1.0,
-            expression: 1.0,
+            volume: cc_gain(cc[7]),
+            expression: cc_gain(cc[11]),
             rng: RNG_SEED,
             smooth: smoothing(rate, 0.005),
             level: 1.0,
@@ -758,7 +817,6 @@ impl MultiSamplerInstrument {
             loop_sustain: r.loop_mode == LoopMode::Sustain,
             one_shot: r.loop_mode == LoopMode::OneShot || r.trigger == Trigger::Release,
             gain: zone.gain_db_lin * amp * 10.0_f32.powf(-amp_random_db / 20.0),
-            pan: zone.pan,
             env: 0.0,
             stage: if r.delay > 0.0 {
                 Stage::Delay
@@ -806,7 +864,10 @@ impl MultiSamplerInstrument {
         if r.sw_last.is_some() && r.sw_last != self.switch {
             return None;
         }
-        if self.cc64 < r.locc64 || self.cc64 > r.hicc64 {
+        if r.cc_conditions.iter().any(|&(controller, lo, hi)| {
+            let value = self.cc[usize::from(controller)];
+            value < lo || value > hi
+        }) {
             return None;
         }
         match r.trigger {
@@ -878,6 +939,8 @@ impl Instrument for MultiSamplerInstrument {
         for voice in self.voices.iter_mut().filter(|v| v.active) {
             let zone = &set.zones[voice.zone as usize];
             let sample = &set.samples[zone.sample];
+            // CC-driven amplitude and pan are constant for the block.
+            let (amp_cc, pan) = zone.cc_modulation(&self.cc);
             let range = if bend >= 0.0 {
                 zone.region.bend_up
             } else {
@@ -925,9 +988,9 @@ impl Instrument for MultiSamplerInstrument {
                     Stage::Release => voice.env *= voice.release_coef,
                 }
                 let (l, r) = read(sample, voice.pos);
-                let level = voice.env * voice.gain * voice.fade;
-                *out_l += l * level * voice.pan.0;
-                *out_r += r * level * voice.pan.1;
+                let level = voice.env * voice.gain * voice.fade * amp_cc;
+                *out_l += l * level * pan.0;
+                *out_r += r * level * pan.1;
                 voice.pos += step;
                 if voice.looping && voice.pos >= voice.loop_end {
                     voice.pos -= voice.loop_end - voice.loop_start;
@@ -1037,13 +1100,13 @@ impl Instrument for MultiSamplerInstrument {
     }
 
     fn control_change(&mut self, controller: u8, value: u8) {
-        let normal = f32::from(value.min(127)) / 127.0;
+        let value = value.min(127);
+        let previous = std::mem::replace(&mut self.cc[usize::from(controller)], value);
+        let normal = f32::from(value) / 127.0;
         match controller {
             7 => self.volume = normal * normal,
             11 => self.expression = normal * normal,
             64 => {
-                let previous = self.cc64;
-                self.cc64 = value;
                 self.pedal_noise(previous, value);
                 let down = value >= 64;
                 if self.pedal && !down {
@@ -1082,14 +1145,14 @@ impl Instrument for MultiSamplerInstrument {
         for voice in self.voices.iter_mut() {
             voice.active = false;
         }
-        self.pedal = false;
-        self.cc64 = 0;
+        self.cc = self.initial_cc;
+        self.pedal = self.cc[64] >= 64;
         self.keys_down = 0;
         self.key_vel = [0; 128];
         self.key_on_at = [0; 128];
         self.bend = 0.0;
-        self.volume = 1.0;
-        self.expression = 1.0;
+        self.volume = cc_gain(self.cc[7]);
+        self.expression = cc_gain(self.cc[11]);
         self.switch = self.set.sw_default;
         // Round robin and random layers restart, so the same saved
         // performance renders identically after a reset.
@@ -1474,6 +1537,120 @@ mod tests {
         inst.note_on(42, 100);
         render(&mut inst, 1_000);
         assert_eq!(inst.active_voices(), 1, "closed hat chokes the open hat");
+    }
+
+    #[test]
+    fn cc_conditions_gate_regions_by_controller() {
+        let mut inst = instrument(
+            vec![
+                (region("key=60 locc1=0 hicc1=63 amp_veltrack=0"), 0),
+                (region("key=60 locc1=64 hicc1=127 amp_veltrack=0"), 1),
+            ],
+            vec![tone(48_000, 48_000, 8_000), tone(48_000, 48_000, 16_000)],
+        );
+        let peak_at = |inst: &mut MultiSamplerInstrument, cc1: u8| {
+            inst.reset();
+            inst.control_change(1, cc1);
+            inst.note_on(60, 100);
+            render(inst, 64);
+            (render(inst, 256) * 32_768.0).round() as i32
+        };
+        assert_eq!(peak_at(&mut inst, 0), 8_000, "soft region at low CC");
+        assert_eq!(peak_at(&mut inst, 63), 8_000, "top of the soft range");
+        assert_eq!(peak_at(&mut inst, 64), 16_000, "loud region from 64");
+        assert_eq!(peak_at(&mut inst, 127), 16_000);
+    }
+
+    #[test]
+    fn set_cc_gives_controllers_their_starting_value() {
+        let parsed = daw_core::sfz::parse_sfz(
+            "<control> set_cc1=100\n<region> sample=t.wav key=60 locc1=64 amp_veltrack=0",
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(parsed.set_cc, vec![(1, 100)]);
+        let mut set = MultiSampleSet::from_parts(
+            "t",
+            parsed.regions.into_iter().map(|r| (r, 0)).collect(),
+            vec![tone(48_000, 48_000, 8_000)],
+        );
+        set.set_cc = parsed.set_cc;
+        let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState {
+            gain: 1.0,
+            ..Default::default()
+        });
+        let mut inst = MultiSamplerInstrument::new(48_000, Arc::new(set), shared);
+        // CC1 starts at 100 from set_cc1, inside the region's [64, 127].
+        inst.note_on(60, 100);
+        render(&mut inst, 64);
+        assert!(
+            render(&mut inst, 256) > 0.1,
+            "set_cc1 satisfies the condition"
+        );
+        inst.all_notes_off();
+        inst.control_change(1, 0);
+        inst.reset();
+        inst.note_on(60, 100);
+        render(&mut inst, 64);
+        assert!(
+            render(&mut inst, 256) > 0.1,
+            "reset restores the set_cc1 default"
+        );
+    }
+
+    #[test]
+    fn amplitude_and_pan_follow_controllers() {
+        let mut inst = instrument(
+            vec![(
+                region("key=60 amp_veltrack=0 amplitude_oncc1=100 pan_oncc10=100"),
+                0,
+            )],
+            vec![tone(48_000, 48_000, 16_000)],
+        );
+        let peak = |values: &[f32]| values.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let stereo = |inst: &mut MultiSamplerInstrument, cc1: u8, cc10: u8| {
+            inst.reset();
+            inst.control_change(1, cc1);
+            inst.control_change(10, cc10);
+            inst.note_on(60, 100);
+            let mut left = vec![0.0; 512];
+            let mut right = vec![0.0; 512];
+            inst.render(&mut left, &mut right);
+            (peak(&left), peak(&right))
+        };
+        let (l, r) = stereo(&mut inst, 127, 0);
+        assert!(
+            (l - 16_000.0 / 32_768.0).abs() < 0.02,
+            "full CC1 keeps the zone at unity, got {l}"
+        );
+        assert!((l - r).abs() < 1.0e-6, "centred pan is equal, {l} {r}");
+        let (l, _) = stereo(&mut inst, 64, 0);
+        assert!(
+            (l - 8_000.0 / 32_768.0).abs() < 0.02,
+            "half CC1 halves the amplitude, got {l}"
+        );
+        let (l, r) = stereo(&mut inst, 0, 0);
+        assert_eq!((l, r), (0.0, 0.0), "a controller at 0 silences the zone");
+        let (l, r) = stereo(&mut inst, 127, 127);
+        assert!(r > 0.4 && l < 1.0e-6, "pan_oncc pushes right: {l} {r}");
+        let (l, r) = stereo(&mut inst, 127, 64);
+        assert!(
+            l < r && (r - 16_000.0 / 32_768.0).abs() < 0.02,
+            "pan_oncc halfway right: {l} {r}"
+        );
+        let mut left = instrument(
+            vec![(region("key=60 amp_veltrack=0 pan_oncc10=-100"), 0)],
+            vec![tone(48_000, 48_000, 16_000)],
+        );
+        left.control_change(10, 127);
+        left.note_on(60, 100);
+        let mut left_out = vec![0.0; 512];
+        let mut right_out = vec![0.0; 512];
+        left.render(&mut left_out, &mut right_out);
+        assert!(
+            peak(&left_out) > 0.4 && peak(&right_out) < 1.0e-6,
+            "a negative pan_oncc pushes left"
+        );
     }
 
     #[test]

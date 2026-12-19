@@ -34,6 +34,19 @@ REPO = Path(__file__).resolve().parents[2]
 RULES = Path(__file__).with_name("catalogue_rules.json")
 SFZ_RS = REPO / "crates/daw-core/src/sfz.rs"
 KNOWN_PREFIXES = ("amp_velcurve_", "label_cc")
+# Numbered opcode families the Rust parser plays; mirrors is_supported_opcode
+# in crates/daw-core/src/sfz.rs (CC conditions, set_cc defaults, amp/pan mod).
+CC_FAMILIES = ("locc", "hicc", "set_cc", "amplitude_oncc", "pan_oncc")
+
+
+def known_opcode(name: str, supported: list[str]) -> bool:
+    if name in supported or name.startswith(KNOWN_PREFIXES):
+        return True
+    for family in CC_FAMILIES:
+        suffix = name[len(family):]
+        if name.startswith(family) and suffix.isdigit() and int(suffix) <= 127:
+            return True
+    return False
 HEADERS = {"control", "global", "master", "group", "region"}
 OPCODE = re.compile(r"(?:(?<=\s)|^)([A-Za-z_][A-Za-z_0-9]*)=")
 HEADER = re.compile(r"<([^>]*)>")
@@ -218,8 +231,7 @@ def analyse_patch(pack_dir: Path, sfz_rel: str, assets: dict, supported: set) ->
     if sw_last or "sw_lokey" in scan["used"]:
         arts.add("keyswitches")
     unsupported = sorted(
-        n for n in scan["used"]
-        if n.startswith("set_cc") or (n not in supported and not n.startswith(KNOWN_PREFIXES))
+        n for n in scan["used"] if not known_opcode(n, supported)
     ) + sorted(scan["bad_headers"])
     lo_all = min((a for a, _ in keys), default=None)
     hi_all = max((b for _, b in keys), default=None)

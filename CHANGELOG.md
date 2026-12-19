@@ -9,6 +9,11 @@
 - Export still defaults to unchanged gain. If a master chain is active and you turn normalization on, the dialog warns that extra gain applies after the chain and requires explicit confirmation; the exported file is measured again after resampling, dithering and encoding.
 - Peak Guard is withheld: sample-peak dBFS limiting is offered, but true-peak control and dBTP guarantees have not been qualified. Bass Control keeps its multiband splits static at 200 Hz and 2.5 kHz.
 
+## 19 December 2026 · CC-driven SFZ conditions and modulation
+
+- The SFZ sampler now reads MIDI CC conditions (`loccN`/`hiccN`) for every controller, `set_ccN` starting values, and `amplitude_onccN`/`pan_onccN` modulation. A region with a controller condition plays only while that controller is in range, and its amplitude and pan follow the controllers as they move.
+- The catalogue is unchanged at 290 playable candidates. Three patches that were previously played with their controller conditions ignored now correctly render silent until those controllers are moved, so the accepted catalogue keeps them out.
+
 ## 19 December 2026 · COUNT beside AUTO and automatic streaming
 
 - The transport now spells COUNT in full, with its value (COUNT 1, 2 or 4), and AUTO sits immediately beside it. PUNCH, CLICK, Loop and RE-EN keep their places and hit regions.
