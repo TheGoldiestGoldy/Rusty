@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "2f6417c06fbd3b8c2de0c4a76d4bf4586f82f34c1ca6c2dcd3268d76f99ce462",
-  "as_of": "2026-12-19T06:03:26+00:00",
-  "main": "a5939ab8e21d7f45ce4a31d988fa3fe151ee1d28",
+  "snapshot_sha256": "95a958344f21b32b51d30473148998b1e38ed4f5a74802717961f173a7965d46",
+  "as_of": "2026-12-19T06:37:16+00:00",
+  "main": "a25ab6548b3c31e1e625335c1f4ef97d5af6ac6f",
   "legend": [
     [
       "Earlier progress",
@@ -330,6 +330,10 @@
     ],
     [
       "Dec 19 06:03",
+      "#75D1A4"
+    ],
+    [
+      "Dec 19 06:37",
       "#FF9B54"
     ]
   ],
@@ -836,7 +840,7 @@
       "title": "Finish the flagship synth editor and sounds",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "deferred",
       "segments": {
         "62": 50,
@@ -859,7 +863,7 @@
       "title": "Qualify clock sync, Link and MPE",
       "now": 50,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "partial",
       "segments": {
         "56": 25,
