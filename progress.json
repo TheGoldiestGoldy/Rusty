@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "d75115cb94d1efd134e80cc0cd1ad5cca598f61bad92c02a9aec0984d45a2f60",
-  "as_of": "2026-12-19T22:10:52+00:00",
+  "snapshot_sha256": "1973a6537a2944e4b171b959c61fbf4f8178f9a12f6f8e291a29fe796dda57cd",
+  "as_of": "2026-12-19T22:15:17+00:00",
   "main": "9a7cc8c760b40a25baa7b150eb32fd056a03cb05",
   "legend": [
     [
@@ -358,6 +358,10 @@
     ],
     [
       "Dec 19 22:10",
+      "#89F59C"
+    ],
+    [
+      "Dec 19 22:15",
       "#FF9B54"
     ]
   ],
@@ -704,7 +708,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "29": 25,
@@ -761,7 +765,7 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "63": 25
@@ -864,7 +868,7 @@
       "title": "Finish the flagship synth editor and sounds",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "62": 50,
@@ -934,7 +938,7 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {}
     },
