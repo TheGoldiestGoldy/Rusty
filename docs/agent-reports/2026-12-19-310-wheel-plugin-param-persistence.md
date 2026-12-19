@@ -1,6 +1,6 @@
 # Rusty Agent Report: 2026-12-19 / 310-wheel plug-in parameter wheel persistence
 
-> **Status:** Implemented and locally tested on controlled candidate; draft PR pending full gates and independent review (review credit gate retained).
+> **Status:** Implemented, locally tested and pushed as draft PR #215; independent review remains required after workspace review capacity returns.
 > **Workspace:** `/home/johnny/.codex/worktrees/rusty75-310-wheel/Rustie` on `codex/rusty75-310-wheel`.
 > **Agent and date:** OpenCode Go `deepseek-v4.1-flash#max`, session `ses_d6fead4c9ffeqy9Dbl5hGMcsRX`, 2026-12-19 (Lisbon).
 
@@ -59,7 +59,7 @@ P2: Other 310 audit defects remain separate assignments.
 - Branch and HEAD: `codex/rusty75-310-wheel`, implementation commit `8899497ed14ee924ae6cf03eef156b3255e9dcfb` on base `14329d562b85f4c0aff6f44a795413c5a35db71a`.
 - Changed files: `crates/daw-ui/src/studio_plugin_params.rs`, `crates/daw-ui/src/studio_plugin_params_regression_tests.rs`, this report.
 - Evidence path: `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/master-plan-75-2026-12-19/310-wheel/evidence/` (`repro_*`, `fix_*`, `focused-test.log`, `clippy.log`, storage logs, scripts).
-- Committed: Yes (implementation); pushed/PR: pending. Not merged, installed or charted.
+- Committed: Yes (implementation commit `8899497ed14ee924ae6cf03eef156b3255e9dcfb`; report commit f575cf2). Pushed: Yes (`origin/codex/rusty75-310-wheel`). Draft PR: https://github.com/TheGoldiestGoldy/Rusty/pull/215. Not merged, installed or charted.
 - Secret/privacy checks: only private profiles, synthetic fixture copy and test CLAP worker; no credentials or owner media included.
 
 ## 7. Next-agent handoff
