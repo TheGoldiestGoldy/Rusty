@@ -2516,3 +2516,273 @@ fn generated_symbolic_aliases_parse_and_round_trip_for_all_roots() {
         );
     }
 }
+
+#[test]
+fn slash_bass_double_accidentals_round_trip_with_exact_spelling() {
+    let double_flat_bass = SpelledPitchClass::new(Letter::B, Accidental::DoubleFlat);
+    let c_dim7_over_b_double_flat =
+        s("C", ChordQuality::DiminishedSeventh).with_bass(double_flat_bass);
+    for symbol in [
+        "C°7/B𝄫",
+        "Cdim7/B𝄫",
+        "C°7/Bbb",
+        "Cdim7/Bbb",
+        "C°7/bbb",
+        "Cdim7/bbb",
+    ] {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(parsed, c_dim7_over_b_double_flat, "{symbol}");
+        assert_eq!(parsed.bass, Some(double_flat_bass), "{symbol}");
+        let resolution = resolve(&parsed);
+        assert_valid(&resolution);
+        assert_pitches(&resolution, &[69, 72, 75, 78]);
+        assert_eq!(names(&resolution), ["B𝄫4", "C5", "E♭5", "G♭5"]);
+        assert_eq!(resolution.name.as_deref(), Some("Cdim7/B𝄫"));
+        assert_eq!(
+            resolution.bass.unwrap().spelled_pitch_class(),
+            double_flat_bass,
+            "{symbol}"
+        );
+    }
+
+    let c_dim7_third_inversion =
+        resolve(&s("C", ChordQuality::DiminishedSeventh).with_inversion(3));
+    assert_valid(&c_dim7_third_inversion);
+    assert_eq!(c_dim7_third_inversion.name.as_deref(), Some("Cdim7/B𝄫"));
+    assert_pitches(&c_dim7_third_inversion, &[69, 72, 75, 78]);
+    assert_eq!(names(&c_dim7_third_inversion), ["B𝄫4", "C5", "E♭5", "G♭5"]);
+    for expected_alias in ["Cdim7/Bbb", "C°7/B𝄫", "C°7/Bbb"] {
+        assert!(
+            c_dim7_third_inversion
+                .aliases
+                .iter()
+                .any(|alias| alias == expected_alias),
+            "missing generated alias {expected_alias}: {:?}",
+            c_dim7_third_inversion.aliases
+        );
+    }
+    for alias in &c_dim7_third_inversion.aliases {
+        if alias.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let parsed = parse_symbol(alias).unwrap_or_else(|error| panic!("{alias}: {error}"));
+        let parsed_resolution = resolve(&parsed);
+        assert_valid(&parsed_resolution);
+        assert_eq!(
+            parsed_resolution.pitches, c_dim7_third_inversion.pitches,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution.spelled_notes, c_dim7_third_inversion.spelled_notes,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution.bass, c_dim7_third_inversion.bass,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution.pitch_classes, c_dim7_third_inversion.pitch_classes,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution.name, c_dim7_third_inversion.name,
+            "{alias}"
+        );
+    }
+
+    let double_sharp_bass = SpelledPitchClass::new(Letter::D, Accidental::DoubleSharp);
+    let g_sharp_aug_over_d_double_sharp =
+        s("G♯", ChordQuality::Augmented).with_bass(double_sharp_bass);
+    for symbol in ["G♯aug/D𝄪", "G#aug/D##", "G♯+/D𝄪", "G#+/D##", "G#aug/d##"] {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(parsed, g_sharp_aug_over_d_double_sharp, "{symbol}");
+        assert_eq!(parsed.bass, Some(double_sharp_bass), "{symbol}");
+        let resolution = resolve(&parsed);
+        assert_valid(&resolution);
+        assert_pitches(&resolution, &[76, 80, 84]);
+        assert_eq!(names(&resolution), ["D𝄪5", "G♯5", "B♯5"]);
+        assert_eq!(
+            resolution.bass.unwrap().spelled_pitch_class(),
+            double_sharp_bass,
+            "{symbol}"
+        );
+    }
+
+    let g_sharp_aug_second_inversion = resolve(&s("G♯", ChordQuality::Augmented).with_inversion(2));
+    assert_valid(&g_sharp_aug_second_inversion);
+    assert_eq!(
+        g_sharp_aug_second_inversion.name.as_deref(),
+        Some("G♯aug/D𝄪")
+    );
+    assert_pitches(&g_sharp_aug_second_inversion, &[76, 80, 84]);
+    assert_eq!(names(&g_sharp_aug_second_inversion), ["D𝄪5", "G♯5", "B♯5"]);
+    for expected_alias in ["G#aug/D##", "G♯+/D𝄪", "G#+/D##"] {
+        assert!(
+            g_sharp_aug_second_inversion
+                .aliases
+                .iter()
+                .any(|alias| alias == expected_alias),
+            "missing generated alias {expected_alias}: {:?}",
+            g_sharp_aug_second_inversion.aliases
+        );
+    }
+    let original_bass_pc = g_sharp_aug_second_inversion
+        .bass
+        .unwrap()
+        .spelled_pitch_class()
+        .pitch_class();
+    for alias in &g_sharp_aug_second_inversion.aliases {
+        if alias.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let parsed = parse_symbol(alias).unwrap_or_else(|error| panic!("{alias}: {error}"));
+        let parsed_resolution = resolve(&parsed);
+        assert_valid(&parsed_resolution);
+        assert_eq!(
+            parsed_resolution.pitches, g_sharp_aug_second_inversion.pitches,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution.pitch_classes, g_sharp_aug_second_inversion.pitch_classes,
+            "{alias}"
+        );
+        assert_eq!(
+            parsed_resolution
+                .bass
+                .unwrap()
+                .spelled_pitch_class()
+                .pitch_class(),
+            original_bass_pc,
+            "{alias}"
+        );
+        if parsed.root == s("G♯", ChordQuality::Augmented).root {
+            assert_eq!(
+                parsed_resolution.spelled_notes, g_sharp_aug_second_inversion.spelled_notes,
+                "{alias}"
+            );
+            assert_eq!(
+                parsed_resolution.bass, g_sharp_aug_second_inversion.bass,
+                "{alias}"
+            );
+            assert_eq!(
+                parsed_resolution.name, g_sharp_aug_second_inversion.name,
+                "{alias}"
+            );
+        }
+    }
+
+    let single_accidental_cases: &[(&str, SpelledPitchClass)] = &[
+        (
+            "C/E",
+            SpelledPitchClass::new(Letter::E, Accidental::Natural),
+        ),
+        ("C/Eb", SpelledPitchClass::new(Letter::E, Accidental::Flat)),
+        ("C/E♭", SpelledPitchClass::new(Letter::E, Accidental::Flat)),
+        ("D/F#", SpelledPitchClass::new(Letter::F, Accidental::Sharp)),
+        ("D/F♯", SpelledPitchClass::new(Letter::F, Accidental::Sharp)),
+    ];
+    for (symbol, expected_bass) in single_accidental_cases {
+        let parsed = parse_symbol(symbol).unwrap_or_else(|error| panic!("{symbol}: {error}"));
+        assert_eq!(parsed.bass, Some(*expected_bass), "{symbol}");
+        let resolution = resolve(&parsed);
+        assert_valid(&resolution);
+        assert_eq!(
+            resolution.bass.unwrap().spelled_pitch_class(),
+            *expected_bass,
+            "{symbol}"
+        );
+    }
+
+    for malformed in [
+        "C/Eb♭",
+        "C/E♭b",
+        "C°7/B𝄫♭",
+        "C°7/B𝄫x",
+        "C°7/Bbbx",
+        "C°7/Bbbb",
+        "G♯aug/D𝄪♯",
+        "G♯aug/D𝄪x",
+        "G#aug/D##x",
+        "G#aug/D###",
+    ] {
+        let error = parse_symbol(malformed).expect_err(malformed);
+        assert!(
+            error.message.contains("Unsupported text after slash bass"),
+            "{malformed}: {}",
+            error.message
+        );
+    }
+}
+
+#[test]
+fn generated_inversion_aliases_parse_for_all_roots_and_qualities() {
+    let mut checked_symbolic = 0_usize;
+    let mut checked_double_accidental = 0_usize;
+    for root_spelling in Root::ALL_SPELLED {
+        for &(quality, tones) in INDEPENDENT_QUALITIES {
+            for inversion in 0..tones.len() {
+                let spec = ChordSpec::new(root_spelling, quality).with_inversion(inversion as u8);
+                let resolution = resolve(&spec);
+                assert_valid(&resolution);
+                for alias in &resolution.aliases {
+                    if alias.chars().any(char::is_whitespace) {
+                        continue;
+                    }
+                    checked_symbolic += 1;
+                    if alias.contains('𝄫')
+                        || alias.contains('𝄪')
+                        || alias.contains("bb")
+                        || alias.contains("##")
+                    {
+                        checked_double_accidental += 1;
+                    }
+                    let parsed = parse_symbol(alias).unwrap_or_else(|error| {
+                        panic!(
+                            "{root_spelling} {quality:?} inversion {inversion} alias '{alias}' failed: {error}"
+                        )
+                    });
+                    let parsed_resolution = resolve(&parsed);
+                    assert_valid(&parsed_resolution);
+                    assert_eq!(
+                        parsed_resolution.pitches, resolution.pitches,
+                        "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                    );
+                    assert_eq!(
+                        parsed_resolution.pitch_classes, resolution.pitch_classes,
+                        "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                    );
+                    let original_bass_pc =
+                        resolution.bass.unwrap().spelled_pitch_class().pitch_class();
+                    assert_eq!(
+                        parsed_resolution
+                            .bass
+                            .unwrap()
+                            .spelled_pitch_class()
+                            .pitch_class(),
+                        original_bass_pc,
+                        "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                    );
+                    if parsed.root == spec.root {
+                        assert_eq!(
+                            parsed_resolution.spelled_notes, resolution.spelled_notes,
+                            "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                        );
+                        assert_eq!(
+                            parsed_resolution.bass, resolution.bass,
+                            "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                        );
+                        assert_eq!(
+                            parsed_resolution.name, resolution.name,
+                            "{root_spelling} {quality:?} inversion {inversion} alias '{alias}'"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked_symbolic > 0, "no generated aliases covered");
+    assert!(
+        checked_double_accidental > 0,
+        "no generated double-accidental slash bass aliases covered"
+    );
+}
