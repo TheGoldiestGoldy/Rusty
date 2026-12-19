@@ -1161,8 +1161,17 @@ impl Instrument for MultiSamplerInstrument {
     }
 
     fn reset_performance(&mut self) {
-        // Stop/Seek restarts round robin and the seeded random layers; the
-        // voices are already released by `all_notes_off`.
+        // Stop/Seek restores the SFZ's loaded controller state (`set_ccN`
+        // defaults), so a controller-gated or modulated region does not go
+        // silent after `reset_controllers` returned the controllers to rest.
+        // Arrangement controller chase, when the schedule owns a controller,
+        // still runs afterwards and overrides this default at the playhead.
+        self.cc = self.initial_cc;
+        self.pedal = self.cc[64] >= 64;
+        self.volume = cc_gain(self.cc[7]);
+        self.expression = cc_gain(self.cc[11]);
+        // Stop/Seek also restarts round robin and the seeded random layers;
+        // the voices are already released by `all_notes_off`.
         self.seq = [0; 128];
         self.rng = RNG_SEED;
     }
@@ -1212,6 +1221,10 @@ impl MultiSamplerInstrument {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arrangement_schedule::ArrangementSchedule;
+    use crate::engine::{EngineCommand, RenderEngine, create_engine};
+    use crate::graph::{GraphBuilder, NodeSpec, Source};
+    use crate::sequencer::ArrangementSequencer;
 
     fn tone(frames: usize, rate: u32, value: i16) -> ZoneSample {
         ZoneSample {
@@ -1249,6 +1262,58 @@ mod tests {
             ..Default::default()
         });
         MultiSamplerInstrument::new(48_000, set, shared)
+    }
+
+    fn instrument_from_sfz(
+        parsed: daw_core::sfz::SfzInstrument,
+        samples: Vec<ZoneSample>,
+    ) -> MultiSamplerInstrument {
+        let regions = parsed
+            .regions
+            .into_iter()
+            .enumerate()
+            .map(|(index, region)| (region, index))
+            .collect();
+        let mut set = MultiSampleSet::from_parts("t", regions, samples);
+        set.set_cc = parsed.set_cc;
+        let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState {
+            gain: 1.0,
+            ..Default::default()
+        });
+        MultiSamplerInstrument::new(48_000, Arc::new(set), shared)
+    }
+
+    fn engine_with_sfz(
+        parsed: daw_core::sfz::SfzInstrument,
+        samples: Vec<ZoneSample>,
+        events: Vec<(u64, EngineCommand)>,
+    ) -> (crate::engine::Controller, RenderEngine) {
+        let instrument = instrument_from_sfz(parsed, samples);
+        let mut spec = daw_core::BuiltinInstrument::multisampler(Default::default());
+        spec.uid = 42;
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::SoundFont {
+            instrument: crate::instruments::AutomatedInstrument::wrap(&spec, Box::new(instrument)),
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(10))
+            .route(1, 10, 1.0);
+        let mut graph = builder.build().unwrap();
+        if !events.is_empty() {
+            graph.set_sequencer(ArrangementSequencer::new(&ArrangementSchedule::new(
+                events,
+                Vec::new(),
+            )));
+        }
+        create_engine(graph)
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0_f32, |maximum, sample| maximum.max(sample.abs()))
     }
 
     #[test]
@@ -1650,6 +1715,190 @@ mod tests {
         assert!(
             peak(&left_out) > 0.4 && peak(&right_out) < 1.0e-6,
             "a negative pan_oncc pushes left"
+        );
+    }
+
+    #[test]
+    fn extended_and_inherited_modulation_reach_audio() {
+        let parsed = daw_core::sfz::parse_sfz(
+            "<global> amplitude_oncc1=100 pan_oncc10=-100\n\
+             <group> amplitude_oncc1=200 pan_oncc10=200\n\
+             <region> sample=t.wav key=60 amp_veltrack=0 pan=-100",
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.regions[0].amplitude_oncc,
+            vec![(1, 200.0)],
+            "the group overrides the global amplitude modulation"
+        );
+        assert_eq!(
+            parsed.regions[0].pan_oncc,
+            vec![(10, 200.0)],
+            "the group overrides the global pan modulation"
+        );
+        let mut inst = instrument_from_sfz(parsed, vec![tone(48_000, 48_000, 16_000)]);
+        // CC1 full with 200% amplitude doubles the sample level; CC10 at
+        // 64 with pan=-100 and pan_oncc10=200 lands at centre, the SFZ idiom
+        // used by installed Karoryfer patches such as bear-sax and war-tuba.
+        inst.control_change(1, 127);
+        inst.control_change(10, 64);
+        inst.note_on(60, 100);
+        let mut left = vec![0.0; 512];
+        let mut right = vec![0.0; 512];
+        inst.render(&mut left, &mut right);
+        let l = left.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let r = right.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        let doubled = 2.0 * 16_000.0 / 32_768.0;
+        assert!(
+            (l - doubled).abs() < 0.05,
+            "amp_oncc 200 doubles full CC, got {l} (expected {doubled})"
+        );
+        assert!(
+            (r - doubled).abs() < 0.05,
+            "pan_oncc10=200 with pan=-100 centres at CC10=64, got L {l} R {r}"
+        );
+        assert!(
+            (l - r).abs() < 0.05,
+            "extended pan modulation should centre, L {l} R {r}"
+        );
+    }
+
+    #[test]
+    fn transport_stop_and_seek_restore_sfz_controller_defaults() {
+        let parsed = daw_core::sfz::parse_sfz(
+            "<control> set_cc1=100\n\
+             <region> sample=t.wav key=60 locc1=64 hicc1=127 amplitude_oncc1=100 amp_veltrack=0",
+            &mut |_| None,
+        )
+        .unwrap();
+        let (mut ui, mut engine) = engine_with_sfz(
+            parsed,
+            vec![tone(48_000, 48_000, 16_000)],
+            vec![
+                (
+                    0,
+                    EngineCommand::NoteOn {
+                        node: 1,
+                        note: 60,
+                        velocity: 100,
+                    },
+                ),
+                (150, EngineCommand::NoteOff { node: 1, note: 60 }),
+                (
+                    300,
+                    EngineCommand::NoteOn {
+                        node: 1,
+                        note: 60,
+                        velocity: 100,
+                    },
+                ),
+                (48_000, EngineCommand::NoteOff { node: 1, note: 60 }),
+            ],
+        );
+        let mut out = vec![0.0_f32; 512];
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            peak(&out) > 0.2,
+            "set_cc1=100 plays the gated and modulated region, peak {}",
+            peak(&out)
+        );
+        ui.immediate(EngineCommand::Stop).unwrap();
+        for _ in 0..3 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert_eq!(peak(&out), 0.0, "stopped transport is silent");
+        // Play again and render past the old voice's release tail: only a
+        // restored set_cc1=100 can start a new gated voice.
+        ui.immediate(EngineCommand::Play).unwrap();
+        for _ in 0..3 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert!(
+            peak(&out) > 0.2,
+            "Stop/Play restores set_cc1=100 instead of resetting CC1 to 0, peak {}",
+            peak(&out)
+        );
+        ui.immediate(EngineCommand::Seek { project_frame: 500 })
+            .unwrap();
+        for _ in 0..3 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert!(
+            peak(&out) > 0.2,
+            "Seek restores set_cc1=100, peak {}",
+            peak(&out)
+        );
+    }
+
+    #[test]
+    fn arrangement_controller_chase_overrides_sfz_defaults() {
+        let parsed = daw_core::sfz::parse_sfz(
+            "<control> set_cc1=100\n\
+             <region> sample=t.wav key=60 locc1=0 hicc1=63 amp_veltrack=0\n\
+             <region> sample=t.wav key=60 locc1=64 hicc1=127 amp_veltrack=0",
+            &mut |_| None,
+        )
+        .unwrap();
+        let (mut ui, mut engine) = engine_with_sfz(
+            parsed,
+            vec![tone(48_000, 48_000, 8_000), tone(48_000, 48_000, 16_000)],
+            vec![
+                (
+                    0,
+                    EngineCommand::NoteOn {
+                        node: 1,
+                        note: 60,
+                        velocity: 100,
+                    },
+                ),
+                (
+                    200,
+                    EngineCommand::ControlChange {
+                        node: 1,
+                        channel: 0,
+                        controller: 1,
+                        value: 127,
+                    },
+                ),
+                (48_000, EngineCommand::NoteOff { node: 1, note: 60 }),
+            ],
+        );
+        let mut out = vec![0.0_f32; 512];
+        // The schedule owns CC1, so chase at the start uses the controller's
+        // rest value (0) and selects the soft layer even though the SFZ
+        // default is set_cc1=100.
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            (peak(&out) - 8_000.0 / 32_768.0).abs() < 0.03,
+            "chase rest CC1=0 picks the soft layer, peak {}",
+            peak(&out)
+        );
+        // Seeking after the arrangement's CC1=127 event chases 127, which
+        // overrides the SFZ default and picks the loud layer. Render two
+        // blocks so the replaced voice's release tail is gone before measuring.
+        ui.immediate(EngineCommand::Seek { project_frame: 500 })
+            .unwrap();
+        for _ in 0..2 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert!(
+            (peak(&out) - 16_000.0 / 32_768.0).abs() < 0.03,
+            "chase after CC1=127 picks the loud layer, peak {}",
+            peak(&out)
+        );
+        // Seeking before the first CC1 event chases rest 0 again.
+        ui.immediate(EngineCommand::Seek { project_frame: 100 })
+            .unwrap();
+        for _ in 0..2 {
+            engine.process_interleaved(&mut out, 2);
+        }
+        assert!(
+            (peak(&out) - 8_000.0 / 32_768.0).abs() < 0.03,
+            "seek before the event chases rest CC1=0, peak {}",
+            peak(&out)
         );
     }
 
