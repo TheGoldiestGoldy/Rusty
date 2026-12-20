@@ -406,7 +406,9 @@ fn timeline_render_tone(
 ) -> Vec<f32> {
     let mut builder = GraphBuilder::new(TIMELINE_TEST_RATE);
     if let Some((map, meters)) = builder_timeline {
-        let _click_source = builder.project_timeline(map, TimeSignature::default(), meters);
+        builder
+            .project_timeline(map, TimeSignature::default(), meters)
+            .expect("project timeline must attach to the graph builder");
     }
     let mut node = NodeSpec::audio(
         1,
@@ -645,11 +647,10 @@ fn graph_builder_project_timeline_reaches_synced_effect_racks() {
 fn graph_builder_surfaces_timeline_construction_errors() {
     let mut builder = GraphBuilder::new(0);
     builder.add_node(NodeSpec::master(9));
-    let _click = builder.project_timeline(
-        &TempoMap::default(),
-        TimeSignature::default(),
-        &[],
-    );
+    assert!(matches!(
+        builder.project_timeline(&TempoMap::default(), TimeSignature::default(), &[],),
+        Err(daw_core::TimeError::InvalidSampleRate)
+    ));
     assert!(matches!(
         builder.build(),
         Err(daw_engine::GraphError::InvalidTimeline(
