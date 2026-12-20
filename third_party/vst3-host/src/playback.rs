@@ -3003,6 +3003,167 @@ mod tests {
         drop(control);
     }
 
+    fn run_isolated_unknown_process_error_preserves_callback_order(duplex: bool) {
+        let cases = concat!(
+            "    *\\\"Process\\\"*)\n",
+            "      process_count=$((process_count + 1))\n",
+            "      if [ \"$process_count\" -eq 1 ]; then printf '%s\\n' '{\"Error\":{\"message\":\"Process: unknown status\"}}'; elif [ \"$process_count\" -eq 2 ]; then printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":true}}'; else printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}'; fi ;;\n",
+            "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+        );
+        let name = if duplex {
+            "unknown_error_duplex"
+        } else {
+            "unknown_error_output"
+        };
+        let fake = IsolatedFakeHelper::new(name, cases);
+        let backend = FakeBackend::new();
+        let plugin = isolated_playback_plugin(&fake, false, 0);
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        assert!(handle.midi_panic());
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        let mut output = backend.take_output();
+        let mut input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
+        let mut output_data = vec![0.055_f32; frames];
+        let input_data = vec![0.0_f32; frames];
+        let ((), logs) = test_log::capture(|| {
+            for _ in 0..4 {
+                if let Some(input) = input.as_mut() {
+                    input(&input_data);
+                }
+                output(&mut output_data);
+                assert!(output_data.iter().all(|&sample| sample == 0.0));
+            }
+        });
+        assert_eq!(logs, 0);
+        drop(handle);
+        let raw = fake.raw_requests();
+        assert!(
+            raw.iter().all(|line| !line.contains("LoadPlugin")),
+            "unknown status must not trigger recovery: {raw:?}"
+        );
+        let note62_pos = raw
+            .iter()
+            .position(|line| line.contains("\"SendMidiAt\"") && line.contains("\"note\":62"))
+            .expect("younger control eventually delivered after authoritative pending=false");
+        let process_positions: Vec<usize> = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains("\"Process\""))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(
+            process_positions.len(),
+            4,
+            "four callback Process blocks: {raw:?}"
+        );
+        assert!(
+            note62_pos > process_positions[2],
+            "younger control must stay queued while unknown/pending status is unresolved: {raw:?}"
+        );
+        assert!(
+            note62_pos < process_positions[3],
+            "younger control drains once authoritative pending=false arrives: {raw:?}"
+        );
+    }
+
+    #[test]
+    fn isolated_output_unknown_process_error_preserves_callback_order() {
+        run_isolated_unknown_process_error_preserves_callback_order(false);
+    }
+
+    #[test]
+    fn isolated_input_unknown_process_error_preserves_callback_order() {
+        run_isolated_unknown_process_error_preserves_callback_order(true);
+    }
+
+    fn run_isolated_permanent_mapping_batch_error_does_not_block_ring(duplex: bool) {
+        let cases = concat!(
+            "    *\\\"note\\\":60*) printf '%s\\n' '\"MappingBatchTooLarge\"' ;;\n",
+            "    *\\\"Process\\\"*) printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}' ;;\n",
+        );
+        let name = if duplex {
+            "permanent_mapping_duplex"
+        } else {
+            "permanent_mapping_output"
+        };
+        let fake = IsolatedFakeHelper::new(name, cases);
+        let backend = FakeBackend::new();
+        let plugin = isolated_playback_plugin(&fake, false, 0);
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        let mut output = backend.take_output();
+        let mut input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
+        let mut output_data = vec![0.055_f32; frames];
+        let input_data = vec![0.0_f32; frames];
+        let ((), logs) = test_log::capture(|| {
+            for _ in 0..2 {
+                if let Some(input) = input.as_mut() {
+                    input(&input_data);
+                }
+                output(&mut output_data);
+                assert!(output_data.iter().all(|&sample| sample == 0.0));
+            }
+        });
+        assert_eq!(logs, 0);
+        drop(handle);
+        let raw = fake.raw_requests();
+        let send_lines: Vec<&String> = raw
+            .iter()
+            .filter(|line| line.contains("\"SendMidiAt\""))
+            .collect();
+        assert_eq!(
+            send_lines.len(),
+            2,
+            "permanent mapping error is dropped, not deferred/replayed, and later command drains: {raw:?}"
+        );
+        assert!(send_lines[0].contains("\"note\":60"));
+        assert!(send_lines[1].contains("\"note\":62"));
+        assert!(raw.iter().all(|line| !line.contains("LoadPlugin")));
+    }
+
+    #[test]
+    fn isolated_output_permanent_mapping_error_does_not_block_later_commands() {
+        run_isolated_permanent_mapping_batch_error_does_not_block_ring(false);
+    }
+
+    #[test]
+    fn isolated_input_permanent_mapping_error_does_not_block_later_commands() {
+        run_isolated_permanent_mapping_batch_error_does_not_block_ring(true);
+    }
+
     #[test]
     fn isolated_callback_generic_mismatch_error_is_not_misread_or_retried() {
         let cases = concat!(
@@ -3589,6 +3750,248 @@ mod tests {
             drive_plain_blocks(output, input, 3);
             drop(handle);
         }
+    }
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
+    fn actual_helper_process_buses_wire_limit_preserves_pending_latch_and_callback_order() {
+        use crate::audio::{AudioBusBuffer, BusAudioBuffers};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let bundle = std::env::var_os("VST3_HOST_TEST_PLUGIN_BUNDLE")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_TEST_PLUGIN_BUNDLE");
+        let mut host = crate::Vst3Host::builder()
+            .sample_rate(48_000.0)
+            .block_size(64)
+            .output_channels(2)
+            .with_process_isolation(true)
+            .helper_path(helper)
+            .response_timeout(Duration::from_secs(10))
+            .build()
+            .expect("build isolated host");
+        let mut plugin = host.load_plugin(&bundle).expect("load fixture in helper");
+        plugin.start_processing().expect("start fixture in helper");
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            plugin
+                .send_midi_event_at(
+                    MidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: 100,
+                    },
+                    0,
+                )
+                .expect("queue fixture note");
+        }
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending { .. })
+        ));
+        assert!(plugin.has_pending_midi_panic());
+        assert!(plugin.flush_pending_midi_panic_for_callback().is_err());
+
+        let mut buses = BusAudioBuffers {
+            inputs: Vec::new(),
+            outputs: (0..257).map(|_| AudioBusBuffer::new(1, 64, true)).collect(),
+            sample_rate: 48_000.0,
+            block_size: 64,
+        };
+        let error = plugin
+            .process_bus_audio(&mut buses)
+            .expect_err("257 output buses must be rejected by the live helper preflight");
+        assert!(
+            matches!(&error, Error::ProcessError(message) if message.contains("wire limits")),
+            "unexpected wire-limit error: {error:?}"
+        );
+        assert!(
+            plugin.has_pending_midi_panic(),
+            "helper's wire-limit preflight must carry and preserve pending latch"
+        );
+        assert!(plugin.flush_pending_midi_panic_for_callback().is_err());
+
+        // Callback-order simulation: younger control stays ring-queued while the callback gate
+        // reports pending; normal flat Process blocks drain older events then retry releases.
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        let mut flat = AudioBuffers::new(0, 2, 64, 48_000.0);
+        let panic_still_pending = plugin.flush_pending_midi_panic_for_callback().is_err();
+        assert!(
+            panic_still_pending,
+            "gate must remain closed right after wire-limit error"
+        );
+        plugin.process_audio(&mut flat).expect("drain older events");
+        assert!(plugin.has_pending_midi_panic());
+        assert!(plugin.flush_pending_midi_panic_for_callback().is_err());
+        plugin
+            .process_audio(&mut flat)
+            .expect("normal Process retries pending releases");
+        assert!(!plugin.has_pending_midi_panic());
+        assert!(plugin.flush_pending_midi_panic_for_callback().is_ok());
+        side.apply_control(&mut plugin)
+            .expect("younger control applies after authoritative recovery");
+        plugin
+            .process_audio(&mut flat)
+            .expect("process younger control in helper");
+        plugin.stop_processing().expect("stop fixture in helper");
+    }
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
+    fn actual_helper_wire_preflights_report_pending_and_recover_both_process_forms() {
+        use crate::audio::AudioBusConfig;
+        use crate::process_isolation::{HostCommand, HostResponse};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let bundle = std::env::var_os("VST3_HOST_TEST_PLUGIN_BUNDLE")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_TEST_PLUGIN_BUNDLE");
+        let mut process = PluginHostProcess::new(Some(helper), Duration::from_secs(10))
+            .expect("spawn negotiated helper");
+        match process
+            .send_command(HostCommand::LoadPlugin {
+                path: bundle.to_string_lossy().into_owned(),
+                sample_rate: 48_000.0,
+                block_size: 64,
+                tempo: 120.0,
+                time_sig_numerator: 4,
+                time_sig_denominator: 4,
+                class_id: None,
+            })
+            .expect("load fixture over actual helper wire")
+        {
+            HostResponse::PluginInfo { .. } => {}
+            other => panic!("unexpected LoadPlugin response: {other:?}"),
+        }
+        assert!(matches!(
+            process
+                .send_command(HostCommand::StartProcessing)
+                .expect("start fixture"),
+            HostResponse::Success { .. }
+        ));
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            match process
+                .send_command(HostCommand::SendMidiAt {
+                    event: MidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: 100,
+                    },
+                    sample_offset: 0,
+                })
+                .expect("queue fixture note over helper wire")
+            {
+                HostResponse::Success { .. } => {}
+                other => panic!("unexpected SendMidiAt response: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            process
+                .send_command(HostCommand::MidiPanic)
+                .expect("request panic"),
+            HostResponse::MidiPanicPending { .. }
+        ));
+
+        // Both live wire-limit preflight exits must carry the helper's actual pending latch
+        // instead of a generic Error that leaves the client to guess.
+        match process
+            .send_command(HostCommand::Process {
+                inputs: Vec::new(),
+                frames: (1 << 20) + 1,
+            })
+            .expect("process frames wire-limit preflight")
+        {
+            HostResponse::ProcessError {
+                message,
+                pending_midi_panic,
+            } => {
+                assert!(message.contains("wire limits"), "{message}");
+                assert!(pending_midi_panic, "Process preflight lost pending latch");
+            }
+            other => panic!("unexpected Process wire-limit response: {other:?}"),
+        }
+        let outputs = vec![
+            AudioBusConfig {
+                channel_count: 1,
+                active: true,
+            };
+            257
+        ];
+        match process
+            .send_command(HostCommand::ProcessBuses {
+                inputs: Vec::new(),
+                outputs,
+                frames: 64,
+            })
+            .expect("process buses wire-limit preflight")
+        {
+            HostResponse::ProcessBusesError {
+                message,
+                pending_midi_panic,
+            } => {
+                assert!(message.contains("wire limits"), "{message}");
+                assert!(
+                    pending_midi_panic,
+                    "ProcessBuses preflight lost pending latch"
+                );
+            }
+            other => panic!("unexpected ProcessBuses wire-limit response: {other:?}"),
+        }
+
+        // Normal flat Process blocks drain the older note-ons first, report the latch still
+        // pending, then retry and clear the deferred releases.
+        match process
+            .send_command(HostCommand::Process {
+                inputs: Vec::new(),
+                frames: 64,
+            })
+            .expect("first normal Process")
+        {
+            HostResponse::AudioOutput {
+                pending_midi_panic, ..
+            } => assert!(
+                pending_midi_panic,
+                "older events drained but releases pending"
+            ),
+            other => panic!("unexpected first Process response: {other:?}"),
+        }
+        match process
+            .send_command(HostCommand::Process {
+                inputs: Vec::new(),
+                frames: 64,
+            })
+            .expect("second normal Process")
+        {
+            HostResponse::AudioOutput {
+                pending_midi_panic, ..
+            } => assert!(
+                !pending_midi_panic,
+                "deferred releases delivered and cleared"
+            ),
+            other => panic!("unexpected second Process response: {other:?}"),
+        }
+        assert!(matches!(
+            process
+                .send_command(HostCommand::StopProcessing)
+                .expect("stop fixture"),
+            HostResponse::Success { .. }
+        ));
     }
 
     #[test]

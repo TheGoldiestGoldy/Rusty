@@ -2551,49 +2551,56 @@ pub fn create_event_list() -> ComWrapper<HostEventList> {
 }
 
 // Parameter Changes implementation
-/// Sentinel for an empty point linked list / tail node.
+/// Sentinel for an empty balanced-tree / endpoint node.
 const NO_PARAMETER_POINT: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
 struct ParameterPointNode {
     offset: i32,
     value: f64,
-    next: u32,
-    prev: u32,
+    left: u32,
+    right: u32,
+    height: u32,
+    size: u32,
 }
 
 #[derive(Clone, Copy)]
 struct ParameterPointList {
-    head: u32,
-    tail: u32,
+    root: u32,
+    /// Direct first/last node indices for O(1) endpoint getPoint (e.g. alternating 0/n-1).
+    first: u32,
+    last: u32,
     len: usize,
-    cursor_index: usize,
-    cursor_node: u32,
+    #[cfg(test)]
+    traversal_steps: u64,
 }
 
 impl ParameterPointList {
     const EMPTY: Self = Self {
-        head: NO_PARAMETER_POINT,
-        tail: NO_PARAMETER_POINT,
+        root: NO_PARAMETER_POINT,
+        first: NO_PARAMETER_POINT,
+        last: NO_PARAMETER_POINT,
         len: 0,
-        cursor_index: 0,
-        cursor_node: NO_PARAMETER_POINT,
+        #[cfg(test)]
+        traversal_steps: 0,
     };
 }
 
-/// Test-only count of linked-list node steps taken by `getPoint`/sorted insertion. A linear
-/// cursor must keep a sequential 4,096-point read bounded well below the old quadratic walk.
-#[cfg(test)]
-static PARAMETER_POINT_TRAVERSALS: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(test)]
-pub(crate) fn reset_parameter_point_traversal_count() {
-    PARAMETER_POINT_TRAVERSALS.store(0, Ordering::Relaxed);
+/// Test-only (and zero-sized/optimized away in production) local step counter for tree walks.
+#[derive(Default)]
+struct TraversalCounter {
+    #[cfg(test)]
+    steps: u64,
 }
 
-#[cfg(test)]
-pub(crate) fn parameter_point_traversal_count() -> u64 {
-    PARAMETER_POINT_TRAVERSALS.load(Ordering::Relaxed)
+impl TraversalCounter {
+    #[inline]
+    fn step(&mut self) {
+        #[cfg(test)]
+        {
+            self.steps += 1;
+        }
+    }
 }
 
 struct ParameterPointArenaState {
@@ -2604,19 +2611,168 @@ struct ParameterPointArenaState {
 }
 
 impl ParameterPointArenaState {
-    fn free_chain(&mut self, mut head: u32) {
-        while head != NO_PARAMETER_POINT {
-            let next = self.nodes[head as usize].next;
-            self.free.push(head);
-            head = next;
+    fn node_height(&self, index: u32) -> u32 {
+        if index == NO_PARAMETER_POINT {
+            0
+        } else {
+            self.nodes[index as usize].height
         }
+    }
+
+    fn node_size(&self, index: u32) -> u32 {
+        if index == NO_PARAMETER_POINT {
+            0
+        } else {
+            self.nodes[index as usize].size
+        }
+    }
+
+    fn update_node(&mut self, index: u32) -> u32 {
+        let left = self.nodes[index as usize].left;
+        let right = self.nodes[index as usize].right;
+        let height = 1 + self.node_height(left).max(self.node_height(right));
+        let size = 1 + self.node_size(left) + self.node_size(right);
+        let node = &mut self.nodes[index as usize];
+        node.height = height;
+        node.size = size;
+        index
+    }
+
+    fn rotate_left(&mut self, root: u32) -> u32 {
+        let pivot = self.nodes[root as usize].right;
+        let moved = self.nodes[pivot as usize].left;
+        self.nodes[root as usize].right = moved;
+        self.nodes[pivot as usize].left = root;
+        self.update_node(root);
+        self.update_node(pivot)
+    }
+
+    fn rotate_right(&mut self, root: u32) -> u32 {
+        let pivot = self.nodes[root as usize].left;
+        let moved = self.nodes[pivot as usize].right;
+        self.nodes[root as usize].left = moved;
+        self.nodes[pivot as usize].right = root;
+        self.update_node(root);
+        self.update_node(pivot)
+    }
+
+    /// Insert with stable equal-offset ordering (new equal keys go to the right, after every
+    /// existing equal) and AVL balancing: bounded O(log n) for any legal offset order.
+    fn insert_node(
+        &mut self,
+        root: u32,
+        new_node: u32,
+        offset: i32,
+        counter: &mut TraversalCounter,
+    ) -> u32 {
+        if root == NO_PARAMETER_POINT {
+            return new_node;
+        }
+        counter.step();
+        let root_offset = self.nodes[root as usize].offset;
+        if offset < root_offset {
+            let left = self.nodes[root as usize].left;
+            let new_left = self.insert_node(left, new_node, offset, counter);
+            self.nodes[root as usize].left = new_left;
+        } else {
+            let right = self.nodes[root as usize].right;
+            let new_right = self.insert_node(right, new_node, offset, counter);
+            self.nodes[root as usize].right = new_right;
+        }
+        self.update_node(root);
+        let left = self.nodes[root as usize].left;
+        let right = self.nodes[root as usize].right;
+        let balance = self.node_height(right) as i64 - self.node_height(left) as i64;
+        if balance > 1 {
+            let right_child = self.nodes[root as usize].right;
+            let rl = self.node_height(self.nodes[right_child as usize].left);
+            let rr = self.node_height(self.nodes[right_child as usize].right);
+            if rl > rr {
+                let rotated = self.rotate_right(right_child);
+                self.nodes[root as usize].right = rotated;
+            }
+            return self.rotate_left(root);
+        }
+        if balance < -1 {
+            let left_child = self.nodes[root as usize].left;
+            let ll = self.node_height(self.nodes[left_child as usize].left);
+            let lr = self.node_height(self.nodes[left_child as usize].right);
+            if lr > ll {
+                let rotated = self.rotate_left(left_child);
+                self.nodes[root as usize].left = rotated;
+            }
+            return self.rotate_right(root);
+        }
+        root
+    }
+
+    /// Select the node at insertion/index order rank in O(log n).
+    fn select_node(
+        &self,
+        mut root: u32,
+        mut rank: u32,
+        counter: &mut TraversalCounter,
+    ) -> Option<u32> {
+        while root != NO_PARAMETER_POINT {
+            counter.step();
+            let node = self.nodes[root as usize];
+            let left_size = self.node_size(node.left);
+            if rank < left_size {
+                root = node.left;
+            } else if rank == left_size {
+                return Some(root);
+            } else {
+                rank -= left_size + 1;
+                root = node.right;
+            }
+        }
+        None
+    }
+
+    /// Count existing keys <= `offset` (the stable insertion index for equal-after-equal order).
+    fn count_less_equal(&self, mut root: u32, offset: i32, counter: &mut TraversalCounter) -> u32 {
+        let mut rank = 0u32;
+        while root != NO_PARAMETER_POINT {
+            counter.step();
+            let node = self.nodes[root as usize];
+            if offset < node.offset {
+                root = node.left;
+            } else {
+                rank = rank
+                    .saturating_add(self.node_size(node.left))
+                    .saturating_add(1);
+                root = node.right;
+            }
+        }
+        rank
+    }
+
+    fn clear_tree(&mut self, root: u32) {
+        if root == NO_PARAMETER_POINT {
+            return;
+        }
+        let node = self.nodes[root as usize];
+        self.clear_tree(node.left);
+        self.clear_tree(node.right);
+        self.free.push(root);
+    }
+
+    fn visit_in_order(&self, root: u32, f: &mut impl FnMut(i32, f64)) {
+        if root == NO_PARAMETER_POINT {
+            return;
+        }
+        let node = self.nodes[root as usize];
+        self.visit_in_order(node.left, f);
+        f(node.offset, node.value);
+        self.visit_in_order(node.right, f);
     }
 }
 
 /// Shared fixed-cap point storage for every recycled queue in one [`ParameterChanges`] object.
-/// Nodes are pre-reserved at setup (no allocation in the callback), and each queue owns a
-/// sorted linked list of node indices. A single total cap lets one parameter with many offsets
-/// and many parameters with one offset each coexist without per-queue `Vec` growth.
+/// Nodes are pre-reserved at setup (no allocation in the callback), and each queue owns an
+/// order-statistic AVL tree over node indices with O(log n) unsorted insertion and indexed read
+/// plus O(1) endpoint lookup. A single total cap lets one parameter with many offsets and many
+/// parameters with one offset each coexist without per-queue `Vec` growth.
 struct ParameterPointArena {
     state: Mutex<ParameterPointArenaState>,
 }
@@ -2760,6 +2916,25 @@ impl ParameterChanges {
             queue.for_each_point(|offset, value| f(id, offset, value));
         }
     }
+
+    /// Test-only fixture-local traversal total across all pooled queues (no shared globals, so
+    /// parallel tests cannot disturb each other's measurements).
+    #[cfg(test)]
+    pub(crate) fn total_point_traversal_steps(&self) -> u64 {
+        let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        queues
+            .iter()
+            .map(|queue| queue.point_traversal_steps())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_point_traversal_steps(&self) {
+        let queues = self.queues.lock().unwrap_or_else(|p| p.into_inner());
+        for queue in queues.iter() {
+            queue.reset_point_traversal_steps();
+        }
+    }
 }
 
 impl Class for ParameterChanges {
@@ -2883,10 +3058,17 @@ impl ParameterValueQueue {
 
     fn clear_points(&self) {
         let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
-        if list.head != NO_PARAMETER_POINT {
+        if list.root != NO_PARAMETER_POINT {
+            let root = list.root;
             let mut state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.free_chain(list.head);
+            state.clear_tree(root);
+            #[cfg(test)]
+            let steps = list.traversal_steps;
             *list = ParameterPointList::EMPTY;
+            #[cfg(test)]
+            {
+                list.traversal_steps = steps;
+            }
         }
     }
 
@@ -2898,10 +3080,9 @@ impl ParameterValueQueue {
         self.clear_points();
     }
 
-    /// Insert a point keeping sample-offset order (safe host-side population, mirroring the
-    /// COM `addPoint`). Returns the inserted index, or `None` when a fixed arena is full.
-    /// Appending in nondecreasing offset order is O(1) via the tail pointer, so sequential
-    /// staging never degrades into a repeated head-to-tail scan.
+    /// Insert a point keeping sample-offset order with stable equal-offset ordering (new equal
+    /// points follow existing equals). Returns the inserted index, or `None` when a fixed arena
+    /// is full. AVL insertion is O(log n) for any legal offset order.
     fn insert_point_at(&self, sample_offset: i32, value: f64) -> Option<usize> {
         let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2912,57 +3093,46 @@ impl ParameterValueQueue {
         } else {
             return None;
         };
-        let (prev, current, position) = if list.len == 0 {
-            (NO_PARAMETER_POINT, NO_PARAMETER_POINT, 0usize)
+        let mut counter = TraversalCounter::default();
+        let (position, first_changed, last_changed) = if list.len == 0 {
+            (0usize, true, true)
         } else {
-            let tail = state.nodes[list.tail as usize];
-            if tail.offset <= sample_offset {
-                (list.tail, NO_PARAMETER_POINT, list.len)
+            let first_offset = state.nodes[list.first as usize].offset;
+            let last_offset = state.nodes[list.last as usize].offset;
+            if sample_offset < first_offset {
+                (0usize, true, false)
+            } else if sample_offset >= last_offset {
+                (list.len, false, true)
             } else {
-                let mut prev = NO_PARAMETER_POINT;
-                let mut current = list.head;
-                let mut position = 0usize;
-                while current != NO_PARAMETER_POINT {
-                    let node = state.nodes[current as usize];
-                    if node.offset > sample_offset {
-                        break;
-                    }
-                    prev = current;
-                    current = node.next;
-                    position += 1;
-                    #[cfg(test)]
-                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
-                }
-                (prev, current, position)
+                let rank = state.count_less_equal(list.root, sample_offset, &mut counter) as usize;
+                (rank, false, false)
             }
         };
         let node = ParameterPointNode {
             offset: sample_offset,
             value,
-            next: current,
-            prev,
+            left: NO_PARAMETER_POINT,
+            right: NO_PARAMETER_POINT,
+            height: 1,
+            size: 1,
         };
         if index as usize == state.nodes.len() {
             state.nodes.push(node);
         } else {
             state.nodes[index as usize] = node;
         }
-        if prev == NO_PARAMETER_POINT {
-            list.head = index;
-        } else {
-            state.nodes[prev as usize].next = index;
+        list.root = state.insert_node(list.root, index, sample_offset, &mut counter);
+        if first_changed {
+            list.first = index;
         }
-        if current == NO_PARAMETER_POINT {
-            list.tail = index;
-        } else {
-            state.nodes[current as usize].prev = index;
+        if last_changed {
+            list.last = index;
         }
         list.len += 1;
-        // Structural insertion shifts positions; the next reader rebuilds a cursor from the
-        // nearer endpoint. Appends reset too, which is cheap because the next `getPoint(0)`
-        // starts at head.
-        list.cursor_node = NO_PARAMETER_POINT;
-        list.cursor_index = 0;
+        #[cfg(test)]
+        {
+            list.traversal_steps = list.traversal_steps.saturating_add(counter.steps);
+        }
         Some(position)
     }
 
@@ -2974,12 +3144,7 @@ impl ParameterValueQueue {
     fn for_each_point(&self, mut f: impl FnMut(i32, f64)) {
         let list = self.points.lock().unwrap_or_else(|p| p.into_inner());
         let state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
-        let mut current = list.head;
-        while current != NO_PARAMETER_POINT {
-            let node = state.nodes[current as usize];
-            f(node.offset, node.value);
-            current = node.next;
-        }
+        state.visit_in_order(list.root, &mut f);
     }
 
     #[cfg(test)]
@@ -2987,6 +3152,22 @@ impl ParameterValueQueue {
         let mut points = Vec::new();
         self.for_each_point(|offset, value| points.push((offset, value)));
         points
+    }
+
+    #[cfg(test)]
+    fn point_traversal_steps(&self) -> u64 {
+        self.points
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .traversal_steps
+    }
+
+    #[cfg(test)]
+    fn reset_point_traversal_steps(&self) {
+        self.points
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .traversal_steps = 0;
     }
 }
 
@@ -3009,57 +3190,28 @@ impl IParamValueQueueTrait for ParameterValueQueue {
         if index < 0 {
             return kResultFalse;
         }
+        #[cfg_attr(not(test), allow(unused_mut))]
         let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
         let target = index as usize;
         if target >= list.len {
             return kResultFalse;
         }
         let state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
-        let node_index = if list.cursor_node != NO_PARAMETER_POINT {
-            let mut current = list.cursor_node;
-            let mut cursor_index = list.cursor_index;
-            if target >= cursor_index {
-                while cursor_index < target {
-                    current = state.nodes[current as usize].next;
-                    cursor_index += 1;
-                    #[cfg(test)]
-                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                while cursor_index > target {
-                    current = state.nodes[current as usize].prev;
-                    cursor_index -= 1;
-                    #[cfg(test)]
-                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            current
+        let mut counter = TraversalCounter::default();
+        let node_index = if target == 0 {
+            list.first
+        } else if target + 1 == list.len {
+            list.last
         } else {
-            let mut current;
-            let tail_index = list.len - 1;
-            if target <= tail_index - target {
-                current = list.head;
-                let mut position = 0usize;
-                while position < target {
-                    current = state.nodes[current as usize].next;
-                    position += 1;
-                    #[cfg(test)]
-                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
-                }
-            } else {
-                current = list.tail;
-                let mut position = tail_index;
-                while position > target {
-                    current = state.nodes[current as usize].prev;
-                    position -= 1;
-                    #[cfg(test)]
-                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
-                }
+            match state.select_node(list.root, target as u32, &mut counter) {
+                Some(node_index) => node_index,
+                None => return kResultFalse,
             }
-            current
         };
-        list.cursor_node = node_index;
-        list.cursor_index = target;
+        #[cfg(test)]
+        {
+            list.traversal_steps = list.traversal_steps.saturating_add(counter.steps);
+        }
         let node = state.nodes[node_index as usize];
         if !sample_offset.is_null() {
             *sample_offset = node.offset;
@@ -4388,7 +4540,7 @@ mod parameter_changes_tests {
     }
 
     #[test]
-    fn fixed_4096_point_staging_and_sequential_read_are_linear_and_bounded() {
+    fn fixed_4096_point_staging_and_sequential_read_are_bounded() {
         const POINTS: usize = 4096;
         let pc = ParameterChanges::with_capacity(4096, POINTS);
         let mut index = -1i32;
@@ -4396,16 +4548,16 @@ mod parameter_changes_tests {
         let raw = unsafe { pc.addParameterData(&id as *const u32, &mut index as *mut i32) };
         assert!(!raw.is_null());
         assert_eq!(index, 0);
-        reset_parameter_point_traversal_count();
         let ((), logs) = crate::test_log::capture(|| {
             let ((), counts) = crate::test_alloc::measure(|| {
                 let queues = pc.queues.lock().unwrap();
                 let queue = &queues[index as usize];
+                queue.reset_point_traversal_steps();
                 for offset in 0..POINTS {
                     assert_eq!(
                         queue.insert_point_at(offset as i32, offset as f64 / POINTS as f64),
                         Some(offset),
-                        "increasing-offset staging appends in O(1)"
+                        "increasing-offset staging keeps sorted insertion indices"
                     );
                 }
                 let queue_ref = queue
@@ -4432,10 +4584,10 @@ mod parameter_changes_tests {
                     assert_eq!(offset, point as i32);
                     assert_eq!(value, point as f64 / POINTS as f64);
                 }
-                let traversals = parameter_point_traversal_count();
+                let traversals = queue.point_traversal_steps();
                 assert!(
-                    traversals <= 2 * (POINTS as u64 - 1),
-                    "sequential forward/reverse reads must be linear, saw {traversals} steps"
+                    traversals <= POINTS as u64 * 64,
+                    "sequential staging/read must stay O(n log n), saw {traversals} steps"
                 );
                 drop(queues);
                 pc.clear_all();
@@ -4443,6 +4595,166 @@ mod parameter_changes_tests {
             assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
         });
         assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn fixed_4048_unsorted_equal_offsets_preserve_order_with_bounded_traversal() {
+        const POINTS: usize = 4048;
+        let pc = ParameterChanges::with_capacity(1, POINTS);
+        let mut index = -1i32;
+        let id = 88u32;
+        let raw = unsafe { pc.addParameterData(&id as *const u32, &mut index as *mut i32) };
+        assert!(!raw.is_null());
+        assert_eq!(index, 0);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                let queues = pc.queues.lock().unwrap();
+                let queue = &queues[index as usize];
+                queue.reset_point_traversal_steps();
+                // Worst legal unsorted/equal pattern from review: one tail offset 127 followed
+                // by 4047 equal offsets at 126 (stable order: new equals follow existing equals).
+                assert_eq!(queue.insert_point_at(127, 127.0), Some(0));
+                for position in 0..(POINTS - 1) {
+                    assert_eq!(
+                        queue.insert_point_at(126, position as f64),
+                        Some(position),
+                        "equal offsets insert after all existing equals"
+                    );
+                }
+                let insert_steps = queue.point_traversal_steps();
+                assert!(
+                    insert_steps <= POINTS as u64 * 64,
+                    "unsorted insertion must be bounded O(n log n), saw {insert_steps} steps"
+                );
+                queue.reset_point_traversal_steps();
+                let queue_ref = queue
+                    .as_com_ref::<IParamValueQueue>()
+                    .expect("recycled queue COM pointer");
+                assert_eq!(unsafe { queue_ref.getPointCount() }, POINTS as i32);
+                for point in 0..(POINTS - 1) {
+                    let mut offset = -1i32;
+                    let mut value = 0.0f64;
+                    assert_eq!(
+                        unsafe { queue_ref.getPoint(point as i32, &mut offset, &mut value) },
+                        kResultOk
+                    );
+                    assert_eq!(offset, 126);
+                    assert_eq!(
+                        value, point as f64,
+                        "equal-offset values keep insertion order"
+                    );
+                }
+                let mut last_offset = -1i32;
+                let mut last_value = 0.0f64;
+                assert_eq!(
+                    unsafe {
+                        queue_ref.getPoint((POINTS - 1) as i32, &mut last_offset, &mut last_value)
+                    },
+                    kResultOk
+                );
+                assert_eq!((last_offset, last_value), (127, 127.0));
+                let read_steps = queue.point_traversal_steps();
+                assert!(
+                    read_steps <= POINTS as u64 * 32,
+                    "unsorted 4048-point read must be bounded, saw {read_steps} steps"
+                );
+                drop(queues);
+                pc.clear_all();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn fixed_4096_endpoint_ping_pong_is_constant_traversal() {
+        const POINTS: usize = 4096;
+        let pc = ParameterChanges::with_capacity(1, POINTS);
+        let mut index = -1i32;
+        let id = 99u32;
+        let raw = unsafe { pc.addParameterData(&id as *const u32, &mut index as *mut i32) };
+        assert!(!raw.is_null());
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                let queues = pc.queues.lock().unwrap();
+                let queue = &queues[index as usize];
+                for offset in 0..POINTS {
+                    assert_eq!(
+                        queue.insert_point_at(offset as i32, offset as f64),
+                        Some(offset)
+                    );
+                }
+                let queue_ref = queue
+                    .as_com_ref::<IParamValueQueue>()
+                    .expect("recycled queue COM pointer");
+                queue.reset_point_traversal_steps();
+                for call in 0..POINTS {
+                    let target = if call % 2 == 0 { 0 } else { POINTS - 1 };
+                    let mut offset = -1i32;
+                    let mut value = 0.0f64;
+                    assert_eq!(
+                        unsafe { queue_ref.getPoint(target as i32, &mut offset, &mut value) },
+                        kResultOk
+                    );
+                    assert_eq!(offset, target as i32);
+                    assert_eq!(value, target as f64);
+                }
+                assert_eq!(
+                    queue.point_traversal_steps(),
+                    0,
+                    "first/last indexed lookups use direct endpoint indices"
+                );
+                drop(queues);
+                pc.clear_all();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn fixture_local_traversal_counters_are_isolated_between_parallel_instances() {
+        const POINTS: usize = 4048;
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = (0..2u32)
+            .map(|worker| {
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let pc = ParameterChanges::with_capacity(1, POINTS);
+                    let id = 500 + worker;
+                    let mut index = -1i32;
+                    let raw =
+                        unsafe { pc.addParameterData(&id as *const u32, &mut index as *mut i32) };
+                    assert!(!raw.is_null());
+                    let queues = pc.queues.lock().unwrap();
+                    let queue = &queues[0];
+                    queue.reset_point_traversal_steps();
+                    barrier.wait();
+                    assert_eq!(queue.insert_point_at(127, 127.0), Some(0));
+                    for position in 0..(POINTS - 1) {
+                        assert_eq!(queue.insert_point_at(126, position as f64), Some(position));
+                    }
+                    barrier.wait();
+                    let steps = queue.point_traversal_steps();
+                    drop(queues);
+                    pc.clear_all();
+                    steps
+                })
+            })
+            .collect();
+        let results: Vec<u64> = workers
+            .into_iter()
+            .map(|handle| handle.join().expect("worker"))
+            .collect();
+        assert_eq!(
+            results[0], results[1],
+            "fixture-local counters must reflect only their own identical work"
+        );
+        assert!(
+            results[0] <= POINTS as u64 * 64,
+            "unsorted insertion must be bounded, saw {}",
+            results[0]
+        );
     }
 }
 

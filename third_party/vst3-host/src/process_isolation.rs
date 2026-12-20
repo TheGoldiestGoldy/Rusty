@@ -916,6 +916,8 @@ pub enum HostResponse {
     },
     /// The plugin's input-event queue rejected an event.
     InputQueueRejected,
+    /// A mapped MIDI controller batch is permanently larger than bounded staging capacity.
+    MappingBatchTooLarge,
     /// Plugin crashed
     Crashed {
         /// Crash detail.
@@ -3296,6 +3298,7 @@ mod wire_tests {
                 available: 1096,
             },
             HostResponse::InputQueueRejected,
+            HostResponse::MappingBatchTooLarge,
         ] {
             let json = serde_json::to_string(&response).expect("serialize typed response");
             match serde_json::from_str::<HostResponse>(&json).expect("deserialize typed response") {
@@ -3304,6 +3307,7 @@ mod wire_tests {
                     available,
                 } => assert_eq!((required, available), (2050, 1096)),
                 HostResponse::InputQueueRejected => {}
+                HostResponse::MappingBatchTooLarge => {}
                 other => panic!("typed queue response changed variant: {other:?}"),
             }
         }

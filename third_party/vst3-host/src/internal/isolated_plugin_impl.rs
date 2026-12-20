@@ -252,6 +252,7 @@ impl IsolatedPluginImpl {
                 available,
             }),
             HostResponse::InputQueueRejected => Err(Error::InputQueueRejected),
+            HostResponse::MappingBatchTooLarge => Err(Error::MappingBatchTooLarge),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
     }
@@ -541,9 +542,9 @@ impl PluginInternal for IsolatedPluginImpl {
                 Err(Error::ProcessError(format!("Process error: {}", message)))
             }
             HostResponse::Error { message } => {
-                // Matched helpers carry the actual latch in ProcessError; a legacy generic
-                // error cannot prove a snapshot survived, so do not suppress controls forever.
-                self.pending_panic_flush = false;
+                // Unknown-status error (legacy/generic/preflight): do not clear a possibly
+                // still-pending helper latch; an authoritative Process/ProcessBuses response
+                // or helper death reconciles it.
                 Err(Error::ProcessError(format!("Process error: {}", message)))
             }
             _ => Err(Error::Other(
@@ -637,7 +638,8 @@ impl PluginInternal for IsolatedPluginImpl {
                 )))
             }
             HostResponse::Error { message } => {
-                self.pending_panic_flush = false;
+                // Unknown-status error: preserve the latch until an authoritative response or
+                // helper death reconciles it.
                 Err(Error::ProcessError(format!(
                     "ProcessBuses error: {message}"
                 )))
@@ -1931,6 +1933,76 @@ mod tests {
                 );
                 let _ = std::fs::remove_file(&state);
             }
+        }
+    }
+
+    #[test]
+    fn unknown_process_errors_preserve_pending_latch_until_authoritative_response() {
+        for use_buses in [false, true] {
+            let name = format!("unknown_process_error_{use_buses}");
+            let state = std::env::temp_dir().join(format!(
+                "vst3_unknown_process_error_{name}_{}.state",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&state);
+            let cases = format!(
+                concat!(
+                    "    *MidiPanic*) printf '%s\\n' '{{\"MidiPanicPending\":{{\"required\":3,\"available\":1}}}}' ;;\n",
+                    "    *ProcessBuses*)\n",
+                    "      if [ ! -f '{state}' ]; then touch '{state}'; printf '%s\\n' '{{\"Error\":{{\"message\":\"ProcessBuses: unknown wire/preflight status\"}}}}'; else printf '%s\\n' '{{\"BusAudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                    "    *\\\"Process\\\"*)\n",
+                    "      if [ ! -f '{state}' ]; then touch '{state}'; printf '%s\\n' '{{\"Error\":{{\"message\":\"Process: unknown wire/preflight status\"}}}}'; else printf '%s\\n' '{{\"AudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                ),
+                state = state.display()
+            );
+            let fake = FakeHelper::with_cases(&name, &cases);
+            let mut plugin = isolated_with_recovery(&fake, true, 2);
+            assert!(matches!(
+                plugin.midi_panic(),
+                Err(Error::MidiPanicPending { .. })
+            ));
+            assert!(plugin.pending_panic_flush);
+            let run_process = |plugin: &mut IsolatedPluginImpl| -> Result<()> {
+                if use_buses {
+                    let layout = AudioBusLayout {
+                        inputs: Vec::new(),
+                        outputs: vec![AudioBusConfig {
+                            channel_count: 2,
+                            active: true,
+                        }],
+                    };
+                    let mut buffers = BusAudioBuffers::new(&layout, 64, 44_100.0);
+                    plugin.process_buses(&mut buffers)
+                } else {
+                    let mut buffers = AudioBuffers::new(0, 2, 64, 44_100.0);
+                    plugin.process(&mut buffers)
+                }
+            };
+            let (first, logs) = crate::test_log::capture(|| run_process(&mut plugin));
+            assert_eq!(logs, 0);
+            assert!(matches!(first, Err(Error::ProcessError(_))), "{first:?}");
+            assert!(
+                plugin.pending_panic_flush,
+                "{name}: unknown status must preserve the pending latch"
+            );
+            assert!(
+                plugin.flush_pending_midi_panic_for_callback().is_err(),
+                "{name}: callback gate must stay closed on unknown status"
+            );
+            let (second, logs) = crate::test_log::capture(|| run_process(&mut plugin));
+            assert_eq!(logs, 0);
+            assert!(
+                second.is_ok(),
+                "{name}: authoritative success failed: {second:?}"
+            );
+            assert!(
+                !plugin.pending_panic_flush,
+                "{name}: authoritative false clears latch"
+            );
+            assert!(plugin.flush_pending_midi_panic_for_callback().is_ok());
+            assert_eq!(plugin.recovery_count(), 0);
+            assert!(fake.requests().iter().all(|r| !r.contains("LoadPlugin")));
+            let _ = std::fs::remove_file(&state);
         }
     }
 }

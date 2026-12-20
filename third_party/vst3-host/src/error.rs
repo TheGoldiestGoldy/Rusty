@@ -81,6 +81,12 @@ pub enum Error {
     #[error("VST3 input event queue full or event rejected")]
     InputQueueRejected,
 
+    /// A single mapped MIDI controller resolves to more parameter assignments than the bounded
+    /// staging capacity can ever admit in one block. This is permanent for that mapping, not
+    /// transient backpressure; callbacks drop it and continue instead of deferring forever.
+    #[error("VST3 mapped MIDI controller batch exceeds the bounded staging capacity")]
+    MappingBatchTooLarge,
+
     /// Other errors
     #[error("{0}")]
     Other(String),

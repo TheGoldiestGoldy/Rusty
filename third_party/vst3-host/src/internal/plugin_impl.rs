@@ -52,12 +52,17 @@ const MAX_TRACKED_NOTES: usize = 1024;
 pub(crate) const MAX_PENDING_PARAM_CHANGES: usize = 4096;
 const MIDI_CONTROLLER_COUNT: usize = ControllerNumbers_::kCtrlProgramChange as usize + 1;
 const MIDI_CHANNEL_COUNT: usize = 16;
-/// Worst-case parameter points a single MIDI panic emits through `IMidiMapping`
-/// (`16 channels × CC123/120/121`). Normal automation is capped below the total so these
-/// panic controllers always fit in the reserved tail and are delivered before younger points.
+/// Small immediate reserve kept for mapped panic controllers behind ordinary automation
+/// (`16 channels × CC123/120/121`). Multi-assignment `IMidiMapping2` caches can exceed this;
+/// larger panic controller batches are preserved in a bounded pending obligation and retried
+/// ahead of younger controls after a block clears staging.
 pub(crate) const MAX_MAPPED_PANIC_PARAMETER_CHANGES: usize = MIDI_CHANNEL_COUNT * 3;
 const MAX_NORMAL_PENDING_PARAM_CHANGES: usize =
     MAX_PENDING_PARAM_CHANGES.saturating_sub(MAX_MAPPED_PANIC_PARAMETER_CHANGES);
+/// Maximum accepted MIDI mapping assignments per input/output cache. Bounds controller fanout,
+/// keeps mapped panic obligations within the fixed pending-parameter capacity, and still permits
+/// permanently oversized single-controller batches (>4048) to be detected as non-transient.
+pub(crate) const MAX_MAPPED_MIDI_ASSIGNMENTS: usize = MAX_PENDING_PARAM_CHANGES;
 const MAX_OUTPUT_PARAMETER_FEEDBACK: usize = 4096;
 
 /// Cap on the event-input buses consulted when building the MIDI-mapping table. That table is
@@ -197,6 +202,16 @@ pub struct PluginImpl {
     active_notes: Vec<(i32, i16, i16)>,
     /// Keep retrying a failed panic release admission on each process block.
     panic_pending: bool,
+    /// Keep retrying mapped panic controllers that could not fit current parameter staging.
+    /// Repeated panic requests coalesce into this obligation while it is pending or already
+    /// staged for the upcoming block.
+    panic_controllers_pending: bool,
+    /// Mapped panic controllers for the current block's `pending_param_changes` were already
+    /// staged ahead of younger controls; cleared when the block's parameter staging is cleared.
+    panic_controllers_staged: bool,
+    /// Bounded snapshot of mapped panic controller parameter ids (accepted cache cardinality is
+    /// capped at `MAX_MAPPED_MIDI_ASSIGNMENTS`, preallocated here for allocation-free retries).
+    pending_panic_parameters: Vec<u32>,
     /// Snapshot of notes that were active when the pending panic was requested. Kept separate
     /// from live tracking so later note-ons are not included in a deferred release.
     pending_release_notes: Vec<(i32, i16, i16)>,
@@ -1716,6 +1731,11 @@ impl PendingParameterChanges {
         &self.changes
     }
 
+    /// Free slots available to panic-reserved points in the current block.
+    pub(crate) fn total_room(&self) -> usize {
+        MAX_PENDING_PARAM_CHANGES.saturating_sub(self.changes.len())
+    }
+
     /// Queue one normalized ordinary parameter change. Returns `false` and records a deferred
     /// warning when the ordinary cap is full; never allocates or logs. The last
     /// [`MAX_MAPPED_PANIC_PARAMETER_CHANGES`] slots stay reserved for a panic's mapped
@@ -1765,10 +1785,6 @@ impl PendingParameterChanges {
         MAX_NORMAL_PENDING_PARAM_CHANGES
             .saturating_sub(self.normal_count)
             .min(MAX_PENDING_PARAM_CHANGES.saturating_sub(self.changes.len()))
-    }
-
-    pub(crate) fn reserved_room(&self) -> usize {
-        MAX_PENDING_PARAM_CHANGES.saturating_sub(self.changes.len())
     }
 
     /// Number of changes dropped because the queue was full (test observability).
@@ -1872,102 +1888,117 @@ impl PluginImpl {
     }
 
     fn flush_pending_panic(&mut self) -> Result<()> {
-        if !self.panic_pending {
-            return Ok(());
-        }
-        let result = flush_pending_panic_releases(
-            &mut self.panic_pending,
-            &self.input_events,
-            &mut self.pending_release_notes,
-            &mut self.pending_release_counts,
-        );
-        // Partial progress of the rare unexpected-rejection path clears some ordinary counts;
-        // keep the admission counter exact on both success and failure.
-        self.pending_ordinary_pitches =
-            Self::pending_ordinary_pitches(&self.pending_release_counts);
-        result
-    }
-
-    /// Queue one processor parameter change and mirror it to the controller only after the
-    /// processor queue accepted it. `reserved` uses the tail reserved for MIDI panic controllers;
-    /// ordinary parameter/controller traffic that overflows fails with `InputQueueRejected`
-    /// (allocation-free) so callbacks can defer it instead of silently dropping and diverging.
-    fn push_processor_parameter_at(
-        &mut self,
-        id: u32,
-        value: f64,
-        sample_offset: i32,
-        reserved: bool,
-    ) -> Result<()> {
-        let accepted = if reserved {
-            self.pending_param_changes
-                .push_reserved(id, value, sample_offset)
-        } else {
-            self.pending_param_changes.push(id, value, sample_offset)
-        };
-        if !accepted {
-            return Err(Error::InputQueueRejected);
-        }
-        self.mirror_parameter_to_controller(id, value);
-        Ok(())
-    }
-
-    /// Queue all mapped panic controllers (CC123/120/121 across 16 channels) transactionally.
-    /// Controllers use the reserved tail so they always fit behind an ordinary saturated
-    /// block, and a second panic that cannot fit is refused before any push/mirror is applied.
-    fn queue_mapped_panic_controllers(&mut self) -> Result<()> {
-        self.service_control_thread_caches();
-        // Count all mapped panic assignments in one pass; the push loop preserves the
-        // channel/CC123-CC120-CC121 order (each address's cached assignments in table order).
-        let mut total = 0usize;
-        let mut first_id = 0u32;
-        for mapping in &self.midi_mapping_cache.mapped {
-            if mapping.bus == 0
-                && matches!(
-                    mapping.controller,
-                    crate::midi::MidiController::Midi1(123 | 120 | 121)
-                )
-            {
-                if total == 0 {
-                    first_id = mapping.parameter_id;
-                }
-                total += 1;
+        let mut failure = None;
+        if self.panic_pending {
+            let result = flush_pending_panic_releases(
+                &mut self.panic_pending,
+                &self.input_events,
+                &mut self.pending_release_notes,
+                &mut self.pending_release_counts,
+            );
+            // Partial progress of the rare unexpected-rejection path clears some ordinary
+            // counts; keep the admission counter exact on both success and failure.
+            self.pending_ordinary_pitches =
+                Self::pending_ordinary_pitches(&self.pending_release_counts);
+            if let Err(error) = result {
+                failure = Some(error);
             }
         }
-        if total == 0 {
+        if self.panic_controllers_pending {
+            if let Err(error) = self.flush_pending_panic_controllers() {
+                failure.get_or_insert(error);
+            }
+        }
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    /// Snapshot the bounded mapped panic controller obligation. Repeated panic requests while
+    /// an obligation is pending or already staged for the upcoming block coalesce into it.
+    fn snapshot_mapped_panic_controllers(&mut self) -> Result<()> {
+        if self.panic_controllers_pending || self.panic_controllers_staged {
             return Ok(());
         }
-        if self.pending_param_changes.reserved_room() < total {
-            self.pending_param_changes
-                .record_rejected_batch(first_id, total as u64);
-            return Err(Error::InputQueueRejected);
-        }
+        self.service_control_thread_caches();
+        self.pending_panic_parameters.clear();
+        let mapped_len = self.midi_mapping_cache.mapped.len();
         for channel_index in 0..MIDI_CHANNEL_COUNT {
             let Some(channel) = MidiChannel::from_index(channel_index as u8) else {
                 continue;
             };
             for controller in [123u16, 120, 121] {
                 let address = crate::midi::MidiController::Midi1(controller);
-                for index in 0..self.midi_mapping_cache.mapped.len() {
+                for index in 0..mapped_len {
                     let mapping = self.midi_mapping_cache.mapped[index];
                     if mapping.bus == 0
                         && mapping.channel == channel
                         && mapping.controller == address
                     {
-                        let accepted =
-                            self.pending_param_changes
-                                .push_reserved(mapping.parameter_id, 0.0, 0);
-                        if !accepted {
-                            // Impossible after the preflight count while holding &mut self;
-                            // surface an error rather than silently skipping the mirror.
-                            return Err(Error::InputQueueRejected);
+                        if self.pending_panic_parameters.len() >= MAX_MAPPED_MIDI_ASSIGNMENTS {
+                            self.pending_panic_parameters.clear();
+                            return Err(Error::MappingBatchTooLarge);
                         }
-                        self.mirror_parameter_to_controller(mapping.parameter_id, 0.0);
+                        self.pending_panic_parameters.push(mapping.parameter_id);
                     }
                 }
             }
         }
+        if !self.pending_panic_parameters.is_empty() {
+            self.panic_controllers_pending = true;
+        }
         Ok(())
+    }
+
+    /// Admit all pending mapped panic controller points ahead of younger controls, or leave the
+    /// bounded obligation pending for the next block if parameter staging is still too full.
+    fn flush_pending_panic_controllers(&mut self) -> Result<()> {
+        if !self.panic_controllers_pending {
+            return Ok(());
+        }
+        let count = self.pending_panic_parameters.len();
+        if self.pending_param_changes.total_room() < count {
+            return Err(Error::InputQueueRejected);
+        }
+        for index in 0..count {
+            let id = self.pending_panic_parameters[index];
+            if !self.pending_param_changes.push_reserved(id, 0.0, 0) {
+                return Err(Error::InputQueueRejected);
+            }
+            self.mirror_parameter_to_controller(id, 0.0);
+        }
+        self.pending_panic_parameters.clear();
+        self.panic_controllers_pending = false;
+        self.panic_controllers_staged = true;
+        Ok(())
+    }
+
+    /// Queue one processor parameter change and mirror it to the controller only after the
+    /// processor queue accepted it. A pending mapped panic obligation is admitted first (or the
+    /// younger parameter is refused) so panic resets stay ahead of younger controls and queue
+    /// overflow fails with allocation-free `InputQueueRejected` before mirroring.
+    fn push_processor_parameter_at(
+        &mut self,
+        id: u32,
+        value: f64,
+        sample_offset: i32,
+    ) -> Result<()> {
+        if self.panic_controllers_pending {
+            self.flush_pending_panic_controllers()?;
+        }
+        if !self.pending_param_changes.push(id, value, sample_offset) {
+            return Err(Error::InputQueueRejected);
+        }
+        self.mirror_parameter_to_controller(id, value);
+        Ok(())
+    }
+
+    /// Snapshot and queue all mapped panic controllers transactionally (or retain the bounded
+    /// pending obligation until staging has room).
+    fn queue_mapped_panic_controllers(&mut self) -> Result<()> {
+        self.snapshot_mapped_panic_controllers()?;
+        self.flush_pending_panic_controllers()
     }
 
     fn ensure_control_thread(&self, operation: &str) -> Result<()> {
@@ -2165,9 +2196,17 @@ impl PluginImpl {
                         }
                     }
                 }
+                let mut mapped = mapped;
+                if mapped.len() > MAX_MAPPED_MIDI_ASSIGNMENTS {
+                    mapped.truncate(MAX_MAPPED_MIDI_ASSIGNMENTS);
+                }
                 cache.mapped = mapped;
-                cache.output =
+                let mut output =
                     super::midi_mapping::assignments(controller, kOutput).unwrap_or_default();
+                if output.len() > MAX_MAPPED_MIDI_ASSIGNMENTS {
+                    output.truncate(MAX_MAPPED_MIDI_ASSIGNMENTS);
+                }
+                cache.output = output;
                 self.midi_mapping_cache = cache;
                 return;
             }
@@ -2196,15 +2235,17 @@ impl PluginImpl {
                                 * MIDI_CONTROLLER_COUNT
                                 + controller;
                             cache.assignments[index] = Some(id);
-                            if let Some(channel) = MidiChannel::from_index(channel as u8) {
-                                cache.mapped.push(crate::midi::MidiControllerAssignment {
-                                    bus: bus as i32,
-                                    channel,
-                                    controller: crate::midi::MidiController::Midi1(
-                                        controller as u16,
-                                    ),
-                                    parameter_id: id,
-                                });
+                            if cache.mapped.len() < MAX_MAPPED_MIDI_ASSIGNMENTS {
+                                if let Some(channel) = MidiChannel::from_index(channel as u8) {
+                                    cache.mapped.push(crate::midi::MidiControllerAssignment {
+                                        bus: bus as i32,
+                                        channel,
+                                        controller: crate::midi::MidiController::Midi1(
+                                            controller as u16,
+                                        ),
+                                        parameter_id: id,
+                                    });
+                                }
                             }
                         }
                     }
@@ -2580,6 +2621,9 @@ impl PluginImpl {
                 next_note_id: 1,
                 active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
                 panic_pending: false,
+                panic_controllers_pending: false,
+                panic_controllers_staged: false,
+                pending_panic_parameters: Vec::with_capacity(MAX_MAPPED_MIDI_ASSIGNMENTS),
                 pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
                 pending_release_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
@@ -3476,6 +3520,7 @@ impl PluginImpl {
 
         return_unstaged_events(&mut self.chunk_events, &self.input_events);
         self.pending_param_changes.clear();
+        self.panic_controllers_staged = false;
         result
     }
 }
@@ -3488,7 +3533,7 @@ impl PluginInternal for PluginImpl {
         self.flush_pending_panic()
     }
     fn midi_panic_pending(&self) -> bool {
-        self.panic_pending
+        self.panic_pending || self.panic_controllers_pending
     }
     fn midi_controller_assignments(
         &self,
@@ -3508,6 +3553,10 @@ impl PluginInternal for PluginImpl {
         value: f64,
         offset: i32,
     ) -> Result<()> {
+        // A pending mapped panic obligation must be admitted ahead of younger mapped controls.
+        if self.panic_controllers_pending {
+            self.flush_pending_panic_controllers()?;
+        }
         // Count matching assignments first so an overflow refuses the whole controller update
         // without partially queueing/mirroring any of its parameters. Copy one small assignment
         // at a time: no allocation on the audio thread.
@@ -3526,6 +3575,13 @@ impl PluginInternal for PluginImpl {
         if count == 0 {
             return Ok(());
         }
+        if count > MAX_NORMAL_PENDING_PARAM_CHANGES {
+            // Permanently unadmittable in one bounded staging block: distinct permanent error
+            // so callbacks drop it and continue instead of deferring forever.
+            self.pending_param_changes
+                .record_rejected_batch(first_id, count as u64);
+            return Err(Error::MappingBatchTooLarge);
+        }
         if self.pending_param_changes.normal_room() < count {
             self.pending_param_changes
                 .record_rejected_batch(first_id, count as u64);
@@ -3535,7 +3591,7 @@ impl PluginInternal for PluginImpl {
             let mapping = self.midi_mapping_cache.mapped[i];
             if mapping.bus == bus && mapping.channel == channel && mapping.controller == controller
             {
-                self.push_processor_parameter_at(mapping.parameter_id, value, offset, false)?;
+                self.push_processor_parameter_at(mapping.parameter_id, value, offset)?;
             }
         }
         Ok(())
@@ -3638,7 +3694,7 @@ impl PluginInternal for PluginImpl {
         // processor's input queue (so the change reaches the audio DSP) at `sample_offset` in
         // the next process() block. `push_processor_parameter_at` owns both and mirrors only
         // after the processor queue accepted the point.
-        let result = self.push_processor_parameter_at(id, value, sample_offset, false);
+        let result = self.push_processor_parameter_at(id, value, sample_offset);
         // Control-thread parameter API: report any deferred overflow captured since the last
         // service point instead of logging inside the audio callback.
         self.pending_param_changes
@@ -3658,7 +3714,7 @@ impl PluginInternal for PluginImpl {
         // to the control thread when it arrives from the audio callback. A full queue rejects
         // allocation-free before mirroring, so callbacks can defer the command without the
         // controller diverging from the processor; nothing formats or logs on this path.
-        self.push_processor_parameter_at(id, value, sample_offset, false)
+        self.push_processor_parameter_at(id, value, sample_offset)
     }
 
     fn set_tempo(&mut self, bpm: f64) -> Result<()> {
@@ -4007,7 +4063,7 @@ impl PluginInternal for PluginImpl {
         // arrives afterwards. Try to admit it first (allocation-free), and refuse the younger
         // note event if it still cannot fit, so a pending release can never be appended after a
         // newer same-pitch note-on in the same input-event list.
-        if self.panic_pending
+        if (self.panic_pending || self.panic_controllers_pending)
             && matches!(
                 &event,
                 MidiEvent::NoteOn { .. }
@@ -4161,7 +4217,7 @@ impl PluginInternal for PluginImpl {
     }
 
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
-        if self.panic_pending
+        if (self.panic_pending || self.panic_controllers_pending)
             && matches!(
                 &event.data,
                 crate::midi::PluginEventData::NoteOn { .. }
@@ -5300,6 +5356,7 @@ impl PluginInternal for PluginImpl {
                 }
 
                 self.pending_param_changes.clear();
+                self.panic_controllers_staged = false;
                 if let Some(process_data) = self.process_data.as_ref() {
                     process_data.input_param_changes.clear_all();
                 }
@@ -7048,7 +7105,7 @@ mod panic_queue_tests {
 mod real_processor_tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
     use vst3::{Class, ComRef};
 
     struct TestModule;
@@ -7129,6 +7186,10 @@ mod real_processor_tests {
         param_queues: AtomicUsize,
         param_points: AtomicUsize,
         param_point_errors: AtomicUsize,
+        param_first_offset: AtomicI32,
+        param_first_value: AtomicU64,
+        param_last_offset: AtomicI32,
+        param_last_value: AtomicU64,
         event_count: AtomicUsize,
         output_queues: AtomicUsize,
         output_points: AtomicUsize,
@@ -7193,6 +7254,23 @@ mod real_processor_tests {
                             let mut value = 0.0f64;
                             if queue.getPoint(point_index, &mut offset, &mut value) != kResultOk {
                                 point_errors += 1;
+                            } else {
+                                if point_index == 0 {
+                                    self.observation
+                                        .param_first_offset
+                                        .store(offset, Ordering::Relaxed);
+                                    self.observation
+                                        .param_first_value
+                                        .store(value.to_bits(), Ordering::Relaxed);
+                                }
+                                if point_index + 1 == count {
+                                    self.observation
+                                        .param_last_offset
+                                        .store(offset, Ordering::Relaxed);
+                                    self.observation
+                                        .param_last_value
+                                        .store(value.to_bits(), Ordering::Relaxed);
+                                }
                             }
                         }
                     }
@@ -7347,6 +7425,9 @@ mod real_processor_tests {
             next_note_id: 1,
             active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
             panic_pending: false,
+            panic_controllers_pending: false,
+            panic_controllers_staged: false,
+            pending_panic_parameters: Vec::with_capacity(MAX_MAPPED_MIDI_ASSIGNMENTS),
             pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
             pending_release_counts: [0; MIDI_CHANNEL_COUNT * 128],
             ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
@@ -7723,12 +7804,21 @@ mod real_processor_tests {
                         plugin.pending_param_changes.as_slice().len(),
                         MAX_PENDING_PARAM_CHANGES
                     );
-                    crate::internal::com_implementations::reset_parameter_point_traversal_count();
+                    plugin
+                        .process_data
+                        .as_ref()
+                        .expect("process data")
+                        .input_param_changes
+                        .reset_point_traversal_steps();
                     let started = std::time::Instant::now();
                     plugin.process(&mut buffers).expect("real COM staging");
                     let elapsed = started.elapsed();
-                    let traversals =
-                        crate::internal::com_implementations::parameter_point_traversal_count();
+                    let traversals = plugin
+                        .process_data
+                        .as_ref()
+                        .expect("process data")
+                        .input_param_changes
+                        .total_point_traversal_steps();
                     assert_eq!(observation.param_point_errors.load(Ordering::Relaxed), 0);
                     assert_eq!(
                         observation.param_points.load(Ordering::Relaxed),
@@ -7779,6 +7869,15 @@ mod real_processor_tests {
                 plugin
                     .midi_panic()
                     .expect("panic controllers queue into empty staging");
+                assert_eq!(
+                    plugin.pending_param_changes.as_slice().len(),
+                    MAX_MAPPED_PANIC_PARAMETER_CHANGES
+                );
+                // Repeating the panic while its controllers are already staged for this block
+                // coalesces the idempotent reset request instead of duplicating points.
+                plugin
+                    .midi_panic()
+                    .expect("repeated panic coalesces with staged controllers");
                 assert_eq!(
                     plugin.pending_param_changes.as_slice().len(),
                     MAX_MAPPED_PANIC_PARAMETER_CHANGES
@@ -7858,6 +7957,399 @@ mod real_processor_tests {
             1,
             "accepted off-control parameter still mirrors"
         );
+    }
+
+    #[test]
+    fn many_mapped_panic_controllers_retry_in_order_after_combined_saturation() {
+        const PANIC_CONTROLLERS: usize = 49;
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.mapped = (0..PANIC_CONTROLLERS as u32)
+            .map(|index| crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(123),
+                parameter_id: 500 + index,
+            })
+            .collect();
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                for index in 0..MAX_NORMAL_PENDING_PARAM_CHANGES {
+                    plugin
+                        .queue_processor_parameter_at(2000 + index as u32, 0.25, 0)
+                        .expect("ordinary staging cap");
+                }
+                plugin
+                    .send_midi_event_at(
+                        MidiEvent::NoteOn {
+                            channel: MidiChannel::Ch1,
+                            note: 60,
+                            velocity: 100,
+                        },
+                        0,
+                    )
+                    .expect("older note");
+                while plugin.input_events.remaining_capacity() > 0 {
+                    assert!(plugin.input_events.add_event(filler_event()));
+                }
+                let error = plugin.midi_panic().expect_err("saturated panic defers");
+                assert!(matches!(error, Error::MidiPanicPending { .. }));
+                assert!(plugin.panic_pending);
+                assert!(plugin.panic_controllers_pending);
+                assert!(plugin.midi_panic_pending());
+                assert_eq!(plugin.pending_panic_parameters.len(), PANIC_CONTROLLERS);
+                assert!((500u32..)
+                    .zip(plugin.pending_panic_parameters.iter())
+                    .all(|(expected, id)| *id == expected));
+                // Repeated request while both obligations are pending coalesces instead of
+                // duplicating notes or controller parameter points.
+                assert!(matches!(
+                    plugin.midi_panic(),
+                    Err(Error::MidiPanicPending { .. })
+                ));
+                assert_eq!(plugin.pending_panic_parameters.len(), PANIC_CONTROLLERS);
+                assert_eq!(plugin.pending_release_counts[60], 1);
+
+                plugin.process(&mut buffers).expect("drain saturated block");
+                assert!(plugin.midi_panic_pending());
+                assert_eq!(
+                    observation.param_points.load(Ordering::Relaxed),
+                    MAX_NORMAL_PENDING_PARAM_CHANGES
+                );
+                assert_eq!(observation.event_count.load(Ordering::Relaxed), 4096);
+
+                plugin
+                    .flush_pending_midi_panic()
+                    .expect("pending obligations fit the now-empty next block");
+                assert!(!plugin.panic_pending);
+                assert!(!plugin.panic_controllers_pending);
+                assert!(!plugin.midi_panic_pending());
+                assert!(plugin.pending_panic_parameters.is_empty());
+                let pending = plugin.pending_param_changes.as_slice();
+                assert_eq!(pending.len(), PANIC_CONTROLLERS);
+                assert!((500u32..).zip(pending.iter()).all(|(expected, change)| {
+                    change.id == expected && change.value == 0.0 && change.sample_offset == 0
+                }));
+                {
+                    let events = plugin.input_events.events.lock().unwrap();
+                    assert_eq!(events.len(), 1);
+                    assert!(matches!(
+                        &events[0].data,
+                        crate::midi::PluginEventData::NoteOff {
+                            note_id: -1,
+                            pitch: 60,
+                            ..
+                        }
+                    ));
+                }
+                // Younger controls queue strictly after the retried panic controller points.
+                plugin
+                    .queue_processor_parameter_at(9999, 0.75, 0)
+                    .expect("younger parameter after retried panic");
+                assert_eq!(
+                    plugin.pending_param_changes.as_slice().len(),
+                    PANIC_CONTROLLERS + 1
+                );
+                assert_eq!(
+                    plugin.pending_param_changes.as_slice().last().unwrap().id,
+                    9999
+                );
+                plugin
+                    .send_midi_event_at(
+                        MidiEvent::NoteOn {
+                            channel: MidiChannel::Ch1,
+                            note: 60,
+                            velocity: 90,
+                        },
+                        0,
+                    )
+                    .expect("younger same-pitch note after retried panic");
+                {
+                    let events = plugin.input_events.events.lock().unwrap();
+                    assert_eq!(events.len(), 2);
+                    assert!(matches!(
+                        &events[0].data,
+                        crate::midi::PluginEventData::NoteOff {
+                            note_id: -1,
+                            pitch: 60,
+                            ..
+                        }
+                    ));
+                    assert!(matches!(
+                        &events[1].data,
+                        crate::midi::PluginEventData::NoteOn {
+                            note_id: -1,
+                            pitch: 60,
+                            ..
+                        }
+                    ));
+                }
+                plugin
+                    .process(&mut buffers)
+                    .expect("deliver retried panic first");
+                assert_eq!(
+                    observation.param_points.load(Ordering::Relaxed),
+                    PANIC_CONTROLLERS + 1
+                );
+                assert_eq!(
+                    observation.param_queues.load(Ordering::Relaxed),
+                    PANIC_CONTROLLERS + 1
+                );
+                assert_eq!(observation.event_count.load(Ordering::Relaxed), 2);
+                assert_eq!(observation.param_point_errors.load(Ordering::Relaxed), 0);
+                assert!(!plugin.panic_controllers_staged);
+                plugin
+                    .process(&mut buffers)
+                    .expect("next block has no duplicates");
+                assert_eq!(observation.param_points.load(Ordering::Relaxed), 0);
+                assert_eq!(observation.event_count.load(Ordering::Relaxed), 0);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn controller_only_panic_obligation_precedes_younger_notes_and_parameters() {
+        const CONTROLLERS: usize = 49;
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.mapped = (0..CONTROLLERS as u32)
+            .map(|index| crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(120),
+                parameter_id: 700 + index,
+            })
+            .collect();
+        plugin
+            .midi_mapping_cache
+            .mapped
+            .push(crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(1),
+                parameter_id: 701,
+            });
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        for index in 0..MAX_NORMAL_PENDING_PARAM_CHANGES {
+            plugin
+                .queue_processor_parameter_at(3000 + index as u32, 0.25, 0)
+                .expect("ordinary staging cap");
+        }
+        // No active notes: only the mapped panic controllers need a pending retry.
+        let error = plugin
+            .midi_panic()
+            .expect_err("49 controllers exceed reserve");
+        assert!(matches!(error, Error::InputQueueRejected));
+        assert!(!plugin.panic_pending);
+        assert!(plugin.panic_controllers_pending);
+        assert!(plugin.midi_panic_pending());
+        assert!(matches!(
+            plugin.send_midi_event_at(
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                0,
+            ),
+            Err(Error::InputQueueRejected)
+        ));
+        assert!(plugin.input_events.events.lock().unwrap().is_empty());
+        assert!(matches!(
+            plugin.queue_processor_parameter_at(42, 0.5, 0),
+            Err(Error::InputQueueRejected)
+        ));
+        assert!(matches!(
+            plugin.send_midi_controller_at(
+                0,
+                MidiChannel::Ch1,
+                crate::midi::MidiController::Midi1(1),
+                0.5,
+                0,
+            ),
+            Err(Error::InputQueueRejected)
+        ));
+        // Saturated block still delivered only its older ordinary points.
+        plugin.process(&mut buffers).expect("drain saturated block");
+        assert_eq!(
+            observation.param_points.load(Ordering::Relaxed),
+            MAX_NORMAL_PENDING_PARAM_CHANGES
+        );
+        assert_eq!(observation.event_count.load(Ordering::Relaxed), 0);
+        assert!(plugin.midi_panic_pending());
+
+        // With room restored, a younger note flushes and stages the older reset points first,
+        // then admits the note and younger parameter after them.
+        plugin
+            .send_midi_event_at(
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                0,
+            )
+            .expect("younger note flushes pending controllers first");
+        assert!(!plugin.panic_controllers_pending);
+        assert!(plugin.panic_controllers_staged);
+        assert_eq!(plugin.pending_param_changes.as_slice().len(), CONTROLLERS);
+        plugin
+            .queue_processor_parameter_at(43, 0.75, 0)
+            .expect("younger parameter follows staged panic controllers");
+        assert_eq!(
+            plugin.pending_param_changes.as_slice().len(),
+            CONTROLLERS + 1
+        );
+        assert_eq!(
+            plugin.pending_param_changes.as_slice().last().unwrap().id,
+            43
+        );
+        plugin
+            .process(&mut buffers)
+            .expect("deliver ordered next block");
+        assert_eq!(
+            observation.param_points.load(Ordering::Relaxed),
+            CONTROLLERS + 1
+        );
+        assert_eq!(observation.event_count.load(Ordering::Relaxed), 1);
+        assert!(!plugin.panic_controllers_staged);
+        plugin
+            .process(&mut buffers)
+            .expect("no duplicate next block");
+        assert_eq!(observation.param_points.load(Ordering::Relaxed), 0);
+        assert_eq!(observation.event_count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn permanently_oversized_mapping_batches_fail_permanently_and_later_commands_progress() {
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.mapped = (0..=MAX_NORMAL_PENDING_PARAM_CHANGES as u32)
+            .map(|index| crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(1),
+                parameter_id: 10_000 + index,
+            })
+            .collect();
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                let error = plugin
+                    .send_midi_controller_at(
+                        0,
+                        MidiChannel::Ch1,
+                        crate::midi::MidiController::Midi1(1),
+                        0.5,
+                        0,
+                    )
+                    .expect_err("4049 mapped assignments are permanently unadmittable");
+                assert!(matches!(error, Error::MappingBatchTooLarge));
+                assert!(plugin.pending_param_changes.as_slice().is_empty());
+                plugin
+                    .send_midi_event_at(
+                        MidiEvent::NoteOn {
+                            channel: MidiChannel::Ch1,
+                            note: 60,
+                            velocity: 100,
+                        },
+                        0,
+                    )
+                    .expect("later note command still queues");
+                plugin
+                    .queue_processor_parameter_at(42, 0.5, 0)
+                    .expect("later parameter command still queues");
+                plugin
+                    .process(&mut buffers)
+                    .expect("process later commands");
+                assert_eq!(observation.param_points.load(Ordering::Relaxed), 1);
+                assert_eq!(observation.event_count.load(Ordering::Relaxed), 1);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+
+        // Defensive bound if a cache is mutated beyond the accepted cardinality: panic mapping
+        // cardinality overflow is permanent too and does not strand a pending obligation.
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.mapped = (0..=MAX_MAPPED_MIDI_ASSIGNMENTS as u32)
+            .map(|index| crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(123),
+                parameter_id: 20_000 + index,
+            })
+            .collect();
+        let error = plugin.midi_panic().expect_err("bounded panic cardinality");
+        assert!(matches!(error, Error::MappingBatchTooLarge));
+        assert!(!plugin.panic_controllers_pending);
+        assert!(!plugin.midi_panic_pending());
+        plugin
+            .queue_processor_parameter_at(43, 0.25, 0)
+            .expect("later command after oversized panic mapping");
+        plugin.process(&mut buffers).expect("process later command");
+        assert_eq!(observation.param_points.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn real_process_path_unsorted_4048_offsets_bounds_traversal() {
+        const POINTS: usize = MAX_NORMAL_PENDING_PARAM_CHANGES;
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        // Keep offsets 126/127 inside one block so the processor's COM observation reads both.
+        plugin.block_size = 128;
+        let mut buffers = AudioBuffers::new(0, 0, 128, 48_000.0);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                plugin
+                    .queue_processor_parameter_at(100, 127.0, 127)
+                    .expect("tail point");
+                for index in 0..(POINTS - 1) {
+                    plugin
+                        .queue_processor_parameter_at(100, index as f64, 126)
+                        .expect("unsorted equal point");
+                }
+                plugin
+                    .process_data
+                    .as_ref()
+                    .expect("process data")
+                    .input_param_changes
+                    .reset_point_traversal_steps();
+                let started = std::time::Instant::now();
+                plugin
+                    .process(&mut buffers)
+                    .expect("real unsorted COM staging");
+                let elapsed = started.elapsed();
+                let traversals = plugin
+                    .process_data
+                    .as_ref()
+                    .expect("process data")
+                    .input_param_changes
+                    .total_point_traversal_steps();
+                assert_eq!(observation.param_queues.load(Ordering::Relaxed), 1);
+                assert_eq!(observation.param_points.load(Ordering::Relaxed), POINTS);
+                assert_eq!(observation.param_point_errors.load(Ordering::Relaxed), 0);
+                assert_eq!(observation.param_first_offset.load(Ordering::Relaxed), 126);
+                assert_eq!(
+                    f64::from_bits(observation.param_first_value.load(Ordering::Relaxed)),
+                    0.0
+                );
+                assert_eq!(observation.param_last_offset.load(Ordering::Relaxed), 127);
+                assert_eq!(
+                    f64::from_bits(observation.param_last_value.load(Ordering::Relaxed)),
+                    127.0
+                );
+                assert!(
+                    traversals <= POINTS as u64 * 64,
+                    "unsorted 4048-point staging/read must stay O(n log n), saw {traversals} steps"
+                );
+                assert!(
+                    elapsed < std::time::Duration::from_secs(5),
+                    "unsorted 4048-point staging/read took {elapsed:?}"
+                );
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
     }
 
     #[test]

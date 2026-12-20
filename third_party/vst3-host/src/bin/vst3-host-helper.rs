@@ -190,9 +190,35 @@ fn err(prefix: &str, error: Error) -> HostResponse {
             available,
         },
         Error::InputQueueRejected => HostResponse::InputQueueRejected,
+        Error::MappingBatchTooLarge => HostResponse::MappingBatchTooLarge,
         error => HostResponse::Error {
             message: format!("{prefix}: {error}"),
         },
+    }
+}
+
+/// Build a live Process/ProcessBuses preflight error carrying the helper's authoritative
+/// pending-panic latch when a plugin is loaded. Without a live loaded plugin the status is
+/// unknown and a generic error is returned (the host preserves any existing latch).
+fn live_preflight_error(
+    plugin: &SharedPlugin,
+    message: String,
+    process_buses: bool,
+) -> HostResponse {
+    let pending = plugin
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|p| p.has_pending_midi_panic()));
+    match (process_buses, pending) {
+        (true, Some(pending_midi_panic)) => HostResponse::ProcessBusesError {
+            message,
+            pending_midi_panic,
+        },
+        (false, Some(pending_midi_panic)) => HostResponse::ProcessError {
+            message,
+            pending_midi_panic,
+        },
+        _ => HostResponse::Error { message },
     }
 }
 
@@ -609,6 +635,13 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             })
         }
         HostCommand::Process { inputs, frames } => {
+            if inputs.len() > 256 || frames as usize > (1 << 20) {
+                return live_preflight_error(
+                    plugin,
+                    "Process: block shape exceeds wire limits".to_string(),
+                    false,
+                );
+            }
             let sr = *sample_rate;
             with(plugin, |p| {
                 // Live channel count (sums getBusInfo across output buses), so a negotiated
@@ -643,9 +676,11 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 || frames as usize > (1 << 20)
                 || outputs.iter().any(|bus| bus.channel_count > 256)
             {
-                return HostResponse::Error {
-                    message: "ProcessBuses: bus shape exceeds wire limits".to_string(),
-                };
+                return live_preflight_error(
+                    plugin,
+                    "ProcessBuses: bus shape exceeds wire limits".to_string(),
+                    true,
+                );
             }
             let sr = *sample_rate;
             with(plugin, |p| {
@@ -1078,6 +1113,10 @@ mod tests {
         assert!(matches!(
             err("FlushPendingMidiPanic", Error::InputQueueRejected),
             HostResponse::InputQueueRejected
+        ));
+        assert!(matches!(
+            err("SendMidiControllerAt", Error::MappingBatchTooLarge),
+            HostResponse::MappingBatchTooLarge
         ));
         match err("MidiPanic", Error::Other("legacy detail".into())) {
             HostResponse::Error { message } => {
