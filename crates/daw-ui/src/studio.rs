@@ -4759,6 +4759,9 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = path;
+        // Pad drop hit geometry and bank selection belong to the previous
+        // project's instrument/layout identity.
+        self.drum_ui = DrumRackUi::default();
         // stop_playback reset live notes. Discard old strokes without
         // committing them or restarting playback on the new project.
         self.step_ui = StepUi {
@@ -5755,6 +5758,8 @@ impl eframe::App for Studio {
         } else {
             self.poll_save(ctx);
         }
+        // Clear cached pad drop geometry when no drum rack rendered this pass.
+        self.finish_drum_rack_frame(ctx);
     }
 }
 

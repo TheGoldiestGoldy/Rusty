@@ -780,6 +780,25 @@ fn draw_peaks_lcd(painter: &egui::Painter, rect: Rect, peaks: Option<&[f32]>, di
 
 // -------------------------------------------------------------- UI state
 
+/// One rendered frame's clipped pad hit geometry. Drop targeting only uses
+/// this snapshot while it still matches the immediately preceding rendered
+/// frame, live project/track/instrument/bank and detail geometry.
+#[derive(Clone, Debug)]
+struct PadDropGeometry {
+    pass_nr: u64,
+    generation: u64,
+    track: u64,
+    instrument_uid: u64,
+    bank: u8,
+    content_rect: Rect,
+    detail_height: f32,
+    detail_rect: Rect,
+    clip_rect: Rect,
+    visible_pad_rects: [Rect; DRUM_PADS],
+    #[cfg(test)]
+    test_fixture: bool,
+}
+
 struct DrumRackUi {
     track: Option<u64>,
     selected_pad: usize,
@@ -798,6 +817,11 @@ struct DrumRackUi {
     /// pointer routing.
     grid_id: Option<egui::Id>,
     pad_rects: [Rect; DRUM_PADS],
+    /// Last rendered visible pad drop geometry; cleared on absence/install.
+    pad_drop_geometry: Option<PadDropGeometry>,
+    /// Pad whose split-frame pointer press already counted navigation; a
+    /// later clicked() release on that same press must not double-count.
+    pointer_nav_press_pad: Option<usize>,
     /// Where the selected-pad editor was drawn, for the wide/narrow layout.
     editor_rect: Rect,
     /// The pad held by an audition key, so its release stops the note.
@@ -817,9 +841,45 @@ impl Default for DrumRackUi {
             keyboard_focus: false,
             grid_id: None,
             pad_rects: [Rect::NOTHING; DRUM_PADS],
+            pad_drop_geometry: None,
+            pointer_nav_press_pad: None,
             editor_rect: Rect::NOTHING,
             keyboard_audition: None,
         }
+    }
+}
+
+impl DrumRackUi {
+    fn clear_pad_drop_geometry(&mut self) {
+        self.pad_drop_geometry = None;
+    }
+
+    fn expire_pad_drop_geometry(&mut self, current_pass_nr: u64) {
+        if self
+            .pad_drop_geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry.pass_nr != current_pass_nr)
+        {
+            self.pad_drop_geometry = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn set_test_pad_rect(&mut self, pad: usize, rect: Rect) {
+        self.pad_rects[pad] = rect;
+        self.pad_drop_geometry = Some(PadDropGeometry {
+            pass_nr: 0,
+            generation: 0,
+            track: 0,
+            instrument_uid: 0,
+            bank: self.bank as u8,
+            content_rect: Rect::NOTHING,
+            detail_height: 0.0,
+            detail_rect: Rect::NOTHING,
+            clip_rect: Rect::NOTHING,
+            visible_pad_rects: self.pad_rects,
+            test_fixture: true,
+        });
     }
 }
 
@@ -1047,6 +1107,13 @@ impl Studio {
         self.restart_for_edit();
     }
 
+    /// Drop pad hit geometry that was not rendered by the current UI pass;
+    /// called at the end of a full app frame after the detail panel drew.
+    fn finish_drum_rack_frame(&mut self, ctx: &egui::Context) {
+        self.drum_ui
+            .expire_pad_drop_geometry(ctx.cumulative_pass_nr());
+    }
+
     /// Bottom-editor DEVICE tab: the selected MIDI track's native device.
     fn native_device_panel(&mut self, ui: &mut egui::Ui) {
         let track = self.selected_track.and_then(|id| {
@@ -1057,21 +1124,27 @@ impl Studio {
                 .map(|track| (track.id, track.kind))
         });
         let Some((track_id, kind)) = track else {
+            self.drum_ui.clear_pad_drop_geometry();
             ui.weak("select a midi track to see its device.");
             return;
         };
         if kind != TrackKind::Midi {
+            self.drum_ui.clear_pad_drop_geometry();
             ui.weak("native instruments live on midi tracks. select or add a midi track.");
             return;
         }
         self.native_instrument_automation_menu(ui, track_id);
         if self.native_device_of(track_id).is_some() {
+            self.drum_ui.clear_pad_drop_geometry();
             // PNO-1, EPN-1, SYN-1 or FM-1 (studio_native_devices.rs).
             egui::ScrollArea::both()
                 .id_salt(("builtin_device_scroll", track_id))
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.draw_native_device(ui));
             return;
+        }
+        if self.native_kind(track_id) != Some(NativeKind::DrumRack) {
+            self.drum_ui.clear_pad_drop_geometry();
         }
         egui::ScrollArea::both()
             .id_salt(("native_device_scroll", track_id))
@@ -1105,6 +1178,15 @@ impl Studio {
     }
 
     fn draw_drum_rack_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let instrument_uid = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == DRUM_RACK_BANK)
+            .map(|instrument| instrument.uid);
+        self.drum_ui.clear_pad_drop_geometry();
         let fallback = DrumRackState::default();
         let rack = self
             .project
@@ -1159,6 +1241,8 @@ impl Studio {
         let mut select: Option<usize> = None;
         let mut select_nav = false;
         let mut press_nav = false;
+        let mut click_nav = false;
+        let mut visible_pad_rects = [Rect::NOTHING; DRUM_PADS];
         let mut kit_choice: Option<Option<&'static daw_engine::drum_synth::FactoryKit>> = None;
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
@@ -1237,6 +1321,7 @@ impl Studio {
                 );
                 let grid_id = ui.id().with(("drum-pad-grid", track_id));
                 self.drum_ui.grid_id = Some(grid_id);
+                let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
                 // A real widget so the grid can own keyboard focus; the pads
                 // drawn over it take their own pointer hits first.
                 let grid_response = ui.interact(grid, grid_id, Sense::click());
@@ -1250,6 +1335,12 @@ impl Studio {
                     let response = ui.interact(rect, ui.id().with(("drum-pad", track_id, pad)),
                         Sense::click_and_drag());
                     self.drum_ui.pad_rects[pad] = rect;
+                    let visible = rect.intersect(clip_rect);
+                    visible_pad_rects[pad] = if visible.is_positive() {
+                        visible
+                    } else {
+                        Rect::NOTHING
+                    };
                     if response.is_pointer_button_down_on() {
                         grid_response.request_focus();
                     }
@@ -1268,17 +1359,24 @@ impl Studio {
                         _ => format!("pad {} · {name} · note {}. click to play and edit it. right-click to clear or mute.", pad + 1, info.note),
                     };
                     let response = response.on_hover_text(hover);
+                    let pressed_now = response.is_pointer_button_down_on()
+                        && ui.input(|input| {
+                            input.pointer.button_pressed(egui::PointerButton::Primary)
+                        });
                     if response.is_pointer_button_down_on() {
                         pad_down = true;
                         press = Some(pad);
-                        if ui.input(|input| {
-                            input.pointer.button_pressed(egui::PointerButton::Primary)
-                        }) {
+                        if pressed_now {
                             press_nav = true;
                         }
                     }
                     if response.clicked() {
                         select = Some(pad);
+                        if !pressed_now
+                            && self.drum_ui.pointer_nav_press_pad.take() != Some(pad)
+                        {
+                            click_nav = true;
+                        }
                     }
                     response.context_menu(|ui| { eg_menu_body(ui);
                         if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
@@ -1352,6 +1450,22 @@ impl Studio {
                             egui::Align2::RIGHT_CENTER, binding, eg_mono(8.5),
                             if is_selected { EG_VOID } else { EG_BONE.gamma_multiply(0.7) });
                     }
+                }
+                if let Some(instrument_uid) = instrument_uid {
+                    self.drum_ui.pad_drop_geometry = Some(PadDropGeometry {
+                        pass_nr: ui.ctx().cumulative_pass_nr(),
+                        generation: self.factory.previewer.clear_generation,
+                        track: track_id,
+                        instrument_uid,
+                        bank: bank as u8,
+                        content_rect: ui.ctx().content_rect(),
+                        detail_height: self.detail_height,
+                        detail_rect: self.detail_rect,
+                        clip_rect,
+                        visible_pad_rects,
+                        #[cfg(test)]
+                        test_fixture: false,
+                    });
                 }
 
                 // ---- audition map: the lower-left 3x3 plays from the keyboard
@@ -1525,19 +1639,23 @@ impl Studio {
         // ---- apply edits.
         if let Some(pad) = select {
             self.drum_ui.selected_pad = pad;
-            if select_nav {
+            if select_nav || click_nav {
                 self.note_pad_selection_navigation();
             }
         }
         if let Some(pad) = press {
             self.drum_ui.selected_pad = pad;
             if press_nav {
+                self.drum_ui.pointer_nav_press_pad = Some(pad);
                 self.note_pad_selection_navigation();
             }
             if self.drum_ui.pressed.is_none() {
                 let note = pads[pad].note;
                 self.drum_ui.pressed = self.start_audition_note_velocity(note, 110);
             }
+        }
+        if !ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary)) {
+            self.drum_ui.pointer_nav_press_pad = None;
         }
         if !pad_down
             && self.drum_ui.keyboard_audition.is_none()
@@ -1997,6 +2115,76 @@ mod drum_rack_ui_tests {
         assert_eq!(text, "s", "the text field receives the key");
         assert_eq!(studio.drum_ui.keyboard_audition, None);
         assert_eq!(studio.drum_ui.selected_pad, selected);
+    }
+
+    #[test]
+    fn batched_and_split_pad_clicks_count_once_while_held_pointer_does_not() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track = studio.selected_track.unwrap();
+        let draw = |studio: &mut Studio, events: Vec<Event>| -> egui::FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.draw_drum_rack_device(ui, track);
+                    });
+                },
+            )
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(&mut studio, vec![]);
+        let nav = |studio: &Studio| studio.library.pad_load.selection_nav;
+
+        // Split-frame press then release: exactly one navigation.
+        let pad3 = studio.drum_ui.pad_rects[3].center();
+        let before = nav(&studio);
+        let _ = draw(&mut studio, vec![Event::PointerMoved(pad3)]);
+        let _ = draw(&mut studio, vec![button(pad3, true)]);
+        assert_eq!(nav(&studio), before + 1, "split press counts once");
+        let _ = draw(&mut studio, vec![button(pad3, false)]);
+        assert_eq!(nav(&studio), before + 1, "split release does not double count");
+        assert_eq!(studio.drum_ui.selected_pad, 3);
+
+        // One-frame batched press+release: clicked() is true while
+        // is_pointer_button_down_on() is false; still counts once.
+        let pad5 = studio.drum_ui.pad_rects[5].center();
+        let before = nav(&studio);
+        let _ = draw(
+            &mut studio,
+            vec![
+                Event::PointerMoved(pad5),
+                button(pad5, true),
+                button(pad5, false),
+            ],
+        );
+        assert_eq!(nav(&studio), before + 1, "batched click counts once");
+        assert_eq!(studio.drum_ui.selected_pad, 5);
+
+        // Holding a press across frames is one press, not repeated clicks.
+        let before = nav(&studio);
+        let _ = draw(&mut studio, vec![Event::PointerMoved(pad5)]);
+        let _ = draw(&mut studio, vec![button(pad5, true)]);
+        assert_eq!(nav(&studio), before + 1);
+        let _ = draw(&mut studio, vec![]);
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(nav(&studio), before + 1, "held frames are not clicks");
+        let _ = draw(&mut studio, vec![button(pad5, false)]);
+        assert_eq!(nav(&studio), before + 1, "release does not recount held press");
     }
 
     #[test]

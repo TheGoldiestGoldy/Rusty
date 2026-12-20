@@ -263,11 +263,17 @@ impl Studio {
         let before = self.project.clone();
         let restored = self.history.step(&mut self.project, selection, redo);
         let Some(restored) = restored else { return };
+        let only_effect_params_differ = self.only_effect_params_differ(&before);
+        // Observe the outgoing pre-restore state even when no poll saw it
+        // (e.g. a rendered edit followed by Ctrl+Z), then the restored state.
+        // Multi-step History jumps repeat this per successful restore, so an
+        // intermediate state cannot be skipped by an equal final state. Only
+        // successful restores reach this point; no-op/refused paths return
+        // above and no History step is added.
+        let restored_project = std::mem::replace(&mut self.project, before);
+        self.sync_os_drop_lineage();
+        self.project = restored_project;
         self.restore_editor_selection(restored);
-        // Each successful restore observes delayed-drop targets immediately:
-        // a multi-step History jump can pass through a state and return to an
-        // equal one without a poll between steps, so the stale baseline epoch
-        // must advance before the next step restores.
         self.sync_os_drop_lineage();
         self.session_active.retain(|track,clip|
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
@@ -281,7 +287,7 @@ impl Studio {
         // The restored project's plug-in state is the truth now: values the
         // running workers moved must not be captured back over it.
         self.forget_moved_plugin_params();
-        if self.only_effect_params_differ(&before) {
+        if only_effect_params_differ {
             // Knob-only undo: the live banks and routes take the old
             // values, no rebuild.
             self.push_all_effect_params();

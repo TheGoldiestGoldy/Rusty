@@ -2410,20 +2410,75 @@ impl Studio {
         }
     }
 
-    /// Pointer pad target for an OS file drop onto the open DRUM RACK.
-    fn os_drop_pad_at(&self, ctx: &egui::Context) -> Option<(u64, daw_core::drum_rack::DrumBank, usize)> {
-        if self.detail != Detail::Channel {
+    /// Pointer pad target for an OS file drop onto the open DRUM RACK. The
+    /// hit geometry must come from the immediately preceding rendered frame,
+    /// use the current project generation/track/instrument/bank/detail layout
+    /// and be clipped to the actually visible widget. Missing/stale pointer
+    /// positions never target a pad.
+    fn os_drop_pad_at(
+        &mut self,
+        ctx: &egui::Context,
+        pointer: Option<Pos2>,
+    ) -> Option<(u64, daw_core::drum_rack::DrumBank, usize)> {
+        let Some(pointer) = pointer else {
+            self.drum_ui.clear_pad_drop_geometry();
+            return None;
+        };
+        if self.detail != Detail::Channel || self.master_selected() {
+            self.drum_ui.clear_pad_drop_geometry();
             return None;
         }
-        let pointer = ctx.input(|input| input.pointer.latest_pos())?;
-        let track = self.selected_track?;
-        if self.drum_ui.track != Some(track) || self.native_kind(track) != Some(NativeKind::DrumRack) {
+        let Some(track_id) = self.selected_track else {
+            self.drum_ui.clear_pad_drop_geometry();
+            return None;
+        };
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+            self.drum_ui.clear_pad_drop_geometry();
+            return None;
+        };
+        if track.kind != TrackKind::Midi
+            || self.drum_ui.track != Some(track_id)
+            || self.native_kind(track_id) != Some(NativeKind::DrumRack)
+            || (self.view == View::Arrangement && track.frozen.is_some())
+        {
+            self.drum_ui.clear_pad_drop_geometry();
             return None;
         }
-        let pad = self.drum_ui.pad_rects.iter().position(|rect| {
-            rect.width() > 0.0 && rect.height() > 0.0 && rect.contains(pointer)
-        })?;
-        Some((track, self.drum_ui.bank, pad))
+        let Some(instrument_uid) = track
+            .instrument
+            .as_ref()
+            .filter(|instrument| instrument.bank == DRUM_RACK_BANK)
+            .map(|instrument| instrument.uid)
+        else {
+            self.drum_ui.clear_pad_drop_geometry();
+            return None;
+        };
+        let bank = self.drum_ui.bank;
+        let geometry = self.drum_ui.pad_drop_geometry.as_ref()?;
+        #[cfg(test)]
+        if geometry.test_fixture {
+            let pad = self.drum_ui.pad_rects.iter().position(|rect| {
+                rect.width() > 0.0 && rect.height() > 0.0 && rect.contains(pointer)
+            })?;
+            return Some((track_id, bank, pad));
+        }
+        let valid = geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
+            && geometry.generation == self.factory.previewer.clear_generation
+            && geometry.track == track_id
+            && geometry.instrument_uid == instrument_uid
+            && geometry.bank == bank as u8
+            && geometry.content_rect == ctx.content_rect()
+            && (geometry.detail_height - self.detail_height).abs() <= 0.01
+            && geometry.detail_rect == self.detail_rect
+            && geometry.clip_rect.contains(pointer);
+        if !valid {
+            self.drum_ui.clear_pad_drop_geometry();
+            return None;
+        }
+        let pad = geometry.visible_pad_rects.iter().position(|rect| {
+            rect.is_positive() && rect.contains(pointer)
+        });
+        pad.map(|pad| (track_id, bank, pad))
     }
 
     fn current_sampler_state(&self, track_id: u64, instrument_uid: u64) -> Option<SamplerState> {
@@ -2439,13 +2494,16 @@ impl Studio {
     /// Sampler drop target for one OS path, resolved from geometry and the
     /// sampler's identity/state at drop time so a delayed classification
     /// cannot redirect the edit to another track or overwrite a later edit.
-    fn os_drop_sampler_target(&mut self, ctx: &egui::Context) -> Option<SamplerDropTarget> {
+    fn os_drop_sampler_target(
+        &mut self,
+        pointer: Option<Pos2>,
+    ) -> Option<SamplerDropTarget> {
         let rect = self.sampler_ui.drop_rect?;
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let pointer = pointer?;
         let track_id = self.selected_track?;
         if self.detail != Detail::Channel
             || self.native_kind(track_id) != Some(NativeKind::Sampler)
-            || !pointer.is_some_and(|pos| rect.contains(pos))
+            || !rect.contains(pointer)
         {
             return None;
         }
@@ -2461,7 +2519,7 @@ impl Studio {
             let zones = self
                 .sampler_ui
                 .zone_rect
-                .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
+                .is_some_and(|zone| zone.contains(pointer));
             (
                 instrument.uid,
                 instrument.sampler.clone().unwrap_or_default(),
@@ -2775,6 +2833,26 @@ impl Studio {
         }
     }
 
+    /// Native X11/winit 0.30 ignores XDND drag coordinates, so a drop frame
+    /// can carry no fresh pointer movement or a pointer left over from an
+    /// earlier cursor location. Only a same-frame PointerMoved position may
+    /// target pointer-dependent destinations (pad, sampler, library folder);
+    /// missing/stale positions fall back to unbound file import instead of
+    /// guessing a hidden or wrong target.
+    fn fresh_os_drop_pointer(ctx: &egui::Context) -> Option<Pos2> {
+        ctx.input(|input| {
+            let moved = input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerMoved(_)));
+            if !moved {
+                return None;
+            }
+            let pos = input.pointer.latest_pos()?;
+            (input.pointer.time_since_last_movement() <= 0.25).then_some(pos)
+        })
+    }
+
     /// OS file-manager drops (paths from egui/winit `text/uri-list` parsing),
     /// called as one multi-path batch from `Studio::update` `dropped_files`.
     /// Folder/file classification runs on one bounded `rusty-drop-classify`
@@ -2791,14 +2869,14 @@ impl Studio {
             self.status = format!("drop unavailable: {error}");
             return;
         }
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let pointer = Self::fresh_os_drop_pointer(ctx);
         let selection_nav = self.sync_pad_selection_navigation();
         let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
         // MIDI paths route before pad samples, so a MIDI-only drop must not
         // capture or block the pad beneath the pointer. Non-MIDI drops still
         // capture pad geometry so unsupported files are refused in place.
         let pad_geometry = if has_non_midi {
-            self.os_drop_pad_at(ctx)
+            self.os_drop_pad_at(ctx, pointer)
         } else {
             None
         };
@@ -2822,7 +2900,7 @@ impl Studio {
             }
         });
         let sampler = if has_non_midi {
-            self.os_drop_sampler_target(ctx)
+            self.os_drop_sampler_target(pointer)
         } else {
             None
         };
@@ -2926,6 +3004,12 @@ impl Studio {
         let mut sampler_allowed: Option<bool> = None;
         let mut audio_allowed: Option<bool> = None;
         let mut audio_new_track: Option<u64> = None;
+        // A successful MIDI import in this batch selects the new MIDI track
+        // and opens Detail::Clip. Preserve the old synchronous sequential loop:
+        // non-MIDI paths after it no longer target the pre-drop sampler/pad or
+        // captured existing audio track and fall through to the new-audio-track
+        // route instead.
+        let mut midi_import_changed_ui = false;
         for (path, is_dir) in result.entries {
             if is_dir {
                 if result.context.over_library {
@@ -2960,10 +3044,15 @@ impl Studio {
                 let previous_view = self.view;
                 let view_changed = previous_view != view;
                 let next_id_before = self.next_id;
+                let selected_before = self.selected_track;
+                let detail_before = self.detail;
                 let before_tempo = self.current_midi_tempo_meter_state();
                 self.view = view;
                 self.import_midi_file(&path, None);
                 let imported = self.next_id != next_id_before;
+                if self.selected_track != selected_before || self.detail != detail_before {
+                    midi_import_changed_ui = true;
+                }
                 let after_tempo = self.current_midi_tempo_meter_state();
                 if after_tempo != before_tempo {
                     self.library.pad_load.lineage.record_midi_managed(
@@ -2978,7 +3067,9 @@ impl Studio {
                 }
                 continue;
             }
-            if let Some(target) = &result.context.sampler {
+            if !midi_import_changed_ui
+                && let Some(target) = &result.context.sampler
+            {
                 let allowed = if let Some(allowed) = sampler_allowed {
                     allowed
                 } else {
@@ -3016,7 +3107,9 @@ impl Studio {
                 }
                 continue;
             }
-            if let Some(intent) = result.context.pad.clone() {
+            if !midi_import_changed_ui
+                && let Some(intent) = result.context.pad.clone()
+            {
                 match intent {
                     PadDropIntent::Unavailable(message) => {
                         self.status = message.into();
@@ -3066,7 +3159,12 @@ impl Studio {
                 }
                 continue;
             }
-            match &result.context.audio {
+            let audio_intent = if midi_import_changed_ui {
+                AudioDropIntent::NewTrack
+            } else {
+                result.context.audio.clone()
+            };
+            match &audio_intent {
                 AudioDropIntent::ExistingTrack {
                     track,
                     snapshot,
@@ -3523,8 +3621,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] =
-            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
     }
 
@@ -3912,7 +4009,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(drum_track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[2] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(2, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let tracks_before = studio.project.tracks.len();
         let _ = ctx.run(egui::RawInput {
@@ -4355,7 +4452,7 @@ mod library_dnd_tests {
             let (mut studio, track, drum_dir) = drum_rack_studio("invalid-drop");
             studio.detail = Detail::Channel;
             studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-            studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
             let before = studio.project.clone();
             let _ = ctx.run(egui::RawInput {
@@ -5012,7 +5109,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5174,7 +5271,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5205,7 +5302,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::B;
-        studio.drum_ui.pad_rects[2] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(2, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5249,7 +5346,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5470,8 +5567,8 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[1] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
-        studio.drum_ui.pad_rects[2] = Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(1, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
+        studio.drum_ui.set_test_pad_rect(2, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5930,7 +6027,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5972,7 +6069,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -6014,7 +6111,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -6061,8 +6158,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] =
-            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
 
@@ -6139,10 +6235,8 @@ mod library_dnd_tests {
             studio.detail = Detail::Channel;
             studio.drum_ui.track = Some(track);
             studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-            studio.drum_ui.pad_rects[3] =
-                Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
-            studio.drum_ui.pad_rects[5] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
+            studio.drum_ui.set_test_pad_rect(5, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.library.panel =
                 Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
             let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
@@ -6245,10 +6339,8 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] =
-            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
-        studio.drum_ui.pad_rects[5] =
-            Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
+        studio.drum_ui.set_test_pad_rect(5, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
         studio.library.pad_load.worker = Some(pad_worker);
@@ -7923,8 +8015,7 @@ mod library_dnd_tests {
             write_test_wav(&a, 2_400, 48_000);
             write_test_wav(&b, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
@@ -8300,8 +8391,7 @@ mod library_dnd_tests {
             write_test_wav(&feed, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
             for pad in 0..DRUM_PADS {
-                studio.drum_ui.pad_rects[pad] =
-                    Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+                studio.drum_ui.set_test_pad_rect(pad, Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0)));
             }
             let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
@@ -8805,8 +8895,7 @@ mod library_dnd_tests {
         fs::create_dir_all(&drop_dir).unwrap();
         prepare_pad_drop_ui(&mut studio, track);
         for pad in 0..DRUM_PADS {
-            studio.drum_ui.pad_rects[pad] =
-                Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+            studio.drum_ui.set_test_pad_rect(pad, Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0)));
         }
         let pos_a3 = Pos2::new(3.0 * 20.0 + 5.0, 55.0);
         let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
@@ -8827,8 +8916,7 @@ mod library_dnd_tests {
         studio.history_step(false);
         prepare_pad_drop_ui(&mut studio, track);
         for pad in 0..DRUM_PADS {
-            studio.drum_ui.pad_rects[pad] =
-                Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+            studio.drum_ui.set_test_pad_rect(pad, Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0)));
         }
 
         // Admit newer OS B on restored A3; release old stale A first so its
@@ -8906,8 +8994,7 @@ mod library_dnd_tests {
             write_test_wav(&a3, 2_400, 48_000);
             write_test_wav(&a4, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.drum_ui.selected_pad = 2;
             let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
                 barrier_pad_worker();
@@ -9019,8 +9106,7 @@ mod library_dnd_tests {
             write_test_wav(&x, 2_400, 48_000);
             write_test_wav(&y, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.drum_ui.selected_pad = 2;
             let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
                 barrier_pad_worker();
@@ -9326,8 +9412,7 @@ mod library_dnd_tests {
             write_test_wav(&x, 2_400, 48_000);
             fs::write(&mid, midi_bytes).unwrap();
             prepare_pad_drop_ui(&mut studio, track);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.drum_ui.selected_pad = 2;
             let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
                 barrier_pad_worker();
@@ -9392,8 +9477,7 @@ mod library_dnd_tests {
             studio.load_native_device(Some(track_two), DRUM_RACK_BANK);
             studio.selected_track = Some(track_one);
             prepare_pad_drop_ui(&mut studio, track_one);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
                 barrier_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
@@ -9480,8 +9564,7 @@ mod library_dnd_tests {
         write_test_wav(&drop_a4, 2_400, 48_000);
         write_test_wav(&manual_a4, 2_400, 48_000);
         prepare_pad_drop_ui(&mut studio, track);
-        studio.drum_ui.pad_rects[4] =
-            Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.drum_ui.selected_pad = 2;
         let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
         studio.library.pad_load.worker = Some(pad_worker);
@@ -9980,8 +10063,7 @@ mod library_dnd_tests {
             write_test_wav(&x, 2_400, 48_000);
             write_test_wav(&y, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            studio.drum_ui.pad_rects[4] =
-                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.set_test_pad_rect(4, Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0)));
             studio.drum_ui.selected_pad = 5;
             let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
                 barrier_pad_worker();
@@ -11427,8 +11509,7 @@ mod library_dnd_tests {
         studio.view = View::Arrangement;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] =
-            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let drop_ctx = eg_test_context();
         send_drop_at(&mut studio, &drop_ctx, Pos2::new(30.0, 20.0), y_path.clone());
@@ -11618,8 +11699,7 @@ mod library_dnd_tests {
         studio.detail = Detail::Channel;
         studio.drum_ui.track = Some(track);
         studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
-        studio.drum_ui.pad_rects[3] =
-            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.set_test_pad_rect(3, Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0)));
         studio.drum_ui.selected_pad = 3;
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
@@ -12158,73 +12238,270 @@ mod library_dnd_tests {
         assert!(studio.midi_connections.is_empty());
     }
 
-    #[test]
-    fn full_frame_desktop_os_drop_routes_sampler_target_through_classifier() {
-        let ctx = eg_test_context();
-        let dir = std::env::temp_dir().join(format!(
-            "rusty-460-desktop-sampler-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let _scratch = ScratchDir(dir.clone());
-        let wav = dir.join("sampler-drop.wav");
-        write_test_wav(&wav, 2_400, 48_000);
-        let (mut studio, track_id) = sampler_drop_studio();
-        studio.midi_last_scan = Some(Instant::now());
-        studio.midi_ports.clear();
-        studio.history = ProjectHistory::new(&studio.project);
-        let mut frame = eframe::Frame::_new_kittest();
+    fn full_frame_sampler_geometry(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+    ) -> (Rect, Rect) {
         studio.midi_last_scan = Some(Instant::now());
         let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
+            eframe::App::update(studio, ctx, frame)
         });
         let drop_rect = studio
             .sampler_ui
             .drop_rect
             .expect("full-frame sampler panel exposes drop geometry");
-        let pos = drop_rect.center();
-        let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(pos)]);
-        raw.dropped_files = vec![egui::DroppedFile {
-            path: Some(wav.clone()),
-            ..Default::default()
-        }];
-        studio.midi_last_scan = Some(Instant::now());
-        let _ = ctx.run(raw, |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
-        });
+        let zone_rect = studio
+            .sampler_ui
+            .zone_rect
+            .expect("full-frame empty sampler still draws its zone map");
+        (drop_rect, zone_rect)
+    }
+
+    fn sampler_base_point(drop_rect: Rect, zone_rect: Rect) -> Pos2 {
+        for row in 0..12 {
+            for col in 0..12 {
+                let pos = drop_rect.min
+                    + Vec2::new(
+                        drop_rect.width() * (col as f32 + 0.5) / 12.0,
+                        drop_rect.height() * (row as f32 + 0.5) / 12.0,
+                    );
+                if drop_rect.contains(pos) && !zone_rect.contains(pos) {
+                    return pos;
+                }
+            }
+        }
+        panic!("sampler panel has an area outside its zone map: {drop_rect:?} {zone_rect:?}");
+    }
+
+    fn pump_full_frame_until(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+        mut done: impl FnMut(&Studio) -> bool,
+    ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                eframe::App::update(studio, ctx, frame)
             });
-            let loaded = studio
+            if done(studio) && os_drop_idle(studio) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "full-frame OS drop did not settle: {}",
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn full_frame_sampler_base_drop_stays_unchanged_until_blocked_classifier_releases() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-sampler-base-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let base_wav = dir.join("sampler-base.wav");
+        let zone_wav = dir.join("sampler-zone.wav");
+        write_test_wav(&base_wav, 2_400, 48_000);
+        write_test_wav(&zone_wav, 2_400, 48_000);
+        let (mut studio, track_id) = sampler_drop_studio();
+        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_ports.clear();
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let base_pos = sampler_base_point(drop_rect, zone_rect);
+        assert!(!zone_rect.contains(base_pos));
+        let before = studio.project.clone();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(base_pos)]);
+        raw.dropped_files = vec![egui::DroppedFile {
+            path: Some(base_wav.clone()),
+            ..Default::default()
+        }];
+        studio.midi_last_scan = Some(Instant::now());
+        let started = Instant::now();
+        let _ = ctx.run(raw, |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(studio.project, before, "sampler base drop cannot mutate before classification");
+        assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), base_wav);
+        release_tx.send(()).unwrap();
+        pump_full_frame_until(&ctx, &mut studio, &mut frame, |studio| {
+            let sampler = studio
                 .project
                 .tracks
                 .iter()
                 .find(|track| track.id == track_id)
                 .and_then(|track| track.instrument.as_ref())
                 .and_then(|instrument| instrument.sampler.as_ref())
-                .is_some_and(|sampler| {
-                    sampler.sample == Some(SampleRef::File { path: wav.clone() })
-                        || sampler
-                            .zones
-                            .iter()
-                            .any(|zone| zone.sample == SampleRef::File { path: wav.clone() })
-                });
-            if loaded && os_drop_idle(&studio) {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "full-frame sampler drop did not settle: {}",
-                studio.status
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+                .unwrap();
+            sampler.sample == Some(SampleRef::File { path: base_wav.clone() })
+        });
+        let sampler = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .unwrap();
+        assert_eq!(
+            sampler.sample,
+            Some(SampleRef::File { path: base_wav }),
+            "base drop sets exact sampler sample"
+        );
+        assert!(
+            sampler.zones.is_empty(),
+            "base drop must not create zones: {:?}",
+            sampler.zones
+        );
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.midi_connections.is_empty());
+        drop(release_tx);
+    }
+
+    #[test]
+    fn full_frame_sampler_zone_drop_stays_unchanged_until_blocked_classifier_releases() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-sampler-zone-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let zone_wav = dir.join("sampler-zone.wav");
+        write_test_wav(&zone_wav, 48_000, 48_000);
+        let (mut studio, track_id) = sampler_drop_studio();
+        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_ports.clear();
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let (_drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let zone_pos = zone_rect.center();
+        let before = studio.project.clone();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(zone_pos)]);
+        raw.dropped_files = vec![egui::DroppedFile {
+            path: Some(zone_wav.clone()),
+            ..Default::default()
+        }];
+        studio.midi_last_scan = Some(Instant::now());
+        let started = Instant::now();
+        let _ = ctx.run(raw, |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(studio.project, before, "sampler zone drop cannot mutate before classification");
+        assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), zone_wav);
+        release_tx.send(()).unwrap();
+        pump_full_frame_until(&ctx, &mut studio, &mut frame, |studio| {
+            sampler_zones(studio, track_id) == vec![SampleRef::File { path: zone_wav.clone() }]
+        });
+        let sampler = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .unwrap();
+        assert_eq!(
+            sampler.zones.iter().map(|zone| zone.sample.clone()).collect::<Vec<_>>(),
+            vec![SampleRef::File { path: zone_wav }],
+            "zone drop adds exactly one zone with the exact path"
+        );
+        assert_eq!(sampler.sample, None, "zone drop must not replace the base sample");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.midi_connections.is_empty());
+        drop(release_tx);
+    }
+
+    #[test]
+    fn full_frame_midi_first_mixed_batch_keeps_old_sequential_sampler_behavior() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-midi-first-mixed-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let midi = dir.join("first.mid");
+        let wav = dir.join("second-base.wav");
+        let source = Studio::with_sample_rate(48_000);
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track_id) = sampler_drop_studio();
+        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_ports.clear();
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let base_pos = sampler_base_point(drop_rect, zone_rect);
+        let before = studio.project.clone();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(base_pos)]);
+        raw.dropped_files = vec![
+            egui::DroppedFile {
+                path: Some(midi.clone()),
+                ..Default::default()
+            },
+            egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            },
+        ];
+        studio.midi_last_scan = Some(Instant::now());
+        let _ = ctx.run(raw, |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(studio.project, before);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        release_tx.send(()).unwrap();
+        pump_full_frame_until(&ctx, &mut studio, &mut frame, |studio| {
+            studio.project.tracks.iter().any(|track| {
+                track.kind == TrackKind::Audio
+                    && track_clip_sources(studio, track.id) == vec![wav.clone()]
+            })
+        });
+        let sampler = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .unwrap();
+        assert_eq!(sampler.sample, None, "MIDI-first batch must not target sampler after MIDI changes detail");
+        assert!(sampler.zones.is_empty(), "MIDI-first batch must not add sampler zones");
+        assert!(
+            studio.project.tracks.iter().any(|track| {
+                track.id != track_id
+                    && track.kind == TrackKind::Audio
+                    && track_clip_sources(&studio, track.id) == vec![wav.clone()]
+            }),
+            "WAV after MIDI import follows old sequential new-audio-track path: {}",
+            studio.status
+        );
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.midi_connections.is_empty());
+        drop(release_tx);
     }
 
     #[test]
@@ -12324,5 +12601,871 @@ mod library_dnd_tests {
         assert!(studio.mastering.active.is_some());
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.midi_connections.is_empty());
+    }
+
+    #[test]
+    fn history_restore_observes_rendered_outgoing_edit_before_next_poll() {
+        fn text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+            let mut found = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.pos + text.galley.size() / 2.0);
+                    }
+                    egui::epaint::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+
+        for held_decoder in [false, true] {
+            for use_jump in [false, true] {
+                let tag = format!(
+                    "history-rendered-outgoing-{}-{}",
+                    if held_decoder { "decoder" } else { "classifier" },
+                    if use_jump { "jump" } else { "step" }
+                );
+                let ctx = eg_test_context();
+                let (mut studio, track, dir) = drum_rack_studio(&tag);
+                let _scratch = ScratchDir(dir.clone());
+                studio.midi_last_scan = Some(Instant::now());
+                let old_path = dir.join("old-kick.wav");
+                let x_path = dir.join("incoming-x.wav");
+                write_test_wav(&old_path, 2_400, 48_000);
+                write_test_wav(&x_path, 2_400, 48_000);
+                let old_ref = SampleRef::File {
+                    path: old_path.clone(),
+                };
+                let x_ref = SampleRef::File { path: x_path.clone() };
+                studio.history = ProjectHistory::new(&studio.project);
+                studio.soundfont_rebuild_pending = false;
+                studio.view = View::Arrangement;
+                studio.detail = Detail::Channel;
+                studio.drum_ui.track = Some(track);
+                studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+                studio.drum_ui.selected_pad = 3;
+                let draw = |studio: &mut Studio, events: Vec<egui::Event>| -> egui::FullOutput {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(1400.0, 900.0),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                studio.draw_drum_rack_device(ui, track);
+                            });
+                        },
+                    )
+                };
+                let initial = draw(&mut studio, Vec::new());
+                let clear = text_centers(&initial, "CLEAR")[0];
+                let pad_center = studio.drum_ui.pad_rects[3].center();
+                let mut pad_release_tx = None;
+                let mut pad_done_rx = None;
+                let mut classifier_release_tx = None;
+                if held_decoder {
+                    let (worker, entered_rx, release_tx, done_rx) = barrier_pad_worker();
+                    studio.library.pad_load.worker = Some(worker);
+                    studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                        track,
+                        bank: daw_core::drum_rack::DrumBank::A,
+                        pad: 3,
+                    });
+                    assert!(
+                        studio.apply_hot_swap_item(&LibraryItem::Sample(x_path.clone()))
+                    );
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("decoder for A entered while pending");
+                    pad_release_tx = Some(release_tx);
+                    pad_done_rx = Some(done_rx);
+                } else {
+                    let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(1400.0, 900.0),
+                            )),
+                            events: vec![egui::Event::PointerMoved(pad_center)],
+                            ..Default::default()
+                        },
+                        |ctx| studio.handle_os_drop(ctx, vec![x_path.clone()]),
+                    );
+                    assert_eq!(
+                        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        x_path,
+                        "classifier for A held"
+                    );
+                    classifier_release_tx = Some(release_tx);
+                }
+                // Real rendered CLEAR-pad edit A -> B after admission, before
+                // any poll observes the outgoing project state.
+                let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = draw(&mut studio, vec![egui::Event::PointerMoved(clear)]);
+                let _ = draw(&mut studio, vec![button(clear, true)]);
+                let _ = draw(&mut studio, vec![button(clear, false)]);
+                for _ in 0..2 {
+                    if pad_sample(&studio, track, 3).is_none() {
+                        break;
+                    }
+                    let _ = draw(&mut studio, Vec::new());
+                }
+                assert_eq!(
+                    pad_sample(&studio, track, 3),
+                    None,
+                    "rendered CLEAR edit changed pad A to B"
+                );
+                observe_swap(&mut studio);
+                assert_eq!(studio.history.position(), 1);
+                if use_jump {
+                    studio.history_jump_to(0);
+                } else {
+                    studio.history_step(false);
+                }
+                assert_eq!(studio.history.position(), 0);
+                let restored = studio.project.clone();
+                assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+                if held_decoder {
+                    pad_release_tx.take().unwrap().send(()).unwrap();
+                    pad_done_rx
+                        .take()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("pending decoder result delivered after Undo");
+                    studio.poll_factory(&ctx);
+                    assert_eq!(
+                        studio.project, restored,
+                        "stale decoder must not overwrite restored pad after rendered edit {tag}"
+                    );
+                    assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+                    assert!(
+                        studio
+                            .status
+                            .contains("pad unchanged: target changed while loading"),
+                        "{tag}: {}",
+                        studio.status
+                    );
+                } else {
+                    classifier_release_tx.take().unwrap().send(()).unwrap();
+                    pump_os_drop(&mut studio, &ctx, os_drop_idle);
+                    assert_eq!(
+                        studio.project, restored,
+                        "stale classifier must not overwrite restored pad after rendered edit {tag}"
+                    );
+                    assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+                    assert!(
+                        studio
+                            .status
+                            .contains("drop ignored: pad target changed while classifying"),
+                        "{tag}: {}",
+                        studio.status
+                    );
+                }
+                assert!(
+                    !studio.project
+                        .tracks
+                        .iter()
+                        .flat_map(|track| track.all_clips())
+                        .any(|clip| matches!(
+                            &clip.kind,
+                            ClipKind::Midi(midi)
+                                if midi.notes.iter().any(|note| note.pitch == 63)
+                        )),
+                    "no unrelated pad mutation"
+                );
+                let _ = x_ref;
+            }
+        }
+    }
+
+    #[test]
+    fn batched_and_split_same_pad_click_each_count_once_with_held_old_drop() {
+        let ctx = eg_test_context();
+        for batched in [true, false] {
+            let tag = if batched { "batched" } else { "split" };
+            let (mut studio, track, dir) = drum_rack_studio(&format!("held-pad-click-{tag}"));
+            let _scratch = ScratchDir(dir.clone());
+            studio.midi_last_scan = Some(Instant::now());
+            let x_path = dir.join("held-old-drop.wav");
+            write_test_wav(&x_path, 2_400, 48_000);
+            let x_ref = SampleRef::File { path: x_path.clone() };
+            studio.view = View::Arrangement;
+            studio.detail = Detail::Channel;
+            studio.drum_ui.track = Some(track);
+            studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+            studio.drum_ui.selected_pad = 4;
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.soundfont_rebuild_pending = false;
+            let draw = |studio: &mut Studio, events: Vec<egui::Event>| -> egui::FullOutput {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1400.0, 900.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            studio.draw_drum_rack_device(ui, track);
+                        });
+                    },
+                )
+            };
+            let initial = draw(&mut studio, Vec::new());
+            let pad3 = studio.drum_ui.pad_rects[3].center();
+            let pad4 = studio.drum_ui.pad_rects[4].center();
+            let nav_before_drop = studio.library.pad_load.selection_nav;
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 900.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(pad3)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    studio.handle_os_drop(ctx, vec![x_path.clone()]);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.draw_drum_rack_device(ui, track);
+                    });
+                },
+            );
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), x_path);
+            assert_eq!(studio.drum_ui.selected_pad, 4);
+            let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            if batched {
+                let _ = draw(
+                    &mut studio,
+                    vec![
+                        egui::Event::PointerMoved(pad4),
+                        button(pad4, true),
+                        button(pad4, false),
+                    ],
+                );
+                assert_eq!(
+                    studio.library.pad_load.selection_nav,
+                    nav_before_drop + 1,
+                    "one-frame batched same-pad click counts once"
+                );
+            } else {
+                let _ = draw(&mut studio, vec![egui::Event::PointerMoved(pad4)]);
+                let _ = draw(&mut studio, vec![button(pad4, true)]);
+                assert_eq!(
+                    studio.library.pad_load.selection_nav,
+                    nav_before_drop + 1,
+                    "split-frame press counts once"
+                );
+                let _ = draw(&mut studio, vec![button(pad4, false)]);
+                assert_eq!(
+                    studio.library.pad_load.selection_nav,
+                    nav_before_drop + 1,
+                    "split-frame release does not double-count"
+                );
+            }
+            let _ = initial;
+            assert_eq!(studio.drum_ui.selected_pad, 4);
+            release_tx.send(()).unwrap();
+            pump_os_drop(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, 3) == Some(x_ref.clone())
+            });
+            assert_eq!(
+                studio.drum_ui.selected_pad, 4,
+                "same-pad {tag} click must prevent earlier held drop selecting elsewhere"
+            );
+            assert_eq!(pad_sample(&studio, track, 3), Some(x_ref));
+            drop(release_tx);
+        }
+    }
+
+    fn geometry_drum_rack_studio(tag: &str) -> (Studio, u64, PathBuf) {
+        let (mut studio, track, dir) = drum_rack_studio(tag);
+        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_ports.clear();
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Channel;
+        studio.detail_height = 560.0;
+        studio.selected_track = Some(track);
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.selected_pad = 3;
+        (studio, track, dir)
+    }
+
+    fn full_frame_geometry_render(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+        events: Vec<egui::Event>,
+        screen: Vec2,
+    ) {
+        let mut raw = full_frame_raw(events);
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, screen));
+        studio.midi_last_scan = Some(Instant::now());
+        let _ = ctx.run(raw, |ctx| {
+            eframe::App::update(studio, ctx, frame)
+        });
+    }
+
+    #[test]
+    fn full_frame_visible_pad_drop_is_nonblocking_and_targets_the_pad() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-visible-pad-geometry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("visible-pad.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) = geometry_drum_rack_studio("visible-pad-geom");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let old_pad = pad_sample(&studio, track, 3);
+        let mut frame = eframe::Frame::_new_kittest();
+        full_frame_geometry_render(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            Vec::new(),
+            Vec2::new(1600.0, 1000.0),
+        );
+        let pad_rect = studio.drum_ui.pad_rects[3];
+        assert!(pad_rect.is_positive(), "full frame laid out the pad grid");
+        let center = pad_rect.center();
+        assert!(
+            studio.detail_rect.contains(center),
+            "default geometry fixture must expose the target pad: rect {pad_rect:?} detail {:?}",
+            studio.detail_rect
+        );
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+        raw.dropped_files = vec![egui::DroppedFile {
+            path: Some(wav.clone()),
+            ..Default::default()
+        }];
+        studio.midi_last_scan = Some(Instant::now());
+        let started = Instant::now();
+        let _ = ctx.run(raw, |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert!(started.elapsed() < Duration::from_millis(400));
+        assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
+        assert_eq!(pad_sample(&studio, track, 3), old_pad);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            if pad_sample(&studio, track, 3) == Some(SampleRef::File { path: wav.clone() })
+                && os_drop_idle(&studio)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "visible pad drop did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: wav }),
+            "visible rendered pad receives the drop"
+        );
+        drop(release_tx);
+    }
+
+    #[test]
+    fn hidden_clipped_resized_or_replaced_pad_geometry_never_mutates_pad() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-hidden-pad-geometry-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("hidden-pad.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+
+        // Freeze the Arrangement track after rendering the rack.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("hidden-pad-freeze");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let mut frame = eframe::Frame::_new_kittest();
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            let center = studio.drum_ui.pad_rects[3].center();
+            studio.project.track_mut(track).unwrap().frozen = Some(daw_core::FrozenRender {
+                path: dir.join("freeze.wav"),
+                frames: 48_000,
+            });
+            let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+            raw.dropped_files = vec![egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            }];
+            studio.midi_last_scan = Some(Instant::now());
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                full_frame_geometry_render(
+                    &ctx,
+                    &mut studio,
+                    &mut frame,
+                    Vec::new(),
+                    Vec2::new(1600.0, 1000.0),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "frozen Arrangement track must not mutate hidden pad"
+            );
+        }
+
+        // Collapse the detail panel so the pad grid is clipped away, then drop
+        // at the former rendered pad position.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("hidden-pad-clipped");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let mut frame = eframe::Frame::_new_kittest();
+            studio.detail_height = 180.0;
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            let raw_rect = studio.drum_ui.pad_rects[3];
+            let center = raw_rect.center();
+            assert!(
+                !studio.detail_rect.contains(center),
+                "small detail panel clips target pad: rect {raw_rect:?} detail {:?}",
+                studio.detail_rect
+            );
+            let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+            raw.dropped_files = vec![egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            }];
+            studio.midi_last_scan = Some(Instant::now());
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                full_frame_geometry_render(
+                    &ctx,
+                    &mut studio,
+                    &mut frame,
+                    Vec::new(),
+                    Vec2::new(1600.0, 1000.0),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "clipped hidden pad must not be hit"
+            );
+        }
+
+        // Resize window before a drop without re-rendering the rack at the new size.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("hidden-pad-resize");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let mut frame = eframe::Frame::_new_kittest();
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            let center = studio.drum_ui.pad_rects[3].center();
+            let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0)));
+            raw.dropped_files = vec![egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            }];
+            studio.midi_last_scan = Some(Instant::now());
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                full_frame_geometry_render(
+                    &ctx,
+                    &mut studio,
+                    &mut frame,
+                    Vec::new(),
+                    Vec2::new(900.0, 600.0),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "stale geometry after resize must not hit pad"
+            );
+        }
+
+        // Project replacement with reused track/instrument IDs must clear geometry.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("hidden-pad-install");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let mut frame = eframe::Frame::_new_kittest();
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            let center = studio.drum_ui.pad_rects[3].center();
+            let mut replacement = studio.project.clone();
+            replacement.name = "Geometry Replacement".into();
+            studio.install_project_at(None, replacement.clone(), HashMap::new(), Vec::new());
+            assert!(
+                studio.drum_ui.pad_drop_geometry.is_none(),
+                "project install clears cached pad drop geometry"
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "replacement begins with the same pad state"
+            );
+            let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+            raw.dropped_files = vec![egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            }];
+            studio.midi_last_scan = Some(Instant::now());
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                full_frame_geometry_render(
+                    &ctx,
+                    &mut studio,
+                    &mut frame,
+                    Vec::new(),
+                    Vec2::new(1600.0, 1000.0),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "stale geometry from previous project must not mutate replacement pad"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_or_scroll_clipped_pad_geometry_is_cleared_or_rejected() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-absent-clipped-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("absent-or-clipped.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+
+        // Absence: switching away from CHANNEL stops rendering the rack and
+        // clears the previous frame's geometry at frame end.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("absent-pad-geom");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let mut frame = eframe::Frame::_new_kittest();
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            let center = studio.drum_ui.pad_rects[3].center();
+            assert!(studio.drum_ui.pad_drop_geometry.is_some());
+            studio.detail = Detail::Clip;
+            full_frame_geometry_render(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                Vec2::new(1600.0, 1000.0),
+            );
+            assert!(
+                studio.drum_ui.pad_drop_geometry.is_none(),
+                "a frame without the rack clears cached hit geometry"
+            );
+            let mut raw = full_frame_raw(vec![egui::Event::PointerMoved(center)]);
+            raw.dropped_files = vec![egui::DroppedFile {
+                path: Some(wav.clone()),
+                ..Default::default()
+            }];
+            studio.midi_last_scan = Some(Instant::now());
+            let _ = ctx.run(raw, |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                full_frame_geometry_render(
+                    &ctx,
+                    &mut studio,
+                    &mut frame,
+                    Vec::new(),
+                    Vec2::new(1600.0, 1000.0),
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "absent CHANNEL view must not mutate hidden pad"
+            );
+        }
+
+        // Scroll-clipped viewport: the pad widget lies at raw coordinates
+        // outside the ScrollArea clip; only visible intersections are drops.
+        {
+            let (mut studio, track, drum_dir) =
+                geometry_drum_rack_studio("scroll-clipped-pad");
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(600.0, 320.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("scroll_clip_drop_fixture")
+                            .max_width(260.0)
+                            .max_height(120.0)
+                            .scroll_offset(Vec2::new(0.0, 160.0))
+                            .show(ui, |ui| {
+                                studio.draw_drum_rack_device(ui, track);
+                            });
+                    });
+                },
+            );
+            let raw_rect = studio.drum_ui.pad_rects[3];
+            let visible = studio
+                .drum_ui
+                .pad_drop_geometry
+                .as_ref()
+                .expect("scroll-clipped rack rendered geometry")
+                .visible_pad_rects[3];
+            let raw_center = raw_rect.center();
+            assert!(
+                raw_rect.is_positive()
+                    && (!visible.is_positive() || !visible.contains(raw_center)),
+                "pad 3 must be clipped or hidden in the scroll viewport: raw {raw_rect:?} visible {visible:?}"
+            );
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(600.0, 320.0),
+                    )),
+                    events: vec![egui::Event::PointerMoved(raw_center)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]),
+            );
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !os_drop_idle(&studio) && Instant::now() < deadline {
+                studio.poll_factory(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "clipped-away raw pad rect portion must not target hidden pad"
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "scroll-clipped drop cannot alter previous project pad"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_stale_pointer_never_targets_pad_sampler_or_library() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-stale-pointer-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("stale-pointer.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let folder = dir.join("stale-folder");
+        fs::create_dir_all(&folder).unwrap();
+
+        // Stale pointer over a drum pad: the cursor was at the pad center on a
+        // previous frame, but the drop frame carries no pointer movement.
+        let (mut studio, track, drum_dir) = drum_rack_studio("stale-pad");
+        let _drum_scratch = ScratchDir(drum_dir.clone());
+        let old_pad = pad_sample(&studio, track, 3);
+        prepare_pad_drop_ui(&mut studio, track);
+        let pad_pos = Pos2::new(30.0, 20.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![egui::Event::PointerMoved(pad_pos)],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![],
+                ..Default::default()
+            },
+            |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]),
+        );
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            old_pad,
+            "stale pointer must not target a drum pad"
+        );
+        assert!(studio.library.pad_load.pending.is_none());
+
+        // Missing pointer (never moved into the window) behaves the same.
+        let (mut missing_pointer, missing_track, missing_dir) =
+            drum_rack_studio("missing-pointer-pad");
+        let _missing_scratch = ScratchDir(missing_dir);
+        let missing_old = pad_sample(&missing_pointer, missing_track, 3);
+        prepare_pad_drop_ui(&mut missing_pointer, missing_track);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![],
+                ..Default::default()
+            },
+            |ctx| missing_pointer.handle_os_drop(ctx, vec![wav.clone()]),
+        );
+        pump_os_drop(&mut missing_pointer, &ctx, os_drop_idle);
+        assert_eq!(
+            pad_sample(&missing_pointer, missing_track, 3),
+            missing_old,
+            "missing pointer must not target a drum pad"
+        );
+
+        // Stale pointer over the sampler panel.
+        let (mut sampler, sampler_track) = sampler_drop_studio();
+        let sampler_before = sampler.project.tracks.iter().find(|t| t.id == sampler_track).unwrap().instrument.clone();
+        let sampler_pos = Pos2::new(30.0, 20.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![egui::Event::PointerMoved(sampler_pos)],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![],
+                ..Default::default()
+            },
+            |ctx| sampler.handle_os_drop(ctx, vec![wav.clone()]),
+        );
+        pump_os_drop(&mut sampler, &ctx, os_drop_idle);
+        assert_eq!(
+            sampler.project.tracks.iter().find(|t| t.id == sampler_track).unwrap().instrument,
+            sampler_before,
+            "stale pointer must not mutate a sampler target"
+        );
+
+        // Stale pointer over the Library must not add a folder place.
+        let mut library = Studio::with_sample_rate(48_000);
+        library.settings = AppSettings::load(Some(dir.join("config")));
+        library.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 600.0));
+        library.settings.library_places.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(100.0, 100.0))],
+                ..Default::default()
+            },
+            |_| {},
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events: vec![],
+                ..Default::default()
+            },
+            |ctx| library.handle_os_drop(ctx, vec![folder.clone()]),
+        );
+        pump_os_drop(&mut library, &ctx, os_drop_idle);
+        assert!(
+            library.settings.library_places.is_empty(),
+            "stale pointer must not add a Library folder place"
+        );
     }
 }

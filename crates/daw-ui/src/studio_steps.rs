@@ -1267,6 +1267,101 @@ mod step_sequencer_tests {
     }
 
     #[test]
+    fn batched_step_bank_click_counts_once_for_change_and_same_value() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+
+        fn text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+            let mut found = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.pos + text.galley.size() / 2.0);
+                    }
+                    egui::epaint::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+
+        let (mut studio, ctx, _, _) = drum_studio();
+        let draw = |studio: &mut Studio, events: Vec<Event>| -> egui::FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (track_id, clip) = studio
+                            .selected_clip_pair()
+                            .map(|(track, clip)| (track.id, clip.clone()))
+                            .unwrap();
+                        studio.step_editor(ui, track_id, &clip);
+                    });
+                },
+            )
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click_split = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(studio, vec![Event::PointerMoved(pos)]);
+            let _ = draw(studio, vec![button(pos, true)]);
+            let _ = draw(studio, vec![button(pos, false)]);
+        };
+        let click_batched = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(
+                studio,
+                vec![
+                    Event::PointerMoved(pos),
+                    button(pos, true),
+                    button(pos, false),
+                ],
+            );
+        };
+
+        let output = draw(&mut studio, vec![]);
+        let bank_a = text_centers(&output, "bank A")[0];
+        click_split(&mut studio, bank_a);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let bank_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let nav_before = studio.library.pad_load.selection_nav;
+        click_batched(&mut studio, bank_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(
+            studio.library.pad_load.selection_nav,
+            nav_before + 1,
+            "one-frame batched bank selection counts once"
+        );
+
+        let output = draw(&mut studio, vec![]);
+        let bank_d_button = text_centers(&output, "bank D")[0];
+        click_split(&mut studio, bank_d_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let current_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let nav_before = studio.library.pad_load.selection_nav;
+        click_batched(&mut studio, current_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(
+            studio.library.pad_load.selection_nav,
+            nav_before + 1,
+            "batched same-value bank click counts once"
+        );
+    }
+
+    #[test]
     fn explicit_step_grid_bank_click_advances_shared_pad_navigation() {
         use egui::{Event, PointerButton, Pos2, RawInput};
 
