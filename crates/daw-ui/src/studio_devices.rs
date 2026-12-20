@@ -8,7 +8,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 21] = [
+const BUILTIN_EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -26,6 +26,9 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 21] = [
     BuiltinEffectKind::Limiter,
     BuiltinEffectKind::Bitcrusher,
     BuiltinEffectKind::Chorus,
+    BuiltinEffectKind::Flanger,
+    BuiltinEffectKind::Phaser,
+    BuiltinEffectKind::AutoPan,
     BuiltinEffectKind::Utility,
     BuiltinEffectKind::Convolution,
     BuiltinEffectKind::PlateHall,
@@ -61,6 +64,11 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Limiter => "brickwall limiter for the master: nothing passes the ceiling.",
         BuiltinEffectKind::Bitcrusher => "lo-fi: fewer bits and a lower sample rate.",
         BuiltinEffectKind::Chorus => "stereo chorus with two to four modulated delay voices.",
+        BuiltinEffectKind::Flanger => {
+            "swept short delay with feedback and a through-zero option."
+        }
+        BuiltinEffectKind::Phaser => "two to twelve swept all-pass stages with feedback.",
+        BuiltinEffectKind::AutoPan => "moves the level or the balance in time with the song.",
         BuiltinEffectKind::Utility => "gain, balance, width, mono, phase, swap and a dc filter.",
         BuiltinEffectKind::Convolution => "reverb shaped by an impulse response.",
         BuiltinEffectKind::PlateHall => "modulated plate and hall reverb.",
@@ -628,9 +636,15 @@ impl Studio {
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
                         BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "show cutoff automation"), (daw_core::EffectParam::Resonance, "show resonance automation")],
                         BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "show wet automation")],
-                        BuiltinEffectKind::Chorus => &[
+                        BuiltinEffectKind::Chorus
+                        | BuiltinEffectKind::Flanger
+                        | BuiltinEffectKind::Phaser => &[
                             (daw_core::EffectParam::Wet, "show mix automation"),
                             (daw_core::EffectParam::LfoDepth, "show depth automation"),
+                        ],
+                        BuiltinEffectKind::AutoPan => &[
+                            (daw_core::EffectParam::LfoDepth, "show depth automation"),
+                            (daw_core::EffectParam::LfoHz, "show rate automation"),
                         ],
                         _ => &[],
                     };
@@ -748,7 +762,10 @@ impl Studio {
                         | BuiltinEffectKind::Saturator
                         | BuiltinEffectKind::Limiter
                         | BuiltinEffectKind::Bitcrusher
-                        | BuiltinEffectKind::Chorus => {
+                        | BuiltinEffectKind::Chorus
+                        | BuiltinEffectKind::Flanger
+                        | BuiltinEffectKind::Phaser
+                        | BuiltinEffectKind::AutoPan => {
                             changed |= draw_beat_fx(ui, effect, id, index, gain_reduction,
                                 sample_rate);
                         }

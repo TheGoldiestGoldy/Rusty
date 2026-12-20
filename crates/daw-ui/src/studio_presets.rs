@@ -609,12 +609,19 @@ impl Studio {
     ) -> Result<(), String> {
         match target {
             PresetTarget::Effect { track, uid } => {
+                let before = self
+                    .effect_chain(track)
+                    .map(|effects| effect_chain_structure(effects))
+                    .ok_or("the effect is no longer in this track")?;
                 let effect = self
                     .effect_chain_mut(track)
                     .and_then(|effects| effects.iter_mut().find(|effect| effect.uid == uid))
                     .ok_or("the effect is no longer in this track")?;
                 daw_core::apply_effect_preset(effect, preset)?;
-                self.push_effect_params(track);
+                // A preset that changes a structural parameter (for example
+                // the flanger's through-zero mode) must rebuild and report its
+                // new latency instead of only updating the live bank.
+                self.effect_chain_edited(track, &before);
             }
             PresetTarget::Midi { track, uid } => {
                 let effect = self
@@ -1160,6 +1167,9 @@ impl Studio {
             daw_core::BuiltinEffectKind::Limiter,
             daw_core::BuiltinEffectKind::Bitcrusher,
             daw_core::BuiltinEffectKind::Chorus,
+            daw_core::BuiltinEffectKind::Flanger,
+            daw_core::BuiltinEffectKind::Phaser,
+            daw_core::BuiltinEffectKind::AutoPan,
         ];
         eg_group_row(
             ui,
@@ -1566,6 +1576,82 @@ mod preset_ui_tests {
         assert_eq!(studio.graph_compiles, compiles, "preset load never recompiles");
         studio.browse_preset(target, -1);
         assert_ne!(effect_values(&studio, track, uid), after_first);
+    }
+
+    #[test]
+    fn through_zero_flanger_preset_rebuilds_with_declared_latency() {
+        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Flanger);
+        let target = PresetTarget::Effect { track, uid };
+        let _ = studio.compiled_graph().expect("graph compiles");
+        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
+        let factory = |name: &str| {
+            let listed = daw_core::factory_effect_presets(daw_core::BuiltinEffectKind::Flanger)
+                .iter()
+                .find(|preset| preset.name == name)
+                .expect("flanger factory preset");
+            daw_core::factory_effect_preset(daw_core::BuiltinEffectKind::Flanger, listed)
+        };
+        // Ordinary flanger presets stay on the live path.
+        studio
+            .apply_device_preset(target, &factory("Jet"))
+            .expect("Jet preset applies");
+        assert!(!studio.fx_rebuild_pending, "Jet only changes live knobs");
+        // Through-zero changes the reported latency, so it must rebuild.
+        studio
+            .apply_device_preset(target, &factory("Through Zero"))
+            .expect("Through Zero preset applies");
+        let effect = studio
+            .effect_chain(track)
+            .unwrap()
+            .iter()
+            .find(|effect| effect.uid == uid)
+            .unwrap();
+        assert!(effect.beat.flanger.through_zero);
+        assert!(studio.fx_rebuild_pending, "Through Zero preset changes graph latency");
+        assert_eq!(
+            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
+            Some(reference),
+        );
+        // Leaving through-zero must rebuild back to zero latency too.
+        studio.fx_rebuild_pending = false;
+        studio
+            .apply_device_preset(target, &factory("Jet"))
+            .expect("Jet preset applies again");
+        assert!(studio.fx_rebuild_pending, "leaving through-zero changes graph latency");
+        assert_eq!(
+            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
+            Some(0),
+        );
+    }
+
+    #[test]
+    fn through_zero_ab_switch_rebuilds_reported_latency() {
+        let (mut studio, track, uid) = studio_with_effect(daw_core::BuiltinEffectKind::Flanger);
+        let target = PresetTarget::Effect { track, uid };
+        let _ = studio.compiled_graph().expect("graph compiles");
+        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
+        studio.switch_ab(target, daw_core::AbSide::B);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        studio.effect_chain_mut(track).unwrap()[0].beat.flanger.through_zero = true;
+        studio.switch_ab(target, daw_core::AbSide::A);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(
+            !studio.effect_chain(track).unwrap()[0].beat.flanger.through_zero
+        );
+        assert!(studio.fx_rebuild_pending, "returning to A clears through-zero");
+        assert_eq!(
+            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
+            Some(0),
+        );
+        studio.fx_rebuild_pending = false;
+        studio.switch_ab(target, daw_core::AbSide::B);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.effect_chain(track).unwrap()[0].beat.flanger.through_zero);
+        assert!(studio.fx_rebuild_pending, "returning to B restores through-zero");
+        assert_eq!(
+            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID),
+            Some(reference),
+        );
     }
 
     #[test]

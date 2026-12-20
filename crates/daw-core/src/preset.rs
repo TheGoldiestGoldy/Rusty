@@ -413,6 +413,9 @@ pub fn effect_kind_slug(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Limiter => "limiter",
         BuiltinEffectKind::Bitcrusher => "bitcrusher",
         BuiltinEffectKind::Chorus => "chorus",
+        BuiltinEffectKind::Flanger => "flanger",
+        BuiltinEffectKind::Phaser => "phaser",
+        BuiltinEffectKind::AutoPan => "auto_pan",
         BuiltinEffectKind::Utility => "utility",
         BuiltinEffectKind::Convolution => "convolution",
         BuiltinEffectKind::PlateHall => "plate_hall",
@@ -439,6 +442,9 @@ pub fn effect_kind_from_slug(slug: &str) -> Option<BuiltinEffectKind> {
         "limiter" => BuiltinEffectKind::Limiter,
         "bitcrusher" => BuiltinEffectKind::Bitcrusher,
         "chorus" => BuiltinEffectKind::Chorus,
+        "flanger" => BuiltinEffectKind::Flanger,
+        "phaser" => BuiltinEffectKind::Phaser,
+        "auto_pan" => BuiltinEffectKind::AutoPan,
         "utility" => BuiltinEffectKind::Utility,
         "convolution" => BuiltinEffectKind::Convolution,
         "plate_hall" => BuiltinEffectKind::PlateHall,
@@ -1167,6 +1173,192 @@ pub fn factory_effect_presets(kind: BuiltinEffectKind) -> &'static [FactoryPrese
                 ],
             },
         ],
+        BuiltinEffectKind::Flanger => &[
+            FactoryPreset {
+                name: "Jet",
+                params: &[
+                    (31, 0.15),
+                    (30, 0.0),
+                    (32, 0.9),
+                    (88, 6.0),
+                    (89, 0.75),
+                    (90, 0.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Subtle Sweep",
+                params: &[
+                    (31, 0.3),
+                    (30, 0.0),
+                    (32, 0.5),
+                    (88, 3.0),
+                    (89, 0.2),
+                    (90, 0.0),
+                    (8, 0.35),
+                ],
+            },
+            FactoryPreset {
+                name: "Through Zero",
+                params: &[
+                    (31, 0.2),
+                    (30, 0.0),
+                    (32, 0.8),
+                    (88, 8.0),
+                    (89, 0.4),
+                    (90, 1.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Metallic",
+                params: &[
+                    (31, 0.5),
+                    (30, 0.0),
+                    (32, 0.3),
+                    (88, 1.5),
+                    (89, -0.85),
+                    (90, 0.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Bar Sweep",
+                params: &[
+                    (31, 0.25),
+                    (30, 5.0),
+                    (32, 0.8),
+                    (88, 5.0),
+                    (89, 0.6),
+                    (90, 0.0),
+                    (8, 0.5),
+                ],
+            },
+        ],
+        BuiltinEffectKind::Phaser => &[
+            FactoryPreset {
+                name: "Classic 4",
+                params: &[
+                    (31, 0.5),
+                    (30, 0.0),
+                    (32, 0.6),
+                    (92, 800.0),
+                    (93, 0.3),
+                    (91, 4.0),
+                    (94, 90.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Deep 12",
+                params: &[
+                    (31, 0.2),
+                    (30, 0.0),
+                    (32, 0.8),
+                    (92, 600.0),
+                    (93, 0.6),
+                    (91, 12.0),
+                    (94, 90.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Slow Wide",
+                params: &[
+                    (31, 0.1),
+                    (30, 0.0),
+                    (32, 0.7),
+                    (92, 1000.0),
+                    (93, 0.2),
+                    (91, 6.0),
+                    (94, 180.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Resonant",
+                params: &[
+                    (31, 1.0),
+                    (30, 0.0),
+                    (32, 0.5),
+                    (92, 1200.0),
+                    (93, 0.85),
+                    (91, 8.0),
+                    (94, 45.0),
+                    (8, 0.5),
+                ],
+            },
+            FactoryPreset {
+                name: "Quarter Pulse",
+                params: &[
+                    (31, 0.5),
+                    (30, 3.0),
+                    (32, 0.6),
+                    (92, 900.0),
+                    (93, 0.4),
+                    (91, 4.0),
+                    (94, 90.0),
+                    (8, 0.5),
+                ],
+            },
+        ],
+        BuiltinEffectKind::AutoPan => &[
+            FactoryPreset {
+                name: "Gentle Pan",
+                params: &[
+                    (31, 1.0),
+                    (30, 3.0),
+                    (32, 0.5),
+                    (95, 0.0),
+                    (96, 0.0),
+                    (97, 1.0),
+                ],
+            },
+            FactoryPreset {
+                name: "Wide Pan",
+                params: &[
+                    (31, 1.0),
+                    (30, 5.0),
+                    (32, 1.0),
+                    (95, 0.0),
+                    (96, 0.0),
+                    (97, 1.0),
+                ],
+            },
+            FactoryPreset {
+                name: "Tremolo 8ths",
+                params: &[
+                    (31, 1.0),
+                    (30, 2.0),
+                    (32, 0.6),
+                    (95, 0.0),
+                    (96, 0.0),
+                    (97, 0.0),
+                ],
+            },
+            FactoryPreset {
+                name: "Chop 16ths",
+                params: &[
+                    (31, 1.0),
+                    (30, 1.0),
+                    (32, 1.0),
+                    (95, 2.0),
+                    (96, 0.0),
+                    (97, 0.0),
+                ],
+            },
+            FactoryPreset {
+                name: "Saw Swell",
+                params: &[
+                    (31, 1.0),
+                    (30, 5.0),
+                    (32, 0.8),
+                    (95, 3.0),
+                    (96, 0.0),
+                    (97, 0.0),
+                ],
+            },
+        ],
         BuiltinEffectKind::Convolution
         | BuiltinEffectKind::PlateHall
         | BuiltinEffectKind::Spectrum
@@ -1256,6 +1448,9 @@ pub fn factory_effect_preset_count() -> usize {
         BuiltinEffectKind::Limiter,
         BuiltinEffectKind::Bitcrusher,
         BuiltinEffectKind::Chorus,
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Phaser,
+        BuiltinEffectKind::AutoPan,
         BuiltinEffectKind::Utility,
     ]
     .into_iter()
@@ -1714,6 +1909,9 @@ mod tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
             BuiltinEffectKind::Utility,
         ];
         for kind in kinds {
@@ -1892,6 +2090,9 @@ mod tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
             BuiltinEffectKind::Utility,
         ];
         for kind in kinds {
