@@ -239,35 +239,53 @@ pub(crate) fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Best-effort nonblocking stderr write for the worker's fatal error path.
+/// Best-effort stderr write for the worker's fatal error path.
 ///
-/// Reopening `/proc/self/fd/2` yields an independent open file description for the inherited
-/// stderr target, so `O_NONBLOCK` does not alter the parent's descriptor flags. A full/stalled
-/// stderr pipe (for example while the detached diagnostic reporter is blocked writing) then
-/// returns `EAGAIN` and the worker still exits promptly with its failure status instead of
-/// hanging behind stderr output. Normal writable stderr receives the unchanged diagnostic line.
+/// Regular files use the inherited descriptor to preserve its current offset and `O_APPEND`
+/// semantics. Pipes and ttys are reopened with `O_NONBLOCK` so a full/stalled stderr pipe (for
+/// example while the detached diagnostic reporter is blocked writing) returns `EAGAIN` and the
+/// worker exits promptly instead of hanging behind stderr output. Normal writable stderr receives
+/// the unchanged diagnostic line.
 fn write_worker_error_best_effort(message: &str) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    // SAFETY: `/proc/self/fd/2` is a valid static NUL-terminated path string and no O_CREAT
-    // mode is required.
-    let raw = unsafe {
-        libc::open(
-            c"/proc/self/fd/2".as_ptr(),
-            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` initializes `stat` on success, and short-circuiting ensures it is only read
+    // in that case.
+    let is_regular_file = unsafe {
+        libc::fstat(libc::STDERR_FILENO, stat.as_mut_ptr()) == 0
+            && (stat.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
     };
-    if raw < 0 {
-        return;
-    }
-    // SAFETY: `raw` is a freshly opened descriptor we exclusively own.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+
+    // Regular files never block, and reopening one starts at offset zero rather than preserving
+    // the inherited descriptor's offset or append behavior.
+    let reopened_fd = if is_regular_file {
+        None
+    } else {
+        // SAFETY: `/proc/self/fd/2` is a valid static NUL-terminated path string and no O_CREAT
+        // mode is required.
+        let raw = unsafe {
+            libc::open(
+                c"/proc/self/fd/2".as_ptr(),
+                libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if raw < 0 {
+            return;
+        }
+        // SAFETY: `raw` is a freshly opened descriptor we exclusively own.
+        Some(unsafe { OwnedFd::from_raw_fd(raw) })
+    };
+    let fd = reopened_fd
+        .as_ref()
+        .map_or(libc::STDERR_FILENO, |owned| owned.as_raw_fd());
+
     let mut written = 0;
     while written < message.len() {
         // SAFETY: the pointer/length cover the remaining valid bytes of `message`.
         let result = unsafe {
             libc::write(
-                fd.as_raw_fd(),
+                fd,
                 message[written..].as_ptr().cast(),
                 message.len() - written,
             )
