@@ -2044,14 +2044,22 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
 
 #[test]
 fn saturated_live_plugin_midi_bridge_is_allocation_free() {
-    use daw_engine::live_plugin::{LIVE_BLOCK, LiveMidiMessage, live_plugin_pair};
+    use daw_engine::live_plugin::{
+        LIVE_BLOCK, LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair,
+    };
 
     let (mut bridge, _worker) = live_plugin_pair();
     assert_no_alloc(|| {
         for _ in 0..128 {
             bridge.midi(7, LiveMidiMessage::PolyPressure(60, 93));
-            for note in 0..80 {
-                bridge.midi(7, LiveMidiMessage::NoteOn(note, 100));
+            let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+            for channel in 0..16u8 {
+                for (controller, value) in setup {
+                    bridge.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                }
+            }
+            for step in 0..LIVE_MIDI_CAPACITY + 16 {
+                bridge.midi(7, LiveMidiMessage::NoteOn((step % 128) as u8, 100));
             }
             bridge.midi(7, LiveMidiMessage::Sustain(0));
             bridge.midi(7, LiveMidiMessage::PitchBend(8192));

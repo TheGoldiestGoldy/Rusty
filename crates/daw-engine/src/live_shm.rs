@@ -15,7 +15,8 @@
 
 use crate::graph::StereoFrame;
 use crate::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES, PLUGIN_TRANSPORT_BYTES, PluginTransport,
+    LIVE_BLOCK, LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, PLUGIN_TRANSPORT_BYTES,
+    PluginTransport,
 };
 use crate::plugin_params::LIVE_PARAM_PACKET_BYTES;
 use std::io;
@@ -26,7 +27,9 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// `b"RSH1"` — Rusty shared-memory exchange magic.
 pub const SHM_MAGIC: u32 = 0x31485352;
-pub const SHM_VERSION: u32 = 3;
+/// Shared with the worker startup handshake: both transports reject an
+/// incompatible peer before touching slots or packets.
+pub const SHM_VERSION: u32 = crate::live_plugin::LIVE_WORKER_PROTOCOL_VERSION;
 /// Slots in flight. The bridge publishes and waits for each block, so two
 /// would do; three keeps one spare while the child wakes.
 pub const SHM_SLOTS: u32 = 3;
@@ -788,10 +791,8 @@ impl BlockJob<'_> {
             return false;
         }
         let midi = self.midi_packet();
-        let Ok(events) = crate::live_plugin::LiveMidiEvent::decode_packet(&midi) else {
-            return false;
-        };
-        if events.into_iter().any(|e| e.is_err()) {
+        let mut decoded = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+        if LiveMidiEvent::decode_packet_into(&midi, &mut decoded).is_err() {
             return false;
         }
         let params = self.param_packet();
@@ -931,7 +932,7 @@ impl Drop for BlockJob<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::live_plugin::{LiveAudioBlock, LiveMidiEvent};
+    use crate::live_plugin::{LIVE_MIDI_EVENT_BYTES, LiveAudioBlock};
     use crate::plugin_params::{LIVE_PARAM_EVENT_BYTES, LiveParamEvent};
     use std::os::fd::IntoRawFd;
 
@@ -953,6 +954,35 @@ mod tests {
             frame.right = -level;
         }
         block
+    }
+
+    fn full_mpe_burst_block(level: f32) -> LiveAudioBlock {
+        let mut sent = block(level);
+        let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+        for channel in 0..16u8 {
+            for (controller, value) in setup {
+                sent.midi[usize::from(sent.midi_count)] = LiveMidiEvent {
+                    offset: 0,
+                    note: controller,
+                    velocity: value,
+                    channel,
+                    kind: 6,
+                };
+                sent.midi_count += 1;
+            }
+        }
+        for channel in [1, 2] {
+            sent.midi[usize::from(sent.midi_count)] = LiveMidiEvent {
+                offset: 40,
+                note: 60,
+                velocity: 100 + channel,
+                channel,
+                kind: 1,
+            };
+            sent.midi_count += 1;
+        }
+        assert_eq!(sent.midi_count, 98);
+        sent
     }
 
     #[test]
@@ -1133,20 +1163,79 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_header_is_refused_at_attach() {
-        let (_host, fds) = HostShm::create(48_000).expect("shm region");
-        let len = shm_region_bytes();
-        // SAFETY: the test maps its own shared view of the memfd to tamper
-        // with the version word, then unmaps before attaching.
+    fn full_mpe_setup_burst_survives_the_shared_slot() {
+        let (mut host, mut child) = exchange();
+        let sent = full_mpe_burst_block(0.25);
+        assert_eq!(host.publish(&sent, 0), Some(1));
+        assert!(child.wait_ready());
+        let sequence = child.newest_ready().expect("a block is waiting");
+        let job = child.begin(sequence).expect("valid full MPE block");
+        let packet = job.midi_packet();
+        let mut decoded = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+        let count = LiveMidiEvent::decode_packet_into(&packet, &mut decoded).unwrap();
+        assert_eq!(count, 98);
+        assert_eq!(decoded[..count], sent.midi[..count]);
+        assert_eq!(decoded[count - 1].kind, 1);
+        assert_eq!(decoded[count - 1].channel, 2);
+        assert!(decoded[..count].iter().all(|event| event.kind != 2));
+    }
+
+    #[test]
+    fn a_malformed_trailing_midi_event_rejects_the_whole_shared_block() {
+        let (mut host, mut child) = exchange();
+        let sent = full_mpe_burst_block(0.25);
+        assert_eq!(host.publish(&sent, 0), Some(1));
+        let slot = host.slot(0) as *const ShmSlot as *mut u8;
+        // Corrupt only the last event after a valid 97-event prefix.
+        // SAFETY: test exclusively mutates a published slot before the child reads it.
         unsafe {
-            let map = map_rw(fds.memfd, len).expect("map");
-            let version = map.add(4).cast::<AtomicU32>();
-            (*version).store(99, Ordering::Relaxed);
-            libc::munmap(map.cast(), len);
-            assert!(
-                ChildShm::attach_fds(fds.memfd, fds.ready, fds.done, 48_000).is_none(),
-                "a wrong version must not attach"
-            );
+            *slot.add(input_midi_at() + 1 + 97 * LIVE_MIDI_EVENT_BYTES + 1) = 200;
+        }
+        assert!(child.wait_ready());
+        assert!(
+            child.begin(1).is_none(),
+            "packet must be rejected atomically"
+        );
+        assert!(
+            host.wait_done(
+                1,
+                std::time::Instant::now() + std::time::Duration::from_millis(20)
+            )
+            .is_none()
+        );
+        assert_eq!(host.publish(&block(0.5), 0), Some(2));
+        assert!(child.wait_ready());
+        let mut job = child.begin(2).expect("valid next slot");
+        job.output(&[StereoFrame::ZERO; LIVE_BLOCK]);
+        assert!(job.finish(0));
+        assert!(
+            host.wait_done(
+                2,
+                std::time::Instant::now() + std::time::Duration::from_secs(1)
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_corrupt_header_is_refused_at_attach() {
+        let len = shm_region_bytes();
+        // SAFETY: each iteration maps its own shared view of the memfd to
+        // tamper with the version or geometry word, then unmaps before attach.
+        for (offset, value) in [(4_usize, 3_u32), (4_usize, 99_u32), (24_usize, 4096_u32)] {
+            let (_host, fds) = HostShm::create(48_000).expect("shm region");
+            unsafe {
+                let map = map_rw(fds.memfd, len).expect("map");
+                let word = map.add(offset).cast::<AtomicU32>();
+                let old = (*word).load(Ordering::Relaxed);
+                (*word).store(value, Ordering::Relaxed);
+                assert!(
+                    ChildShm::attach_fds(fds.memfd, fds.ready, fds.done, 48_000).is_none(),
+                    "header offset {offset} value {value} must not attach"
+                );
+                (*word).store(old, Ordering::Relaxed);
+                libc::munmap(map.cast(), len);
+            }
         }
     }
 
@@ -1170,12 +1259,13 @@ mod tests {
     fn corrupt_slot_payloads_are_misses_and_next_valid_block_recovers() {
         for (offset, bad) in [
             (INPUT_TRANSPORT_AT + 1, 0),
-            (input_midi_at(), 255),
+            (input_midi_at() + 2, 200),
             (input_params_at(), 255),
             (input_params_at() + 1, 255),
         ] {
             let (mut host, mut child) = exchange();
             let mut input = block(0.25);
+            input.midi_count = 1;
             input.param_count = 1;
             host.publish(&input, 0).unwrap();
             let slot = host.slot(0) as *const ShmSlot as *mut u8;
@@ -1209,6 +1299,10 @@ mod tests {
 
     #[test]
     fn geometry_is_stable_and_the_ring_holds_three_blocks() {
+        assert_eq!(SHM_VERSION, 4);
+        assert_eq!(LIVE_MIDI_PACKET_BYTES, 1021);
+        assert_eq!(SLOT_BYTES, 5032);
+        assert_eq!(shm_region_bytes(), 64 + 3 * 5032);
         assert_eq!(shm_region_bytes() % 8, 0);
         assert_eq!(slot_offset(0), HEADER_BYTES);
         assert_eq!(slot_offset(1), HEADER_BYTES + SLOT_BYTES);
