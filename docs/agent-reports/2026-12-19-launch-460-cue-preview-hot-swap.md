@@ -513,3 +513,27 @@ Fresh independent review of `9a68950` rejected the whole-project snapshot design
 - **420 preservation:** original `/home/johnny/.codex/worktrees/rusty75-420/Rustie` untouched at 54 status entries; tracked binary diff SHA256 `52131d7e8988e678c99f41e8fc818b03188d4a52725ee8543f684930b56f6416`; fixture hashes `da1024dd490979c099acee9fb6b0aa2bd244ab3e71aa80944dede4cdc9f589d7` / `46a7b0b5222f0422f918498a9ef7ebe05f104e2eacdd3cd45675b6405b267cc7`; four-file 420 seam patch `6aa4c0d25edc9cafe98abc242d0b9f6bd509eeccc767fd726bbbed509f38b394` passes `git apply --check` dry-run (RC=0).
 - **Still OPEN:** shared pad/fader/MIDI/recipe History transaction machinery (11 ignored `library_dnd_tests`; separate coordinated design in `studio_history.rs`/`studio.rs`/`studio_midi_map.rs`); Wayland/other backend stationary native drop targeting beyond explicit fallback; physical audio/hardware/listening/matched-install and real user-desktop acceptance; rendered `studio_channel.rs` gap / `studio_sends.rs` Master handler; `studio_drum_rack.rs` direct drag/layer loader + `poll_native_samples`; `studio_channel.rs`/`studio_presets.rs`; 420 `studio_instrument_sources.rs`; supervisor/360 files; 310 content/listening gates; post-classification synchronous audio/MIDI/sampler decode/import work.
 - **Exact next action:** supervisor arranges fresh independent read-only review of exact source `13af85d`/tree `648490a` plus docs-only head, live main `72567a7`; keep shared History transaction and remaining gates OPEN. No merge, install, self-review, chart update, user contact or force push.
+
+## 33. PR #225 review repair · desktop drops without a release coordinate · 20 December 2026
+
+**This supersedes the stationary X11 targeting claims in sections 31–32.** The current desktop backend supplies file paths without a release point. Dropping a WAV over a pad or sampler uses ordinary audio import. To place a sample on a target, use the in-app Library. To register a folder, use **+ folder**.
+
+### Changes
+
+In `crates/daw-ui/src/studio.rs`, the desktop adapter passes no release point to the frame handler. In `studio_library_dnd.rs`, only an explicit release coordinate can select a pad, sampler base or zone, or Library panel. The previous adapter read the pointer after the release. A move over a second pad could reach the X server before winit reported the motion in the next frame. The adapter now makes no Xlib call. This removes the PR's direct `raw-window-handle` edge from `crates/daw-ui/Cargo.toml` and `Cargo.lock`. Both files match the base.
+
+Without coordinates Rusty cannot distinguish a covered target from a different destination. When a floating layer covers a visible pad or sampler target, the classifier refuses WAVs in that drop, including otherwise valid unbound WAV imports. Close or move the floating window and retry. MIDI remains position-independent. Explicitly positioned drops still use point-by-point layer and geometry checks in the routing tests.
+
+### Verification
+
+On `f6560c8`, two new regressions failed. The first mocked a native query over pad B, a path-only release over A, and motion to B in the next frame. It replaced B's factory Rim sound. The second imported a WAV behind History for a mixed MIDI/WAV batch. The private evidence includes the pre-fix test patch and logs.
+
+On source `47bb7d3d0f0c41962893cb131ded06ee80863a6e` (tree `83ce556012033d8cb9c556a583ec0271ffb7c4aa`), `cargo +1.97.0 test --locked -p daw-ui library_dnd_tests::` under Xvfb passed 119, failed 0 and ignored 11. The native adapter tests cover same-frame and next-frame motion, stationary path-only input, the covered mixed batch in either order and movement away from History. Explicit-point stationary tests call the frame body directly. These test conditional routing only. The obsolete X11 conversion test became a stationary path-only sampler and folder regression.
+
+The same source passed formatting, strict workspace Clippy, `cargo test --workspace --locked` under Xvfb (2,241 passed, 0 failed, 64 ignored, including 1,098 UI tests passed), release `rt_no_alloc` (84 passed, 0 failed, 1 ignored), 25 script tests, licence, notices and whitespace checks. Builds used Rust 1.97.0 and the shared locked target.
+
+The release UI build passed. With a private Xvfb desktop, null ALSA, an isolated D-Bus session and a synthetic project, a Nautilus drag released over pad 13 and immediately moved over pad 14 produced one audio clip. The project moved from two to three tracks and the rack still showed zero loaded samples. The private captures are `dnd-before.png`, `dnd-result.png` and `dnd-rack-after.png`. No physical listening or ordinary desktop session was used.
+
+### Remaining gates
+
+The draft stays on `codex/rusty75-460` with main `72567a7fb9da99d55a8bfbd3eb1e47d34b02e0d4` in its ancestry. During validation, main advanced to `c5e14aaf28d2e03ec64d0e8d0dac35b8a15eae1c`. A clean Git merge preview changed only `site/index.html` relative to the tested source. Before restoring native targeted drops, obtain a point correlated with the actual drop and repeat delayed-motion, scale, overlay and real file-manager checks. Shared multi-edit History transactions, independent review, hosted CI, integration, installation and physical acceptance are separate gates. The private 460 handoff and `pr225-astra-evidence/` hold the exact delivery record.
