@@ -2232,29 +2232,23 @@ impl PluginImpl {
             .as_ref()
             .and_then(|controller| controller.cast::<IMidiMapping2>());
         if let Some(mapping) = mapping2.as_ref() {
-            let Some(mapped) = super::midi_mapping::assignments(mapping, kInput) else {
-                // Unsupported/invalid IMidiMapping2 result: reject the whole cache consistently
-                // rather than exposing partial lookup/discovery state.
-                self.midi_mapping_cache = fresh_cache(buses);
-                return;
-            };
-            let Some(output) = super::midi_mapping::assignments(mapping, kOutput) else {
-                self.midi_mapping_cache = fresh_cache(buses);
-                return;
-            };
-            for item in &mapped {
-                if let crate::midi::MidiController::Midi1(cc) = item.controller {
-                    if let Some(index) = cache.index(item.bus, item.channel.as_index() as i16, cc) {
-                        if let Some(slot) = cache.assignments.get_mut(index) {
-                            *slot = Some(item.parameter_id);
+            let mapped = super::midi_mapping::assignments(mapping, kInput);
+            let output = super::midi_mapping::assignments(mapping, kOutput);
+            if let (Some(mapped), Some(output)) = (mapped, output) {
+                for item in &mapped {
+                    if let crate::midi::MidiController::Midi1(cc) = item.controller {
+                        if let Some(index) = cache.index(item.bus, item.channel.as_index() as i16, cc) {
+                            if let Some(slot) = cache.assignments.get_mut(index) {
+                                *slot = Some(item.parameter_id);
+                            }
                         }
                     }
                 }
+                cache.replace_mapped(mapped);
+                cache.output = output;
+                self.midi_mapping_cache = cache;
+                return;
             }
-            cache.replace_mapped(mapped);
-            cache.output = output;
-            self.midi_mapping_cache = cache;
-            return;
         }
         let Some(mapping) = self
             .controller
