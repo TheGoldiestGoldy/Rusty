@@ -4,7 +4,7 @@
 
 const TRACK_HEADER_W: f32 = 226.0;
 const TIMELINE_TOP: f32 = 38.0;
-const MARKER_STRIP_H: f32 = 15.0;
+const MARKER_STRIP_H: f32 = 22.0;
 /// One drawn overlap fade: (clip id, x0, x1, handle x, top, bottom, ticks, ms).
 type CrossfadeDraw = (u64, f32, f32, f32, f32, f32, i64, Option<u32>);
 const TEMPO_LANE_HEIGHT: f32 = 70.0;
@@ -780,68 +780,98 @@ impl Studio {
                         } else {
                             "record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
-                    // COUNT, AUTO and PUNCH share one block. AUTO always sits
-                    // immediately beside COUNT: in Arrangement that is the
-                    // square the Session Loop key uses, so AUTO and Loop swap
-                    // places by view and every other key keeps its cell.
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal_top(|ui| {
-                            ui.spacing_mut().item_spacing.x = metrics.spacing;
-                            ui.add_enabled_ui(!recording, |ui| {
-                                let bars = self.count_in_bars();
-                                let label = if bars == 0 { "COUNT".into() } else { format!("COUNT {bars}") };
-                                if eg_key(ui, "record_count_in", Vec2::new(metrics.count_key, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
-                                    .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
-                                {
-                                    self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
-                                    self.dirty = true;
-                                }
-                            });
-                            if self.view == View::Session {
-                                self.automation_arm_key(ui, metrics.automation_key);
-                            }
+                    // COUNT, AUTO, PUNCH and CLICK form one contiguous
+                    // two-row block; Session adds Loop on the upper row.
+                    let block_plan = plan_transport_block(ui, &metrics, self.view);
+                    let (_, block_rect) = ui.allocate_space(block_plan.size());
+                    let block_layout = block_plan.layout(block_rect);
+                    let count_bars = self.count_in_bars();
+                    let count_label = if count_bars == 0 { "COUNT".to_owned() } else { format!("COUNT {count_bars}") };
+                    let punch_active = self.project.punch_range.is_some_and(|range| range.active());
+                    let loop_active = self.project.arrangement_loop.is_some_and(|range| range.active());
+                    let click_enabled = !self.waiting_for_record_start();
+                    let mut specs = vec![
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Count,
+                            label: count_label,
+                            on: count_bars != 0,
+                            style: EgKeyStyle::Toggle,
+                            enabled: !recording,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Punch,
+                            label: "PUNCH".to_owned(),
+                            on: punch_active,
+                            style: EgKeyStyle::Toggle,
+                            enabled: !recording,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Auto,
+                            label: "AUTO".to_owned(),
+                            on: self.automation_armed,
+                            style: if self.automation_armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle },
+                            enabled: true,
+                        },
+                        TransportBlockKeySpec {
+                            id: TransportKeyId::Click,
+                            label: "CLICK".to_owned(),
+                            on: self.project.metronome_enabled,
+                            style: EgKeyStyle::Toggle,
+                            enabled: click_enabled,
+                        },
+                    ];
+                    if self.view == View::Session {
+                        specs.push(TransportBlockKeySpec {
+                            id: TransportKeyId::Loop,
+                            label: "⟲".to_owned(),
+                            on: loop_active,
+                            style: EgKeyStyle::Toggle,
+                            enabled: true,
                         });
-                        ui.add_enabled_ui(!recording, |ui| {
-                            let punch = self.project.punch_range.is_some_and(|range| range.active());
-                            if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
-                                .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
-                            {
-                                let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                                    || self.playhead_bar_range(1),
-                                    |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                                );
-                                self.project.punch_range = Some(range);
-                                self.dirty = true;
-                            }
-                        });
+                    }
+                    let block = transport_block_ui(ui, &block_layout, &specs);
+                    let count = block.count.help("COUNT-IN", "cycle off, one, two or four bars before recording.");
+                    if count.clicked() {
+                        self.project.count_in_bars = if count_bars == 0 { 1 } else if count_bars == 4 { 0 } else { count_bars * 2 };
+                        self.dirty = true;
+                    }
+                    let auto = block.auto.help("AUTOMATION ARM", if self.automation_armed {
+                        "armed: while playing, knob moves write into their automation lanes."
+                    } else {
+                        "arm to record knob moves into automation lanes while playing."
                     });
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        let key = Vec2::new(metrics.click_key, 19.0);
-                        if self.view == View::Session {
-                            self.arrangement_loop_key(ui, key, "⟲");
-                        } else {
-                            // Beside COUNT while LOOP lives in the Session transport.
-                            self.automation_arm_key(ui, metrics.automation_key);
-                        }
+                    if auto.clicked() {
+                        self.toggle_automation_arm();
+                    }
+                    let punch = block.punch.help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.");
+                    if punch.clicked() {
+                        let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
+                            || self.playhead_bar_range(1),
+                            |range| ArrangementLoop { enabled: !range.enabled, ..range },
+                        );
+                        self.project.punch_range = Some(range);
+                        self.dirty = true;
+                    }
+                    let click = block.click.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
+                        self.project.metronome_volume * 100.0));
+                    if click.clicked() {
                         let click_on = self.project.metronome_enabled;
-                        let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
-                            eg_key(ui, "click", key, "CLICK", click_on, EgKeyStyle::Toggle)
-                        }).inner.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
-                                self.project.metronome_volume * 100.0));
-                        if click.clicked() {
-                            self.project.metronome_enabled = !click_on;
-                            self.dirty = true;
-                            self.ramp_metronome();
+                        self.project.metronome_enabled = !click_on;
+                        self.dirty = true;
+                        self.ramp_metronome();
+                    }
+                    let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+                    if scroll != 0.0 {
+                        self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
+                        self.dirty = true;
+                        self.ramp_metronome();
+                    }
+                    if let Some(loop_key) = block.loop_key {
+                        let loop_key = loop_key.help("LOOP", "set whether the bracket repeats during arrangement playback.");
+                        if loop_key.clicked() {
+                            self.toggle_arrangement_loop();
                         }
-                        let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
-                        if scroll != 0.0 {
-                            self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
-                            self.dirty = true;
-                            self.ramp_metronome();
-                        }
-                    });
+                    }
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         // RE-EN restores lanes bypassed by a manual touch while
@@ -1558,22 +1588,6 @@ impl Studio {
         }
     }
 
-    /// Automation ARM (190): knob moves write into their lanes while armed
-    /// and playing.
-    fn automation_arm_key(&mut self, ui: &mut egui::Ui, width: f32) {
-        let armed = self.automation_armed;
-        if eg_key(ui, "automation_arm", Vec2::new(width, 19.0), "AUTO", armed,
-            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
-            .help("AUTOMATION ARM", if armed {
-                "armed: while playing, knob moves write into their automation lanes."
-            } else {
-                "arm to record knob moves into automation lanes while playing."
-            }).clicked()
-        {
-            self.toggle_automation_arm();
-        }
-    }
-
     fn arrangement_loop_key(&mut self, ui: &mut egui::Ui, size: Vec2, legend: &str) {
         let looping = self.project.arrangement_loop.is_some_and(|range| range.active());
         let (style, help) = if self.view == View::Arrangement {
@@ -1588,6 +1602,35 @@ impl Studio {
     }
 
     fn studio_arrangement(&mut self, ui: &mut egui::Ui) {
+        let mut marker_ui = MarkerUiState::load(ui.ctx());
+        marker_ui.begin_arrangement_frame(ui.ctx());
+        let marker_wants_keyboard = ui.ctx().wants_keyboard_input();
+        let marker_modal_open = self.settings.open
+            || self.show_devices
+            || self.piano_tool_dialog.is_some()
+            || self.new_project_prompt.is_some();
+        let marker_add_key = !marker_wants_keyboard
+            && !marker_modal_open
+            && ui.input(|input| input.key_pressed(egui::Key::M) && !input.modifiers.command);
+        let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
+        marker_ui.observe_project(&self.project.markers, marker_scope, marker_add_key);
+        let marker_press = marker_pointer_press(ui.ctx());
+        if let Some(pos) = marker_press
+            && self.marker_rename.is_none()
+            && (!marker_ui.show || marker_ui.last_lane.is_none_or(|lane| !lane.contains(pos)))
+        {
+            marker_ui.clear_marker_context();
+        }
+        if marker_external_keyboard_owner(self, ui.ctx())
+            && !marker_ui.rename_closed_this_frame(ui.ctx())
+        {
+            marker_ui.clear_marker_context();
+        }
+        if !marker_ui.show {
+            marker_ui.clear_marker_context();
+        }
+        let markers_visible = marker_ui.show;
+        let mut toggle_markers_visibility = false;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(format!(
                 "{:02} TRK · {:02} CLP", self.project.tracks.len(), self.clip_count()
@@ -1617,6 +1660,18 @@ impl Studio {
                 self.follow_playhead = !self.follow_playhead;
             }
             self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
+            // Always-reachable MARKERS show/hide key beside the ruler controls;
+            // the toolbar row never scrolls horizontally with the timeline.
+            let toggle = eg_key(ui, "markers_visibility", Vec2::new(78.0, 18.0), "MARKERS",
+                markers_visible, EgKeyStyle::Toggle)
+                .help("MARKERS (F6)", if markers_visible {
+                    "song locations row. click to hide it; markers, loop and playback stay intact."
+                } else {
+                    "show the song markers row to read and edit named locations."
+                });
+            if toggle.clicked() {
+                toggle_markers_visibility = true;
+            }
         });
         ui.add_space(4.0);
         let keyboard_clip_request = self.midi_lane_keyboard_request(ui.ctx());
@@ -1635,7 +1690,8 @@ impl Studio {
             take.start_frame.saturating_add(take.frames) as f64 / f64::from(self.sample_rate)
         });
         let end_seconds = self.max_project_seconds().max(recording_end).max(32.0);
-        let end_tick = self.tick_at_frame((end_seconds * f64::from(self.sample_rate)) as u64);
+        let end_tick = self.tick_at_frame((end_seconds * f64::from(self.sample_rate)) as u64)
+            .max(self.arrangement_end_tick());
         let tempo_end = self.project.tempo_map.changes().next_back().map_or(0, |(at, _)| at.ticks());
         let meter_end = self.project.meter_changes.last().map_or(0, |&(bar, _)| {
             daw_core::meter::bar_start_tick(&self.project.meter_changes, self.project.time_signature, u64::from(bar))
@@ -1657,8 +1713,126 @@ impl Studio {
             .map(|&(index, _)| arrangement_row_total_height(&self.project.tracks[index]))
             .sum::<f32>();
         let show_tempo = ui.ctx().data(|data| data.get_temp::<bool>(egui::Id::new("show_arrangement_tempo"))).unwrap_or(false);
+        let marker_editable = self.read_only.is_none();
+        // Escape cancels an in-flight marker drag without touching the project
+        // and closes the marker list. A rename window handles its own escape.
+        let escape_pressed = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        if escape_pressed && marker_ui.drag.take().is_some() {
+            self.status = "marker move canceled".into();
+            ui.ctx().request_repaint();
+        }
+        if escape_pressed && marker_ui.list_open && self.marker_rename.is_none() {
+            marker_ui.list_open = false;
+        }
+        if escape_pressed {
+            marker_ui.pending_jump = None;
+        }
+        // A single click waits through egui's double-click window. A second
+        // click opens rename and clears the pending jump, so editing never
+        // seeks the playhead first.
+        let marker_now = ui.ctx().input(|input| input.time);
+        if let Some(pending) = marker_ui.pending_jump {
+            if marker_now < pending.deadline {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(
+                    (pending.deadline - marker_now).max(0.0),
+                ));
+            } else if !ui.ctx().input(|input| input.pointer.primary_down()) {
+                marker_ui.pending_jump = None;
+                if let Some(tick) = self.project.markers.iter()
+                    .find(|marker| marker.id == pending.id)
+                    .map(|marker| marker.at.ticks())
+                {
+                    marker_ui.selected = Some(pending.id);
+                    self.jump_to_marker_tick(tick);
+                    if !self.audio_take_active()
+                        && let Some(name) = self.project.markers.iter()
+                            .find(|marker| marker.id == pending.id)
+                            .map(|marker| marker_display_name(marker).to_string())
+                    {
+                        let readout = marker_readout(tick, self.project.time_signature,
+                            &self.project.meter_changes, &self.project.tempo_map, self.sample_rate);
+                        self.status = format!("marker {name} · {readout}");
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        // Comma/period navigation is dispatched by Studio::editor_shortcuts.
+        // When the playhead lands on a visible marker, highlight and focus
+        // the reached marker so keyboard-only editing stays deliberate.
+        let marker_keyboard_blocked = marker_shortcuts_blocked(self, ui.ctx());
+        let nav_key = ui.input(|input| {
+            input.key_pressed(egui::Key::Comma) || input.key_pressed(egui::Key::Period)
+        });
+        if nav_key && self.marker_rename.is_none() && !ui.ctx().wants_keyboard_input() {
+            let tick = self.tick_at_frame(self.playhead_frame);
+            let mut on_tick: Vec<&daw_core::Marker> = self.project.markers.iter()
+                .filter(|marker| marker.at.ticks() == tick)
+                .collect();
+            on_tick.sort_by_key(|marker| marker.id);
+            let picked = marker_ui.selected
+                .and_then(|id| on_tick.iter().find(|marker| marker.id == id).copied())
+                .or_else(|| on_tick.first().copied());
+            if let Some(marker) = picked && marker_ui.show {
+                if marker_keyboard_blocked {
+                    marker_ui.selected = Some(marker.id);
+                    marker_ui.focused = None;
+                } else {
+                    marker_ui.focus_marker(marker.id);
+                }
+            }
+        }
+        // Marker keyboard equivalents use keys the global Arrangement map
+        // leaves free: F2 rename, Ctrl+Left/Right move, Ctrl+Delete remove,
+        // F4 list, F6 show/hide. F4/F6 are global marker controls; the three
+        // edit keys are consumed only while a visible marker holds explicit
+        // marker focus, so hidden or unfocused markers never steal them.
+        if !marker_keyboard_blocked {
+            let marker_focus_id = marker_ui.focused_marker();
+            let (key_f4, key_f6, key_f2, key_left, key_right, key_delete) =
+                ui.ctx().input_mut(|input| (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::F4),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::F6),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Delete),
+                ));
+            if key_f6 {
+                marker_ui.show = !marker_ui.show;
+                marker_ui.clear_marker_context();
+                self.status = if marker_ui.show { "markers shown".into() } else { "markers hidden".into() };
+                ui.ctx().request_repaint();
+            }
+            if key_f4 {
+                marker_ui.list_open = true;
+            }
+            if let Some(id) = marker_focus_id
+                && let Some(marker) = self.project.markers.iter().find(|marker| marker.id == id).cloned()
+            {
+                if key_f2 {
+                    self.begin_marker_rename(id, &mut marker_ui);
+                }
+                if key_left || key_right {
+                    let direction = if key_left { -1 } else { 1 };
+                    let target = nudge_marker_tick(
+                        marker.at.ticks(), direction, self.project.time_signature,
+                        &self.project.meter_changes, self.effective_arrange_grid(),
+                    );
+                    self.move_marker(id, target);
+                }
+                if key_delete && self.delete_marker(id) {
+                    marker_ui.clear_marker_context();
+                }
+            }
+        }
+        let markers_visible = marker_ui.show;
         let timeline_height = TIMELINE_TOP
-            + MARKER_STRIP_H
+            + if markers_visible { MARKER_STRIP_H } else { 0.0 }
             + if show_tempo { TEMPO_LANE_HEIGHT } else { 0.0 };
         let mut tempo_edit = None;
         let master_lane_height = self.project.master.automation.len() as f32 * AUTOMATION_LANE_H;
@@ -1786,6 +1960,12 @@ impl Studio {
         let mut clear_time_selection = false;
         let mut run_add_marker = false;
         let mut run_loop_markers = false;
+        let mut open_markers_list = false;
+        let mut pending_marker_rename: Option<u64> = None;
+        let mut pending_marker_delete: Option<u64> = None;
+        let mut pending_marker_move: Option<(u64, i64)> = None;
+        let mut pending_marker_move_to_playhead: Option<u64> = None;
+        let mut marker_lane_rect: Option<Rect> = None;
         let pending_scroll = self.pending_arrange_scroll.take();
         if !ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released()) {
             clear_midi_lane_drag_state(ui.ctx());
@@ -3035,78 +3215,294 @@ impl Studio {
                         }
                     }
                 }
-                // Marker strip: one locator flag per marker under the ruler.
-                let marker_strip = Rect::from_min_size(
-                    Pos2::new(canvas.left(), ruler_y + TIMELINE_TOP),
-                    Vec2::new(canvas.width(), MARKER_STRIP_H));
-                ruler_painter.rect_filled(marker_strip, 0.0, EG_CARBON);
-                ruler_painter.rect_filled(Rect::from_min_size(marker_strip.min,
-                    Vec2::new(TRACK_HEADER_W, MARKER_STRIP_H)), 0.0, EG_VOID);
-                eg_label(&ruler_painter, marker_strip.min + Vec2::new(14.0, MARKER_STRIP_H / 2.0),
-                    egui::Align2::LEFT_CENTER, "MARKERS", EG_ASH);
-                ruler_painter.line_segment([marker_strip.left_bottom() - Vec2::new(0.0, 0.5),
-                    marker_strip.right_bottom() - Vec2::new(0.0, 0.5)],
-                    Stroke::new(1.0_f32, EG_LINE));
-                let marker_lane = Rect::from_min_size(
-                    Pos2::new(lanes_left, marker_strip.top()),
-                    Vec2::new((marker_strip.right() - lanes_left).max(1.0), MARKER_STRIP_H));
-                for marker in &self.project.markers {
-                    let x = lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom;
-                    if x < marker_lane.left() - 60.0 || x > marker_lane.right() {
-                        continue;
+                // Song markers row: named locations under the ruler. A flag
+                // and tick anchor carry the marker colour; labels truncate
+                // before the next flag and show their full name on hover or
+                // focus. Hidden rows reclaim their height and register no
+                // pointer region, so nothing behind them is intercepted.
+                let marker_strip = marker_strip_rect(canvas, ruler_y, markers_visible);
+                let marker_editing = self.marker_rename.is_some();
+                let marker_lane = marker_strip.map(|strip| Rect::from_min_size(
+                    Pos2::new(lanes_left, strip.top()),
+                    Vec2::new((strip.right() - lanes_left).max(1.0), MARKER_STRIP_H),
+                ));
+                marker_lane_rect = marker_lane;
+                let ruler_selection_bottom = ruler_y + TIMELINE_TOP
+                    + if markers_visible { MARKER_STRIP_H } else { 0.0 };
+                if let Some(strip) = marker_strip {
+                    ruler_painter.rect_filled(strip, 0.0, EG_CARBON);
+                    ruler_painter.rect_filled(Rect::from_min_size(strip.min,
+                        Vec2::new(TRACK_HEADER_W, MARKER_STRIP_H)), 0.0, EG_VOID);
+                    eg_label(&ruler_painter, strip.min + Vec2::new(14.0, MARKER_STRIP_H / 2.0),
+                        egui::Align2::LEFT_CENTER, "LOCATIONS", EG_ASH);
+                    ruler_painter.line_segment([strip.left_bottom() - Vec2::new(0.0, 0.5),
+                        strip.right_bottom() - Vec2::new(0.0, 0.5)],
+                        Stroke::new(1.0_f32, EG_LINE));
+                    help_at(ui, Rect::from_min_size(strip.min, Vec2::new(88.0, MARKER_STRIP_H)),
+                        "LOCATIONS",
+                        "song markers are named locations in the song. add one at the playhead, drag to move, double-click to rename, or open the list for crowded songs.");
+                    let (add_rect, list_rect) = marker_row_key_rects(canvas, ruler_y);
+                    let add_response = ui.scope_builder(egui::UiBuilder::new()
+                        .id_salt("marker-add-key").max_rect(add_rect), |ui| {
+                        ui.add_enabled_ui(marker_editable, |ui| {
+                            eg_key(ui, "marker_add_key", add_rect.size(), "+ ADD", false, EgKeyStyle::Toggle)
+                        }).inner
+                    }).inner.help("ADD MARKER (M)", if marker_editable {
+                        "add a marker at the playhead as a named song location. key: m."
+                    } else {
+                        "this project is open read-only; markers can be viewed and jumped to, not edited."
+                    });
+                    if add_response.clicked() {
+                        run_add_marker = true;
                     }
-                    let color = eg_timeline_color(marker.color);
-                    ruler_painter.line_segment([Pos2::new(x, marker_strip.top()),
-                        Pos2::new(x, marker_strip.bottom())], Stroke::new(1.0_f32, color));
-                    ruler_painter.rect_filled(Rect::from_min_size(
-                        Pos2::new(x, marker_strip.top() + 1.0), Vec2::new(7.0, MARKER_STRIP_H - 2.0)),
-                        0.0, color);
-                    let label = if marker.name.is_empty() { "marker" } else { marker.name.as_str() };
-                    ruler_painter.with_clip_rect(marker_lane.intersect(ruler_painter.clip_rect())).text(
-                        Pos2::new(x + 10.0, marker_strip.center().y),
-                        egui::Align2::LEFT_CENTER, label, eg_mono(9.0), color);
+                    let list_response = ui.scope_builder(egui::UiBuilder::new()
+                        .id_salt("marker-list-key").max_rect(list_rect), |ui| {
+                        eg_key(ui, "marker_list_key", list_rect.size(), "LIST", marker_ui.list_open, EgKeyStyle::Toggle)
+                    }).inner.help("MARKER LIST (F4)", "show every marker location in order, including crowded or overlapping ones.");
+                    if list_response.clicked() {
+                        open_markers_list = true;
+                    }
                 }
-                let marker_response = ui.interact(marker_lane,
-                    egui::Id::new("arrangement_markers"), Sense::click_and_drag())
-                    .help("MARKERS", "Click a marker to jump. Double-click to rename. Right-click for more.");
-                if (marker_response.double_clicked() || marker_response.clicked())
-                    && let Some(pos) = marker_response.interact_pointer_pos() {
-                    let hit = self.project.markers.iter()
-                        .map(|marker| (marker.id,
-                            lanes_left + marker.at.ticks() as f32 / PPQ as f32 * self.zoom))
-                        .filter(|(_, x)| pos.x >= *x - 4.0 && pos.x <= *x + 10.0)
-                        .min_by(|a, b| (pos.x - a.1).abs().total_cmp(&(pos.x - b.1).abs()));
-                    if let Some((id, _)) = hit {
-                        if marker_response.double_clicked() {
-                            if let Some(marker) = self.project.markers.iter().find(|m| m.id == id) {
-                                self.marker_rename = Some((id, marker.name.clone()));
+                if let Some(lane) = marker_lane {
+                    let markers = &self.project.markers;
+                    let measure = |text: &str| ruler_painter
+                        .layout_no_wrap(text.to_owned(), eg_mono(9.5), EG_BONE).size().x;
+                    let preview = marker_ui.drag.as_ref().map(|drag| (drag.id, drag.preview_tick));
+                    let entries = layout_marker_strip(
+                        markers, lane, lanes_left, self.zoom, preview, &measure,
+                    );
+                    if markers.is_empty() {
+                        ruler_painter.with_clip_rect(lane.intersect(ruler_painter.clip_rect())).text(
+                            Pos2::new(lane.left() + 12.0, lane.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            "no markers yet. press + add or M to add one at the playhead.",
+                            eg_mono(9.5), EG_ASH);
+                    }
+                    let marker_response = if marker_editing { None } else {
+                        let response = ui.interact(lane,
+                            egui::Id::new("arrangement_markers"), Sense::click_and_drag());
+                        let hover = response.hover_pos()
+                            .and_then(|pos| hit_marker_entry(&entries, pos, lane));
+                        let help_text = hover
+                            .and_then(|id| entries.iter().find(|entry| entry.id == id))
+                            .map(|entry| format!(
+                                "{} · {}. click jumps, drag moves, double-click renames, right-click: actions.",
+                                entry.full_label,
+                                marker_position_label(entry.tick, initial_meter, meter_changes)))
+                            .unwrap_or_else(|| "named locations in the song. click a flag or label to jump. drag to move. double-click to rename. right-click: add, rename, move, delete or loop between markers.".to_owned());
+                        let response = response.help("SONG MARKERS", help_text);
+                        Some((response, hover))
+                    };
+                    let hovered_id = marker_response.as_ref().and_then(|(_, hover)| *hover);
+                    let marker_response = marker_response.map(|(response, _)| response);
+                    let lane_clip = lane.intersect(ruler_painter.clip_rect());
+                    for entry in &entries {
+                        if entry.x > lane.right() || entry.hit_rect.right() < lane.left() {
+                            continue;
+                        }
+                        let color = eg_timeline_color(entry.color);
+                        let selected = marker_ui.selected == Some(entry.id);
+                        if entry.x >= lane.left() && entry.x <= lane.right() {
+                            ruler_painter.line_segment([
+                                Pos2::new(entry.x + 0.5, lane.top()),
+                                Pos2::new(entry.x + 0.5, lane.bottom()),
+                            ], Stroke::new(1.0_f32, color.gamma_multiply(if selected { 0.95 } else { 0.55 })));
+                        }
+                        let flag = entry.flag_rect.intersect(lane);
+                        if flag.width() > 0.0 {
+                            ruler_painter.rect_filled(flag, 0.0, color);
+                            if selected || hovered_id == Some(entry.id) {
+                                ruler_painter.rect_stroke(flag.expand(1.5), 1.0,
+                                    Stroke::new(1.0_f32, EG_COBALT), egui::StrokeKind::Inside);
                             }
-                        } else if let Some(tick) = self.project.markers.iter()
-                            .find(|m| m.id == id).map(|m| m.at.ticks()) {
-                            seek_to = Some(tempo_map.sample_frame_at(
-                                MusicalTime::from_ticks(tick), self.sample_rate).unwrap_or(0));
+                        }
+                        if !entry.label.is_empty() {
+                            ruler_painter.with_clip_rect(lane_clip).text(
+                                Pos2::new(entry.x + MARKER_ANCHOR_W, lane.center().y),
+                                egui::Align2::LEFT_CENTER, &entry.label, eg_mono(9.5), color);
+                            if selected && entry.x + MARKER_ANCHOR_W >= lane.left() {
+                                let underline = Rect::from_min_max(
+                                    Pos2::new(entry.x + MARKER_ANCHOR_W, lane.bottom() - 2.0),
+                                    Pos2::new(entry.x + MARKER_ANCHOR_W + entry.label_width, lane.bottom() - 1.0));
+                                ruler_painter.rect_filled(underline.intersect(lane), 0.0, EG_COBALT);
+                            }
+                        }
+                    }
+                    if let Some(drag) = &marker_ui.drag {
+                        if let Some(entry) = entries.iter().find(|entry| entry.id == drag.id) {
+                            let text = format!(
+                                "{}  {}",
+                                entry.full_label,
+                                marker_readout(drag.preview_tick, initial_meter, meter_changes,
+                                    tempo_map, self.sample_rate));
+                            paint_marker_callout(&ruler_painter, lane, entry.x, &text,
+                                eg_timeline_color(entry.color));
+                        }
+                    } else if let Some(id) = hovered_id.or(marker_ui.selected)
+                        && let Some(entry) = entries.iter().find(|entry| entry.id == id)
+                        && entry.label != entry.full_label
+                    {
+                        let text = format!(
+                            "{}  {}",
+                            entry.full_label,
+                            marker_position_label(entry.tick, initial_meter, meter_changes));
+                        paint_marker_callout(&ruler_painter, lane, entry.x, &text,
+                            eg_timeline_color(entry.color));
+                    }
+                    if let Some(response) = &marker_response {
+                        if response.secondary_clicked() {
+                            let target = response.interact_pointer_pos()
+                                .and_then(|pos| hit_marker_entry(&entries, pos, lane));
+                            marker_ui.context_target = target;
+                            if let Some(id) = target {
+                                marker_ui.focus_marker(id);
+                            }
+                        }
+                        if response.is_pointer_button_down_on()
+                            && ui.input(|input| input.pointer.primary_pressed())
+                        {
+                            match response.interact_pointer_pos()
+                                .and_then(|pos| hit_marker_entry(&entries, pos, lane))
+                            {
+                                Some(id) => {
+                                    marker_ui.focus_marker(id);
+                                    marker_ui.pending_jump = None;
+                                }
+                                None => marker_ui.clear_marker_context(),
+                            }
+                        }
+                        let context_target = marker_ui.context_target;
+                        response.context_menu(|ui| { eg_menu_body(ui);
+                            if let Some(id) = context_target
+                                && let Some(marker) = markers.iter().find(|marker| marker.id == id)
+                            {
+                                let name = marker_display_name(marker);
+                                let pos = marker_position_label(marker.at.ticks(), initial_meter, meter_changes);
+                                ui.label(egui::RichText::new(format!("{name} · {pos}"))
+                                    .font(eg_mono(10.0)).color(EG_ASH));
+                                if ui.add_enabled(marker_editable,
+                                        egui::Button::new(format!("rename “{name}”")))
+                                    .help("RENAME MARKER", "change this marker's name. key: F2 for the selected marker.")
+                                    .clicked() {
+                                    pending_marker_rename = Some(id);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(marker_editable,
+                                        egui::Button::new(format!("move “{name}” to playhead")))
+                                    .help("MOVE MARKER", "move this marker to the playhead position, snapped to the grid when snap is on. key: ctrl+left / ctrl+right moves the selected marker one grid step.")
+                                    .clicked() {
+                                    pending_marker_move_to_playhead = Some(id);
+                                    ui.close();
+                                }
+                                if ui.add_enabled(marker_editable,
+                                        egui::Button::new(format!("delete “{name}”")))
+                                    .help("DELETE MARKER", "remove this marker. undo brings it back with the same ID, name and position. key: ctrl+delete removes the selected marker.")
+                                    .clicked() {
+                                    pending_marker_delete = Some(id);
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
+                            if ui.add_enabled(marker_editable, egui::Button::new("add marker at playhead"))
+                                .help("ADD MARKER", "add a marker at the playhead. key: m.")
+                                .clicked() {
+                                run_add_marker = true;
+                                ui.close();
+                            }
+                            if ui.button("loop between markers")
+                                .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead. rejected before the first or after the last marker.")
+                                .clicked() {
+                                run_loop_markers = true;
+                                ui.close();
+                            }
+                            if ui.button("marker list")
+                                .help("MARKER LIST", "show every marker location in order. key: F4.")
+                                .clicked() {
+                                open_markers_list = true;
+                                ui.close();
+                            }
+                        });
+                        if response.double_clicked() {
+                            marker_ui.pending_jump = None;
+                            if let Some(pos) = response.interact_pointer_pos()
+                                && let Some(id) = hit_marker_entry(&entries, pos, lane)
+                            {
+                                marker_ui.focus_marker(id);
+                                if marker_editable {
+                                    pending_marker_rename = Some(id);
+                                } else {
+                                    self.error = Some("this project is open read-only".into());
+                                }
+                            }
+                        } else if response.clicked()
+                            && let Some(pos) = response.interact_pointer_pos()
+                            && let Some(id) = hit_marker_entry(&entries, pos, lane)
+                        {
+                            marker_ui.focus_marker(id);
+                            let now = ui.ctx().input(|input| input.time);
+                            marker_ui.pending_jump = Some(PendingMarkerJump {
+                                id,
+                                deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
+                            });
+                            ui.ctx().request_repaint_after(Duration::from_secs_f64(
+                                MIDI_LANE_DOUBLE_CLICK_DELAY,
+                            ));
+                        }
+                        if response.drag_started_by(egui::PointerButton::Primary) {
+                            let press = ui.input(|input| input.pointer.press_origin())
+                                .or(response.interact_pointer_pos());
+                            if let Some(press) = press
+                                && let Some(id) = hit_marker_entry(&entries, press, lane)
+                                && let Some(marker) = markers.iter().find(|marker| marker.id == id)
+                            {
+                                marker_ui.focus_marker(id);
+                                marker_ui.pending_jump = None;
+                                if marker_editable {
+                                    let origin_x = marker_x(marker.at.ticks(), lanes_left, self.zoom);
+                                    marker_ui.drag = Some(MarkerDragState {
+                                        id,
+                                        grab_offset_px: press.x - origin_x,
+                                        lane_left: lanes_left,
+                                        zoom: self.zoom,
+                                        grid: grid_now,
+                                        snap: snap_now,
+                                        signature: initial_meter,
+                                        meter_changes: meter_changes.clone(),
+                                        preview_tick: marker.at.ticks(),
+                                    });
+                                    ui.ctx().request_repaint();
+                                } else if self.error.is_none() {
+                                    self.error = Some("this project is open read-only".into());
+                                }
+                            }
+                        }
+                        if response.dragged_by(egui::PointerButton::Primary)
+                            && let (Some(drag), Some(pos)) = (marker_ui.drag.as_mut(), response.interact_pointer_pos())
+                        {
+                            let raw = marker_tick_from_x(pos.x - drag.grab_offset_px, drag.lane_left, drag.zoom);
+                            let snapped = snap_marker_drag_tick(raw, drag);
+                            if snapped != drag.preview_tick {
+                                drag.preview_tick = snapped;
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                        if response.drag_stopped_by(egui::PointerButton::Primary)
+                            && let Some(drag) = marker_ui.drag.take()
+                        {
+                            marker_ui.focus_marker(drag.id);
+                            pending_marker_move = Some((drag.id, drag.preview_tick));
                         }
                     }
                 }
-                marker_response.context_menu(|ui| { eg_menu_body(ui);
-                    if ui.button("add marker at playhead").clicked() {
-                        run_add_marker = true;
-                        ui.close();
-                    }
-                    if ui.button("loop between markers").clicked() {
-                        run_loop_markers = true;
-                        ui.close();
-                    }
-                });
                 if let Some((start, end)) = self.time_selection.filter(|(a, b)| b > a) {
                     let x0 = lanes_left + start as f32 / PPQ as f32 * self.zoom;
                     let x1 = lanes_left + end as f32 / PPQ as f32 * self.zoom;
                     ruler_painter.rect_filled(Rect::from_min_max(
-                        Pos2::new(x0, ruler_y), Pos2::new(x1, marker_strip.bottom())),
+                        Pos2::new(x0, ruler_y), Pos2::new(x1, ruler_selection_bottom)),
                         0.0, EG_EMBER.gamma_multiply(0.14));
                     for x in [x0, x1] {
                         ruler_painter.line_segment([Pos2::new(x, ruler_y),
-                            Pos2::new(x, marker_strip.bottom())],
+                            Pos2::new(x, ruler_selection_bottom)],
                             Stroke::new(1.0_f32, EG_EMBER));
                     }
                 }
@@ -3128,7 +3524,7 @@ impl Studio {
                     egui::Id::new("arrangement_seek_ruler"), Sense::click_and_drag())
                     .help("RULER", if recording { "seeking waits until recording stops." }
                         else { "click to seek. drag the top edge to draw the loop." });
-                if ruler_response.clicked() && plain_click
+                if ruler_response.clicked() && plain_click && !marker_editing
                     && let Some(pos) = ruler_response.interact_pointer_pos() {
                     seek_to = Some(timeline_seek_frame(
                         pos.x, canvas.left(), self.zoom, tempo_map, self.sample_rate,
@@ -3136,7 +3532,7 @@ impl Studio {
                 }
                 // Shift-drag the ruler selects a time range for insert/delete.
                 let shift_now = ui.input(|input| input.modifiers.shift);
-                if shift_now && (ruler_response.drag_started_by(egui::PointerButton::Primary)
+                if !marker_editing && shift_now && (ruler_response.drag_started_by(egui::PointerButton::Primary)
                     || ruler_response.dragged_by(egui::PointerButton::Primary))
                     && let Some(pos) = ruler_response.interact_pointer_pos() {
                     let frame = timeline_seek_frame(
@@ -3168,12 +3564,22 @@ impl Studio {
                         ui.close();
                     }
                     ui.separator();
-                    if ui.button("add marker at playhead").clicked() {
+                    if ui.add_enabled(marker_editable, egui::Button::new("add marker at playhead"))
+                        .help("ADD MARKER", "add a marker at the playhead. key: m.")
+                        .clicked() {
                         run_add_marker = true;
                         ui.close();
                     }
-                    if ui.button("loop between markers").clicked() {
+                    if ui.button("loop between markers")
+                        .help("LOOP BETWEEN MARKERS", "set the loop bracket between the two markers surrounding the playhead.")
+                        .clicked() {
                         run_loop_markers = true;
+                        ui.close();
+                    }
+                    if ui.button("marker list")
+                        .help("MARKER LIST", "show every marker location in order. key: F4.")
+                        .clicked() {
+                        open_markers_list = true;
                         ui.close();
                     }
                 });
@@ -3215,7 +3621,7 @@ impl Studio {
                 }
                 if show_tempo {
                     let lane = Rect::from_min_size(
-                        Pos2::new(canvas.left(), ruler_y + TIMELINE_TOP),
+                        Pos2::new(canvas.left(), ruler_selection_bottom),
                         Vec2::new(canvas.width(), TEMPO_LANE_HEIGHT),
                     );
                     tempo_edit = tempo_lane_ui(ui, lane, self.zoom, tempo_map, (initial_meter, meter_changes),
@@ -3235,12 +3641,101 @@ impl Studio {
         if clear_time_selection {
             self.time_selection = None;
         }
+        // Focus lifecycle after layout: a press outside the marker lane,
+        // another keyboard/modal owner or a hidden row clears marker context.
+        marker_ui.last_lane = marker_lane_rect;
+        if let Some(pos) = marker_press
+            && self.marker_rename.is_none()
+            && marker_lane_rect.is_none_or(|lane| !lane.contains(pos))
+        {
+            marker_ui.clear_marker_context();
+        }
+        if marker_external_keyboard_owner(self, ui.ctx())
+            && !marker_ui.rename_closed_this_frame(ui.ctx())
+        {
+            marker_ui.clear_marker_context();
+        }
+        if !marker_ui.show {
+            marker_ui.clear_marker_context();
+        }
         if run_add_marker {
+            let before: Vec<u64> = self.project.markers.iter().map(|marker| marker.id).collect();
             self.add_marker_at_playhead();
+            if let Some(id) = self.project.markers.iter()
+                .find(|marker| !before.contains(&marker.id))
+                .map(|marker| marker.id)
+            {
+                marker_ui.focus_marker(id);
+                marker_ui.drag = None;
+                marker_ui.pending_jump = None;
+            }
         }
         if run_loop_markers {
             self.loop_between_markers();
         }
+        if toggle_markers_visibility {
+            marker_ui.show = !marker_ui.show;
+            marker_ui.clear_marker_context();
+            self.status = if marker_ui.show { "markers shown".into() } else { "markers hidden".into() };
+            ui.ctx().request_repaint();
+        }
+        if open_markers_list {
+            marker_ui.list_open = true;
+        }
+        if let Some(id) = pending_marker_rename {
+            self.begin_marker_rename(id, &mut marker_ui);
+        }
+        if let Some((id, tick)) = pending_marker_move {
+            self.move_marker(id, tick);
+        }
+        if let Some(id) = pending_marker_move_to_playhead {
+            let tick = self.tick_at_frame(self.playhead_frame);
+            let snapped = snap_timeline_tick(
+                self.project.time_signature, &self.project.meter_changes,
+                grid_now, snap_now, tick,
+            );
+            self.move_marker(id, snapped);
+        }
+        if let Some(id) = pending_marker_delete
+            && self.delete_marker(id)
+        {
+            if marker_ui.selected == Some(id) {
+                marker_ui.clear_marker_context();
+            } else if marker_ui.context_target == Some(id) {
+                marker_ui.context_target = None;
+            }
+        }
+        if marker_ui.list_open {
+            let mut open = marker_ui.list_open;
+            let jumped = marker_list_window(ui.ctx(), &self.project, marker_ui.selected, &mut open);
+            marker_ui.list_open = open;
+            if let Some(id) = jumped {
+                let tick = self.project.markers.iter()
+                    .find(|marker| marker.id == id)
+                    .map(|marker| marker.at.ticks());
+                if let Some(tick) = tick {
+                    marker_ui.focus_marker(id);
+                    marker_ui.drag = None;
+                    marker_ui.pending_jump = None;
+                    self.jump_to_marker_tick(tick);
+                    if !self.audio_take_active()
+                        && let Some(name) = self.project.markers.iter()
+                            .find(|marker| marker.id == id)
+                            .map(|marker| marker_display_name(marker).to_string())
+                    {
+                        let readout = marker_readout(tick, self.project.time_signature,
+                            &self.project.meter_changes, &self.project.tempo_map, self.sample_rate);
+                        self.status = format!("marker {name} · {readout}");
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        marker_ui.last_lane = marker_ui.show.then_some(marker_lane_rect).flatten();
+        if !marker_ui.show {
+            marker_ui.focused = None;
+        }
+        marker_ui.save(ui.ctx());
         if run_insert_time {
             self.insert_time_selection();
         }
@@ -3501,10 +3996,34 @@ impl Studio {
         end.max(PPQ)
     }
 
+    fn marker_edit_blocked(&mut self) -> bool {
+        if self.read_only.is_some() {
+            self.error = Some("this project is open read-only".into());
+            true
+        } else {
+            false
+        }
+    }
+
     fn add_marker_at_playhead(&mut self) {
+        if self.marker_edit_blocked() {
+            return;
+        }
         let tick = self.tick_at_frame(self.playhead_frame);
-        let id = self.next_id;
-        self.next_id = self.next_id.saturating_add(1);
+        let marker_next = self.project.markers.iter()
+            .map(|marker| marker.id)
+            .max()
+            .map_or(Some(0), |max| max.checked_add(1));
+        let Some(marker_next) = marker_next else {
+            self.error = Some("no marker ids remain".into());
+            return;
+        };
+        let id = self.next_id.max(marker_next);
+        if self.project.markers.iter().any(|marker| marker.id == id) {
+            self.error = Some("no marker ids remain".into());
+            return;
+        }
+        self.next_id = id.checked_add(1).unwrap_or(id);
         let color = self
             .project
             .markers
@@ -3514,11 +4033,89 @@ impl Studio {
         self.project.markers.push(daw_core::Marker {
             id,
             at: MusicalTime::from_ticks(tick),
-            name,
+            name: name.clone(),
             color,
         });
         self.dirty = true;
-        self.status = "marker added. double-click it to rename; , / . jump between markers.".into();
+        self.status = format!(
+            "marker {name} added. drag to move; F2 renames; list shows every location."
+        );
+    }
+
+    fn begin_marker_rename(&mut self, id: u64, marker_ui: &mut MarkerUiState) {
+        if self.marker_edit_blocked() {
+            return;
+        }
+        let Some(name) = self.project.markers.iter()
+            .find(|marker| marker.id == id)
+            .map(|marker| marker.name.clone())
+        else {
+            return;
+        };
+        self.marker_rename = Some((id, name));
+        marker_ui.focus_marker(id);
+        marker_ui.rename_needs_focus = true;
+        marker_ui.drag = None;
+        marker_ui.list_open = false;
+    }
+
+    fn rename_marker(&mut self, id: u64, name: &str) -> bool {
+        if self.marker_edit_blocked() {
+            return false;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            self.error = Some("marker name can't be empty".into());
+            return false;
+        }
+        let Some(marker) = self.project.markers.iter_mut().find(|marker| marker.id == id) else {
+            return false;
+        };
+        if marker.name == name {
+            return false;
+        }
+        marker.name = name.to_string();
+        self.dirty = true;
+        self.status = format!("renamed marker to {name}");
+        true
+    }
+
+    fn move_marker(&mut self, id: u64, tick: i64) -> bool {
+        if self.marker_edit_blocked() {
+            return false;
+        }
+        let tick = tick.max(0);
+        let name = {
+            let Some(marker) = self.project.markers.iter_mut().find(|marker| marker.id == id) else {
+                return false;
+            };
+            if marker.at.ticks() == tick {
+                return false;
+            }
+            marker.at = MusicalTime::from_ticks(tick);
+            marker_display_name(marker).to_string()
+        };
+        self.dirty = true;
+        let readout = marker_readout(tick, self.project.time_signature,
+            &self.project.meter_changes, &self.project.tempo_map, self.sample_rate);
+        self.status = format!("moved marker {name} to {readout}");
+        true
+    }
+
+    fn delete_marker(&mut self, id: u64) -> bool {
+        if self.marker_edit_blocked() {
+            return false;
+        }
+        let Some(index) = self.project.markers.iter().position(|marker| marker.id == id) else {
+            return false;
+        };
+        let removed = self.project.markers.remove(index);
+        let name = marker_display_name(&removed).to_string();
+        self.dirty = true;
+        let readout = marker_readout(removed.at.ticks(), self.project.time_signature,
+            &self.project.meter_changes, &self.project.tempo_map, self.sample_rate);
+        self.status = format!("removed marker {name} at {readout}. undo restores it.");
+        true
     }
 
     fn jump_to_marker_tick(&mut self, tick: i64) {
@@ -3566,6 +4163,8 @@ impl Studio {
     fn draw_marker_rename_window(&mut self, ctx: &egui::Context) {
         let Some((id, text)) = self.marker_rename.as_mut() else { return };
         let id = *id;
+        let field_id = egui::Id::new("slate_marker_rename_field");
+        let mut marker_ui = MarkerUiState::load(ctx);
         let mut confirm = false;
         let mut cancel = false;
         eg_window("rename marker")
@@ -3574,36 +4173,61 @@ impl Studio {
             .resizable(false)
             .show(ctx, |ui| {
                 ui.label("marker name");
-                let field = ui.add(egui::TextEdit::singleline(text).text_color(EG_BONE).desired_width(260.0));
-                if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                let mut edit_output = egui::TextEdit::singleline(text)
+                    .id(field_id).text_color(EG_BONE).desired_width(260.0).show(ui);
+                if edit_output.response.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
                     confirm = true;
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("save name").clicked() {
+                    if ui.button("save name")
+                        .help("SAVE NAME", "keep this marker name. enter also saves.")
+                        .clicked() {
                         confirm = true;
                     }
-                    if ui.button("cancel").clicked() {
+                    if ui.button("cancel")
+                        .help("CANCEL RENAME", "keep the previous name. escape also cancels.")
+                        .clicked() {
                         cancel = true;
                     }
                 });
+                ui.label(egui::RichText::new("enter saves · escape cancels")
+                    .font(eg_mono(9.0)).color(EG_ASH));
                 if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
+                // Keep keyboard ownership in the name field while this window
+                // is open so M, comma, period and other shortcuts cannot edit
+                // or seek the arrangement behind the text entry.
+                if !confirm && !cancel {
+                    edit_output.response.request_focus();
+                    if marker_ui.rename_needs_focus {
+                        let chars = text.chars().count();
+                        edit_output.state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(chars),
+                            ),
+                        ));
+                        edit_output.state.store(ui.ctx(), field_id);
+                        marker_ui.rename_needs_focus = false;
+                    }
+                }
             });
+        if cancel || confirm {
+            marker_ui.rename_closed_frame = Some(ctx.cumulative_frame_nr());
+        }
+        marker_ui.save(ctx);
         if cancel {
             self.marker_rename = None;
+            self.status = "rename canceled".into();
         } else if confirm {
-            let name = self
-                .marker_rename
-                .as_ref()
-                .map(|(_, name)| name.trim())
-                .unwrap_or("")
-                .to_string();
-            if !name.is_empty() && let Some(marker) = self.project.markers.iter_mut().find(|m| m.id == id) {
-                marker.name = name;
-                self.dirty = true;
-            }
+            let name = self.marker_rename.as_ref()
+                .map(|(_, name)| name.clone())
+                .unwrap_or_default();
             self.marker_rename = None;
+            self.rename_marker(id, &name);
         }
     }
 
@@ -5084,5 +5708,9 @@ mod marker_navigation_tests {
     }
 }
 
+include!("studio_transport_layout.rs");
+include!("studio_transport_tests.rs");
+include!("studio_markers.rs");
+include!("studio_marker_tests.rs");
 include!("studio_midi_lane_clips.rs");
 include!("studio_midi_lane_clip_tests.rs");
