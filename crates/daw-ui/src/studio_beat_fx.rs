@@ -668,6 +668,194 @@ mod beat_fx_panel_tests {
         }
     }
 
+    fn panel_frame(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
+        let mut changed = false;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed = draw_beat_fx(ui, effect, 1, 0, 0.0, 48_000);
+                });
+            },
+        );
+        (output, changed)
+    }
+
+    fn text_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing panel text {label:?}"))
+    }
+
+    fn has_text(output: &egui::FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
+        })
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        events_source: impl Fn(&egui::FullOutput) -> Pos2,
+    ) -> (egui::FullOutput, bool) {
+        let (output, _) = panel_frame(ctx, effect, Vec::new());
+        let pos = events_source(&output);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = panel_frame(
+            ctx,
+            effect,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        panel_frame(
+            ctx,
+            effect,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        )
+    }
+
+    #[test]
+    fn modulation_panels_expose_controls_and_their_keys_edit_the_saved_device() {
+        let ctx = eg_test_context();
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        let (output, changed) = panel_frame(&ctx, &mut flanger, Vec::new());
+        assert!(!changed);
+        for label in ["THRU ZERO", "SYNC", "RATE", "DEPTH", "DELAY", "FEEDBACK", "MIX"] {
+            assert!(has_text(&output, label), "flanger panel lacks {label}");
+        }
+        assert!(!flanger.beat.flanger.through_zero);
+        let (_, changed) = click_text(&ctx, &mut flanger, |output| text_center(output, "THRU ZERO"));
+        assert!(changed, "clicking THRU ZERO reports an edit");
+        assert!(flanger.beat.flanger.through_zero);
+
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        let (output, changed) = panel_frame(&ctx, &mut phaser, Vec::new());
+        assert!(!changed);
+        for label in [
+            "SYNC", "RATE", "DEPTH", "CENTRE", "FEEDBACK", "STAGES", "STEREO", "MIX",
+        ] {
+            assert!(has_text(&output, label), "phaser panel lacks {label}");
+        }
+
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        let (output, changed) = panel_frame(&ctx, &mut pan, Vec::new());
+        assert!(!changed);
+        for label in [
+            "TREMOLO", "PAN", "SINE", "TRI", "SQR", "SAW", "SYNC", "RATE", "DEPTH", "PHASE",
+        ] {
+            assert!(has_text(&output, label), "auto pan panel lacks {label}");
+        }
+        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Pan);
+        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "TREMOLO"));
+        assert!(changed, "clicking TREMOLO reports an edit");
+        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Tremolo);
+        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "SAW"));
+        assert!(changed, "clicking SAW reports an edit");
+        assert_eq!(pan.beat.auto_pan.shape, daw_core::ModShape::Saw);
+    }
+
+    fn chain_frame(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1_600.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            },
+        )
+    }
+
+    #[test]
+    fn modulation_device_cards_click_through_and_mode_stays_live() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let id = studio.project.tracks[0].id;
+        studio.selected_track = Some(id);
+        studio.project.track_mut(id).unwrap().effects = vec![
+            BuiltinEffect::new(BuiltinEffectKind::Flanger),
+            BuiltinEffect::new(BuiltinEffectKind::AutoPan),
+        ];
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let pos = text_center(&output, "THRU ZERO");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+        assert!(
+            studio.project.tracks[0].effects[0].beat.flanger.through_zero,
+            "the card click edits the saved device"
+        );
+        assert!(
+            studio.fx_rebuild_pending,
+            "through-zero from the card requests a latency rebuild"
+        );
+        studio.fx_rebuild_pending = false;
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let pos = text_center(&output, "TREMOLO");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+        assert_eq!(
+            studio.project.tracks[0].effects[1].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Tremolo
+        );
+        assert!(
+            !studio.fx_rebuild_pending,
+            "mode keys are live and never request a graph rebuild"
+        );
+    }
+
     #[test]
     fn choice_values_round_trip_through_the_bank_index() {
         let all = daw_core::DelaySync::ALL;

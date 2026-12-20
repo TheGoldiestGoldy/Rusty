@@ -1473,7 +1473,10 @@ mod tests {
         assert_eq!(base.without_live_params(), live.without_live_params());
         let mut through_zero = base.clone();
         through_zero.beat.flanger.through_zero = true;
-        assert_ne!(base.without_live_params(), through_zero.without_live_params());
+        assert_ne!(
+            base.without_live_params(),
+            through_zero.without_live_params()
+        );
         for kind in [BuiltinEffectKind::Phaser, BuiltinEffectKind::AutoPan] {
             let base = BuiltinEffect::new(kind);
             let mut edited = base.clone();
@@ -1497,7 +1500,10 @@ mod tests {
         assert!(pan.set_param_value(EffectParam::AutoPanMode as u16, 0.0));
         assert_eq!(pan.beat.auto_pan.shape, crate::ModShape::Saw);
         assert_eq!(pan.beat.auto_pan.mode, crate::AutoPanMode::Tremolo);
-        assert!(!pan.set_param_value(EffectParam::Wet as u16, 0.5), "auto pan has no mix");
+        assert!(
+            !pan.set_param_value(EffectParam::Wet as u16, 0.5),
+            "auto pan has no mix"
+        );
     }
 
     #[test]

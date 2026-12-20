@@ -3637,6 +3637,74 @@ mod new_effect_persistence_tests {
     }
 
     #[test]
+    fn modulation_settings_round_trip_and_defaults_stay_out_of_the_file() {
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.sync = crate::LfoSync::L8;
+        flanger.beat.flanger.depth = 0.8;
+        flanger.beat.flanger.delay_ms = 7.25;
+        flanger.beat.flanger.feedback = -0.9;
+        flanger.beat.flanger.through_zero = true;
+        flanger.wet = 0.65;
+        let json = serde_json::to_string(&flanger).unwrap();
+        assert!(json.contains(r#""flanger""#));
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            flanger
+        );
+
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser = crate::PhaserParams {
+            stages: 11,
+            sync: crate::LfoSync::L4,
+            rate_hz: 2.5,
+            depth: 0.9,
+            centre_hz: 2400.0,
+            feedback: 0.85,
+            stereo_deg: 135.0,
+        };
+        let json = serde_json::to_string(&phaser).unwrap();
+        assert!(json.contains(r#""phaser""#));
+        assert_eq!(
+            serde_json::from_str::<BuiltinEffect>(&json).unwrap(),
+            phaser
+        );
+
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan.beat.auto_pan = crate::AutoPanParams {
+            mode: crate::AutoPanMode::Tremolo,
+            shape: crate::ModShape::Saw,
+            sync: crate::LfoSync::L16,
+            rate_hz: 3.0,
+            depth: 0.75,
+            phase_deg: 270.0,
+        };
+        let json = serde_json::to_string(&pan).unwrap();
+        assert!(json.contains(r#""auto_pan""#));
+        assert_eq!(serde_json::from_str::<BuiltinEffect>(&json).unwrap(), pan);
+
+        for kind in [
+            BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let untouched = BuiltinEffect::new(kind);
+            let value = serde_json::to_value(&untouched).unwrap();
+            assert!(value.get("beat").is_none(), "{kind:?} defaults stay out");
+        }
+
+        // Old files with no modulation blocks load defaults and keep Chorus.
+        let old = r#"{"kind":"Chorus","enabled":true,"gains_db":[0,0,0,0,0,0,0,0],"wet":0.4,"beat":{"chorus":{"voices":3,"ensemble":true}}}"#;
+        let legacy: BuiltinEffect = serde_json::from_str(old).unwrap();
+        assert_eq!(legacy.kind, BuiltinEffectKind::Chorus);
+        assert_eq!(legacy.beat.chorus.voices, 3);
+        assert!(legacy.beat.chorus.ensemble);
+        assert_eq!(legacy.beat.flanger, crate::FlangerParams::default());
+        assert_eq!(legacy.beat.phaser, crate::PhaserParams::default());
+        assert_eq!(legacy.beat.auto_pan, crate::AutoPanParams::default());
+    }
+
+    #[test]
     fn utility_settings_round_trip_and_defaults_stay_out_of_the_file() {
         let mut utility = BuiltinEffect::new(BuiltinEffectKind::Utility);
         utility.utility.gain_db = -6.0;

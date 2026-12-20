@@ -421,7 +421,13 @@ impl Flanger {
     }
 
     pub fn retarget(&mut self, values: &Values) {
-        retarget_knobs(Self::KIND, &mut self.knobs, &Self::SLOTS, values, self.glide);
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
     }
 
     pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
@@ -434,7 +440,11 @@ impl Flanger {
 
     #[cfg(test)]
     pub(crate) fn automation_value(&self, param: u16) -> f32 {
-        self.knobs[Self::SLOTS.iter().position(|slot| *slot as u16 == param).unwrap()].current()
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
     }
 
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
@@ -569,7 +579,13 @@ impl Phaser {
     }
 
     pub fn retarget(&mut self, values: &Values) {
-        retarget_knobs(Self::KIND, &mut self.knobs, &Self::SLOTS, values, self.glide);
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
     }
 
     pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
@@ -582,7 +598,11 @@ impl Phaser {
 
     #[cfg(test)]
     pub(crate) fn automation_value(&self, param: u16) -> f32 {
-        self.knobs[Self::SLOTS.iter().position(|slot| *slot as u16 == param).unwrap()].current()
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
     }
 
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
@@ -597,7 +617,8 @@ impl Phaser {
         for channel in 0..2 {
             let offset = if channel == 1 { stereo / 360.0 } else { 0.0 };
             let lfo = (std::f32::consts::TAU * (phase + offset)).sin();
-            let hz = (centre * (Self::OCTAVES * depth * lfo).exp2()).clamp(20.0, self.nyquist_guard);
+            let hz =
+                (centre * (Self::OCTAVES * depth * lfo).exp2()).clamp(20.0, self.nyquist_guard);
             let a = allpass_coefficient(hz, self.rate);
             let mut x = input[channel] + feedback * self.last[channel];
             let mut at_whole = 0.0;
@@ -715,7 +736,13 @@ impl AutoPan {
     }
 
     pub fn retarget(&mut self, values: &Values) {
-        retarget_knobs(Self::KIND, &mut self.knobs, &Self::SLOTS, values, self.glide);
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
     }
 
     pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
@@ -728,7 +755,11 @@ impl AutoPan {
 
     #[cfg(test)]
     pub(crate) fn automation_value(&self, param: u16) -> f32 {
-        self.knobs[Self::SLOTS.iter().position(|slot| *slot as u16 == param).unwrap()].current()
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
     }
 
     /// Target gains for one LFO value.
@@ -753,7 +784,11 @@ impl AutoPan {
         let targets = Self::targets(choice_at(&AutoPanMode::ALL, mode), depth, lfo);
         for (gain, target) in self.gains.iter_mut().zip(targets) {
             let step = (target - *gain) * self.smooth;
-            *gain = if step.abs() < 1e-7 { target } else { *gain + step };
+            *gain = if step.abs() < 1e-7 {
+                target
+            } else {
+                *gain + step
+            };
         }
         StereoFrame {
             left: frame.left * self.gains[0],
@@ -2512,7 +2547,10 @@ mod modulation_tests {
         let freqs: Vec<f32> = (0..points)
             .map(|i| lo * (hi / lo).powf(i as f32 / (points - 1) as f32))
             .collect();
-        let mags: Vec<f32> = freqs.iter().map(|&f| magnitude(response, f, rate)).collect();
+        let mags: Vec<f32> = freqs
+            .iter()
+            .map(|&f| magnitude(response, f, rate))
+            .collect();
         let peak = mags.iter().copied().fold(0.0, f32::max);
         (1..points - 1)
             .filter(|&i| mags[i] < mags[i - 1] && mags[i] <= mags[i + 1] && mags[i] < 0.1 * peak)
@@ -2539,12 +2577,20 @@ mod modulation_tests {
                         0
                     };
                     assert_eq!(latency, expected, "{kind:?} {rate}");
-                    let input: Vec<f32> =
-                        (0..rate / 10).map(|n| ((n as f32) * 0.031).sin() * 0.4).collect();
+                    let input: Vec<f32> = (0..rate / 10)
+                        .map(|n| ((n as f32) * 0.031).sin() * 0.4)
+                        .collect();
                     for (n, x) in input.iter().enumerate() {
-                        let y = rack.process(StereoFrame { left: *x, right: -0.5 * x });
+                        let y = rack.process(StereoFrame {
+                            left: *x,
+                            right: -0.5 * x,
+                        });
                         let delayed = n.checked_sub(latency).map_or(0.0, |at| input[at]);
-                        assert_eq!([y.left, y.right], [delayed, -0.5 * delayed], "{kind:?} {rate}");
+                        assert_eq!(
+                            [y.left, y.right],
+                            [delayed, -0.5 * delayed],
+                            "{kind:?} {rate}"
+                        );
                     }
                 }
             }
@@ -2560,7 +2606,10 @@ mod modulation_tests {
                     assert_eq!(rack.latency_samples(), 0);
                     for n in 0..rate / 10 {
                         let x = (n as f32 * 0.017).sin() * 0.7;
-                        let y = rack.process(StereoFrame { left: x, right: 0.25 * x });
+                        let y = rack.process(StereoFrame {
+                            left: x,
+                            right: 0.25 * x,
+                        });
                         assert_eq!([y.left, y.right], [x, 0.25 * x], "{mode:?} {shape:?}");
                     }
                 }
@@ -2580,14 +2629,18 @@ mod modulation_tests {
                 let mut rack = EffectRack::prepare(std::slice::from_ref(&effect), rate);
                 let reported = rack.latency_samples();
                 assert_eq!(reported, flanger_reference_frames(rate));
-                let out: Vec<StereoFrame> =
-                    (0..reported as u64 * 3).map(|n| rack.process(impulse(n))).collect();
+                let out: Vec<StereoFrame> = (0..reported as u64 * 3)
+                    .map(|n| rack.process(impulse(n)))
+                    .collect();
                 let (peak_at, peak) = out
                     .iter()
                     .enumerate()
                     .max_by(|a, b| a.1.left.abs().total_cmp(&b.1.left.abs()))
                     .unwrap();
-                assert_eq!(peak_at, reported, "measured impulse delay, rate {rate} mix {mix}");
+                assert_eq!(
+                    peak_at, reported,
+                    "measured impulse delay, rate {rate} mix {mix}"
+                );
                 // At the reference, wet and dry coincide: one clean impulse.
                 assert!((peak.left - 0.5).abs() < 1e-6 && (peak.right + 0.5).abs() < 1e-6);
                 let energy: f32 = out.iter().map(|f| f.left * f.left).sum();
@@ -2624,19 +2677,28 @@ mod modulation_tests {
             for delay_ms in [0.1, 1.0, 10.0] {
                 effect.beat.flanger.delay_ms = delay_ms;
                 let mut unit = Flanger::new(&effect.param_values(), rate, RackTempo::default());
-                let out: Vec<f32> =
-                    (0..u64::from(rate / 50)).map(|n| unit.process(impulse(n), n).left).collect();
-                let centroid: f32 = out.iter().enumerate().map(|(n, x)| n as f32 * x).sum::<f32>()
+                let out: Vec<f32> = (0..u64::from(rate / 50))
+                    .map(|n| unit.process(impulse(n), n).left)
+                    .collect();
+                let centroid: f32 = out
+                    .iter()
+                    .enumerate()
+                    .map(|(n, x)| n as f32 * x)
+                    .sum::<f32>()
                     / out.iter().sum::<f32>();
                 let expected = (delay_ms * 0.001 * rate as f32).max(1.0);
-                assert!((centroid - expected).abs() < 0.01, "{delay_ms} ms at {rate}: {centroid}");
+                assert!(
+                    (centroid - expected).abs() < 0.01,
+                    "{delay_ms} ms at {rate}: {centroid}"
+                );
             }
             // Equal mix: a comb with notches at odd multiples of 1/(2·delay).
             effect.wet = 0.5;
             effect.beat.flanger.delay_ms = 2.0;
             let mut unit = Flanger::new(&effect.param_values(), rate, RackTempo::default());
-            let response: Vec<f32> =
-                (0..4096).map(|n| unit.process(impulse(n), n).left * 2.0).collect();
+            let response: Vec<f32> = (0..4096)
+                .map(|n| unit.process(impulse(n), n).left * 2.0)
+                .collect();
             let delay = 0.002 * rate as f32;
             for k in 0..3 {
                 let notch = (k as f32 + 0.5) * rate as f32 / delay;
@@ -2678,7 +2740,9 @@ mod modulation_tests {
         effect.beat.phaser.feedback = feedback;
         effect.wet = 0.5;
         let mut unit = Phaser::new(&effect.param_values(), rate, RackTempo::default());
-        (0..16_384).map(|n| unit.process(impulse(n), n).left * 2.0).collect()
+        (0..16_384)
+            .map(|n| unit.process(impulse(n), n).left * 2.0)
+            .collect()
     }
 
     #[test]
@@ -2686,7 +2750,11 @@ mod modulation_tests {
         for rate in RATES {
             for stages in [2_u8, 4, 6, 8, 10, 12] {
                 let found = notches(&phaser_response(stages, 800.0, 0.0, rate), rate);
-                assert_eq!(found.len(), usize::from(stages / 2), "{stages} stages at {rate}: {found:?}");
+                assert_eq!(
+                    found.len(),
+                    usize::from(stages / 2),
+                    "{stages} stages at {rate}: {found:?}"
+                );
             }
             // Two stages place their single notch exactly at the centre.
             let response = phaser_response(2, 1000.0, 0.0, rate);
@@ -2786,7 +2854,15 @@ mod modulation_tests {
                 effect.beat.phaser.stages = 12;
                 unit.retarget(&effect.param_values());
             }
-            let y = unit.process(StereoFrame { left: tone(n), right: tone(n) }, n).left;
+            let y = unit
+                .process(
+                    StereoFrame {
+                        left: tone(n),
+                        right: tone(n),
+                    },
+                    n,
+                )
+                .left;
             if n > 10 {
                 assert!((y - previous).abs() < 0.05, "step at {n}");
             }
@@ -2811,7 +2887,10 @@ mod modulation_tests {
         assert_eq!(AutoPan::targets(AutoPanMode::Pan, 1.0, 1.0), [0.0, 1.0]);
         assert_eq!(AutoPan::targets(AutoPanMode::Pan, 1.0, -1.0), [1.0, 0.0]);
         assert_eq!(AutoPan::targets(AutoPanMode::Pan, 0.5, 0.0), [1.0, 1.0]);
-        assert_eq!(AutoPan::targets(AutoPanMode::Tremolo, 1.0, -1.0), [0.0, 0.0]);
+        assert_eq!(
+            AutoPan::targets(AutoPanMode::Tremolo, 1.0, -1.0),
+            [0.0, 0.0]
+        );
         assert_eq!(AutoPan::targets(AutoPanMode::Tremolo, 0.5, 1.0), [1.0, 1.0]);
 
         // Synced to quarters at 120 BPM: a quarter is 24 000 frames at 48 kHz.
@@ -2826,7 +2905,13 @@ mod modulation_tests {
             let start = frame.saturating_sub(2_000);
             let mut last = StereoFrame::default();
             for n in start..=frame {
-                last = unit.process(StereoFrame { left: 1.0, right: 1.0 }, n);
+                last = unit.process(
+                    StereoFrame {
+                        left: 1.0,
+                        right: 1.0,
+                    },
+                    n,
+                );
             }
             [last.left, last.right]
         };
@@ -2837,7 +2922,12 @@ mod modulation_tests {
         let [l, r] = gains_at(AutoPanMode::Pan, ModShape::Sine, 180.0, 24_000 * 3 + 6_000);
         assert!((l - 1.0).abs() < 1e-3 && r < 0.01, "{l} {r}");
         // Tremolo keeps both channels equal and dips at three quarters.
-        let [l, r] = gains_at(AutoPanMode::Tremolo, ModShape::Triangle, 0.0, 24_000 + 18_000);
+        let [l, r] = gains_at(
+            AutoPanMode::Tremolo,
+            ModShape::Triangle,
+            0.0,
+            24_000 + 18_000,
+        );
         assert!(l < 0.01 && (l - r).abs() < 1e-6, "{l} {r}");
         // A square chop is smoothed: no output step above 0.1 on a DC input.
         let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
@@ -2849,7 +2939,15 @@ mod modulation_tests {
         let mut previous = 1.0;
         let (mut low, mut high) = (1.0_f32, 0.0_f32);
         for n in 0..48_000 {
-            let y = unit.process(StereoFrame { left: 1.0, right: 1.0 }, n).left;
+            let y = unit
+                .process(
+                    StereoFrame {
+                        left: 1.0,
+                        right: 1.0,
+                    },
+                    n,
+                )
+                .left;
             assert!((y - previous).abs() < 0.02, "click at {n}");
             low = low.min(y);
             high = high.max(y);
@@ -2886,7 +2984,10 @@ mod modulation_tests {
                 if n % 256 == 0 {
                     rack.begin_block_at(n as u64);
                 }
-                let y = rack.process(StereoFrame { left: tone(n), right: tone(n) });
+                let y = rack.process(StereoFrame {
+                    left: tone(n),
+                    right: tone(n),
+                });
                 if n > 0 {
                     free[0] = free[0].max((y.left - previous.left).abs());
                     free[1] = free[1].max((y.right - previous.right).abs());
@@ -2895,5 +2996,266 @@ mod modulation_tests {
             }
             assert!(free[0] < 0.08 && free[1] < 0.08, "{kind:?}: {free:?}");
         }
+    }
+
+    #[test]
+    fn phaser_odd_stage_counts_place_the_expected_number_of_notches() {
+        // Every integer stage count 2..=12 is selectable. Even orders place
+        // N/2 notches in the sweep; odd orders place (N-1)/2 below Nyquist
+        // and their final cancellation at Nyquist itself.
+        for stages in [3_u8, 5, 7, 9, 11] {
+            let found = notches(&phaser_response(stages, 800.0, 0.0, 48_000), 48_000);
+            assert_eq!(
+                found.len(),
+                usize::from(stages / 2),
+                "{stages} stages: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_synced_timing_survives_block_splits_for_every_device() {
+        fn render(
+            effect: &BuiltinEffect,
+            block: usize,
+            frames: usize,
+            start: u64,
+        ) -> Vec<StereoFrame> {
+            let mut rack = EffectRack::prepare_with_tempo(
+                std::slice::from_ref(effect),
+                48_000,
+                RackTempo::default(),
+            );
+            let mut out = Vec::with_capacity(frames);
+            let mut done = 0;
+            while done < frames {
+                rack.begin_block_at(start + done as u64);
+                let count = block.min(frames - done);
+                for i in 0..count {
+                    let k = (done + i) as f32;
+                    let left = (k * 0.11).sin() * 0.3 + (k * 0.013).cos() * 0.2;
+                    let right = -0.6 * left + (k * 0.05).sin() * 0.1;
+                    out.push(rack.process(StereoFrame { left, right }));
+                }
+                done += count;
+            }
+            out
+        }
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.sync = LfoSync::L4;
+        flanger.beat.flanger.depth = 0.8;
+        flanger.beat.flanger.delay_ms = 3.0;
+        flanger.beat.flanger.feedback = 0.6;
+        flanger.wet = 0.7;
+        let mut through_zero = flanger.clone();
+        through_zero.beat.flanger.through_zero = true;
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.sync = LfoSync::L4;
+        phaser.beat.phaser.stages = 9;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.beat.phaser.feedback = 0.5;
+        phaser.beat.phaser.stereo_deg = 120.0;
+        phaser.wet = 0.6;
+        let mut auto_pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        auto_pan.beat.auto_pan.sync = LfoSync::L4;
+        auto_pan.beat.auto_pan.mode = AutoPanMode::Pan;
+        auto_pan.beat.auto_pan.shape = ModShape::Triangle;
+        auto_pan.beat.auto_pan.depth = 0.8;
+        auto_pan.beat.auto_pan.phase_deg = 45.0;
+
+        for (name, effect) in [
+            ("flanger", flanger),
+            ("flanger through-zero", through_zero),
+            ("phaser", phaser),
+            ("auto pan", auto_pan),
+        ] {
+            let start = 12_345_u64;
+            let base = render(&effect, 4_000, 4_000, start);
+            for block in [1, 63, 512] {
+                assert_eq!(
+                    render(&effect, block, 4_000, start),
+                    base,
+                    "{name}: {block}-frame blocks changed the render"
+                );
+            }
+            // One quarter note at 120 BPM / 48 kHz is 24 000 frames: a
+            // fresh rack at the next quarter must play the same sweep.
+            let later = render(&effect, 512, 600, start + 24_000);
+            let max_diff = base[..600]
+                .iter()
+                .zip(&later)
+                .map(|(a, b)| (a.left - b.left).abs().max((a.right - b.right).abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{name}: phase periodicity drift {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_out_of_range_and_non_finite_saved_values_clamp() {
+        fn run(effect: &BuiltinEffect, frames: usize) -> Vec<StereoFrame> {
+            let mut rack = EffectRack::prepare(std::slice::from_ref(effect), 48_000);
+            (0..frames)
+                .map(|n| {
+                    let k = n as f32;
+                    let x = (k * 0.09).sin() * 0.4;
+                    rack.process(StereoFrame {
+                        left: x,
+                        right: -0.7 * x + (k * 0.031).cos() * 0.1,
+                    })
+                })
+                .collect()
+        }
+        let frames = 4_800;
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.delay_ms = 1_000.0;
+        flanger.beat.flanger.feedback = 12.0;
+        flanger.beat.flanger.depth = 9.0;
+        flanger.beat.flanger.rate_hz = -4.0;
+        flanger.beat.flanger.through_zero = true;
+        flanger.wet = 4.0;
+        let mut flanger_clamped = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger_clamped.beat.flanger.delay_ms = 10.0;
+        flanger_clamped.beat.flanger.feedback = 0.95;
+        flanger_clamped.beat.flanger.depth = 1.0;
+        flanger_clamped.beat.flanger.rate_hz = 0.05;
+        flanger_clamped.beat.flanger.through_zero = true;
+        flanger_clamped.wet = 1.0;
+        let bad = run(&flanger, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&flanger_clamped, frames), "flanger bounds");
+
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stages = 255;
+        phaser.beat.phaser.centre_hz = -900.0;
+        phaser.beat.phaser.feedback = 40.0;
+        phaser.beat.phaser.stereo_deg = 999.0;
+        phaser.beat.phaser.depth = 50.0;
+        phaser.beat.phaser.rate_hz = 0.0;
+        phaser.wet = 2.0;
+        let mut phaser_clamped = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser_clamped.beat.phaser.stages = 12;
+        phaser_clamped.beat.phaser.centre_hz = 100.0;
+        phaser_clamped.beat.phaser.feedback = 0.95;
+        phaser_clamped.beat.phaser.stereo_deg = 180.0;
+        phaser_clamped.beat.phaser.depth = 1.0;
+        phaser_clamped.beat.phaser.rate_hz = 0.05;
+        phaser_clamped.wet = 1.0;
+        let bad = run(&phaser, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&phaser_clamped, frames), "phaser bounds");
+
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan.beat.auto_pan.mode = AutoPanMode::Pan;
+        pan.beat.auto_pan.shape = ModShape::Saw;
+        pan.beat.auto_pan.depth = 99.0;
+        pan.beat.auto_pan.phase_deg = 999.0;
+        pan.beat.auto_pan.rate_hz = 0.0;
+        let mut pan_clamped = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan_clamped.beat.auto_pan.mode = AutoPanMode::Pan;
+        pan_clamped.beat.auto_pan.shape = ModShape::Saw;
+        pan_clamped.beat.auto_pan.depth = 1.0;
+        pan_clamped.beat.auto_pan.phase_deg = 360.0;
+        pan_clamped.beat.auto_pan.rate_hz = 0.05;
+        let bad = run(&pan, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&pan_clamped, frames), "auto pan bounds");
+
+        // Non-finite stored controls fall back to metadata defaults.
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let mut broken = BuiltinEffect::new(kind);
+            broken.beat.flanger.delay_ms = f32::NAN;
+            broken.beat.flanger.feedback = f32::INFINITY;
+            broken.beat.flanger.depth = f32::NEG_INFINITY;
+            broken.beat.flanger.rate_hz = f32::NAN;
+            broken.beat.phaser.centre_hz = f32::NAN;
+            broken.beat.phaser.feedback = f32::INFINITY;
+            broken.beat.phaser.stereo_deg = f32::NAN;
+            broken.beat.phaser.depth = f32::NAN;
+            broken.beat.auto_pan.phase_deg = f32::NAN;
+            broken.beat.auto_pan.depth = f32::INFINITY;
+            broken.beat.auto_pan.rate_hz = f32::NAN;
+            broken.wet = f32::NAN;
+            let bad = run(&broken, 1_200);
+            assert!(
+                bad.iter()
+                    .all(|f| f.left.is_finite() && f.right.is_finite()),
+                "{kind:?}"
+            );
+            assert_eq!(
+                bad,
+                run(&BuiltinEffect::new(kind), 1_200),
+                "{kind:?} non-finite values should match defaults"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_channels_stay_independent_and_phaser_stereo_offsets_only_the_right() {
+        let check = |mut effect: BuiltinEffect, name: &str| {
+            effect.wet = 0.7;
+            let mut rack = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+            let mut nonzero = false;
+            for n in 0..4_800 {
+                let x = ((n as f32) * 0.13).sin() * 0.35;
+                let y = rack.process(StereoFrame {
+                    left: x,
+                    right: -0.5 * x,
+                });
+                nonzero |= y.left.abs() > 1e-5;
+                assert!(
+                    (y.right + 0.5 * y.left).abs() < 1e-5,
+                    "{name}: channel bleed at {n}: {} {}",
+                    y.left,
+                    y.right
+                );
+            }
+            assert!(nonzero, "{name}");
+        };
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.depth = 0.8;
+        flanger.beat.flanger.feedback = 0.6;
+        flanger.wet = 0.7;
+        check(flanger, "flanger");
+        let mut through_zero = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        through_zero.beat.flanger.depth = 0.8;
+        through_zero.beat.flanger.feedback = 0.6;
+        through_zero.beat.flanger.through_zero = true;
+        check(through_zero, "flanger through-zero");
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stereo_deg = 0.0;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.beat.phaser.feedback = 0.4;
+        phaser.wet = 0.5;
+        check(phaser, "phaser stereo 0");
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stereo_deg = 180.0;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.wet = 0.8;
+        let mut rack = EffectRack::prepare(&[phaser], 48_000);
+        let mut separated = false;
+        for n in 0..4_800 {
+            let x = ((n as f32) * 0.07).sin() * 0.3;
+            let y = rack.process(StereoFrame { left: x, right: x });
+            separated |= (y.left - y.right).abs() > 1e-3;
+        }
+        assert!(separated, "phaser 180 degrees must separate a mono source");
     }
 }

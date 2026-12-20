@@ -2368,6 +2368,197 @@ mod export_tests {
         assert_eq!(followed.points().last().unwrap().source_frame, 256_000);
         assert!(followed.points().len() > 100, "tempo following must use the ramp schedule");
     }
+
+    #[test]
+    fn flanger_through_zero_latency_is_trimmed_and_matches_playback() {
+        fn export_and_play(studio: &mut Studio, frames: u64) -> (Vec<f32>, Vec<f32>, u64) {
+            let schedule = studio.compiled_arrangement_schedule();
+            let mut graph = studio.compiled_graph_with_live(false).unwrap();
+            let latency = graph.node_output_latency(MASTER_ID).unwrap_or(0);
+            let offline = studio.compiled_plugin_export_graph().unwrap();
+            assert_eq!(offline.latency_frames, latency, "export and graph latency agree");
+            let mut exported = Vec::new();
+            stream_export(offline, &schedule, 0, frames, false, |samples| {
+                exported.extend_from_slice(samples);
+                Ok(())
+            })
+            .unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller
+                .immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 })
+                .unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let skip = latency as usize * 2;
+            let mut played = Vec::new();
+            let mut buffer = [0.0_f32; 314];
+            while played.len() < exported.len() + skip {
+                engine.process_interleaved(&mut buffer, 2);
+                played.extend_from_slice(&buffer);
+            }
+            played.truncate(skip + exported.len());
+            (exported, played[skip..].to_vec(), latency)
+        }
+
+        for rate in [44_100, 48_000, 96_000] {
+            let (mut studio, _) = automated_studio();
+            studio.sample_rate = rate;
+            studio.project.metronome_enabled = false;
+            studio.project.track_mut(91).unwrap().automation.clear();
+            let frames = 4_096;
+            studio.project.track_mut(91).unwrap().effects.clear();
+            let (baseline, baseline_played, latency) = export_and_play(&mut studio, frames);
+            assert_eq!(latency, 0);
+            assert_eq!(baseline, baseline_played);
+            assert!(baseline.iter().any(|sample| sample.abs() > 0.001));
+
+            let mut bypassed = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            bypassed.enabled = false;
+            studio.project.track_mut(91).unwrap().effects = vec![bypassed];
+            let (exported, played, latency) = export_and_play(&mut studio, frames);
+            assert_eq!(latency, 0);
+            assert_eq!(exported, baseline, "bypass equals input at {rate}");
+            assert_eq!(exported, played);
+
+            let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            flanger.beat.flanger.through_zero = true;
+            flanger.beat.flanger.depth = 1.0;
+            flanger.beat.flanger.feedback = 0.95;
+            flanger.beat.flanger.delay_ms = 10.0;
+            flanger.wet = 0.0;
+            studio.project.track_mut(91).unwrap().effects = vec![flanger.clone()];
+            let reference = daw_engine::beat_effects::flanger_reference_frames(rate) as u64;
+            let (exported, played, latency) = export_and_play(&mut studio, frames);
+            assert_eq!(latency, reference, "through-zero latency at {rate}");
+            assert_eq!(exported, baseline, "zero mix is aligned dry at {rate}");
+            assert_eq!(exported, played);
+
+            // Active synced through-zero sweep: export trims the declared
+            // latency and matches live playback sample for sample.
+            flanger.wet = 1.0;
+            flanger.beat.flanger.depth = 0.8;
+            flanger.beat.flanger.feedback = 0.7;
+            flanger.beat.flanger.delay_ms = 8.0;
+            flanger.beat.flanger.sync = daw_core::LfoSync::L4;
+            studio.project.track_mut(91).unwrap().effects = vec![flanger.clone()];
+            let (exported, played, latency) = export_and_play(&mut studio, frames);
+            assert_eq!(latency, reference);
+            assert_ne!(exported, baseline, "through-zero sweep changes the sound");
+            assert_eq!(exported, played, "through-zero export parity at {rate}");
+
+            // Normal mode reports no latency and also matches playback.
+            flanger.beat.flanger.through_zero = false;
+            flanger.beat.flanger.delay_ms = 4.0;
+            studio.project.track_mut(91).unwrap().effects = vec![flanger];
+            let (exported, played, latency) = export_and_play(&mut studio, frames);
+            assert_eq!(latency, 0);
+            assert_ne!(exported, baseline);
+            assert_eq!(exported, played, "normal flanger export parity at {rate}");
+        }
+    }
+
+    #[test]
+    fn modulation_settings_and_automation_match_export_after_save_and_reopen() {
+        let (mut studio, _) = automated_studio();
+        studio.project.metronome_enabled = false;
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.sync = daw_core::LfoSync::L8;
+        flanger.beat.flanger.depth = 0.75;
+        flanger.beat.flanger.delay_ms = 6.5;
+        flanger.beat.flanger.feedback = -0.8;
+        flanger.beat.flanger.through_zero = true;
+        flanger.wet = 0.65;
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stages = 11;
+        phaser.beat.phaser.sync = daw_core::LfoSync::L4;
+        phaser.beat.phaser.depth = 0.85;
+        phaser.beat.phaser.centre_hz = 2_400.0;
+        phaser.beat.phaser.feedback = 0.7;
+        phaser.beat.phaser.stereo_deg = 135.0;
+        phaser.wet = 0.55;
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan.beat.auto_pan.mode = daw_core::AutoPanMode::Tremolo;
+        pan.beat.auto_pan.shape = daw_core::ModShape::Saw;
+        pan.beat.auto_pan.sync = daw_core::LfoSync::L16;
+        pan.beat.auto_pan.rate_hz = 3.25;
+        pan.beat.auto_pan.depth = 0.9;
+        pan.beat.auto_pan.phase_deg = 270.0;
+        let flanger_uid = flanger.uid;
+        let track = studio.project.track_mut(91).unwrap();
+        track.effects = vec![flanger.clone(), phaser.clone(), pan.clone()];
+        let mut lane = AutomationLane::new(AutomationTarget::DeviceParam {
+            device_uid: flanger_uid,
+            param: daw_core::EffectParam::FlangerFeedback as u16,
+        });
+        lane.set_point(MusicalTime::ZERO, 0.3);
+        lane.set_point(MusicalTime::from_ticks(2 * PPQ), 0.7);
+        track.automation.push(lane);
+
+        let saved = daw_core::project_to_json(&studio.project, true).unwrap();
+        let loaded = daw_core::load_project_bytes(&saved).unwrap();
+        assert_eq!(loaded.file_version, daw_core::CURRENT_SCHEMA_VERSION);
+        assert!(loaded.read_only.is_none());
+        {
+            let reopened_track = loaded.project.tracks.iter().find(|track| track.id == 91).unwrap();
+            assert_eq!(reopened_track.effects.len(), 3);
+            assert_eq!(reopened_track.effects[0].kind, BuiltinEffectKind::Flanger);
+            assert_eq!(reopened_track.effects[0].beat.flanger, flanger.beat.flanger);
+            assert_eq!(reopened_track.effects[0].wet, flanger.wet);
+            assert_eq!(reopened_track.effects[1].kind, BuiltinEffectKind::Phaser);
+            assert_eq!(reopened_track.effects[1].beat.phaser, phaser.beat.phaser);
+            assert_eq!(reopened_track.effects[1].wet, phaser.wet);
+            assert_eq!(reopened_track.effects[2].kind, BuiltinEffectKind::AutoPan);
+            assert_eq!(reopened_track.effects[2].beat.auto_pan, pan.beat.auto_pan);
+            assert!(reopened_track.automation.iter().any(|lane| {
+                lane.target == AutomationTarget::DeviceParam {
+                    device_uid: flanger_uid,
+                    param: daw_core::EffectParam::FlangerFeedback as u16,
+                }
+            }));
+        }
+        let mut reopened = Studio::with_sample_rate(48_000);
+        reopened.view = View::Arrangement;
+        reopened.project = loaded.project;
+        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
+        assert_eq!(
+            reopened
+                .compiled_graph_with_live(false)
+                .unwrap()
+                .node_output_latency(MASTER_ID),
+            Some(reference)
+        );
+        let frames = studio.tick_to_frame(2 * PPQ);
+        let before = std::env::temp_dir().join(format!(
+            "rusty-mod-reopen-before-{}.wav",
+            std::process::id()
+        ));
+        let after = std::env::temp_dir().join(format!(
+            "rusty-mod-reopen-after-{}.wav",
+            std::process::id()
+        ));
+        let schedule = studio.compiled_arrangement_schedule();
+        render_mix_to_wav(
+            studio.compiled_graph_with_live(false).unwrap(),
+            &schedule,
+            frames,
+            &before,
+            48_000,
+        )
+        .unwrap();
+        let reopened_schedule = reopened.compiled_arrangement_schedule();
+        render_mix_to_wav(
+            reopened.compiled_graph_with_live(false).unwrap(),
+            &reopened_schedule,
+            frames,
+            &after,
+            48_000,
+        )
+        .unwrap();
+        assert_eq!(fs::read(&before).unwrap(), fs::read(&after).unwrap());
+        let _ = fs::remove_file(before);
+        let _ = fs::remove_file(after);
+    }
 }
 
 #[test]
