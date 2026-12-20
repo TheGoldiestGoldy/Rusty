@@ -785,6 +785,26 @@ mod rack_structural_editor_tests {
         })
     }
 
+    fn knob_center_above_label(output: &egui::FullOutput, label: &str) -> Pos2 {
+        let label_pos = text_center(output, label);
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Circle(circle)
+                    if (circle.center.x - label_pos.x).abs() < 2.0
+                        && circle.center.y < label_pos.y =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                (label_pos.y - a.y).total_cmp(&(label_pos.y - b.y))
+            })
+            .unwrap_or_else(|| panic!("missing knob above rack label {label:?}"))
+    }
+
     #[test]
     fn rack_gate_child_exposes_a_structural_lookahead_control() {
         let ctx = eg_test_context();
@@ -859,12 +879,10 @@ mod rack_structural_editor_tests {
             },
         );
         assert!(has_text(&output, "lookahead"));
-        let label_pos = text_center(&output, "lookahead");
-        // The knob allocates a 36 px response rect above a 26 px label row;
-        // its centre is 24 px above the label's painted centre. Move there in
-        // one frame first so egui resolves the knob as hovered before the
-        // following frame delivers the wheel event.
-        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
+        // The painted knob centre is also the centre of its allocated response
+        // rectangle. Use that geometry instead of estimating from font metrics.
+        let knob_pos = knob_center_above_label(&output, "lookahead");
+        assert!(screen_rect.contains(knob_pos));
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
