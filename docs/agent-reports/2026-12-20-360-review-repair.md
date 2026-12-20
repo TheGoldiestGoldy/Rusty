@@ -25,8 +25,7 @@ Repair candidate commit `6822842bd115c74eebc78af4f27abe5593ef436f` (tree `e12970
 
 Compiled private release binary copied from the exact committed candidate (`Rusty v0.1.0-dev (6822842bd115)`, `68-private-binary-version.log`) under fresh private XDG, null ALSA/Pulse, Xvfb and `RUST_MIN_STACK=16777216`; `--check-project` passed (`69-check-project.log`).
 
-- `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/master-plan-75-2026-12-19/360-transfer-20261220-0006/evidence/70-modulation-faces-page1.png` — all three page-1 faces in the compiled Channel view.
-- `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/master-plan-75-2026-12-19/360-transfer-20261220-0006/evidence/71-modulation-faces-page2.png` — Flanger and Phaser motion pages (through-zero key visible); Auto Pan clock page is covered by the headless page test and was not separately captured.
+- Evidence: screenshots and logs are kept outside the repository; see the PR description for the attachment list.
 
 ### Spec cards and rubric
 
