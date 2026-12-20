@@ -589,3 +589,17 @@ The release UI passed a private Xvfb check with isolated D-Bus, null ALSA, a syn
 Formatting and strict workspace Clippy passed. The full Xvfb workspace run passed 2,280 with 64 ignored, including 1,130 UI tests passed and 46 ignored. Exports before and during cue playback were byte-identical. Release `rt_no_alloc` passed 84 with 1 ignored. All 25 Python script tests, licence, notices, whitespace checks and the release UI build passed.
 
 The release app on private Xvfb with null ALSA and the native Zenity picker added two synthetic WAVs. Ctrl+Z and Ctrl+Y removed and restored both together. Selecting the changed file at the same path and later the corrupt file added no zones and preserved the two visible zones. These checks do not establish physical acceptance. The desktop release-coordinate limitation, separate direct Library drag issue and shared History cases remain open.
+
+## 37. PR #226 review repair · queued selection and shortcut targets · 20 December 2026
+
+**Queued imports.** Starting on an Arrangement clip or Master could leave the first imported MIDI clip selected when the next queued WAV arrived. The first import recorded an old Arrangement group or Master focus. The frame then cleared that stale selection, which the queue mistook for user input. When an import takes focus, `studio_library_dnd.rs` now applies the same two cleanup conditions as the end of the editor frame before recording the result. Selecting the original clip or Master again between deliveries still takes precedence.
+
+**Shortcut target.** A user can move keyboard focus between a track header and an existing clip without changing the selected IDs. If a WAV import finished after the user chose the clip, Delete could remove the new audio instead. The drop handler now detects and preserves changes to `EditFocus` alongside the track and clip selection.
+
+**Reproduction and checks.** All four new tests failed on `8961bd57083fccf1e100dfef690910d96af77eb4`. Two compare queued and sequential MIDI then WAV delivery across separate frames. They also cover returning to the original clip or Master between results. The other two call the editor's clip and header selection handlers while classification is blocked, then send Delete through an editor frame. With clip focus, the explicitly selected original is removed and the imported WAV remains. With channel focus, both clips and the previous selection remain.
+
+On source `3a8c20076584afb2f5cfd4775b509effffd0811f` (tree `e7d49e8c74401ce4ef62c7570719898af01809d7`), the Xvfb run of `cargo +1.97.0 test --locked -p daw-ui -- library_dnd_tests:: sampler_ui_tests::` passed 146 with 11 previously ignored.
+
+Formatting and strict workspace Clippy passed. The full Xvfb workspace run passed 2,284 with 64 ignored, including 1,134 UI tests passed and 46 ignored. Exports before and during cue playback were byte-identical. Release `rt_no_alloc` passed 84 with 1 ignored. All 25 Python script tests, licence, notices, whitespace checks and the release UI build passed.
+
+On private Xvfb with null ALSA, the release UI reported two zones added through Zenity. Ctrl+Z returned the map to its empty prompt and Ctrl+Y restored the mapping. A changed file at the same path added zero zones and prompted for a different name. A corrupt file at that path produced a no-playable-samples message. The binary checksum matched before and after the run. Physical acceptance, desktop release coordinates, direct Library drag and the shared History cases remain open.
