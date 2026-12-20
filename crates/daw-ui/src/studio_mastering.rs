@@ -681,9 +681,12 @@ impl Studio {
                             ui.label(egui::RichText::new(error).color(EG_EMBER_HI));
                         }
                         Ok(plan) if plan.duplicate_limiter => {
-                            let Ok(replace_plan) = replacement else {
-                                ui.label(egui::RichText::new("replacement exceeds the insert limit").color(EG_EMBER_HI));
-                                return;
+                            let replace_plan = match replacement {
+                                Ok(plan) => plan,
+                                Err(error) => {
+                                    ui.label(egui::RichText::new(error).color(EG_EMBER_HI));
+                                    return;
+                                }
                             };
                             ui.label(egui::RichText::new("existing limiter found").font(eg_mono(9.5)).color(EG_REC));
                             ui.label(format!(
@@ -738,6 +741,10 @@ impl Studio {
                             let added_limiters = effects.iter()
                                 .filter(|effect| effect.kind == BuiltinEffectKind::Limiter).count();
                             let duplicate = added_limiters > 0 && existing_limiters > 0;
+                            if let Err(error) = daw_core::mastering::validate_master_variation(&self.project, &effects, duplicate) {
+                                ui.label(egui::RichText::new(error).color(EG_EMBER_HI));
+                                return;
+                            }
                             let added: Vec<_> = effects.iter().map(|effect| effect.kind).collect();
                             let mut final_order: Vec<_> = self.project.master.effects.iter()
                                 .filter(|effect| !(duplicate && effect.kind == BuiltinEffectKind::Limiter))
@@ -1392,6 +1399,38 @@ mod mastering_ui_tests {
                 BuiltinEffectKind::Limiter,
             ]
         );
+    }
+
+    #[test]
+    fn preview_shows_identity_error_for_recipe_and_variation() {
+        let mut source = studio_with_master();
+        source.request_recipe(MasteringRecipe::Punch, None);
+        let preset = daw_core::master_chain_preset(&source.project.master.effects, "punch").unwrap();
+        let mut studio = studio_with_master();
+        let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        eq.uid = 42;
+        limiter.uid = 42;
+        studio.project.master.effects = vec![eq, limiter];
+        let before = studio.project.clone();
+        for pending in [
+            PendingMasteringApply::Recipe { recipe: MasteringRecipe::Punch, target: RecipeTarget::Master },
+            PendingMasteringApply::Variation { preset: Box::new(preset.clone()), name: "punch".into() },
+        ] {
+            studio.mastering.pending = Some(pending);
+            let ctx = eg_test_context();
+            let _ = ctx.run(egui::RawInput::default(), |ctx| studio.mastering_preview_window(ctx));
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
+                ..Default::default()
+            }, |ctx| studio.mastering_preview_window(ctx));
+            let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text()), _ => None,
+            }).collect::<Vec<_>>().join(" ");
+            assert!(text.contains("missing or duplicate device ID"), "preview: {text}");
+            assert!(!text.contains("replace limiter + apply"), "unsafe action must not appear");
+            assert_eq!(studio.project, before);
+        }
     }
 
     fn browser_texts(studio: &mut Studio, ctx: &egui::Context) -> Vec<String> {

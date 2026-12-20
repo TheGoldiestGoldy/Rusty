@@ -1030,9 +1030,53 @@ fn module_for(recipe: MasteringRecipe, index: u8) -> Option<&'static RecipeModul
 fn used_device_uids(project: &Project) -> HashSet<u64> {
     let mut used = HashSet::new();
     used.extend(project.master.effects.iter().map(|effect| effect.uid));
+    let target_uid = |target: AutomationTarget| match target {
+        AutomationTarget::DeviceParam { device_uid, .. }
+        | AutomationTarget::MasterDevice { device_uid, .. } => Some(device_uid),
+        AutomationTarget::PluginParam { insert_uid, .. } => Some(insert_uid),
+        _ => None,
+    };
+    used.extend(
+        project
+            .master
+            .automation
+            .iter()
+            .filter_map(|lane| target_uid(lane.target)),
+    );
+    used.extend(
+        project
+            .midi_mappings
+            .iter()
+            .filter_map(|mapping| match mapping.target {
+                MidiTarget::Param(target) => target_uid(target),
+                MidiTarget::Transport(_) => None,
+            }),
+    );
     for track in &project.tracks {
         used.extend(track.native_device_uids());
         used.extend(track.live_inserts.iter().map(|insert| insert.uid));
+        used.extend(
+            track
+                .automation
+                .iter()
+                .filter_map(|lane| target_uid(lane.target)),
+        );
+        used.extend(
+            track
+                .all_clips()
+                .chain(track.take_lanes.iter().map(|lane| &lane.take))
+                .flat_map(|clip| clip.envelopes.iter())
+                .filter_map(|envelope| target_uid(envelope.lane.target)),
+        );
+        if let Some(chain) = &track.device_chain {
+            used.extend(chain.instrument);
+            used.extend(chain.instrument_rack);
+            used.extend(chain.effects.iter().map(|entry| match entry {
+                crate::model::TrackEffectRef::Builtin(uid)
+                | crate::model::TrackEffectRef::Plugin(uid)
+                | crate::model::TrackEffectRef::Rack(uid) => *uid,
+            }));
+        }
         used.extend(track.racks.iter().flat_map(|rack| {
             let mut ids = Vec::new();
             rack.visit_ids(&mut |uid| ids.push(uid));
@@ -1579,16 +1623,12 @@ pub fn master_variation_effects(
     Ok(effects)
 }
 
-/// Apply a saved rack/audio preset as a master variation with fresh IDs.
-/// Existing limiters conflict unless `replace_limiters` is true. Nothing is
-/// changed if validation fails.
-pub fn apply_master_variation(
-    project: &mut Project,
-    preset: &DevicePreset,
+/// Validate a parsed variation against the existing master chain without mutation.
+pub fn validate_master_variation(
+    project: &Project,
+    effects: &[BuiltinEffect],
     replace_limiters: bool,
-) -> Result<Vec<u64>, String> {
-    let mut used = used_device_uids(project);
-    let effects = master_variation_effects(preset, &mut used)?;
+) -> Result<(), String> {
     let has_limiter = effects
         .iter()
         .any(|effect| effect.kind == BuiltinEffectKind::Limiter);
@@ -1622,6 +1662,30 @@ pub fn apply_master_variation(
             "that would make {final_len} master devices; the master fits at most {MAX_SERIAL_EFFECTS}"
         ));
     }
+    Ok(())
+}
+
+/// Apply a saved rack/audio preset as a master variation with fresh IDs.
+pub fn apply_master_variation(
+    project: &mut Project,
+    preset: &DevicePreset,
+    replace_limiters: bool,
+) -> Result<Vec<u64>, String> {
+    let mut used = used_device_uids(project);
+    let effects = master_variation_effects(preset, &mut used)?;
+    validate_master_variation(project, &effects, replace_limiters)?;
+    let removed: HashSet<u64> =
+        if replace_limiters && effects.iter().any(|e| e.kind == BuiltinEffectKind::Limiter) {
+            project
+                .master
+                .effects
+                .iter()
+                .filter(|e| e.kind == BuiltinEffectKind::Limiter)
+                .map(|e| e.uid)
+                .collect()
+        } else {
+            HashSet::new()
+        };
     let module_ids = effects.iter().map(|effect| effect.uid).collect::<Vec<_>>();
     if !removed.is_empty() {
         project
@@ -1864,6 +1928,55 @@ mod tests {
             "touched modules save and reopen"
         );
         assert_eq!(opened, project);
+    }
+
+    #[test]
+    fn dormant_device_references_remain_reserved_for_new_recipe_ids() {
+        let mut project = sine_project(48_000);
+        project.master.automation.push(crate::AutomationLane::new(
+            AutomationTarget::MasterDevice {
+                device_uid: 123,
+                param: 0,
+            },
+        ));
+        project.tracks[0]
+            .automation
+            .push(crate::AutomationLane::new(AutomationTarget::DeviceParam {
+                device_uid: 124,
+                param: 0,
+            }));
+        project.tracks[0].device_chain = Some(crate::model::TrackDeviceChain {
+            instrument: Some(125),
+            instrument_rack: Some(126),
+            effects: vec![
+                crate::model::TrackEffectRef::Builtin(127),
+                crate::model::TrackEffectRef::Plugin(128),
+                crate::model::TrackEffectRef::Rack(129),
+            ],
+        });
+        project.midi_mappings.push(crate::midi_map::MidiMapping {
+            port: "Test".into(),
+            channel: Some(1),
+            control: crate::midi_map::MidiControl::Cc(21),
+            mode: crate::midi_map::MidiLearnMode::Absolute,
+            min: 0.0,
+            max: 1.0,
+            takeover: crate::midi_map::MidiTakeover::default(),
+            target: MidiTarget::Param(AutomationTarget::MasterDevice {
+                device_uid: 130,
+                param: 0,
+            }),
+        });
+        let mut used = used_device_uids(&project);
+        for id in 123..=130 {
+            assert!(used.contains(&id), "missing dormant reference {id}");
+        }
+        let effects = build_recipe_effects(MasteringRecipe::CleanFinish, &mut used);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !(123..=130).contains(&effect.uid))
+        );
     }
 
     #[test]
