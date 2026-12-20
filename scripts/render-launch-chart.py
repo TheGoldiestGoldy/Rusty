@@ -86,18 +86,19 @@ def render(data, out):
     groups=data["groups"]
     all_rows=[r for _,rr in groups for r in rr]
     fonts={}
-    def txt(x,y,s,size=24,font="body",color=PALE,anchor="lm",limit=None,ellipsis=False):
+    def txt(x,y,s,size=24,font="body",color=PALE,anchor="lm",limit=None,suffix=""):
         def get(n):
             key=(font,n)
             if key not in fonts: fonts[key]=ImageFont.truetype(FONTS[font],n)
             return fonts[key]
         f=get(size)
-        while limit and d.textlength(s,font=f)>limit and size>20:
+        while limit and d.textlength(s+suffix,font=f)>limit and size>20:
             size-=1; f=get(size)
-        if ellipsis and limit and d.textlength(s,font=f)>limit:
-            while s and d.textlength(s.rstrip()+"…",font=f)>limit:
+        if suffix and limit and d.textlength(s+suffix,font=f)>limit:
+            while s and d.textlength(s.rstrip()+"…"+suffix,font=f)>limit:
                 s=s[:-1]
             s=s.rstrip()+"…"
+        s+=suffix
         if limit and d.textlength(s,font=f)>limit:
             raise ValueError(f"Text does not fit: {s}")
         d.text((x,y),s,font=f,fill=color,anchor=anchor)
@@ -150,7 +151,7 @@ def render(data, out):
     if hot: d.rectangle((37,1050,54,1064),fill=colors[min(hot)])
     txt(65,1057,"Orange: last two hours or first appearance. Other colors: earlier sessions.",22,"body")
     basis=data["note"].split(". ",1)[0].strip().rstrip(".")
-    txt(1883,1057,f"{basis}. 0% = no progress recorded.",22,"body",MUTED,"rm",limit=960,ellipsis=True)
+    txt(1883,1057,basis,22,"body",MUTED,"rm",limit=960,suffix=". 0% = no progress recorded.")
     info=PngImagePlugin.PngInfo()
     info.add_text("Rusty launch chart dataset",json.dumps(data,ensure_ascii=True,separators=(",",":")))
     img.save(out,pnginfo=info,optimize=True)
