@@ -344,6 +344,7 @@ struct LineageEntry<S> {
     epoch: u64,
     state: S,
     managed_commit: Option<ManagedLineage<S>>,
+    pins: u32,
 }
 
 const MAX_LINEAGE_TARGETS: usize = 32;
@@ -364,13 +365,30 @@ where
     K: Clone + Eq + std::hash::Hash,
     S: Clone + PartialEq,
 {
-    if let Some(entry) = map.get(&key)
-        && entry.state == state
-    {
-        return entry.epoch;
+    if let Some(entry) = map.get(&key) {
+        if entry.state == state {
+            return entry.epoch;
+        }
+        let pins = entry.pins;
+        *clock = clock.saturating_add(1);
+        let epoch = *clock;
+        map.insert(
+            key,
+            LineageEntry {
+                epoch,
+                state,
+                managed_commit: None,
+                pins,
+            },
+        );
+        return epoch;
     }
-    if !map.contains_key(&key) && map.len() >= MAX_LINEAGE_TARGETS
-        && let Some(oldest) = map.iter().min_by_key(|(_, entry)| entry.epoch).map(|(key, _)| key.clone())
+    if map.len() >= MAX_LINEAGE_TARGETS
+        && let Some(oldest) = map
+            .iter()
+            .filter(|(_, entry)| entry.pins == 0)
+            .min_by_key(|(_, entry)| entry.epoch)
+            .map(|(key, _)| key.clone())
     {
         map.remove(&oldest);
     }
@@ -382,6 +400,7 @@ where
             epoch,
             state,
             managed_commit: None,
+            pins: 0,
         },
     );
     epoch
@@ -438,6 +457,7 @@ struct OsDropLineage {
     clock: u64,
     pads: HashMap<PadLineageKey, LineageEntry<PadSwapTargetState>>,
     pad_intents: HashMap<PadLineageKey, PadIntentRecord>,
+    global_pad_intent: PadIntentRecord,
     audio: HashMap<AudioLineageKey, LineageEntry<AudioDestinationSnapshot>>,
     samplers: HashMap<SamplerLineageKey, LineageEntry<SamplerState>>,
     midi: HashMap<u64, LineageEntry<MidiTempoMeterState>>,
@@ -453,6 +473,7 @@ impl OsDropLineage {
         self.generation = Some(generation);
         self.pads.clear();
         self.pad_intents.clear();
+        self.global_pad_intent = PadIntentRecord::default();
         self.audio.clear();
         self.samplers.clear();
         self.midi.clear();
@@ -464,6 +485,91 @@ impl OsDropLineage {
         lineage_observe(&mut self.clock, &mut self.pads, key, state)
     }
 
+    fn pin_pad_key(&mut self, generation: u64, target: &PadSwapTargetState) {
+        self.begin_generation(generation);
+        let key = PadLineageKey::from_state(generation, target);
+        if let Some(entry) = self.pads.get_mut(&key) {
+            entry.pins = entry.pins.saturating_add(1);
+        }
+    }
+
+    fn unpin_pad_key(&mut self, generation: u64, target: &PadSwapTargetState) {
+        let key = PadLineageKey::from_state(generation, target);
+        if let Some(entry) = self.pads.get_mut(&key) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    fn pin_audio_key(&mut self, generation: u64, track: u64, kind: AudioLineageKind) {
+        self.begin_generation(generation);
+        let key = AudioLineageKey { generation, track, kind };
+        if let Some(entry) = self.audio.get_mut(&key) {
+            entry.pins = entry.pins.saturating_add(1);
+        }
+    }
+
+    fn unpin_audio_key(&mut self, generation: u64, track: u64, kind: AudioLineageKind) {
+        let key = AudioLineageKey { generation, track, kind };
+        if let Some(entry) = self.audio.get_mut(&key) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    fn pin_sampler_key(&mut self, generation: u64, track: u64, instrument_uid: u64) {
+        self.begin_generation(generation);
+        let key = SamplerLineageKey {
+            generation,
+            track,
+            instrument_uid,
+        };
+        if let Some(entry) = self.samplers.get_mut(&key) {
+            entry.pins = entry.pins.saturating_add(1);
+        }
+    }
+
+    fn unpin_sampler_key(&mut self, generation: u64, track: u64, instrument_uid: u64) {
+        let key = SamplerLineageKey {
+            generation,
+            track,
+            instrument_uid,
+        };
+        if let Some(entry) = self.samplers.get_mut(&key) {
+            entry.pins = entry.pins.saturating_sub(1);
+        }
+    }
+
+    fn pin_context(&mut self, context: &OsDropContext) {
+        let generation = context.generation;
+        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
+            self.pin_pad_key(generation, target);
+        }
+        if let Some(sampler) = &context.sampler {
+            self.pin_sampler_key(generation, sampler.track, sampler.instrument_uid);
+        }
+        if let AudioDropIntent::ExistingTrack {
+            track, snapshot, ..
+        } = &context.audio
+        {
+            self.pin_audio_key(generation, *track, snapshot.kind());
+        }
+    }
+
+    fn release_context_pins(&mut self, context: &OsDropContext) {
+        let generation = context.generation;
+        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
+            self.unpin_pad_key(generation, target);
+        }
+        if let Some(sampler) = &context.sampler {
+            self.unpin_sampler_key(generation, sampler.track, sampler.instrument_uid);
+        }
+        if let AudioDropIntent::ExistingTrack {
+            track, snapshot, ..
+        } = &context.audio
+        {
+            self.unpin_audio_key(generation, *track, snapshot.kind());
+        }
+    }
+
     fn note_pad_managed_intent(
         &mut self,
         generation: u64,
@@ -471,6 +577,8 @@ impl OsDropLineage {
         intent_seq: u64,
     ) {
         self.begin_generation(generation);
+        self.global_pad_intent.requested =
+            self.global_pad_intent.requested.max(intent_seq);
         let key = PadLineageKey::from_state(generation, target);
         if !self.pad_intents.contains_key(&key) && self.pad_intents.len() >= MAX_LINEAGE_TARGETS
             && let Some(oldest) = self
@@ -487,18 +595,16 @@ impl OsDropLineage {
 
     /// `Some(true)` when the newer managed intent already committed a refresh;
     /// `Some(false)` when it was only requested (pending/failed/cancelled).
+    /// Global gesture order: any newer managed pad gesture supersedes an
+    /// older OS drop, independent of target.
     fn pad_newer_managed_intent(
         &self,
-        generation: u64,
-        target: &PadSwapTargetState,
+        _generation: u64,
+        _target: &PadSwapTargetState,
         intent_seq: u64,
     ) -> Option<bool> {
-        let key = PadLineageKey::from_state(generation, target);
-        self.pad_intents
-            .get(&key)
-            .and_then(|record| {
-                (record.requested > intent_seq).then_some(record.applied >= record.requested)
-            })
+        (self.global_pad_intent.requested > intent_seq)
+            .then_some(self.global_pad_intent.applied >= self.global_pad_intent.requested)
     }
 
     fn record_pad_managed(
@@ -511,6 +617,8 @@ impl OsDropLineage {
         let key = PadLineageKey::from_state(generation, &state);
         let intent_key = key;
         let epoch = lineage_record_managed(&mut self.clock, &mut self.pads, key, state, intent_seq);
+        self.global_pad_intent.requested = self.global_pad_intent.requested.max(intent_seq);
+        self.global_pad_intent.applied = self.global_pad_intent.applied.max(intent_seq);
         let record = self.pad_intents.entry(intent_key).or_default();
         record.requested = record.requested.max(intent_seq);
         record.applied = record.applied.max(intent_seq);
@@ -518,10 +626,14 @@ impl OsDropLineage {
     }
 
     fn prune_uncommitted(&mut self) {
-        self.pads.retain(|_, entry| entry.managed_commit.is_some());
-        self.audio.retain(|_, entry| entry.managed_commit.is_some());
-        self.samplers.retain(|_, entry| entry.managed_commit.is_some());
-        self.midi.retain(|_, entry| entry.managed_commit.is_some());
+        self.pads
+            .retain(|_, entry| entry.managed_commit.is_some() || entry.pins > 0);
+        self.audio
+            .retain(|_, entry| entry.managed_commit.is_some() || entry.pins > 0);
+        self.samplers
+            .retain(|_, entry| entry.managed_commit.is_some() || entry.pins > 0);
+        self.midi
+            .retain(|_, entry| entry.managed_commit.is_some() || entry.pins > 0);
     }
 
     fn pad_reconciles(
@@ -687,15 +799,72 @@ impl PadLoadManager {
         if let Some(worker) = &self.worker {
             worker.queue.cancel_all();
         }
-        self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            self.lineage.unpin_pad_key(pending.generation, &pending.target);
+        }
+    }
+
+    fn take_pending(&mut self) -> Option<PadLoadPending> {
+        let pending = self.pending.take()?;
+        self.lineage.unpin_pad_key(pending.generation, &pending.target);
+        Some(pending)
     }
 
     fn submit(&mut self, job: PadLoadJob, pending: PadLoadPending) -> Result<(), String> {
         self.ensure_worker()?;
+        self.lineage.pin_pad_key(pending.generation, &pending.target);
         if let Some(worker) = &self.worker {
             worker.queue.submit(job);
         }
         self.pending = Some(pending);
+        Ok(())
+    }
+
+    fn reclaim_stale_classifiers(&mut self, generation: u64) -> usize {
+        let dropped = self.drop_classify.take_stale_jobs(generation);
+        let count = dropped.len();
+        for job in dropped {
+            self.lineage.release_context_pins(&job.context);
+        }
+        count
+    }
+
+    fn precheck_os_drop(&mut self, path_count: usize, generation: u64) -> Result<(), String> {
+        if path_count == 0 {
+            return Ok(());
+        }
+        if path_count > MAX_PATHS_PER_DROP_BATCH {
+            return Err(format!(
+                "too many files in one drop (maximum {MAX_PATHS_PER_DROP_BATCH})"
+            ));
+        }
+        self.drop_classify.note_current_generation(generation);
+        self.reclaim_stale_classifiers(generation);
+        if self.drop_classify.outstanding >= MAX_OUTSTANDING_DROPS {
+            return Err("too many queued file drops; wait for the current drops".into());
+        }
+        Ok(())
+    }
+
+    fn submit_os_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        context: OsDropContext,
+    ) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if paths.len() > MAX_PATHS_PER_DROP_BATCH {
+            return Err(format!(
+                "too many files in one drop (maximum {MAX_PATHS_PER_DROP_BATCH})"
+            ));
+        }
+        if self.drop_classify.outstanding >= MAX_OUTSTANDING_DROPS {
+            return Err("too many queued file drops; wait for the current drops".into());
+        }
+        let pinned = context.clone();
+        self.drop_classify.submit(paths, context)?;
+        self.lineage.pin_context(&pinned);
         Ok(())
     }
 }
@@ -781,6 +950,9 @@ struct OsDropClassified {
     /// Path plus whether the metadata classifier saw a directory. Errors and
     /// missing paths classify as non-directories, matching `Path::is_dir`.
     entries: Vec<(PathBuf, bool)>,
+    /// True when this project-only batch stopped early because the project
+    /// generation changed between path classifications.
+    aborted_stale: bool,
 }
 
 struct DropClassifyJob {
@@ -791,6 +963,7 @@ struct DropClassifyJob {
 #[derive(Default)]
 struct DropClassifyQueueState {
     jobs: std::collections::VecDeque<DropClassifyJob>,
+    active_context: Option<OsDropContext>,
     shutdown: bool,
 }
 
@@ -799,6 +972,7 @@ struct DropClassifyQueueState {
 struct DropClassifyQueue {
     state: PadMutex<DropClassifyQueueState>,
     ready: PadCondvar,
+    generation: PadAtomicU64,
 }
 
 impl DropClassifyQueue {
@@ -806,7 +980,16 @@ impl DropClassifyQueue {
         Arc::new(Self {
             state: PadMutex::new(DropClassifyQueueState::default()),
             ready: PadCondvar::new(),
+            generation: PadAtomicU64::new(0),
         })
+    }
+
+    fn set_generation(&self, generation: u64) {
+        self.generation.store(generation, Ordering::Release);
+    }
+
+    fn is_stale(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) != generation
     }
 
     fn push(&self, job: DropClassifyJob) {
@@ -817,19 +1000,27 @@ impl DropClassifyQueue {
 
     /// Drop queued project-only batches from replaced projects while keeping
     /// global Library drops (which may add a folder place) and their FIFO order.
-    fn reclaim_stale(&self, current_generation: u64) -> usize {
+    fn reclaim_stale(&self, current_generation: u64) -> Vec<DropClassifyJob> {
         let mut state = self.state.lock().unwrap();
-        let before = state.jobs.len();
-        state
-            .jobs
-            .retain(|job| job.context.generation == current_generation || job.context.over_library);
-        before - state.jobs.len()
+        self.set_generation(current_generation);
+        let mut removed = Vec::new();
+        let mut kept = std::collections::VecDeque::with_capacity(state.jobs.len());
+        while let Some(job) = state.jobs.pop_front() {
+            if job.context.generation == current_generation || job.context.over_library {
+                kept.push_back(job);
+            } else {
+                removed.push(job);
+            }
+        }
+        state.jobs = kept;
+        removed
     }
 
     fn next_job(&self) -> Option<DropClassifyJob> {
         let mut state = self.state.lock().unwrap();
         loop {
             if let Some(job) = state.jobs.pop_front() {
+                state.active_context = Some(job.context.clone());
                 return Some(job);
             }
             if state.shutdown {
@@ -839,10 +1030,16 @@ impl DropClassifyQueue {
         }
     }
 
+    fn finish_active(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.active_context = None;
+    }
+
     fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.shutdown = true;
         state.jobs.clear();
+        state.active_context = None;
         self.ready.notify_all();
     }
 }
@@ -869,18 +1066,34 @@ impl DropClassifyWorker {
             .name("rusty-drop-classify".into())
             .spawn(move || {
                 while let Some(job) = thread_queue.next_job() {
-                    let entries = job
-                        .paths
-                        .iter()
-                        .map(|path| (path.clone(), classify(path)))
-                        .collect();
-                    if results
+                    let mut entries = Vec::with_capacity(job.paths.len());
+                    let mut aborted_stale = false;
+                    for path in job.paths {
+                        if !job.context.over_library
+                            && thread_queue.is_stale(job.context.generation)
+                        {
+                            aborted_stale = true;
+                            break;
+                        }
+                        let is_dir = classify(&path);
+                        if !job.context.over_library
+                            && thread_queue.is_stale(job.context.generation)
+                        {
+                            entries.clear();
+                            aborted_stale = true;
+                            break;
+                        }
+                        entries.push((path, is_dir));
+                    }
+                    let sent = results
                         .send(OsDropClassified {
                             context: job.context,
                             entries,
+                            aborted_stale,
                         })
-                        .is_err()
-                    {
+                        .is_ok();
+                    thread_queue.finish_active();
+                    if !sent {
                         break;
                     }
                 }
@@ -889,6 +1102,18 @@ impl DropClassifyWorker {
             queue,
             handle: Some(handle),
         })
+    }
+
+    /// Remove every queued/active context when the worker channel is already
+    /// disconnected so callers can release their live lineage pins once.
+    fn drain_contexts(&mut self) -> Vec<OsDropContext> {
+        let mut state = self.queue.state.lock().unwrap();
+        let mut contexts: Vec<OsDropContext> =
+            state.jobs.drain(..).map(|job| job.context).collect();
+        if let Some(active) = state.active_context.take() {
+            contexts.push(active);
+        }
+        contexts
     }
 }
 
@@ -912,12 +1137,19 @@ struct DropClassifyManager {
 }
 
 impl DropClassifyManager {
-    fn reclaim_stale_jobs(&mut self, current_generation: u64) {
-        let reclaimed = self
+    fn note_current_generation(&mut self, current_generation: u64) {
+        if let Some(worker) = &self.worker {
+            worker.queue.set_generation(current_generation);
+        }
+    }
+
+    fn take_stale_jobs(&mut self, current_generation: u64) -> Vec<DropClassifyJob> {
+        let dropped = self
             .worker
             .as_ref()
-            .map_or(0, |worker| worker.queue.reclaim_stale(current_generation));
-        self.outstanding = self.outstanding.saturating_sub(reclaimed);
+            .map_or_else(Vec::new, |worker| worker.queue.reclaim_stale(current_generation));
+        self.outstanding = self.outstanding.saturating_sub(dropped.len());
+        dropped
     }
 
     fn submit(&mut self, paths: Vec<PathBuf>, context: OsDropContext) -> Result<(), String> {
@@ -929,7 +1161,6 @@ impl DropClassifyManager {
                 "too many files in one drop (maximum {MAX_PATHS_PER_DROP_BATCH})"
             ));
         }
-        self.reclaim_stale_jobs(context.generation);
         if self.outstanding >= MAX_OUTSTANDING_DROPS {
             return Err("too many queued file drops; wait for the current drops".into());
         }
@@ -942,6 +1173,7 @@ impl DropClassifyManager {
             self.receiver = Some(receiver);
         }
         let worker = self.worker.as_ref().ok_or("drop classifier unavailable")?;
+        worker.queue.set_generation(context.generation);
         worker.queue.push(DropClassifyJob { context, paths });
         self.outstanding += 1;
         Ok(())
@@ -1180,6 +1412,7 @@ impl Studio {
             HotSwapTarget::Pad { track, bank, pad } => {
                 let Some(sample) = library_item_sample_ref(item) else { return false; };
                 let name = sample.label();
+                let factory = matches!(sample, SampleRef::Factory { .. });
                 match self.request_pad_sample_swap(track, bank, pad, sample, false) {
                     PadSwapOutcome::Applied => {
                         self.status = format!(
@@ -1188,7 +1421,11 @@ impl Studio {
                         );
                     }
                     PadSwapOutcome::AppliedUnchanged => {
-                        self.status = format!("pad {:02} already plays {name} · audio refreshed", pad + 1);
+                        self.status = if factory {
+                            format!("pad {:02} already plays {name}", pad + 1)
+                        } else {
+                            format!("pad {:02} already plays {name} · audio refreshed", pad + 1)
+                        };
                     }
                     PadSwapOutcome::Pending => {
                         self.status = format!(
@@ -1428,8 +1665,10 @@ impl Studio {
         if let Some(handle) = self.drum_rack_handles.get(&(target.track, updated.0)) {
             handle.set_params(updated.1);
         }
-        self.dirty = true;
-        self.soundfont_rebuild_pending = true;
+        if updated.2 == PadMutation::Changed {
+            self.dirty = true;
+            self.soundfont_rebuild_pending = true;
+        }
         if select_pad
             && self.selected_track == Some(target.track)
             && self.drum_ui.track == Some(target.track)
@@ -1688,7 +1927,13 @@ impl Studio {
                 return;
             }
         };
+        if mutation == PadMutation::Unchanged
+            && !matches!(pending.sample, SampleRef::Factory { .. })
+        {
+            self.soundfont_rebuild_pending = true;
+        }
         self.record_pad_commit(&pending.target, pending.intent_seq);
+        let refreshed = !matches!(pending.sample, SampleRef::Factory { .. });
         self.status = match mutation {
             PadMutation::Changed if pending.select_pad => format!(
                 "pad {:02} now plays {} · undo restores the previous sample",
@@ -1699,8 +1944,13 @@ impl Studio {
                 "hot-swapped pad {:02} · undo restores the previous sample",
                 pending.target.pad + 1
             ),
-            PadMutation::Unchanged => format!(
+            PadMutation::Unchanged if refreshed => format!(
                 "pad {:02} already plays {} · audio refreshed",
+                pending.target.pad + 1,
+                pending.sample.label()
+            ),
+            PadMutation::Unchanged => format!(
+                "pad {:02} already plays {}",
                 pending.target.pad + 1,
                 pending.sample.label()
             ),
@@ -1728,7 +1978,7 @@ impl Studio {
         });
         match received {
             Some(Ok(result)) => {
-                let pending = self.library.pad_load.pending.take().expect("checked above");
+                let pending = self.library.pad_load.take_pending().expect("checked above");
                 match result {
                     Ok(decoded) => self.finish_pad_swap(pending, decoded),
                     Err(error) => {
@@ -1741,7 +1991,7 @@ impl Studio {
                 ctx.request_repaint_after(Duration::from_millis(30));
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.library.pad_load.pending = None;
+                self.library.pad_load.take_pending();
                 self.status = "pad unchanged: sample loader stopped".into();
                 self.prune_native_sample_cache();
             }
@@ -1775,6 +2025,7 @@ impl Studio {
                         daw_core::drum_rack::DrumBank::A
                     };
                     let name = sample.label();
+                    let factory = matches!(sample, SampleRef::Factory { .. });
                     match self.request_pad_sample_swap(track, bank, pad, sample, false) {
                         PadSwapOutcome::Applied => {
                             self.status = format!(
@@ -1783,7 +2034,11 @@ impl Studio {
                             );
                         }
                         PadSwapOutcome::AppliedUnchanged => {
-                            self.status = format!("pad {:02} already plays {name} · audio refreshed", pad + 1);
+                            self.status = if factory {
+                                format!("pad {:02} already plays {name}", pad + 1)
+                            } else {
+                                format!("pad {:02} already plays {name} · audio refreshed", pad + 1)
+                            };
                         }
                         PadSwapOutcome::Pending => {
                             self.status = format!(
@@ -2130,9 +2385,17 @@ impl Studio {
     /// Wired from `Studio::update` by the reserved `studio.rs` drop loop.
     #[cfg_attr(not(test), allow(dead_code))]
     fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let generation = self.factory.previewer.clear_generation;
+        if paths.is_empty() {
+            ctx.request_repaint();
+            return;
+        }
+        if let Err(error) = self.library.pad_load.precheck_os_drop(paths.len(), generation) {
+            self.status = format!("drop unavailable: {error}");
+            return;
+        }
         self.prune_idle_lineage();
         self.sync_os_drop_lineage();
-        let generation = self.factory.previewer.clear_generation;
         let pointer = ctx.input(|input| input.pointer.latest_pos());
         let drop_seq = self.library.pad_load.next_intent_seq();
         let pad_geometry = self.os_drop_pad_at(ctx);
@@ -2179,7 +2442,7 @@ impl Studio {
             audio,
             midi_tempo_meter,
         };
-        match self.library.pad_load.drop_classify.submit(paths, context) {
+        match self.library.pad_load.submit_os_drop(paths, context) {
             Ok(()) => ctx.request_repaint(),
             Err(error) => self.status = format!("drop unavailable: {error}"),
         }
@@ -2189,7 +2452,7 @@ impl Studio {
         let generation = self.factory.previewer.clear_generation;
         self.library.pad_load.lineage.begin_generation(generation);
         if self.library.pad_load.drop_classify.outstanding > 0 {
-            self.library.pad_load.drop_classify.reclaim_stale_jobs(generation);
+            self.library.pad_load.reclaim_stale_classifiers(generation);
         }
         if self.library.pad_load.drop_classify.outstanding > 0
             || self.library.pad_load.pending.is_some()
@@ -2212,8 +2475,13 @@ impl Studio {
         }
         let had_results = !results.is_empty();
         if disconnected {
+            if let Some(mut worker) = self.library.pad_load.drop_classify.worker.take() {
+                let contexts = worker.drain_contexts();
+                for context in contexts {
+                    self.library.pad_load.lineage.release_context_pins(&context);
+                }
+            }
             self.library.pad_load.drop_classify.receiver = None;
-            self.library.pad_load.drop_classify.worker = None;
             self.library.pad_load.drop_classify.outstanding = 0;
             self.status = "drop classifier stopped".into();
         }
@@ -2233,6 +2501,9 @@ impl Studio {
     fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
         let generation = result.context.generation;
         let view = result.context.view;
+        if result.aborted_stale {
+            self.status = "drop ignored: project changed while classifying".into();
+        }
         let mut midi_allowed: Option<bool> = None;
         let mut sampler_allowed: Option<bool> = None;
         let mut audio_allowed: Option<bool> = None;
@@ -2484,6 +2755,10 @@ impl Studio {
                 }
             }
         }
+        self.library
+            .pad_load
+            .lineage
+            .release_context_pins(&result.context);
     }
 
     fn apply_library_drop_at(&mut self, target: Option<u64>, item: LibraryItem, position: DeviceInsertPosition) {
@@ -7167,7 +7442,10 @@ mod library_dnd_tests {
                 studio.library.pad_load.pending.is_none()
             });
             assert_eq!(studio.history.undo_len(), 2, "identical reload adds no undo entry");
-            assert!(studio.dirty, "audio refresh still marks project dirty");
+            assert!(
+                !studio.dirty,
+                "identical reload must not dirty clean persisted state"
+            );
             assert!(studio.soundfont_rebuild_pending, "audio refresh still asks for rebuild");
             assert_eq!(
                 studio.status,
@@ -7314,6 +7592,441 @@ mod library_dnd_tests {
         assert!(
             studio.library.pad_load.lineage.pad_intents.is_empty(),
             "rejected submission must not retain intent watermark"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn live_pad_lineage_survives_refused_flood_and_pins_release_on_cancel() {
+        let ctx = eg_test_context();
+
+        // Direct A3 decode held live; 16 classifier slots saturated; 40
+        // distinct-pad drops refused by the bound must not mutate/evict the
+        // live A3 epoch, and A3 commits when its decode completes.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("live-epoch-refused");
+            let a = dir.join("live-a.wav");
+            let feed = dir.join("live-feed.wav");
+            write_test_wav(&a, 2_400, 48_000);
+            write_test_wav(&feed, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            for pad in 0..DRUM_PADS {
+                studio.drum_ui.pad_rects[pad] =
+                    Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+            }
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let a_ref = SampleRef::File { path: a.clone() };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    a_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("direct A3 decoder entered");
+            send_drop_at(&mut studio, &ctx, Pos2::new(900.0, 300.0), feed.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), feed);
+            for _ in 1..MAX_OUTSTANDING_DROPS {
+                send_drop_at(&mut studio, &ctx, Pos2::new(900.0, 300.0), feed.clone());
+            }
+            assert_eq!(
+                studio.library.pad_load.drop_classify.outstanding,
+                MAX_OUTSTANDING_DROPS
+            );
+            for bank in daw_core::drum_rack::DrumBank::ALL {
+                studio.drum_ui.bank = bank;
+                for pad in 0..10 {
+                    let pos = Pos2::new(pad as f32 * 20.0 + 5.0, 55.0);
+                    send_drop_at(&mut studio, &ctx, pos, feed.clone());
+                    assert_eq!(
+                        studio.library.pad_load.drop_classify.outstanding,
+                        MAX_OUTSTANDING_DROPS
+                    );
+                }
+            }
+            assert!(studio.status.contains("too many queued file drops"), "{}", studio.status);
+            assert_eq!(
+                studio.library.pad_load.lineage.pads.len(),
+                1,
+                "refused submissions must not add or evict lineage entries"
+            );
+            assert!(studio.library.pad_load.lineage.pads.keys().any(|key| {
+                key.bank == daw_core::drum_rack::DrumBank::A as u8 && key.pad == 3
+            }));
+            pad_release_tx.send(()).unwrap();
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, 3) == Some(a_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(pad_sample(&studio, track, 3), Some(a_ref));
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Admitted stalled OS A3 classifier remains pinned while >32 direct
+        // gestures on distinct pads cycle; supersession is then reported by
+        // gesture order, not by an evicted baseline snapshot.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("live-epoch-os-pin");
+            let a = dir.join("live-a.wav");
+            write_test_wav(&a, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            let (pad_worker, _pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), a.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+            let a_ref = SampleRef::File { path: a };
+            let mut issued = 0;
+            for bank in daw_core::drum_rack::DrumBank::ALL {
+                for pad in 0..10 {
+                    if bank == daw_core::drum_rack::DrumBank::A && pad == 3 {
+                        continue;
+                    }
+                    assert!(matches!(
+                        studio.request_pad_sample_swap(track, bank, pad, a_ref.clone(), false),
+                        PadSwapOutcome::Pending
+                    ));
+                    issued += 1;
+                }
+            }
+            assert!(issued > 32);
+            assert!(
+                studio.library.pad_load.lineage.pads.keys().any(|key| {
+                    key.bank == daw_core::drum_rack::DrumBank::A as u8 && key.pad == 3
+                }),
+                "pinned OS A3 epoch must survive >32 other-pad gestures"
+            );
+            assert!(studio.library.pad_load.lineage.pads.len() <= MAX_LINEAGE_TARGETS);
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            assert!(
+                studio.status.contains("a newer pad edit is pending"),
+                "pinned baseline passes validation and is superseded by newer gesture: {}",
+                studio.status
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") })
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Cancelling a pending pad job releases its pin so the cancelled
+        // target can later be evicted under normal bounded memory.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("live-epoch-cancel");
+            let a = dir.join("live-a.wav");
+            write_test_wav(&a, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let a_ref = SampleRef::File { path: a };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    a_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cancelled decode entered");
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    4,
+                    a_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            let mut issued = 0;
+            for bank in daw_core::drum_rack::DrumBank::ALL {
+                for pad in 0..10 {
+                    if (bank == daw_core::drum_rack::DrumBank::A)
+                        && (pad == 3 || pad == 4)
+                    {
+                        continue;
+                    }
+                    assert!(matches!(
+                        studio.request_pad_sample_swap(track, bank, pad, a_ref.clone(), false),
+                        PadSwapOutcome::Pending
+                    ));
+                    issued += 1;
+                }
+            }
+            assert!(issued > 32);
+            assert!(
+                !studio.library.pad_load.lineage.pads.keys().any(|key| {
+                    key.bank == daw_core::drum_rack::DrumBank::A as u8 && key.pad == 3
+                }),
+                "cancelled pending pad must not stay pinned"
+            );
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn mixed_source_os_and_armed_library_gesture_order_is_consistent() {
+        let ctx = eg_test_context();
+        for release_a3_first in [true, false] {
+            let tag = if release_a3_first {
+                "mixed-source-a3-first"
+            } else {
+                "mixed-source-a4-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let a3 = dir.join("mixed-a3.wav");
+            let a4 = dir.join("mixed-a4.wav");
+            write_test_wav(&a3, 2_400, 48_000);
+            write_test_wav(&a4, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.selected_pad = 2;
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), a3.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a3);
+            let a4_ref = SampleRef::File { path: a4.clone() };
+            studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                track,
+                bank: daw_core::drum_rack::DrumBank::A,
+                pad: 4,
+            });
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(a4.clone())));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("armed Library A4 decoder entered");
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                Some(a4_ref.clone())
+            );
+            if release_a3_first {
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert!(studio.status.contains("a newer pad edit is pending"), "{}", studio.status);
+                pad_release_tx.send(()).unwrap();
+                pump_pad_load(&mut studio, &ctx, |studio| {
+                    pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 4)
+                        == Some(a4_ref.clone())
+                        && studio.library.pad_load.pending.is_none()
+                });
+            } else {
+                pad_release_tx.send(()).unwrap();
+                pump_pad_load(&mut studio, &ctx, |studio| {
+                    pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 4)
+                        == Some(a4_ref.clone())
+                        && studio.library.pad_load.pending.is_none()
+                });
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert!(
+                    studio.status.contains("a newer pad edit was already applied"),
+                    "{}",
+                    studio.status
+                );
+            }
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "older OS A3 is globally superseded in both schedules"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 4),
+                Some(a4_ref)
+            );
+            assert_eq!(
+                studio.drum_ui.selected_pad, 2,
+                "older OS A3 must not select itself after newer Library A4"
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn old_multipath_classifier_aborts_stale_tail_and_keeps_global_folder_fifo() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-5284-multipath-{}",
+            std::process::id()
+        ));
+        let config = std::env::temp_dir().join(format!(
+            "rusty-460-5284-multipath-config-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(dir.join("one")).unwrap();
+        fs::create_dir_all(dir.join("two")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let old1 = dir.join("old-one.wav");
+        let old2 = dir.join("old-two.wav");
+        let new = dir.join("new-drop.wav");
+        write_test_wav(&old1, 2_400, 48_000);
+        write_test_wav(&old2, 2_400, 48_000);
+        write_test_wav(&new, 2_400, 48_000);
+        let send_batch = |studio: &mut Studio, pos: Pos2, paths: Vec<PathBuf>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, paths.clone()),
+            );
+        };
+
+        // Older multi-path project batch: after release of path 1 on a
+        // replaced project, the stale tail path 2 is never classified and the
+        // new project drop is not starved; accounting retires old once.
+        {
+            let (mut studio, _) = audio_drop_studio(View::Arrangement, false);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_batch(&mut studio, Pos2::new(900.0, 300.0), vec![old1.clone(), old2.clone()]);
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), old1);
+            let mut replacement = studio.project.clone();
+            replacement.name = "Multi Path Replacement".into();
+            studio.install_project_at(None, replacement, HashMap::new(), Vec::new());
+            let before_tracks = studio.project.tracks.len();
+            send_batch(&mut studio, Pos2::new(900.0, 300.0), vec![new.clone()]);
+            assert_eq!(studio.library.pad_load.drop_classify.outstanding, 2);
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                new,
+                "stale path 2 must not be classified before the new project drop"
+            );
+            wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+            assert!(studio.status.contains("project changed while classifying"), "{}", studio.status);
+            release_tx.send(()).unwrap();
+            pump_os_drop(&mut studio, &ctx, |studio| {
+                studio.project.tracks.len() == before_tracks + 1
+            });
+            assert_eq!(studio.project.tracks.len(), before_tracks + 1);
+            assert_eq!(clip_sources(&studio.project.tracks[0]), vec![new.clone()]);
+        }
+
+        // Global Library folder batch stays intact across replacement and
+        // classifies both folders FIFO before the queued new project drop.
+        {
+            let (mut studio, _) = audio_drop_studio(View::Arrangement, false);
+            studio.settings = AppSettings::load(Some(config.clone()));
+            studio.sample_roots.clear();
+            studio.rescan_library();
+            studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 600.0));
+            let folder_one = dir.join("one");
+            let folder_two = dir.join("two");
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_batch(
+                &mut studio,
+                Pos2::new(100.0, 100.0),
+                vec![folder_one.clone(), folder_two.clone()],
+            );
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), folder_one);
+            let mut replacement = studio.project.clone();
+            replacement.name = "Folder Multi Replacement".into();
+            studio.install_project_at(None, replacement, HashMap::new(), Vec::new());
+            let before_tracks = studio.project.tracks.len();
+            send_batch(&mut studio, Pos2::new(900.0, 300.0), vec![new.clone()]);
+            assert_eq!(studio.library.pad_load.drop_classify.outstanding, 2);
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                folder_two,
+                "global Library folder job must classify its remaining path"
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), new);
+            release_tx.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                studio.poll_factory(&ctx);
+                studio.pump_library_index();
+                if studio.settings.library_places.len() == 2
+                    && studio.project.tracks.len() == before_tracks + 1
+                    && os_drop_idle(&studio)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "multipath global folders did not settle: places {:?} tracks {} status {}",
+                    studio.settings.library_places,
+                    studio.project.tracks.len(),
+                    studio.status
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(studio.settings.library_places, vec![folder_one, folder_two]);
+            assert_eq!(studio.project.tracks.len(), before_tracks + 1);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while studio.library.pending_saves > 0 && std::time::Instant::now() < deadline {
+                studio.pump_library_index();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(config);
+    }
+
+    #[test]
+    fn cached_factory_noop_stays_clean_and_skips_rebuild() {
+        let (mut studio, track, dir) = drum_rack_studio("cached-factory-noop");
+        prepare_pad_drop_ui(&mut studio, track);
+        let factory = SampleRef::Factory {
+            kit: "Boom Kit".into(),
+            voice: "Kick".into(),
+        };
+        studio.edit_drum_rack(track, true, |rack| {
+            rack.kit = None;
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(factory.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        studio.dirty = false;
+        studio.native_samples.set_rate(48_000);
+        studio.native_samples.slots.insert(
+            factory.clone(),
+            NativeSampleSlot::Ready(NativeSample {
+                frames: vec![StereoFrame { left: 0.1, right: 0.1 }; 64].into(),
+                peaks: vec![0.1].into(),
+            }),
+        );
+        let before = studio.project.clone();
+        let outcome = studio.request_pad_sample_swap(
+            track,
+            daw_core::drum_rack::DrumBank::A,
+            3,
+            factory.clone(),
+            false,
+        );
+        assert!(
+            !matches!(outcome, PadSwapOutcome::Rejected | PadSwapOutcome::Pending),
+            "cached Factory no-op should apply immediately"
+        );
+        assert_eq!(studio.project, before);
+        assert!(!studio.dirty, "cached Factory no-op must leave clean project clean");
+        assert!(
+            !studio.soundfont_rebuild_pending,
+            "cached Factory no-op must skip unnecessary rebuild"
         );
         let _ = fs::remove_dir_all(dir);
     }
