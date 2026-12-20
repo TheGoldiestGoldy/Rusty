@@ -1228,6 +1228,8 @@ mod tests {
         mapped_panic_controller_pushes: u32,
         midi_send_calls: u64,
         crash_midi_sends_remaining: u64,
+        timeout_midi_sends_remaining: u64,
+        reject_midi_sends_remaining: u64,
     }
 
     impl CallbackPanicState {
@@ -1255,6 +1257,8 @@ mod tests {
                 mapped_panic_controller_pushes: 0,
                 midi_send_calls: 0,
                 crash_midi_sends_remaining: 0,
+                timeout_midi_sends_remaining: 0,
+                reject_midi_sends_remaining: 0,
             }
         }
     }
@@ -1341,6 +1345,14 @@ mod tests {
             if state.crash_midi_sends_remaining > 0 {
                 state.crash_midi_sends_remaining -= 1;
                 return Err(Error::PluginCrashed);
+            }
+            if state.timeout_midi_sends_remaining > 0 {
+                state.timeout_midi_sends_remaining -= 1;
+                return Err(Error::PluginTimeout);
+            }
+            if state.reject_midi_sends_remaining > 0 {
+                state.reject_midi_sends_remaining -= 1;
+                return Err(Error::InputQueueRejected);
             }
             let (data, count_update) = match event {
                 MidiEvent::NoteOn {
@@ -1812,6 +1824,128 @@ mod tests {
             vec![62],
             "younger command runs after the fatal command is dropped"
         );
+    }
+
+    #[test]
+    fn apply_control_drops_fatal_deferred_command_and_continues_ring() {
+        let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
+        let (mut plugin, state) = callback_plugin();
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 62,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                state.lock().unwrap().reject_midi_sends_remaining = 1;
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::InputQueueRejected));
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 1);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
+                }
+                assert!(side.deferred_command.is_some());
+                // The deferred command's retry becomes fatal: drop it without retrying,
+                // continue the same bounded drain and apply the younger ring command.
+                state.lock().unwrap().crash_midi_sends_remaining = 1;
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::PluginCrashed));
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 3);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
+                }
+                assert!(side.deferred_command.is_none());
+                side.apply_control(&mut plugin).unwrap();
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 3, "fatal deferred is not retried");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let guard = state.lock().unwrap();
+        let events = guard.input_events.events.lock().unwrap();
+        let pitches: Vec<i16> = events
+            .iter()
+            .map(|event| match &event.data {
+                PluginEventData::NoteOn { pitch, .. } => *pitch,
+                other => panic!("expected queued note-on, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pitches, vec![62]);
+    }
+
+    #[test]
+    fn apply_control_drops_timeout_and_drains_younger_commands() {
+        let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
+        let (mut plugin, state) = callback_plugin();
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 64,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 65,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                state.lock().unwrap().timeout_midi_sends_remaining = 1;
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::PluginTimeout));
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 2);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
+                }
+                side.apply_control(&mut plugin).unwrap();
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 2, "timeout command is not retried");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let guard = state.lock().unwrap();
+        let events = guard.input_events.events.lock().unwrap();
+        let pitches: Vec<i16> = events
+            .iter()
+            .map(|event| match &event.data {
+                PluginEventData::NoteOn { pitch, .. } => *pitch,
+                other => panic!("expected queued note-on, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pitches, vec![65]);
     }
 
     fn run_output_or_duplex_callback_retry(duplex: bool) {
@@ -2365,35 +2499,33 @@ mod tests {
         );
         let variants = fake.variants();
         assert_eq!(
-            variants.iter().filter(|v| *v == "LoadPlugin").count(),
-            0,
-            "callback fault triggered auto-recovery: {variants:?}"
-        );
-        assert!(
-            variants.iter().all(|v| *v != "FlushPendingMidiPanic"),
-            "fault path must not issue a separate pre-flush IPC call: {variants:?}"
-        );
-        assert_eq!(
-            variants.iter().filter(|v| *v == "Process").count(),
-            2,
-            "faulting Process was retried from the callback: {variants:?}"
+            variants,
+            vec![
+                "StartProcessing",
+                "SendMidiAt",
+                "SendMidiAt",
+                "MidiPanic",
+                "Process",
+                "TakeParameterChanges",
+                "Process",
+            ],
+            "dead-helper path must not issue retries, recovery, flush or feedback IPC"
         );
         assert_eq!(
             variants.iter().filter(|v| *v == "SendMidiAt").count(),
             2,
-            "younger controls must stay queued while the helper is faulted: {variants:?}"
+            "post-fault controls are dropped locally without crossing IPC"
         );
-        assert_eq!(variants.last().map(String::as_str), Some("Process"));
         drop(handle);
     }
 
     #[test]
-    fn isolated_output_callback_fault_does_not_recover_or_drain_younger_controls() {
+    fn isolated_output_callback_fault_resolves_without_recovery_or_logging() {
         run_isolated_callback_fault(false);
     }
 
     #[test]
-    fn isolated_input_callback_fault_does_not_recover_or_drain_younger_controls() {
+    fn isolated_input_callback_fault_resolves_without_recovery_or_logging() {
         run_isolated_callback_fault(true);
     }
 
@@ -2590,6 +2722,49 @@ mod tests {
             vec![62],
             "fatal command is dropped while younger command is applied"
         );
+    }
+
+    #[test]
+    fn realtime_runner_drops_fatal_deferred_command_and_continues_ring() {
+        let (plugin, state) = callback_plugin();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        state.lock().unwrap().reject_midi_sends_remaining = 1;
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                assert!(runner.process(&mut buffers).is_ok());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 1);
+                    assert!(guard.observed.is_empty());
+                }
+                state.lock().unwrap().crash_midi_sends_remaining = 1;
+                assert!(runner.process(&mut buffers).is_ok());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 3);
+                    assert_eq!(guard.observed.len(), 1);
+                    assert_eq!(guard.observed[0].pitch, 62);
+                }
+                assert!(runner.process(&mut buffers).is_ok());
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 3, "fatal deferred is not retried");
+                assert_eq!(guard.observed.len(), 1);
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
     }
 
     #[test]
