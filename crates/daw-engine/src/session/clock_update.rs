@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::{SessionClock, SessionLaunch};
+use crate::beat_effects::RackTimeline;
 use crate::graph::{MAX_NODES, Source};
 use crate::live_plugin::PluginTransportTimeline;
 use daw_core::{TempoMap, TimeSignature};
@@ -19,8 +20,10 @@ pub struct SessionSceneClockUpdate {
     pub(crate) loop_range: Option<(u64, u64)>,
     pub(crate) clock: Arc<SessionClock>,
     pub(crate) transport: PluginTransportTimeline,
+    pub(crate) modulation_timeline: Arc<RackTimeline>,
     pub(crate) old_clocks: Vec<Arc<SessionClock>>,
     pub(crate) old_transport: Option<PluginTransportTimeline>,
+    pub(crate) old_modulation_timelines: Vec<Arc<RackTimeline>>,
     pub(crate) old_clicks: Vec<Source>,
 }
 
@@ -59,8 +62,13 @@ impl SessionSceneClockUpdate {
             loop_range: None,
             clock: Arc::new(SessionClock::with_meter(map, rate, meter, changes)?),
             transport: PluginTransportTimeline::with_meter_changes(rate, map, meter, changes),
+            modulation_timeline: Arc::new(
+                RackTimeline::new(map, rate, meter, changes)
+                    .map_err(|_| "invalid modulation timeline")?,
+            ),
             old_clocks: Vec::with_capacity(MAX_NODES),
             old_transport: None,
+            old_modulation_timelines: Vec::with_capacity(MAX_NODES),
             old_clicks: Vec::with_capacity(MAX_NODES),
         })
     }

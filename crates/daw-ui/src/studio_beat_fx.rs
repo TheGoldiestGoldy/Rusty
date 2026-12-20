@@ -2887,7 +2887,6 @@ mod beat_fx_panel_tests {
     }
 
     #[test]
-    #[ignore = "blocked on reserved graph/session clock hook: update EffectRack modulation timeline on live meter changes"]
     fn studio_live_meter_change_updates_modulation_timeline() {
         use daw_core::time::{Tempo, TempoMap};
         use daw_core::{LfoSync, TimeSignature};
