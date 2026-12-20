@@ -2,7 +2,7 @@
 
 Snapshot: 20 DEC 2026 · LISBON.
 
-Dec 8 launch snapshot + GitHub evidence. #225 tests desktop drops, History jumps and project-switch reset; independent Undo and installed testing remain open.
+Dec 8 launch roster + GitHub evidence. #230 separates pad-load, fader and MIDI Undo. Direct drag targeting and installed listening remain open.
 
 These are last charted estimates. 0% means no verified progress charted.
 
@@ -75,7 +75,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 
 | ID | Launch task | Estimate |
 |:---|:---|---:|
-| 460 | Finish cue preview and library hot-swap | 65% |
+| 460 | Finish cue preview and library hot-swap | 75% |
 | 470 | Finish keyboard and screen-reader access | 0% |
 | 480 | Measure and repair performance regressions | 0% |
 | 490 | Clear the licence and content inventory | 0% |
