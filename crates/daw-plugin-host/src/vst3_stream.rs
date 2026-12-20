@@ -45,20 +45,64 @@ const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
 /// report a combined exact/ordinary capacity query.
 const LIVE_MIDI_VOICE_BUDGET: usize = 4096;
 /// Minimum audio blocks between aggregated VST3 MIDI drop diagnostics. Reporting is deferred
-/// until after the block's audio reply/editor command is sent so a blocked stderr cannot delay
-/// releases or audio in the packet that observed the drop.
+/// until after the block's audio reply/editor command is sent. A separate bounded queue hands
+/// notices to a non-realtime reporter, so formatting and stderr writes stay off the audio thread.
 const MIDI_DROP_REPORT_INTERVAL_BLOCKS: u32 = 1024;
+const MIDI_DIAGNOSTIC_QUEUE_CAPACITY: usize = 8;
 
-/// Deferred, rate-limited VST3 MIDI diagnostics for the realtime worker. Counters are bounded
-/// integers; the only allocation/formatting happens when a report is actually emitted after the
-/// audio reply, never per dropped event inside the delivery loop.
+/// Copy-only diagnostic snapshot. It can be handed off from the audio thread without allocating.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MidiDiagnosticNotice {
+    note_ons: u64,
+    total_note_ons: u64,
+    delivery_errors: u64,
+    total_delivery_errors: u64,
+    suppressed_blocks: u64,
+}
+
+fn write_midi_diagnostic(output: &mut impl Write, notice: MidiDiagnosticNotice) -> io::Result<()> {
+    if notice.delivery_errors == 0 {
+        writeln!(
+            output,
+            "VST3 MIDI diagnostics: dropped {} over-budget NoteOn event(s) in the reporting window ({} total; {} suppressed block(s))",
+            notice.note_ons, notice.total_note_ons, notice.suppressed_blocks
+        )
+    } else {
+        writeln!(
+            output,
+            "VST3 MIDI diagnostics: dropped {} over-budget NoteOn event(s) and {} host-rejected packet(s) in the reporting window ({} NoteOn drops, {} rejected packets total; {} suppressed block(s))",
+            notice.note_ons,
+            notice.delivery_errors,
+            notice.total_note_ons,
+            notice.total_delivery_errors,
+            notice.suppressed_blocks
+        )
+    }
+}
+
+fn report_midi_diagnostics(receiver: mpsc::Receiver<MidiDiagnosticNotice>) {
+    let stderr = io::stderr();
+    let mut output = stderr.lock();
+    while let Ok(notice) = receiver.recv() {
+        let _ = write_midi_diagnostic(&mut output, notice);
+    }
+}
+
+fn publish_midi_diagnostic(
+    sender: &mpsc::SyncSender<MidiDiagnosticNotice>,
+    notice: MidiDiagnosticNotice,
+) -> Result<(), mpsc::TrySendError<MidiDiagnosticNotice>> {
+    sender.try_send(notice)
+}
+
+/// Deferred, rate-limited VST3 MIDI diagnostics for the realtime worker. Only bounded integer
+/// counters are touched on the audio thread; the copy-only report snapshot is formatted elsewhere.
 #[derive(Default)]
 struct DeferredMidiDiagnostics {
     pending_note_ons: u64,
     total_note_ons: u64,
     pending_delivery_errors: u64,
     total_delivery_errors: u64,
-    last_delivery_error: Option<String>,
     cooldown_blocks: u32,
     suppressed_blocks: u64,
 }
@@ -71,13 +115,12 @@ impl DeferredMidiDiagnostics {
         }
     }
 
-    fn record_delivery_error(&mut self, error: String) {
+    fn record_delivery_error(&mut self) {
         self.pending_delivery_errors = self.pending_delivery_errors.saturating_add(1);
         self.total_delivery_errors = self.total_delivery_errors.saturating_add(1);
-        self.last_delivery_error = Some(error);
     }
 
-    fn finish_block(&mut self) -> Option<String> {
+    fn finish_block(&mut self) -> Option<MidiDiagnosticNotice> {
         if self.cooldown_blocks > 0 {
             self.cooldown_blocks -= 1;
             if self.pending_note_ons > 0 || self.pending_delivery_errors > 0 {
@@ -88,26 +131,15 @@ impl DeferredMidiDiagnostics {
         if self.pending_note_ons == 0 && self.pending_delivery_errors == 0 {
             return None;
         }
-        let note_ons = std::mem::take(&mut self.pending_note_ons);
-        let delivery_errors = std::mem::take(&mut self.pending_delivery_errors);
-        let suppressed = std::mem::take(&mut self.suppressed_blocks);
-        let message = if delivery_errors == 0 {
-            format!(
-                "VST3 MIDI diagnostics: dropped {note_ons} over-budget NoteOn event(s) in the reporting window ({} total; {suppressed} suppressed block(s))",
-                self.total_note_ons
-            )
-        } else {
-            let detail = self
-                .last_delivery_error
-                .take()
-                .unwrap_or_else(|| "unknown host refusal".to_string());
-            format!(
-                "VST3 MIDI diagnostics: dropped {note_ons} over-budget NoteOn event(s) and {delivery_errors} host-rejected packet(s) in the reporting window ({} NoteOn drops, {} rejected packets total; {suppressed} suppressed block(s)); last refusal: {detail}",
-                self.total_note_ons, self.total_delivery_errors
-            )
+        let notice = MidiDiagnosticNotice {
+            note_ons: std::mem::take(&mut self.pending_note_ons),
+            total_note_ons: self.total_note_ons,
+            delivery_errors: std::mem::take(&mut self.pending_delivery_errors),
+            total_delivery_errors: self.total_delivery_errors,
+            suppressed_blocks: std::mem::take(&mut self.suppressed_blocks),
         };
         self.cooldown_blocks = MIDI_DROP_REPORT_INTERVAL_BLOCKS;
-        Some(message)
+        Some(notice)
     }
 }
 
@@ -361,6 +393,12 @@ fn run_stream(
     let result = plugin
         .with_live_split(|processor, control| {
             std::thread::scope(|scope| {
+                let (diagnostic_tx, diagnostic_rx) =
+                    mpsc::sync_channel(MIDI_DIAGNOSTIC_QUEUE_CAPACITY);
+                let reporter = std::thread::Builder::new()
+                    .name("rusty-vst3-diagnostics".into())
+                    .spawn_scoped(scope, move || report_midi_diagnostics(diagnostic_rx))
+                    .map_err(|e| format!("Start VST3 diagnostic reporter: {e}"))?;
                 let (waker, wake_reader) = crate::worker_link::wake_pipe()?;
                 let (requests, restart_rx) = mpsc::channel::<SuspendedLiveProcessor<'_>>();
                 let (reactivated_tx, answers) = mpsc::channel();
@@ -384,6 +422,7 @@ fn run_stream(
                                 &mut link,
                                 params,
                                 (rate, instrument, sidechain_inputs),
+                                diagnostic_tx,
                                 shm,
                             )
                         }));
@@ -405,9 +444,14 @@ fn run_stream(
                         }
                     },
                 );
-                audio
+                let audio_result = audio
                     .join()
-                    .map_err(|_| "VST3 audio thread panicked".to_string())?
+                    .map_err(|_| "VST3 audio thread panicked".to_string())?;
+                let reporter_result = reporter
+                    .join()
+                    .map_err(|_| "VST3 diagnostic reporter panicked".to_string());
+                audio_result?;
+                reporter_result
             })
         })
         .map_err(|e| format!("Split live VST3: {e}"))?;
@@ -475,6 +519,7 @@ fn audio_loop(
     link: &mut AudioLink,
     mut params: Vst3Params,
     format: (u32, bool, bool),
+    diagnostic_tx: mpsc::SyncSender<MidiDiagnosticNotice>,
     mut shm: Option<ChildShm>,
 ) -> Result<(), String> {
     let (rate, instrument, sidechain_inputs) = format;
@@ -662,18 +707,18 @@ fn audio_loop(
                         dropped_note_ons = dropped_note_ons.saturating_add(1);
                         continue;
                     }
-                    if let Err(error) =
-                        deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
-                            processor
-                                .send_midi_event_at(message, offset)
-                                .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
-                        })
+                    if deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
+                        processor
+                            .send_midi_event_at(message, offset)
+                            .map_err(|_| "VST3 instrument MIDI delivery rejected")
+                    })
+                    .is_err()
                     {
                         // If the host refuses an event (for example an unexpected queue
                         // contraction), stop this packet at the accepted prefix; deliver_midi
                         // commits accounting only after accepted sends, so worker state stays
                         // coherent and later release packets/stream liveness continue.
-                        midi_diagnostics.record_delivery_error(error);
+                        midi_diagnostics.record_delivery_error();
                         break;
                     }
                 }
@@ -804,10 +849,9 @@ fn audio_loop(
             link.send([MainJob::Editor(command)]);
         }
         if audio_block && let Some(notice) = midi_diagnostics.finish_block() {
-            // The audio reply and editor wakeup are already delivered. The notice is
-            // aggregated and rate-limited so a slow/blocked stderr cannot delay per-event
-            // releases or audio work.
-            let _ = writeln!(io::stderr().lock(), "{notice}");
+            // The audio reply and editor wakeup are already delivered. A full reporter queue
+            // drops this snapshot rather than delaying audio processing.
+            let _ = publish_midi_diagnostic(&diagnostic_tx, notice);
         }
     }
     Ok(())
@@ -1135,8 +1179,8 @@ fn deliver_midi(
     event: LiveMidiEvent,
     held: &mut [[u32; 128]; 16],
     sustained: &mut [bool; 16],
-    mut send: impl FnMut(MidiEvent, i32) -> Result<(), String>,
-) -> Result<(), String> {
+    mut send: impl FnMut(MidiEvent, i32) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let index = usize::from(event.channel);
     let channel = MidiChannel::from_index(event.channel).ok_or("Invalid VST3 MIDI channel")?;
     let mut send = |message| send(message, i32::from(event.offset));
@@ -1157,9 +1201,7 @@ fn deliver_midi(
             }
             let count = held[index][usize::from(note)]
                 .checked_add(1)
-                .ok_or_else(|| {
-                    "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
-                })?;
+                .ok_or("VST3 MIDI capacity exceeded: held-note count overflow")?;
             let message = MidiEvent::NoteOn {
                 channel,
                 note,
@@ -2171,39 +2213,68 @@ mod tests {
         let first = diagnostics
             .finish_block()
             .expect("first dropped burst reports one aggregate notice");
-        assert!(first.contains("255 over-budget"), "{first}");
-        assert!(
-            !first.contains('\n'),
-            "diagnostic must be one aggregate line"
+        assert_eq!(
+            first,
+            MidiDiagnosticNotice {
+                note_ons: 255,
+                total_note_ons: 255,
+                delivery_errors: 0,
+                total_delivery_errors: 0,
+                suppressed_blocks: 0,
+            }
         );
+        let mut output = Vec::new();
+        write_midi_diagnostic(&mut output, first).unwrap();
+        let first_line = String::from_utf8(output).unwrap();
+        assert!(first_line.contains("255 over-budget"), "{first_line}");
+        assert_eq!(first_line.lines().count(), 1);
 
-        let mut suppressed = 0u32;
         for _ in 0..MIDI_DROP_REPORT_INTERVAL_BLOCKS {
             diagnostics.record_note_ons(1);
             assert!(
                 diagnostics.finish_block().is_none(),
                 "diagnostics must remain rate-limited during cooldown"
             );
-            suppressed += 1;
         }
-        assert_eq!(suppressed, MIDI_DROP_REPORT_INTERVAL_BLOCKS);
         diagnostics.record_note_ons(1);
         let second = diagnostics
             .finish_block()
             .expect("aggregate report after cooldown");
-        assert!(second.contains("1025 over-budget"), "{second}");
-        assert!(second.contains("1024 suppressed"), "{second}");
-        assert!(second.contains("1280 total"), "{second}");
+        assert_eq!(second.note_ons, 1025);
+        assert_eq!(second.suppressed_blocks, u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS));
+        assert_eq!(second.total_note_ons, 255 + u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS) + 1);
 
         for _ in 0..MIDI_DROP_REPORT_INTERVAL_BLOCKS {
             assert!(diagnostics.finish_block().is_none());
         }
-        diagnostics.record_delivery_error("injected refusal".into());
+        diagnostics.record_delivery_error();
         let third = diagnostics
             .finish_block()
             .expect("host refusal reports through the same aggregate path");
-        assert!(third.contains("1 host-rejected"), "{third}");
-        assert!(third.contains("injected refusal"), "{third}");
+        assert_eq!(third.delivery_errors, 1);
+        assert_eq!(third.total_delivery_errors, 1);
+        let mut output = Vec::new();
+        write_midi_diagnostic(&mut output, third).unwrap();
+        let third_line = String::from_utf8(output).unwrap();
+        assert!(third_line.contains("1 host-rejected"), "{third_line}");
+    }
+
+    #[test]
+    fn midi_diagnostic_handoff_drops_when_bounded_queue_is_full() {
+        let notice = MidiDiagnosticNotice {
+            note_ons: 1,
+            total_note_ons: 1,
+            delivery_errors: 0,
+            total_delivery_errors: 0,
+            suppressed_blocks: 0,
+        };
+        let (sender, receiver) = mpsc::sync_channel(1);
+        assert!(publish_midi_diagnostic(&sender, notice).is_ok());
+        assert!(matches!(
+            publish_midi_diagnostic(&sender, notice),
+            Err(mpsc::TrySendError::Full(full)) if full == notice
+        ));
+        assert_eq!(receiver.try_recv(), Ok(notice));
     }
 
     #[test]
