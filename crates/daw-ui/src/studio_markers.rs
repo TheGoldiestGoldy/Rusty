@@ -30,13 +30,77 @@ struct PendingMarkerJump {
     deadline: f64,
 }
 
+/// Identity of the project the session-only marker interaction state belongs
+/// to. The path, name and track IDs change when another project is opened;
+/// marker edits themselves do not change this scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkerProjectScope {
+    path: Option<std::path::PathBuf>,
+    name: String,
+    track_ids: Vec<u64>,
+}
+
+fn marker_project_scope(
+    path: Option<&std::path::Path>,
+    project: &daw_core::Project,
+) -> MarkerProjectScope {
+    MarkerProjectScope {
+        path: path.map(std::path::Path::to_path_buf),
+        name: project.name.clone(),
+        track_ids: project.tracks.iter().map(|track| track.id).collect(),
+    }
+}
+
+/// Modal, text-entry, detail-editor or popup ownership blocks marker keyboard
+/// commands.
+fn marker_shortcuts_blocked(studio: &Studio, ctx: &egui::Context) -> bool {
+    studio.marker_rename.is_some()
+        || ctx.wants_keyboard_input()
+        || studio.settings.open
+        || studio.show_devices
+        || studio.piano_tool_dialog.is_some()
+        || studio.new_project_prompt.is_some()
+        || studio.midi_detail_has_keys(ctx)
+        || egui::Popup::is_any_open(ctx)
+}
+
+/// Another text/dialog/detail editor surface owns the keyboard and should
+/// clear marker focus. The marker rename window itself is a marker-owned text
+/// surface.
+fn marker_external_keyboard_owner(studio: &Studio, ctx: &egui::Context) -> bool {
+    studio.marker_rename.is_none()
+        && (ctx.wants_keyboard_input()
+            || studio.settings.open
+            || studio.show_devices
+            || studio.piano_tool_dialog.is_some()
+            || studio.new_project_prompt.is_some()
+            || studio.midi_detail_has_keys(ctx))
+}
+
+/// A primary or secondary press this frame, at its interaction position.
+fn marker_pointer_press(ctx: &egui::Context) -> Option<Pos2> {
+    ctx.input(|input| {
+        (input.pointer.primary_pressed() || input.pointer.secondary_pressed())
+            .then(|| input.pointer.interact_pos())
+            .flatten()
+    })
+}
+
 #[derive(Clone, Debug)]
 struct MarkerUiState {
     initialized: bool,
     /// Session-only visibility. Hiding reclaims the strip height; project
     /// markers, the ruler, loop, punch and playback are untouched.
     show: bool,
+    /// Visual selection/highlight. It may be set by navigation or adding a
+    /// marker, but only `focused` grants marker edit shortcuts.
     selected: Option<u64>,
+    /// Explicit marker keyboard focus, bound to the selected marker ID.
+    /// Clicking a marker or navigating with comma/period while the lane is
+    /// visible focuses it. Hiding the lane, leaving Arrangement, another
+    /// text/dialog owner or clicking another surface clears it so stale or
+    /// hidden markers never consume or execute F2/Ctrl+arrow/Ctrl+Delete.
+    focused: Option<u64>,
     list_open: bool,
     drag: Option<MarkerDragState>,
     last_ids: Vec<u64>,
@@ -45,6 +109,17 @@ struct MarkerUiState {
     /// A single click waits through egui's double-click window so a
     /// double-click rename never seeks first.
     pending_jump: Option<PendingMarkerJump>,
+    /// Project identity observed on the last Arrangement frame.
+    project_scope: Option<MarkerProjectScope>,
+    /// Marker lane rectangle from the previous rendered frame, used to decide
+    /// pointer focus transfer before painting the current frame.
+    last_lane: Option<Rect>,
+    /// Frame number of the last Arrangement render; a gap means another view
+    /// such as Session owned the window in between.
+    last_arrangement_frame: Option<u64>,
+    /// Frame on which the rename window closed, so transient egui text focus
+    /// from that window does not clear the restored marker focus.
+    rename_closed_frame: Option<u64>,
 }
 
 impl Default for MarkerUiState {
@@ -53,12 +128,17 @@ impl Default for MarkerUiState {
             initialized: false,
             show: true,
             selected: None,
+            focused: None,
             list_open: false,
             drag: None,
             last_ids: Vec::new(),
             rename_needs_focus: false,
             context_target: None,
             pending_jump: None,
+            project_scope: None,
+            last_lane: None,
+            last_arrangement_frame: None,
+            rename_closed_frame: None,
         }
     }
 }
@@ -75,12 +155,80 @@ impl MarkerUiState {
         });
     }
 
-    /// Validate the selection and auto-select exactly one newly added marker
-    /// (add button, M key, context menu and test paths all pass through here).
-    fn observe_project(&mut self, markers: &[daw_core::Marker]) {
+    fn focus_marker(&mut self, id: u64) {
+        self.selected = Some(id);
+        self.focused = self.show.then_some(id);
+    }
+
+    /// Clear marker interaction ownership without touching project data. The
+    /// context-menu target stays until replaced or invalid so pressing a menu
+    /// item (a foreground layer outside the lane) still reaches its action.
+    fn clear_marker_context(&mut self) {
+        self.selected = None;
+        self.focused = None;
+        self.drag = None;
+        self.pending_jump = None;
+    }
+
+    /// Only an explicit focused, visible, selected marker owns its edit keys.
+    fn focused_marker(&self) -> Option<u64> {
+        self.show
+            .then(|| self.focused.filter(|id| self.selected == Some(*id)))
+            .flatten()
+    }
+
+    /// Clear stale focus when another view owned the frames since the last
+    /// Arrangement paint.
+    fn begin_arrangement_frame(&mut self, ctx: &egui::Context) {
+        let frame = ctx.cumulative_frame_nr();
+        let resumed = self.last_arrangement_frame
+            .is_some_and(|last| frame > last.saturating_add(1));
+        self.last_arrangement_frame = Some(frame);
+        if resumed {
+            self.clear_marker_context();
+        }
+    }
+
+    fn rename_closed_this_frame(&self, ctx: &egui::Context) -> bool {
+        self.rename_closed_frame == Some(ctx.cumulative_frame_nr())
+    }
+
+    /// Reset project-bound interaction state when the project is replaced,
+    /// validate ownership, and auto-select/focus one newly added marker.
+    /// `focus_new_marker` is true for the M key path; button/menu adds focus
+    /// the new ID explicitly after the mutation.
+    fn observe_project(
+        &mut self,
+        markers: &[daw_core::Marker],
+        scope: MarkerProjectScope,
+        focus_new_marker: bool,
+    ) {
         let ids: Vec<u64> = markers.iter().map(|marker| marker.id).collect();
+        let same_project = self.project_scope.as_ref().is_none_or(|old| old == &scope);
+        if !same_project {
+            // Hiding/showing is a view preference; everything bound to marker
+            // IDs or a rename/list gesture belongs to the replaced project.
+            self.clear_marker_context();
+            self.context_target = None;
+            self.list_open = false;
+            self.rename_needs_focus = false;
+            self.last_ids = ids;
+            self.project_scope = Some(scope);
+            self.initialized = true;
+            return;
+        }
+        if self.project_scope.is_none() {
+            self.project_scope = Some(scope);
+        }
         if self.selected.is_some_and(|id| !ids.contains(&id)) {
             self.selected = None;
+            self.focused = None;
+        }
+        if self.focused.is_some_and(|id| self.selected != Some(id) || !ids.contains(&id)) {
+            self.focused = None;
+        }
+        if !self.show {
+            self.focused = None;
         }
         if self.context_target.is_some_and(|id| !ids.contains(&id)) {
             self.context_target = None;
@@ -100,7 +248,17 @@ impl MarkerUiState {
             .filter(|id| !self.last_ids.contains(id))
             .collect();
         if new_ids.len() == 1 {
-            self.selected = Some(new_ids[0]);
+            let new_id = new_ids[0];
+            if focus_new_marker {
+                self.focus_marker(new_id);
+            } else {
+                self.selected = Some(new_id);
+                if self.show && self.focused.is_some() {
+                    self.focused = Some(new_id);
+                } else {
+                    self.focused = None;
+                }
+            }
             let added = ids.len() == self.last_ids.len().saturating_add(1);
             if added {
                 self.drag = None;

@@ -1602,7 +1602,32 @@ impl Studio {
 
     fn studio_arrangement(&mut self, ui: &mut egui::Ui) {
         let mut marker_ui = MarkerUiState::load(ui.ctx());
-        marker_ui.observe_project(&self.project.markers);
+        marker_ui.begin_arrangement_frame(ui.ctx());
+        let marker_wants_keyboard = ui.ctx().wants_keyboard_input();
+        let marker_modal_open = self.settings.open
+            || self.show_devices
+            || self.piano_tool_dialog.is_some()
+            || self.new_project_prompt.is_some();
+        let marker_add_key = !marker_wants_keyboard
+            && !marker_modal_open
+            && ui.input(|input| input.key_pressed(egui::Key::M) && !input.modifiers.command);
+        let marker_scope = marker_project_scope(self.project_path.as_deref(), &self.project);
+        marker_ui.observe_project(&self.project.markers, marker_scope, marker_add_key);
+        let marker_press = marker_pointer_press(ui.ctx());
+        if let Some(pos) = marker_press
+            && self.marker_rename.is_none()
+            && (!marker_ui.show || marker_ui.last_lane.is_none_or(|lane| !lane.contains(pos)))
+        {
+            marker_ui.clear_marker_context();
+        }
+        if marker_external_keyboard_owner(self, ui.ctx())
+            && !marker_ui.rename_closed_this_frame(ui.ctx())
+        {
+            marker_ui.clear_marker_context();
+        }
+        if !marker_ui.show {
+            marker_ui.clear_marker_context();
+        }
         let markers_visible = marker_ui.show;
         let mut toggle_markers_visibility = false;
         ui.horizontal(|ui| {
@@ -1731,7 +1756,9 @@ impl Studio {
             }
         }
         // Comma/period navigation is dispatched by Studio::editor_shortcuts.
-        // When the playhead lands on a marker, highlight the reached marker.
+        // When the playhead lands on a visible marker, highlight and focus
+        // the reached marker so keyboard-only editing stays deliberate.
+        let marker_keyboard_blocked = marker_shortcuts_blocked(self, ui.ctx());
         let nav_key = ui.input(|input| {
             input.key_pressed(egui::Key::Comma) || input.key_pressed(egui::Key::Period)
         });
@@ -1744,41 +1771,45 @@ impl Studio {
             let picked = marker_ui.selected
                 .and_then(|id| on_tick.iter().find(|marker| marker.id == id).copied())
                 .or_else(|| on_tick.first().copied());
-            if let Some(marker) = picked {
-                marker_ui.selected = Some(marker.id);
+            if let Some(marker) = picked && marker_ui.show {
+                if marker_keyboard_blocked {
+                    marker_ui.selected = Some(marker.id);
+                    marker_ui.focused = None;
+                } else {
+                    marker_ui.focus_marker(marker.id);
+                }
             }
         }
         // Marker keyboard equivalents use keys the global Arrangement map
         // leaves free: F2 rename, Ctrl+Left/Right move, Ctrl+Delete remove,
-        // F4 list, F6 show/hide. Never while typing or in a modal/window.
-        let marker_keyboard_blocked = self.marker_rename.is_some()
-            || ui.ctx().wants_keyboard_input()
-            || self.settings.open
-            || self.show_devices
-            || self.piano_tool_dialog.is_some();
+        // F4 list, F6 show/hide. F4/F6 are global marker controls; the three
+        // edit keys are consumed only while a visible marker holds explicit
+        // marker focus, so hidden or unfocused markers never steal them.
         if !marker_keyboard_blocked {
-            let (key_f2, key_f4, key_f6, key_left, key_right, key_delete) =
+            let marker_focus_id = marker_ui.focused_marker();
+            let (key_f4, key_f6, key_f2, key_left, key_right, key_delete) =
                 ui.ctx().input_mut(|input| (
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
                     input.consume_key(egui::Modifiers::NONE, egui::Key::F4),
                     input.consume_key(egui::Modifiers::NONE, egui::Key::F6),
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight),
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::Delete),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::NONE, egui::Key::F2),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight),
+                    marker_focus_id.is_some()
+                        && input.consume_key(egui::Modifiers::COMMAND, egui::Key::Delete),
                 ));
             if key_f6 {
                 marker_ui.show = !marker_ui.show;
-                if !marker_ui.show {
-                    marker_ui.drag = None;
-                    marker_ui.pending_jump = None;
-                }
+                marker_ui.clear_marker_context();
                 self.status = if marker_ui.show { "markers shown".into() } else { "markers hidden".into() };
                 ui.ctx().request_repaint();
             }
             if key_f4 {
                 marker_ui.list_open = true;
             }
-            if let Some(id) = marker_ui.selected
+            if let Some(id) = marker_focus_id
                 && let Some(marker) = self.project.markers.iter().find(|marker| marker.id == id).cloned()
             {
                 if key_f2 {
@@ -1793,7 +1824,7 @@ impl Studio {
                     self.move_marker(id, target);
                 }
                 if key_delete && self.delete_marker(id) {
-                    marker_ui.selected = None;
+                    marker_ui.clear_marker_context();
                 }
             }
         }
@@ -1914,6 +1945,7 @@ impl Studio {
         let mut pending_marker_delete: Option<u64> = None;
         let mut pending_marker_move: Option<(u64, i64)> = None;
         let mut pending_marker_move_to_playhead: Option<u64> = None;
+        let mut marker_lane_rect: Option<Rect> = None;
         let pending_scroll = self.pending_arrange_scroll.take();
 
         let surface = egui::ScrollArea::both();
@@ -2960,6 +2992,7 @@ impl Studio {
                     Pos2::new(lanes_left, strip.top()),
                     Vec2::new((strip.right() - lanes_left).max(1.0), MARKER_STRIP_H),
                 ));
+                marker_lane_rect = marker_lane;
                 let ruler_selection_bottom = ruler_y + TIMELINE_TOP
                     + if markers_visible { MARKER_STRIP_H } else { 0.0 };
                 if let Some(strip) = marker_strip {
@@ -3084,8 +3117,25 @@ impl Studio {
                     }
                     if let Some(response) = &marker_response {
                         if response.secondary_clicked() {
-                            marker_ui.context_target = response.interact_pointer_pos()
+                            let target = response.interact_pointer_pos()
                                 .and_then(|pos| hit_marker_entry(&entries, pos, lane));
+                            marker_ui.context_target = target;
+                            if let Some(id) = target {
+                                marker_ui.focus_marker(id);
+                            }
+                        }
+                        if response.is_pointer_button_down_on()
+                            && ui.input(|input| input.pointer.primary_pressed())
+                        {
+                            match response.interact_pointer_pos()
+                                .and_then(|pos| hit_marker_entry(&entries, pos, lane))
+                            {
+                                Some(id) => {
+                                    marker_ui.focus_marker(id);
+                                    marker_ui.pending_jump = None;
+                                }
+                                None => marker_ui.clear_marker_context(),
+                            }
                         }
                         let context_target = marker_ui.context_target;
                         response.context_menu(|ui| { eg_menu_body(ui);
@@ -3143,7 +3193,7 @@ impl Studio {
                             if let Some(pos) = response.interact_pointer_pos()
                                 && let Some(id) = hit_marker_entry(&entries, pos, lane)
                             {
-                                marker_ui.selected = Some(id);
+                                marker_ui.focus_marker(id);
                                 if marker_editable {
                                     pending_marker_rename = Some(id);
                                 } else {
@@ -3154,7 +3204,7 @@ impl Studio {
                             && let Some(pos) = response.interact_pointer_pos()
                             && let Some(id) = hit_marker_entry(&entries, pos, lane)
                         {
-                            marker_ui.selected = Some(id);
+                            marker_ui.focus_marker(id);
                             let now = ui.ctx().input(|input| input.time);
                             marker_ui.pending_jump = Some(PendingMarkerJump {
                                 id,
@@ -3171,7 +3221,7 @@ impl Studio {
                                 && let Some(id) = hit_marker_entry(&entries, press, lane)
                                 && let Some(marker) = markers.iter().find(|marker| marker.id == id)
                             {
-                                marker_ui.selected = Some(id);
+                                marker_ui.focus_marker(id);
                                 marker_ui.pending_jump = None;
                                 if marker_editable {
                                     let origin_x = marker_x(marker.at.ticks(), lanes_left, self.zoom);
@@ -3205,7 +3255,7 @@ impl Studio {
                         if response.drag_stopped_by(egui::PointerButton::Primary)
                             && let Some(drag) = marker_ui.drag.take()
                         {
-                            marker_ui.selected = Some(drag.id);
+                            marker_ui.focus_marker(drag.id);
                             pending_marker_move = Some((drag.id, drag.preview_tick));
                         }
                     }
@@ -3357,18 +3407,41 @@ impl Studio {
         if clear_time_selection {
             self.time_selection = None;
         }
+        // Focus lifecycle after layout: a press outside the marker lane,
+        // another keyboard/modal owner or a hidden row clears marker context.
+        marker_ui.last_lane = marker_lane_rect;
+        if let Some(pos) = marker_press
+            && self.marker_rename.is_none()
+            && marker_lane_rect.is_none_or(|lane| !lane.contains(pos))
+        {
+            marker_ui.clear_marker_context();
+        }
+        if marker_external_keyboard_owner(self, ui.ctx())
+            && !marker_ui.rename_closed_this_frame(ui.ctx())
+        {
+            marker_ui.clear_marker_context();
+        }
+        if !marker_ui.show {
+            marker_ui.clear_marker_context();
+        }
         if run_add_marker {
+            let before: Vec<u64> = self.project.markers.iter().map(|marker| marker.id).collect();
             self.add_marker_at_playhead();
+            if let Some(id) = self.project.markers.iter()
+                .find(|marker| !before.contains(&marker.id))
+                .map(|marker| marker.id)
+            {
+                marker_ui.focus_marker(id);
+                marker_ui.drag = None;
+                marker_ui.pending_jump = None;
+            }
         }
         if run_loop_markers {
             self.loop_between_markers();
         }
         if toggle_markers_visibility {
             marker_ui.show = !marker_ui.show;
-            if !marker_ui.show {
-                marker_ui.drag = None;
-                marker_ui.pending_jump = None;
-            }
+            marker_ui.clear_marker_context();
             self.status = if marker_ui.show { "markers shown".into() } else { "markers hidden".into() };
             ui.ctx().request_repaint();
         }
@@ -3391,9 +3464,12 @@ impl Studio {
         }
         if let Some(id) = pending_marker_delete
             && self.delete_marker(id)
-            && marker_ui.selected == Some(id)
         {
-            marker_ui.selected = None;
+            if marker_ui.selected == Some(id) {
+                marker_ui.clear_marker_context();
+            } else if marker_ui.context_target == Some(id) {
+                marker_ui.context_target = None;
+            }
         }
         if marker_ui.list_open {
             let mut open = marker_ui.list_open;
@@ -3404,7 +3480,7 @@ impl Studio {
                     .find(|marker| marker.id == id)
                     .map(|marker| marker.at.ticks());
                 if let Some(tick) = tick {
-                    marker_ui.selected = Some(id);
+                    marker_ui.focus_marker(id);
                     marker_ui.drag = None;
                     marker_ui.pending_jump = None;
                     self.jump_to_marker_tick(tick);
@@ -3420,6 +3496,10 @@ impl Studio {
                     ui.ctx().request_repaint();
                 }
             }
+        }
+        marker_ui.last_lane = marker_ui.show.then_some(marker_lane_rect).flatten();
+        if !marker_ui.show {
+            marker_ui.focused = None;
         }
         marker_ui.save(ui.ctx());
         if run_insert_time {
@@ -3720,7 +3800,7 @@ impl Studio {
             return;
         };
         self.marker_rename = Some((id, name));
-        marker_ui.selected = Some(id);
+        marker_ui.focus_marker(id);
         marker_ui.rename_needs_focus = true;
         marker_ui.drag = None;
         marker_ui.list_open = false;
@@ -3882,6 +3962,9 @@ impl Studio {
                     }
                 }
             });
+        if cancel || confirm {
+            marker_ui.rename_closed_frame = Some(ctx.cumulative_frame_nr());
+        }
         marker_ui.save(ctx);
         if cancel {
             self.marker_rename = None;

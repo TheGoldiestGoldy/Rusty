@@ -92,6 +92,60 @@ mod marker_strip_tests {
             self.frame_dt(studio, events, modifiers, 0.4, true)
         }
 
+        fn frame_probe_key(
+            &self,
+            studio: &mut Studio,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+            probe_key: egui::Key,
+        ) -> (egui::FullOutput, bool) {
+            self.time.set(self.time.get() + 0.4);
+            let time = self.time.get();
+            let mut kept = false;
+            let output = self.ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 560.0))),
+                time: Some(time),
+                events,
+                modifiers,
+                ..Default::default()
+            }, |ctx| {
+                studio.editor_shortcuts(ctx);
+                studio.draw_marker_rename_window(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+                kept = ctx.input(|input| input.key_pressed(probe_key));
+            });
+            (output, kept)
+        }
+
+        fn frame_with_text(
+            &self,
+            studio: &mut Studio,
+            draft: &mut String,
+            field_id: egui::Id,
+            events: Vec<egui::Event>,
+            modifiers: egui::Modifiers,
+        ) -> egui::FullOutput {
+            self.time.set(self.time.get() + 0.4);
+            let time = self.time.get();
+            self.ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 560.0))),
+                time: Some(time),
+                events,
+                modifiers,
+                ..Default::default()
+            }, |ctx| {
+                egui::Window::new("marker focus probe")
+                    .id(egui::Id::new("marker_focus_probe_window"))
+                    .show(ctx, |ui| {
+                        ui.add(egui::TextEdit::singleline(draft).id(field_id))
+                            .request_focus();
+                    });
+                studio.editor_shortcuts(ctx);
+                studio.draw_marker_rename_window(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| studio.studio_arrangement(ui));
+            })
+        }
+
         fn settle(&self, studio: &mut Studio) -> egui::FullOutput {
             self.frame(studio, Vec::new(), egui::Modifiers::NONE)
         }
@@ -886,6 +940,307 @@ mod marker_strip_tests {
         assert!(MarkerUiState::load(&h.ctx).show);
         assert_eq!(studio.project.markers, frozen);
         assert_eq!(studio.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn unfocused_hidden_or_clip_focus_never_mutates_selected_marker() {
+        let h = Harness::new();
+        let mut studio = marker_studio(vec![
+            marker(1, 3840, "Verse"),
+            marker(2, 15360, "Chorus"),
+        ]);
+        studio.zoom = 56.0;
+        studio.grid = ArrangeGrid::Bar;
+        studio.snap = true;
+        reset_history(&mut studio);
+        h.settle(&mut studio);
+        let lane = h.lane();
+        let label = Pos2::new(
+            marker_x_in_lane(lane, &studio, 3840) + 22.0,
+            lane.center().y,
+        );
+        h.click(&mut studio, label);
+        assert_eq!(MarkerUiState::load(&h.ctx).selected, Some(1));
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        let frozen = studio.project.markers.clone();
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+
+        // Hiding the lane must end marker keyboard ownership.
+        h.frame(&mut studio, vec![Harness::key_event(egui::Key::F6, none)], none);
+        assert!(!MarkerUiState::load(&h.ctx).show);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, None);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            let (_, kept) = h.frame_probe_key(
+                &mut studio,
+                vec![Harness::key_event(key, ctrl)],
+                ctrl,
+                key,
+            );
+            assert!(kept, "unfocused hidden marker must not consume {key:?}");
+        }
+        let (_, kept) = h.frame_probe_key(
+            &mut studio,
+            vec![Harness::key_event(egui::Key::F2, none)],
+            none,
+            egui::Key::F2,
+        );
+        assert!(kept, "unfocused hidden marker must not consume F2");
+        h.settle(&mut studio);
+        assert_eq!(studio.project.markers, frozen, "hidden lane must not edit a marker");
+        assert!(studio.marker_rename.is_none());
+
+        // Showing the lane again does not restore stale focus without a new interaction.
+        h.frame(&mut studio, vec![Harness::key_event(egui::Key::F6, none)], none);
+        assert!(MarkerUiState::load(&h.ctx).show);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, None);
+        h.settle(&mut studio);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            let (_, kept) = h.frame_probe_key(
+                &mut studio,
+                vec![Harness::key_event(key, ctrl)],
+                ctrl,
+                key,
+            );
+            assert!(kept, "shown lane must not consume {key:?} without new focus");
+        }
+        h.settle(&mut studio);
+        assert_eq!(studio.project.markers, frozen, "shown lane must not use stale focus");
+
+        // A deliberate click after show restores explicit focus.
+        h.click(&mut studio, label);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+
+        // Clicking a clip transfers focus away from the marker lane.
+        let clip_id = studio.project.tracks[0].clips[0].id;
+        let clip_rect = h.ctx.read_response(egui::Id::new(("slate-clip", clip_id)))
+            .expect("clip response").rect;
+        h.click(&mut studio, clip_rect.center());
+        assert_eq!(studio.selected_clip, Some(clip_id));
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, None);
+        assert_eq!(MarkerUiState::load(&h.ctx).selected, None);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            let (_, kept) = h.frame_probe_key(
+                &mut studio,
+                vec![Harness::key_event(key, ctrl)],
+                ctrl,
+                key,
+            );
+            assert!(kept, "clip focus must not consume {key:?}");
+        }
+        let (_, kept) = h.frame_probe_key(
+            &mut studio,
+            vec![Harness::key_event(egui::Key::F2, none)],
+            none,
+            egui::Key::F2,
+        );
+        assert!(kept, "clip focus must not consume F2");
+        h.settle(&mut studio);
+        assert_eq!(studio.project.markers, frozen, "clip focus must not edit a marker");
+        assert!(studio.marker_rename.is_none());
+        assert_eq!(studio.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn marker_press_focuses_and_track_press_transfers_focus_without_consuming_keys() {
+        let h = Harness::new();
+        let mut studio = marker_studio(vec![
+            marker(1, 3840, "Verse"),
+            marker(2, 15360, "Chorus"),
+        ]);
+        studio.zoom = 56.0;
+        studio.grid = ArrangeGrid::Bar;
+        studio.snap = true;
+        reset_history(&mut studio);
+        h.settle(&mut studio);
+        let lane = h.lane();
+        let label = Pos2::new(
+            marker_x_in_lane(lane, &studio, 3840) + 22.0,
+            lane.center().y,
+        );
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+
+        // Real press/release: the marker takes focus on press and keeps it on release.
+        h.frame_dt(&mut studio, vec![egui::Event::PointerMoved(label)], none, 0.05, true);
+        h.frame_dt(&mut studio, vec![Harness::pointer(label, true)], none, 0.05, true);
+        let pressed = MarkerUiState::load(&h.ctx);
+        assert_eq!(pressed.selected, Some(1));
+        assert_eq!(pressed.focused, Some(1));
+        h.frame_dt(&mut studio, vec![Harness::pointer(label, false)], none, 0.05, true);
+        h.frame_dt(&mut studio, Vec::new(), none, 0.4, true);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        let (_, kept) = h.frame_probe_key(
+            &mut studio,
+            vec![Harness::key_event(egui::Key::ArrowRight, ctrl)],
+            ctrl,
+            egui::Key::ArrowRight,
+        );
+        assert!(!kept, "focused marker owns its consumed shortcut");
+        assert_eq!(studio.project.markers[0].at.ticks(), 7680);
+        commit_history(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+        let selection = studio.editor_selection();
+        studio.history.undo(&mut studio.project, selection).unwrap();
+        assert_eq!(studio.project.markers[0].at.ticks(), 3840);
+
+        // A real press on the track header transfers ownership immediately.
+        let track_id = studio.project.tracks[0].id;
+        let head = h.ctx.read_response(egui::Id::new(("arrangement_track_head", track_id)))
+            .expect("track head").rect;
+        let target = Pos2::new(head.left() + 70.0, head.top() + 19.0);
+        h.frame_dt(&mut studio, vec![egui::Event::PointerMoved(target)], none, 0.05, true);
+        h.frame_dt(&mut studio, vec![Harness::pointer(target, true)], none, 0.05, true);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, None);
+        assert_eq!(MarkerUiState::load(&h.ctx).selected, None);
+        h.frame_dt(&mut studio, vec![Harness::pointer(target, false)], none, 0.05, true);
+        h.frame_dt(&mut studio, Vec::new(), none, 0.4, true);
+        assert_eq!(studio.selected_track, Some(track_id));
+        assert_eq!(studio.edit_focus, EditFocus::Channel);
+        let frozen = studio.project.markers.clone();
+        let (_, kept) = h.frame_probe_key(
+            &mut studio,
+            vec![Harness::key_event(egui::Key::Delete, ctrl)],
+            ctrl,
+            egui::Key::Delete,
+        );
+        assert!(kept, "track press must release the marker shortcut");
+        assert_eq!(studio.project.markers, frozen, "track focus must not delete a marker");
+        assert_eq!(studio.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn rename_and_external_text_input_own_shortcuts_without_marker_mutation() {
+        let h = Harness::new();
+        let mut studio = marker_studio(vec![marker(1, 3840, "Verse")]);
+        studio.zoom = 56.0;
+        reset_history(&mut studio);
+        h.settle(&mut studio);
+        let lane = h.lane();
+        let label = Pos2::new(
+            marker_x_in_lane(lane, &studio, 3840) + 22.0,
+            lane.center().y,
+        );
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        let frozen = studio.project.markers.clone();
+
+        h.double_click(&mut studio, label);
+        assert!(studio.marker_rename.is_some());
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        // Field focus owns the keyboard; marker edits must not run underneath.
+        h.frame_dt(&mut studio, Vec::new(), none, 0.1, true);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            h.frame_dt(&mut studio, vec![Harness::key_event(key, ctrl)], ctrl, 0.1, true);
+        }
+        h.frame_dt(&mut studio, vec![Harness::key_event(egui::Key::F2, none)], none, 0.1, true);
+        h.settle(&mut studio);
+        assert_eq!(studio.project.markers, frozen, "rename field owns its keys");
+        assert!(studio.marker_rename.is_some(), "shortcut keys leave rename open");
+        h.frame_dt(&mut studio, vec![Harness::key_event(egui::Key::Escape, none)], none, 0.1, true);
+        h.settle(&mut studio);
+        assert!(studio.marker_rename.is_none());
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        assert_eq!(studio.project.markers, frozen);
+
+        // A normal text field elsewhere takes keyboard ownership and clears marker focus.
+        let mut draft = "keep".to_string();
+        let field_id = egui::Id::new("marker_focus_probe_text");
+        h.frame_with_text(&mut studio, &mut draft, field_id, Vec::new(), none);
+        h.frame_with_text(&mut studio, &mut draft, field_id, Vec::new(), none);
+        assert!(h.ctx.wants_keyboard_input(), "probe text field owns the keyboard");
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, None);
+        assert_eq!(MarkerUiState::load(&h.ctx).selected, None);
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            h.frame_with_text(
+                &mut studio,
+                &mut draft,
+                field_id,
+                vec![Harness::key_event(key, ctrl)],
+                ctrl,
+            );
+        }
+        h.frame_with_text(
+            &mut studio,
+            &mut draft,
+            field_id,
+            vec![Harness::key_event(egui::Key::F2, none)],
+            none,
+        );
+        h.frame_with_text(&mut studio, &mut draft, field_id, Vec::new(), none);
+        assert_eq!(studio.project.markers, frozen, "text field focus never edits markers");
+        assert!(studio.marker_rename.is_none());
+        assert_eq!(studio.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn project_switch_clears_marker_focus_and_reused_ids_never_use_stale_focus() {
+        let h = Harness::new();
+        let mut studio = marker_studio(vec![
+            marker(1, 3840, "Verse"),
+            marker(2, 15360, "Chorus"),
+        ]);
+        studio.zoom = 56.0;
+        studio.grid = ArrangeGrid::Bar;
+        studio.snap = true;
+        reset_history(&mut studio);
+        h.settle(&mut studio);
+        let lane = h.lane();
+        let label = Pos2::new(
+            marker_x_in_lane(lane, &studio, 3840) + 22.0,
+            lane.center().y,
+        );
+        h.click(&mut studio, label);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+
+        let mut replacement = Project::new("Other Song", Tempo::default());
+        replacement.markers = vec![
+            marker(1, 3840, "Other Verse"),
+            marker(2, 15360, "Other Chorus"),
+        ];
+        studio.install_project_at(None, replacement, HashMap::new(), vec![]);
+        let fresh = studio.project.markers.clone();
+        h.settle(&mut studio);
+        let state = MarkerUiState::load(&h.ctx);
+        assert_eq!(state.selected, None);
+        assert_eq!(state.focused, None);
+        let none = egui::Modifiers::NONE;
+        let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+        for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft, egui::Key::Delete] {
+            let (_, kept) = h.frame_probe_key(
+                &mut studio,
+                vec![Harness::key_event(key, ctrl)],
+                ctrl,
+                key,
+            );
+            assert!(kept, "project switch must not consume {key:?} without focus");
+        }
+        h.frame_probe_key(
+            &mut studio,
+            vec![Harness::key_event(egui::Key::F2, none)],
+            none,
+            egui::Key::F2,
+        );
+        h.settle(&mut studio);
+        assert_eq!(studio.project.markers, fresh, "reused marker IDs stay untouched");
+        assert!(studio.marker_rename.is_none());
+
+        // Deliberate marker interaction in the replacement project works once.
+        let lane = h.lane();
+        let label = Pos2::new(
+            marker_x_in_lane(lane, &studio, 3840) + 22.0,
+            lane.center().y,
+        );
+        h.click(&mut studio, label);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        h.frame(&mut studio, vec![Harness::key_event(egui::Key::ArrowRight, ctrl)], ctrl);
+        assert_eq!(studio.project.markers[0].at.ticks(), 7680);
+        assert_eq!(studio.project.markers[1].at.ticks(), 15360);
+        assert_eq!(MarkerUiState::load(&h.ctx).focused, Some(1));
+        commit_history(&mut studio);
+        let selection = studio.editor_selection();
+        studio.history.undo(&mut studio.project, selection).unwrap();
+        assert_eq!(studio.project.markers[0].at.ticks(), 3840);
     }
 
     #[test]
