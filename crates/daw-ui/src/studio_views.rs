@@ -3792,7 +3792,7 @@ impl Studio {
                 .copied()
             && self.selected_track != Some(track_id)
         {
-            self.selected_track = Some(track_id);
+            self.select_hovered_arrangement_track(ui.ctx(), track_id);
             ui.ctx().request_repaint();
         }
         if let Some((track, start, end)) = midi_clip_span_request {
