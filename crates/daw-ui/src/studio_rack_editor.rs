@@ -666,20 +666,24 @@ fn rack_child_editor(
                             });
                         }
                     } else {
-                        let mut structural_value = info.denormalize(value);
+                        let mut structural_value = value;
                         let label = info.name.to_lowercase();
-                        let readout = automation_device_value_text(info, value);
-                        let response = eg_param_knob(
-                            ui,
-                            ("rack-structural", effect.uid, info.index),
-                            &mut structural_value,
-                            info.min..=info.max,
-                            info.default,
-                            &label,
-                            &readout,
-                            info.taper == daw_core::params::ParamTaper::Logarithmic,
-                        );
-                        if response.changed() {
+                        let readout = automation_device_value_text(info, info.normalize(value));
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                eg_param_knob(
+                                    ui,
+                                    ("rack-structural", effect.uid, info.index),
+                                    &mut structural_value,
+                                    info.min..=info.max,
+                                    info.default,
+                                    &label,
+                                    &readout,
+                                    info.taper == daw_core::params::ParamTaper::Logarithmic,
+                                )
+                            })
+                            .inner;
+                        if enabled && response.changed() {
                             let value = if info.taper == daw_core::params::ParamTaper::Stepped {
                                 structural_value.round()
                             } else {
@@ -808,6 +812,48 @@ mod rack_structural_editor_tests {
         let effect = rack.chains[0].devices[0].builtin().unwrap();
         let mut edit = None;
         let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let header = text_center(&output, "gate");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header), press(header, true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header), press(header, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -1129,5 +1175,103 @@ mod rack_structural_editor_tests {
             },
         );
         assert!(edit.is_none(), "disabled structural key must not emit an edit");
+    }
+
+    #[test]
+    fn disabled_rack_numeric_structural_knob_does_not_emit_an_edit() {
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut rack = DeviceRack {
+            uid: 1,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(2)],
+            macros: Default::default(),
+        };
+        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        gate.uid = 3;
+        gate.dynamics.gate_lookahead = 1.0;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(gate)));
+        let effect = rack.chains[0].devices[0].builtin().unwrap();
+        let mut edit = None;
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let header = text_center(&output, "gate");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header), press(header, true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header), press(header, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        assert!(has_text(&output, "lookahead"));
+        let label_pos = text_center(&output, "lookahead");
+        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(knob_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 1.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        assert!(edit.is_none(), "disabled structural knob must not emit an edit");
     }
 }
