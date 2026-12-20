@@ -82,8 +82,8 @@ impl AudioSideChannels {
     /// refills the ring as fast as this drains it, so an unbounded loop would pin the audio
     /// callback indefinitely. Anything still queued is applied on the next block. A deferred
     /// panic stops the drain so younger commands stay queued until the pending snapshot gets
-    /// priority next block; a command rejected by a temporarily full event queue or by a helper
-    /// crash/timeout is stashed and retried next block instead of being lost or draining the ring.
+    /// priority next block; a command rejected by a temporarily full event queue is stashed and
+    /// retried next block instead of being lost or draining the ring.
     ///
     /// Returns the first control error for diagnostics/tests. The playback callbacks deliberately
     /// discard the returned error: a MIDI-panic admission failure is retained as pending state in
@@ -94,7 +94,7 @@ impl AudioSideChannels {
         if let Some(command) = self.deferred_command.take() {
             match apply_hybrid_command(plugin, &command) {
                 Ok(()) => {}
-                Err(error @ (Error::InputQueueRejected | Error::PluginCrashed | Error::PluginTimeout)) => {
+                Err(error @ Error::InputQueueRejected) => {
                     self.deferred_command = Some(command);
                     return Err(error);
                 }
@@ -119,10 +119,13 @@ impl AudioSideChannels {
                     failure.get_or_insert(error);
                     break;
                 }
-                Err(error @ (Error::InputQueueRejected | Error::PluginCrashed | Error::PluginTimeout)) => {
+                Err(error @ Error::InputQueueRejected) => {
                     failure.get_or_insert(error);
                     self.deferred_command = Some(command);
                     break;
+                }
+                Err(error @ (Error::PluginCrashed | Error::PluginTimeout)) => {
+                    failure.get_or_insert(error);
                 }
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -1753,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_control_stashes_fatal_plugin_error_without_draining_younger_commands() {
+    fn apply_control_drops_fatal_plugin_error_and_drains_younger_commands() {
         let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
         let (mut plugin, state) = callback_plugin();
         assert!(queue_command(
@@ -1785,26 +1788,16 @@ mod tests {
                 assert!(matches!(error, Error::PluginCrashed));
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 1, "ring must stop at fatal command");
-                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
-                }
-                // A second fatal failure on the stashed command must still leave the second ring
-                // command untouched rather than discarding it.
-                state.lock().unwrap().crash_midi_sends_remaining = 1;
-                let error = side.apply_control(&mut plugin).unwrap_err();
-                assert!(matches!(error, Error::PluginCrashed));
-                {
-                    let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2);
-                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
+                    assert_eq!(guard.midi_send_calls, 2, "ring continues after fatal command");
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
                 }
                 side.apply_control(&mut plugin).unwrap();
                 let guard = state.lock().unwrap();
-                assert_eq!(guard.midi_send_calls, 4);
+                assert_eq!(guard.midi_send_calls, 2, "fatal command is not retried");
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
         });
-        assert_eq!(logs, 0, "fatal control stash must stay silent and allocation-free");
+        assert_eq!(logs, 0, "fatal control handling must stay silent and allocation-free");
         let guard = state.lock().unwrap();
         let events = guard.input_events.events.lock().unwrap();
         let pitches: Vec<i16> = events
@@ -1814,7 +1807,11 @@ mod tests {
                 other => panic!("expected queued note-on, got {other:?}"),
             })
             .collect();
-        assert_eq!(pitches, vec![60, 62], "stashed command preserved order");
+        assert_eq!(
+            pitches,
+            vec![62],
+            "younger command runs after the fatal command is dropped"
+        );
     }
 
     fn run_output_or_duplex_callback_retry(duplex: bool) {
@@ -2544,7 +2541,7 @@ mod tests {
     }
 
     #[test]
-    fn realtime_runner_stashes_fatal_error_and_preserves_following_order() {
+    fn realtime_runner_drops_fatal_error_and_drains_younger_commands() {
         let (plugin, state) = callback_plugin();
         let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
         assert!(runner.start().is_ok());
@@ -2565,14 +2562,15 @@ mod tests {
                 assert!(runner.process(&mut buffers).is_ok());
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 1, "fatal command must stop drain");
-                    assert!(guard.observed.is_empty());
+                    assert_eq!(guard.midi_send_calls, 2, "drain continues after fatal command");
+                    assert_eq!(guard.observed.len(), 1);
+                    assert_eq!(guard.observed[0].pitch, 62);
                 }
                 assert!(runner.process(&mut buffers).is_ok());
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 3);
-                    assert_eq!(guard.observed.len(), 2);
+                    assert_eq!(guard.midi_send_calls, 2, "fatal command is not retried");
+                    assert_eq!(guard.observed.len(), 1);
                 }
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
@@ -2587,7 +2585,11 @@ mod tests {
                 event.pitch
             })
             .collect();
-        assert_eq!(pitches, vec![60, 62], "fatal deferred retry preserved order");
+        assert_eq!(
+            pitches,
+            vec![62],
+            "fatal command is dropped while younger command is applied"
+        );
     }
 
     #[test]
