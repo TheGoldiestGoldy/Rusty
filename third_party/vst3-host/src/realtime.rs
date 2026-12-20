@@ -309,7 +309,7 @@ impl RealtimePluginRunner {
             if let Some(command) = self.deferred_command.take() {
                 match apply_rt_command(plugin, &command) {
                     Ok(()) => {}
-                    Err(Error::InputQueueRejected) => {
+                    Err(Error::InputQueueRejected | Error::PluginCrashed | Error::PluginTimeout) => {
                         self.deferred_command = Some(command);
                     }
                     Err(_) => {}
@@ -326,7 +326,7 @@ impl RealtimePluginRunner {
                         Ok(()) => {}
                         Err(Error::MidiPanicPending { .. }) => break,
                         Err(Error::InputQueueRejected) if is_panic => break,
-                        Err(Error::InputQueueRejected) => {
+                        Err(Error::InputQueueRejected | Error::PluginCrashed | Error::PluginTimeout) => {
                             self.deferred_command = Some(command);
                             break;
                         }

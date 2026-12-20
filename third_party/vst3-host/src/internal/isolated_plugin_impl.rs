@@ -364,7 +364,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn set_transport_position(&mut self, position: crate::plugin::TransportPosition) -> Result<()> {
-        self.expect_success(
+        self.expect_success_once(
             HostCommand::SetTransportPosition { position },
             "SetTransportPosition",
         )
@@ -397,7 +397,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn set_tempo(&mut self, bpm: f64) -> Result<()> {
-        self.expect_success(HostCommand::SetTempo { bpm }, "SetTempo")?;
+        self.expect_success_once(HostCommand::SetTempo { bpm }, "SetTempo")?;
         // Track the accepted transport state so a post-crash reload replays it instead of the
         // load-time settings. Only on success, so a rejected change can't desync the copy.
         self.tempo = bpm;
@@ -405,7 +405,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn set_time_signature(&mut self, numerator: i32, denominator: i32) -> Result<()> {
-        self.expect_success(
+        self.expect_success_once(
             HostCommand::SetTimeSignature {
                 numerator,
                 denominator,
@@ -418,7 +418,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn set_playing(&mut self, playing: bool) -> Result<()> {
-        self.expect_success(HostCommand::SetPlaying { playing }, "SetPlaying")?;
+        self.expect_success_once(HostCommand::SetPlaying { playing }, "SetPlaying")?;
         self.is_playing = playing;
         Ok(())
     }
@@ -1421,8 +1421,14 @@ mod tests {
 
     #[test]
     fn process_fault_clears_pending_panic_for_callback_controls() {
-        let fake = FakeHelper::with_cases("process_panic_fault", "    *Process*) exit 17 ;;\n");
-        let mut plugin = isolated(&fake);
+        let fake = FakeHelper::with_cases(
+            "process_panic_fault",
+            concat!(
+                "    *Process*) exit 17 ;;\n",
+                "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated_with_recovery(&fake, true, 2);
         assert!(matches!(
             plugin.midi_panic(),
             Err(Error::MidiPanicPending { .. })
@@ -1430,11 +1436,16 @@ mod tests {
         assert!(plugin.pending_panic_flush);
 
         let mut buffers = AudioBuffers::new(0, 2, 64, 44_100.0);
-        assert!(matches!(
-            plugin.process(&mut buffers),
-            Err(Error::PluginCrashed)
-        ));
+        let (result, logs) = crate::test_log::capture(|| plugin.process(&mut buffers));
+        assert!(matches!(result, Err(Error::PluginCrashed)));
+        assert_eq!(logs, 0, "process fault logged on callback path");
         assert!(!plugin.pending_panic_flush);
+        assert_eq!(plugin.recovery_count(), 0, "process fault auto-recovered inline");
+        assert!(
+            fake.requests().iter().all(|r| !r.contains("LoadPlugin")),
+            "process fault triggered helper reload: {:?}",
+            fake.requests()
+        );
         plugin
             .flush_pending_midi_panic_for_callback()
             .expect("callback should resume draining controls after helper death");
@@ -1442,9 +1453,14 @@ mod tests {
 
     #[test]
     fn process_buses_fault_clears_pending_panic_for_callback_controls() {
-        let fake =
-            FakeHelper::with_cases("process_buses_panic_fault", "    *ProcessBuses*) exit 17 ;;\n");
-        let mut plugin = isolated(&fake);
+        let fake = FakeHelper::with_cases(
+            "process_buses_panic_fault",
+            concat!(
+                "    *ProcessBuses*) exit 17 ;;\n",
+                "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated_with_recovery(&fake, true, 2);
         assert!(matches!(
             plugin.midi_panic(),
             Err(Error::MidiPanicPending { .. })
@@ -1459,14 +1475,68 @@ mod tests {
             }],
         };
         let mut buffers = BusAudioBuffers::new(&layout, 64, 44_100.0);
-        assert!(matches!(
-            plugin.process_buses(&mut buffers),
-            Err(Error::PluginCrashed)
-        ));
+        let (result, logs) = crate::test_log::capture(|| plugin.process_buses(&mut buffers));
+        assert!(matches!(result, Err(Error::PluginCrashed)));
+        assert_eq!(logs, 0, "process_buses fault logged on callback path");
         assert!(!plugin.pending_panic_flush);
+        assert_eq!(plugin.recovery_count(), 0, "process_buses fault auto-recovered inline");
+        assert!(
+            fake.requests().iter().all(|r| !r.contains("LoadPlugin")),
+            "process_buses fault triggered helper reload: {:?}",
+            fake.requests()
+        );
         plugin
             .flush_pending_midi_panic_for_callback()
             .expect("callback should resume draining controls after helper death");
+    }
+
+    #[test]
+    fn callback_transport_commands_do_not_auto_recover_on_helper_fault() {
+        fn assert_once_fault(
+            name: &str,
+            cases: &str,
+            action: impl FnOnce(&mut IsolatedPluginImpl) -> Result<()>,
+        ) {
+            let fake = FakeHelper::with_cases(name, cases);
+            let mut plugin = isolated_with_recovery(&fake, true, 2);
+            let (result, logs) = crate::test_log::capture(|| action(&mut plugin));
+            assert!(
+                matches!(result, Err(Error::PluginCrashed)),
+                "{name}: expected crash, got {result:?}"
+            );
+            assert_eq!(logs, 0, "{name}: callback transport fault logged");
+            assert_eq!(
+                plugin.recovery_count(),
+                0,
+                "{name}: callback transport fault auto-recovered inline"
+            );
+            assert!(
+                fake.requests().iter().all(|r| !r.contains("LoadPlugin")),
+                "{name}: fault triggered helper reload: {:?}",
+                fake.requests()
+            );
+        }
+
+        assert_once_fault(
+            "transport_position_fault",
+            "    *SetTransportPosition*) exit 17 ;;\n",
+            |plugin| plugin.set_transport_position(Default::default()),
+        );
+        assert_once_fault(
+            "transport_tempo_fault",
+            "    *SetTempo*) exit 17 ;;\n",
+            |plugin| plugin.set_tempo(140.0),
+        );
+        assert_once_fault(
+            "transport_time_sig_fault",
+            "    *SetTimeSignature*) exit 17 ;;\n",
+            |plugin| plugin.set_time_signature(3, 4),
+        );
+        assert_once_fault(
+            "transport_playing_fault",
+            "    *SetPlaying*) exit 17 ;;\n",
+            |plugin| plugin.set_playing(false),
+        );
     }
 
     #[test]
