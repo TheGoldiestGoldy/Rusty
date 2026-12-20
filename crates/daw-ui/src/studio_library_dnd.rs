@@ -1151,6 +1151,7 @@ struct MidiTempoMeterSnapshot {
 struct DropEditorFocus {
     view: View,
     detail: Detail,
+    edit_focus: EditFocus,
     master: Option<Option<u64>>,
     tracks: Vec<u64>,
     piano_insertion: Option<i64>,
@@ -1161,6 +1162,7 @@ impl DropEditorFocus {
     fn matches(&self, studio: &Studio) -> bool {
         self.view == studio.view
             && self.detail == studio.detail
+            && self.edit_focus == studio.edit_focus
             && self.master == studio.master_focus
             && self.tracks == studio.selected_tracks
             && self.piano_insertion == studio.piano_insertion
@@ -3244,6 +3246,7 @@ impl Studio {
         DropEditorFocus {
             view: self.view,
             detail: self.detail,
+            edit_focus: self.edit_focus,
             master: self.master_focus,
             tracks: self.selected_tracks.clone(),
             piano_insertion: self.piano_insertion,
@@ -3596,7 +3599,20 @@ impl Studio {
             self.piano_span = focus.selection.piano_span;
             self.piano_note_owned = focus.selection.piano_note_owned;
             self.detail = focus.detail;
+            self.edit_focus = focus.edit_focus;
             self.master_focus = focus.master;
+        } else {
+            // Mirror Studio's end-of-frame cleanup before recording an import's
+            // selection. Otherwise clearing an invalid group or Master focus
+            // during paint looks like user input before the next delivery.
+            if self.view != View::Arrangement
+                || self.arrangement_selection.last().copied() != self.selected_clip
+            {
+                self.arrangement_selection.clear();
+            }
+            if self.master_focus.is_some_and(|was| was != self.selected_track) {
+                self.master_focus = None;
+            }
         }
         // Importing can select a new track and clip. Publish that state as
         // managed so it cannot veto the next queued import's selection.
@@ -5984,8 +6000,94 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn astra5_queued_imports_match_sequential_after_arrangement_cleanup() {
+        queued_midi_then_wav_from(InitialDropSelection::Arrangement);
+    }
+
+    #[test]
+    fn astra5_queued_imports_match_sequential_after_master_cleanup() {
+        queued_midi_then_wav_from(InitialDropSelection::Master);
+    }
+
+    #[test]
+    fn astra5_focusing_same_clip_during_drop_keeps_delete_on_that_clip() {
+        change_edit_focus_during_drop(EditFocus::Clips);
+    }
+
+    #[test]
+    fn astra5_focusing_same_header_during_drop_keeps_channel_shortcuts() {
+        change_edit_focus_during_drop(EditFocus::Channel);
+    }
+
+    fn change_edit_focus_during_drop(destination: EditFocus) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-owner-{destination:?}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let original = dir.join("original.wav");
+        let later = dir.join("later.wav");
+        for file in [&original, &later] {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut studio, target) = audio_drop_studio(View::Arrangement, true);
+        let track = target.unwrap();
+        studio.import_audio_cell(track, None, original.clone());
+        let clip = studio.selected_clip.unwrap();
+        studio.select_arrangement_clip(track, clip, false, false);
+        studio.click_track_header(track, false);
+        if destination == EditFocus::Channel {
+            studio.select_arrangement_clip(track, clip, false, false);
+        }
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let selection = studio.editor_selection();
+        let tracks = studio.selected_tracks.clone();
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![later.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), later);
+        assert_ne!(studio.edit_focus, destination);
+        if destination == EditFocus::Clips {
+            studio.select_arrangement_clip(track, clip, false, false);
+        } else {
+            studio.click_track_header(track, false);
+        }
+        assert_eq!(studio.edit_focus, destination);
+        assert_eq!(studio.editor_selection(), selection);
+        assert_eq!(studio.selected_tracks, tracks);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        release.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(track_clip_sources(&studio, track), vec![original.clone(), later.clone()]);
+        assert_eq!(studio.edit_focus, destination);
+        let delete = egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![delete], Vec::new(), None);
+        if destination == EditFocus::Clips {
+            assert_eq!(track_clip_sources(&studio, track), vec![later], "Delete must keep the new import");
+        } else {
+            assert_eq!(track_clip_sources(&studio, track), vec![original, later]);
+            assert_eq!(studio.selected_clip, Some(clip), "header navigation keeps the previous clip");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InitialDropSelection {
+        Empty,
+        Note,
+        Arrangement,
+        Master,
+    }
+
+    #[test]
     fn astra3_queued_midi_then_wav_matches_sequential_editor_in_real_frames() {
-        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-frame-{}", std::process::id()));
+        queued_midi_then_wav_from(InitialDropSelection::Empty);
+        queued_midi_then_wav_from(InitialDropSelection::Note);
+    }
+
+    fn queued_midi_then_wav_from(initial: InitialDropSelection) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-frame-{initial:?}-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let _scratch = ScratchDir(dir.clone());
         let wav = dir.join("later.wav");
@@ -5993,12 +6095,20 @@ mod library_dnd_tests {
         let midi = dir.join("first.mid");
         let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
         fs::write(&midi, bytes).unwrap();
-        let run = |blocked: bool, selected_note: bool| {
+        let run = |blocked: bool, reselect: bool| {
             let ctx = eg_test_context();
             let mut frame = eframe::Frame::_new_kittest();
             let mut studio = midi_drop_studio("fifo");
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
-            if selected_note {
+            if matches!(initial, InitialDropSelection::Arrangement) {
+                studio.import_midi_file(&midi, None);
+                let (track, clip) = studio.selected_clip_pair().unwrap();
+                studio.select_arrangement_clip(track.id, clip.id, false, false);
+                assert_eq!(studio.arrangement_selection.last().copied(), studio.selected_clip);
+            } else if matches!(initial, InitialDropSelection::Master) {
+                studio.select_master();
+                assert!(studio.master_selected());
+            } else if matches!(initial, InitialDropSelection::Note) {
                 studio.import_midi_file(&midi, None);
                 let roll = studio.piano_roll(studio.selected_clip_pair().unwrap().1);
                 studio.sync_piano_selection(&roll);
@@ -6008,6 +6118,7 @@ mod library_dnd_tests {
                 // The first import clearing an old paste line is not a user click.
                 studio.piano_insertion = Some(PPQ);
             }
+            let old = (studio.selected_track, studio.selected_clip);
             let (entered, release) = inject_blocked_drop_classifier(&mut studio);
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![midi.clone()], None);
             assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
@@ -6026,14 +6137,34 @@ mod library_dnd_tests {
                 let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
             }
             assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+            assert!(studio.arrangement_selection.is_empty());
+            assert!(!studio.master_selected());
+            if reselect {
+                match initial {
+                    InitialDropSelection::Arrangement => {
+                        studio.select_arrangement_clip(old.0.unwrap(), old.1.unwrap(), false, false);
+                    }
+                    InitialDropSelection::Master => studio.select_master(),
+                    _ => unreachable!(),
+                }
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            }
+            let before = (studio.selected_track, studio.selected_clip, studio.master_focus);
             release.send(()).unwrap();
             pump_full_frame_idle(&ctx, &mut studio, &mut frame);
-            let (track, clip) = studio.selected_clip_pair().expect("second import selected");
-            assert!(matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == wav));
-            (track.id, clip.id, studio.detail)
+            assert!(studio.project.tracks.iter().any(|t| clip_sources(t).contains(&wav)));
+            if reselect {
+                assert_eq!((studio.selected_track, studio.selected_clip, studio.master_focus), before);
+            } else {
+                let (_, clip) = studio.selected_clip_pair().expect("second import selected");
+                assert!(matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == wav));
+            }
+            (studio.selected_track, studio.selected_clip, studio.detail)
         };
-        for selected_note in [false, true] {
-            assert_eq!(run(true, selected_note), run(false, selected_note));
+        assert_eq!(run(false, false), run(true, false));
+        if matches!(initial, InitialDropSelection::Arrangement | InitialDropSelection::Master) {
+            // Moving back after the first delivery is genuine navigation.
+            run(true, true);
         }
     }
 
