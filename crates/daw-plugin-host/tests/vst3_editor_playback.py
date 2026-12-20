@@ -603,19 +603,20 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
             )
             assert set(pcm) == {0.125}, set(pcm)
         # At the 4096-voice limit, skip only the first NoteOn and preserve the
-        # following NoteOff in this packet. The delivered NoteOff clears the
-        # fixture's held-note output in this same block.
+        # following NoteOff in this packet. The fixture tracks same-pitch
+        # voices independently, so releasing one leaves 4095 active.
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 100, 0, 1), (64, 60, 0, 0, 0)]
         )
-        assert set(pcm) == {0.0}, set(pcm)
-        # Drain the remaining 4095 voices; the observation check below confirms
-        # that only the overflow packet's NoteOff reached the plug-in.
+        assert set(pcm) == {0.125}, set(pcm)
+        # Drain the remaining 4095 voices: 16 blocks of 255 leave 15 active and
+        # the final 15 release the last voices. The observation check below
+        # confirms only the overflow packet's NoteOff reached the plug-in.
         for _ in range(16):
             pcm, _, _, _ = worker.exchange(
                 0.0, midi_events=[(0, 60, 0, 0, 0)] * 255
             )
-            assert set(pcm) == {0.0}, set(pcm)
+            assert set(pcm) == {0.125}, set(pcm)
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 0, 0, 0)] * 15
         )

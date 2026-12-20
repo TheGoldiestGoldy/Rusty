@@ -10,7 +10,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::rc::Rc;
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
@@ -421,7 +421,8 @@ const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
 struct GainProcessor {
     gain: AtomicU64,
     instrument: bool,
-    note_held: AtomicBool,
+    // Repeated NoteOns are distinct voices in the capacity-boundary fixture.
+    note_count: AtomicUsize,
     latency: AtomicU32,
     lookahead: Option<RefCell<Lookahead>>,
     transport_echo: bool,
@@ -453,7 +454,7 @@ impl GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
             instrument: std::env::var_os("RUSTY_VST3_TEST_INSTRUMENT").is_some(),
-            note_held: AtomicBool::new(false),
+            note_count: AtomicUsize::new(0),
             latency: AtomicU32::new(0),
             transport_echo: std::env::var_os("RUSTY_VST3_TEST_TRANSPORT").is_some(),
             lookahead: std::env::var_os("RUSTY_VST3_TEST_LATENCY").map(|_| {
@@ -835,10 +836,14 @@ impl IAudioProcessorTrait for GainProcessor {
                     if events.getEvent(index, event.as_mut_ptr()) == kResultOk {
                         match event.assume_init().r#type as u32 {
                             Event_::EventTypes_::kNoteOnEvent => {
-                                self.note_held.store(true, Ordering::Relaxed)
+                                self.note_count.fetch_add(1, Ordering::Relaxed);
                             }
                             Event_::EventTypes_::kNoteOffEvent => {
-                                self.note_held.store(false, Ordering::Relaxed)
+                                let _ = self.note_count.fetch_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |count| Some(count.saturating_sub(1)),
+                                );
                             }
                             _ => {}
                         }
@@ -847,7 +852,7 @@ impl IAudioProcessorTrait for GainProcessor {
             }
             if process_data.numOutputs == 1 {
                 let bus = &*process_data.outputs;
-                let value = if self.note_held.load(Ordering::Relaxed) {
+                let value = if self.note_count.load(Ordering::Relaxed) > 0 {
                     0.125 * gain
                 } else {
                     0.0
