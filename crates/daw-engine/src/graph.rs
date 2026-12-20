@@ -3731,6 +3731,7 @@ pub struct GraphBuilder {
     midi_rack_routes: Vec<(u32, u32, instrument_rack::MidiRackRoute)>,
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
+    modulation_timeline: Option<Arc<crate::beat_effects::RackTimeline>>,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
@@ -3750,6 +3751,7 @@ impl GraphBuilder {
                 &TempoMap::default(),
                 TimeSignature::default(),
             ),
+            modulation_timeline: None,
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
@@ -3787,6 +3789,14 @@ impl GraphBuilder {
     ) -> &mut Self {
         self.plugin_transport =
             PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
+        self.modulation_timeline = crate::beat_effects::RackTimeline::new(
+            tempo_map,
+            self.sample_rate,
+            time_signature,
+            &[],
+        )
+        .ok()
+        .map(Arc::new);
         self
     }
 
@@ -3802,6 +3812,14 @@ impl GraphBuilder {
             time_signature,
             meters,
         );
+        self.modulation_timeline = crate::beat_effects::RackTimeline::new(
+            tempo_map,
+            self.sample_rate,
+            time_signature,
+            meters,
+        )
+        .ok()
+        .map(Arc::new);
         if meters.is_empty() && tempo_map.changes().count() == 1 {
             return Source::Metronome {
                 bpm: tempo_map
@@ -3897,6 +3915,11 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
+        if let Some(timeline) = &self.modulation_timeline {
+            for node in &mut self.nodes {
+                node.effects.set_modulation_timeline(Arc::clone(timeline));
+            }
+        }
         for node in &mut self.nodes {
             if node
                 .session

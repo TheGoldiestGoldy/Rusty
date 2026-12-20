@@ -2692,6 +2692,196 @@ mod beat_fx_panel_tests {
         }
     }
 
+    fn tempo_synced_studio(
+        map: daw_core::TempoMap,
+        meters: &[(u32, daw_core::TimeSignature)],
+        sync: daw_core::LfoSync,
+    ) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        studio.project.tempo_map = map;
+        studio.project.meter_changes = meters.to_vec();
+        let mut track = Track::new(1, "Sync Mod", TrackKind::Midi);
+        let duration = daw_core::MusicalTime::from_ticks(32 * PPQ);
+        let note = MidiNote {
+            step: Default::default(),
+            pitch: 69,
+            start: daw_core::MusicalTime::ZERO,
+            duration,
+            velocity: 100,
+            muted: false,
+        };
+        track.clips.push(Clip {
+            id: 2,
+            start: daw_core::MusicalTime::ZERO,
+            duration,
+            kind: ClipKind::Midi(MidiClip::new(vec![note])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        effect.beat.auto_pan.mode = daw_core::AutoPanMode::Tremolo;
+        effect.beat.auto_pan.shape = daw_core::ModShape::Square;
+        effect.beat.auto_pan.sync = sync;
+        effect.beat.auto_pan.rate_hz = 1.0;
+        effect.beat.auto_pan.depth = 1.0;
+        effect.beat.auto_pan.phase_deg = 0.0;
+        track.effects.push(effect);
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio
+    }
+
+    fn render_live_graph(graph: daw_engine::AudioGraph, frames: usize) -> Vec<f32> {
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = Vec::with_capacity(frames);
+        let mut buffer = [0.0_f32; 512];
+        while samples.len() < frames {
+            let take = (frames - samples.len()).min(buffer.len() / 2);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        samples
+    }
+
+    fn render_export_graph(graph: daw_engine::AudioGraph, frames: usize) -> Vec<f32> {
+        let mut samples = Vec::with_capacity(frames);
+        daw_engine::render_offline(graph, frames as u64, &[], |chunk| {
+            samples.extend(chunk.chunks_exact(2).map(|frame| frame[0]));
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        samples
+    }
+
+    fn studio_timeline_rms(samples: &[f32], center: usize, half: usize) -> f32 {
+        let start = center.saturating_sub(half);
+        let end = (center + half).min(samples.len());
+        (samples[start..end]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+            / (end - start).max(1) as f32)
+            .sqrt()
+    }
+
+    fn check_studio_timeline(
+        samples: &[f32],
+        label: &str,
+        phase_at: impl Fn(usize) -> f64,
+    ) -> String {
+        let mut checked = 0;
+        let mut audible_peak = 0.0_f32;
+        for frame in (4_000..samples.len() - 500).step_by(3_000) {
+            let phase = phase_at(frame).rem_euclid(1.0);
+            let level = studio_timeline_rms(samples, frame, 96);
+            if (0.10..=0.40).contains(&phase) {
+                if level <= 0.02 {
+                    return format!(
+                        "{label} frame {frame} phase {phase:.3}: expected audible, got rms {level:.4}"
+                    );
+                }
+                audible_peak = audible_peak.max(level);
+                checked += 1;
+            } else if (0.60..=0.90).contains(&phase) {
+                if level >= 0.01 {
+                    return format!(
+                        "{label} frame {frame} phase {phase:.3}: expected muted, got rms {level:.4}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        if checked < 4 || audible_peak <= 0.02 {
+            format!("{label}: too few checked windows ({checked}), peak {audible_peak:.4}")
+        } else {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn studio_live_and_export_follow_tempo_steps_ramps_and_meter_changes() {
+        use daw_core::meter::{MeterTimeline, bar_ticks};
+        use daw_core::time::{Tempo, TempoTimeline};
+        use daw_core::{LfoSync, MusicalTime, TempoMap, TimeSignature};
+
+        let check = |label: &str,
+                     map: &TempoMap,
+                     meters: &[(u32, TimeSignature)],
+                     sync: LfoSync,
+                     frames: usize,
+                     phase_at: &dyn Fn(usize) -> f64| {
+            let mut live_studio = tempo_synced_studio(map.clone(), meters, sync);
+            let live_schedule = live_studio.compiled_arrangement_schedule();
+            let mut live_graph = live_studio.compiled_graph_with_live(false).unwrap();
+            live_graph.set_sequencer(daw_engine::ArrangementSequencer::new(&live_schedule));
+            let live = render_live_graph(live_graph, frames);
+            let mut export_studio = tempo_synced_studio(map.clone(), meters, sync);
+            let export_schedule = export_studio.compiled_arrangement_schedule();
+            let mut compiled_export = export_studio.compiled_plugin_export_graph().unwrap();
+            compiled_export
+                .graph
+                .set_sequencer(daw_engine::ArrangementSequencer::new(&export_schedule));
+            let exported = render_export_graph(compiled_export.graph, frames);
+            let live_issue = check_studio_timeline(&live, &format!("live {label}"), phase_at);
+            let export_issue =
+                check_studio_timeline(&exported, &format!("export {label}"), phase_at);
+            assert!(
+                live_issue.is_empty() && export_issue.is_empty(),
+                "{live_issue}\n{export_issue}"
+            );
+            assert_eq!(live, exported, "{label}: export must match live playback");
+        };
+
+        // Step: 120 -> 60 bpm at half a quarter note.
+        let mut step_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        step_map
+            .insert(
+                MusicalTime::from_ticks(480),
+                Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        let step_timeline = TempoTimeline::new(&step_map, 48_000).unwrap();
+        check("tempo step", &step_map, &[], LfoSync::L2, 150_000, &|frame| {
+            let (tick, _) = step_timeline.position_at_frame(frame as f64);
+            (tick / PPQ as f64) / 2.0
+        });
+
+        // Ramp: 120 -> 60 bpm linearly over four quarters.
+        let mut ramp_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        ramp_map
+            .insert(
+                MusicalTime::from_ticks(3_840),
+                Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        assert!(ramp_map.set_ramp(MusicalTime::ZERO, true));
+        let ramp_timeline = TempoTimeline::new(&ramp_map, 48_000).unwrap();
+        check("tempo ramp", &ramp_map, &[], LfoSync::L2, 180_000, &|frame| {
+            let (tick, _) = ramp_timeline.position_at_frame(frame as f64);
+            (tick / PPQ as f64) / 2.0
+        });
+
+        // Meter: 4/4 for bar 0, then 3/4 from bar 1 with a bar-synced LFO.
+        let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let meter_timeline = TempoTimeline::new(&meter_map, 48_000).unwrap();
+        let changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+        let meters = MeterTimeline::new(TimeSignature::default(), &changes);
+        check("meter change", &meter_map, &changes, LfoSync::Bar, 180_000, &|frame| {
+            let (tick, _) = meter_timeline.position_at_frame(frame as f64);
+            let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+            let bar_len = bar_ticks(meter) as f64;
+            bar as f64 + offset as f64 / bar_len
+        });
+    }
+
     #[test]
     fn disabled_stepped_knob_ignores_wheel_and_drag_until_reenabled() {
         let ctx = eg_test_context();

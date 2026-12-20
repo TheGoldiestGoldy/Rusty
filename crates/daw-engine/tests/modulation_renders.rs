@@ -566,10 +566,9 @@ fn timeline_synced_auto_pan_follows_tempo_steps_ramps_and_meter_changes() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// Reserved-hook regression: once `GraphBuilder` attaches its project
-/// timeline to node effect racks, this passes without a manual timeline.
+/// Project timeline from `GraphBuilder` must reach synced effect racks
+/// without callers wiring each rack manually.
 #[test]
-#[ignore = "blocked on reserved graph.rs hook: attach RackTimeline from GraphBuilder::project_timeline to node EffectRacks"]
 fn graph_builder_project_timeline_reaches_synced_effect_racks() {
     let opening = opening_tempo();
     let mut effect = timeline_test_effect();
