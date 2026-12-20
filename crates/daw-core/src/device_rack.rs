@@ -284,6 +284,11 @@ impl DeviceRack {
                     }
                     continue;
                 }
+                // Legacy saved mappings to structural parameters stay in the
+                // file and validate, but never become compiled destinations.
+                if !self.has_assignable_target(mapping.target) {
+                    continue;
+                }
                 result.push(*mapping);
             }
         }
@@ -473,7 +478,7 @@ impl DeviceRack {
     }
 
     pub fn has_target(&self, target: MacroTarget) -> bool {
-        use crate::params::{effect_param_info, instrument_param_info};
+        use crate::params::instrument_param_info;
         if let MacroTarget::Native { uid, param } = target
             && uid == self.uid
         {
@@ -495,12 +500,52 @@ impl DeviceRack {
                 })
                 || chain.devices.iter().any(|device| match (device, target) {
                     (RackDevice::Builtin(device), MacroTarget::Native { uid, param }) => {
-                        device.uid == uid && effect_param_info(device.kind, param).is_some()
+                        device.uid == uid
+                            && crate::params::effect_param_info(device.kind, param).is_some()
                     }
                     (RackDevice::Plugin(device), MacroTarget::Plugin { uid, .. }) => {
                         device.uid == uid
                     }
                     (RackDevice::Rack(rack), target) => rack.has_target(target),
+                    _ => false,
+                })
+        })
+    }
+
+    /// Whether a saved or new mapping target currently supports automation
+    /// through a rack macro. Structural native-effect parameters remain valid
+    /// contained targets for loading old projects and presets, while new
+    /// assignments and runtime macro dispatch ignore them.
+    pub fn has_assignable_target(&self, target: MacroTarget) -> bool {
+        use crate::params::instrument_param_info;
+        if let MacroTarget::Native { uid, param } = target
+            && uid == self.uid
+        {
+            return param <= SELECTOR_PARAM;
+        }
+        self.chains.iter().any(|chain| {
+            chain
+                .instrument
+                .as_ref()
+                .is_some_and(|instrument| match (instrument, target) {
+                    (RackInstrument::Native(device), MacroTarget::Native { uid, param }) => {
+                        device.uid == uid && instrument_param_info(device, param).is_some()
+                    }
+                    (RackInstrument::Plugin(device), MacroTarget::Plugin { uid, .. }) => {
+                        device.uid == uid
+                    }
+                    (RackInstrument::Rack(rack), target) => rack.has_assignable_target(target),
+                    _ => false,
+                })
+                || chain.devices.iter().any(|device| match (device, target) {
+                    (RackDevice::Builtin(device), MacroTarget::Native { uid, param }) => {
+                        device.uid == uid
+                            && crate::params::effect_param_supports_automation(device.kind, param)
+                    }
+                    (RackDevice::Plugin(device), MacroTarget::Plugin { uid, .. }) => {
+                        device.uid == uid
+                    }
+                    (RackDevice::Rack(rack), target) => rack.has_assignable_target(target),
                     _ => false,
                 })
         })
@@ -861,6 +906,9 @@ impl Project {
             );
         }
         self.edit_rack(track, rack, |rack| {
+            if !rack.has_assignable_target(target) {
+                return Err("rack macro destination does not support automation");
+            }
             if rack.macros[param]
                 .mappings
                 .iter()
@@ -1260,6 +1308,159 @@ mod tests {
         rack.chains[0].devices.pop();
         rack.macros[0].mappings[0].target = MacroTarget::Native { uid: 9, param: 0 };
         assert!(rack.validate().is_err());
+    }
+
+    #[test]
+    fn rack_structural_mappings_validate_but_cannot_be_newly_assigned() {
+        for (kind, param) in [
+            (
+                BuiltinEffectKind::Flanger,
+                crate::params::EffectParam::FlangerThroughZero,
+            ),
+            (
+                BuiltinEffectKind::Gate,
+                crate::params::EffectParam::GateLookahead,
+            ),
+        ] {
+            let mut rack = DeviceRack::new(1, 2, RackKind::Audio);
+            let mut device = BuiltinEffect::new(kind);
+            device.uid = 3;
+            rack.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(device)));
+            let target = MacroTarget::Native {
+                uid: 3,
+                param: param as u16,
+            };
+            rack.macros[0].mappings.push(MacroMapping {
+                target,
+                min: 0.0,
+                max: 1.0,
+            });
+            assert!(
+                rack.validate().is_ok(),
+                "legacy saved {kind:?} {param:?} mapping must still validate"
+            );
+            assert!(rack.has_target(target), "parameter remains contained");
+            assert!(
+                !rack.has_assignable_target(target),
+                "{kind:?} {param:?} must not be assignable to a macro"
+            );
+            assert!(
+                rack.macro_destinations(0).is_empty(),
+                "unsupported legacy mapping must not compile a destination"
+            );
+        }
+        let mut rack = DeviceRack::new(1, 2, RackKind::Audio);
+        let mut device = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        device.uid = 3;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(device)));
+        let target = MacroTarget::Native {
+            uid: 3,
+            param: crate::params::EffectParam::FlangerDelay as u16,
+        };
+        rack.macros[0].mappings.push(MacroMapping {
+            target,
+            min: 0.0,
+            max: 1.0,
+        });
+        rack.validate().unwrap();
+        assert!(rack.has_assignable_target(target));
+        assert_eq!(rack.macro_destinations(0).len(), 1);
+    }
+
+    fn legacy_structural_mapping_project(kind: BuiltinEffectKind, param: u16) -> Project {
+        let mut project = Project::new("legacy", Tempo::default());
+        let mut track = Track::new(1, "Audio", TrackKind::Audio);
+        let mut rack = DeviceRack::new(10, 11, RackKind::Audio);
+        let mut device = BuiltinEffect::new(kind);
+        device.uid = 12;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(device)));
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native { uid: 12, param },
+            min: 0.0,
+            max: 1.0,
+        });
+        track.device_chain = Some(crate::TrackDeviceChain {
+            effects: vec![TrackEffectRef::Rack(10)],
+            ..Default::default()
+        });
+        track.racks.push(rack);
+        project.tracks.push(track);
+        project
+    }
+
+    #[test]
+    fn legacy_saved_project_structural_mappings_load_and_resave() {
+        for (kind, param) in [
+            (BuiltinEffectKind::Gate, 60_u16),
+            (BuiltinEffectKind::Flanger, 90_u16),
+        ] {
+            let project = legacy_structural_mapping_project(kind, param);
+            let bytes = serde_json::to_vec(&project).unwrap();
+            let loaded = crate::migrate::load_project_bytes(&bytes).expect("legacy project loads");
+            assert_eq!(
+                loaded.project.tracks[0].racks[0].macros[0].mappings.len(),
+                1
+            );
+            assert_eq!(
+                loaded.project.tracks[0].racks[0].macros[0].mappings[0].target,
+                MacroTarget::Native { uid: 12, param }
+            );
+            let saved = project_to_json(&loaded.project, true).expect("resave succeeds");
+            let reloaded = crate::migrate::load_project_bytes(&saved).expect("resaved file loads");
+            assert_eq!(reloaded.project, loaded.project);
+        }
+    }
+
+    #[test]
+    fn new_structural_assignments_remain_rejected_while_eligible_targets_accept() {
+        for (kind, unsupported, supported) in [
+            (BuiltinEffectKind::Gate, 60_u16, 11_u16),
+            (BuiltinEffectKind::Flanger, 90_u16, 88_u16),
+        ] {
+            let mut project = legacy_structural_mapping_project(kind, 0);
+            project.tracks[0].racks[0].macros[0].mappings.clear();
+            let rejected = project
+                .map_rack_parameter(
+                    1,
+                    10,
+                    0,
+                    MacroTarget::Native {
+                        uid: 12,
+                        param: unsupported,
+                    },
+                )
+                .is_err();
+            assert!(
+                rejected,
+                "{kind:?} param {unsupported} must reject new assignment"
+            );
+            assert!(project.tracks[0].racks[0].macros[0].mappings.is_empty());
+            project
+                .map_rack_parameter(
+                    1,
+                    10,
+                    0,
+                    MacroTarget::Native {
+                        uid: 12,
+                        param: supported,
+                    },
+                )
+                .expect("eligible automation target accepts");
+            assert_eq!(
+                project.tracks[0].racks[0].macros[0].mappings[0].target,
+                MacroTarget::Native {
+                    uid: 12,
+                    param: supported
+                }
+            );
+            project.validate_racks().unwrap();
+        }
     }
 
     #[test]

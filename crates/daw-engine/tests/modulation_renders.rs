@@ -201,6 +201,140 @@ fn deterministic_modulation_samples_and_latency_checks() {
     }
 }
 
+#[test]
+fn flanger_live_graph_transition_preserves_history_and_latency_at_48_and_96_khz() {
+    use daw_engine::{
+        AudioGraph, EngineCommand, GraphBuilder, NodeSpec, Source, create_engine,
+        engine::LIVE_SWAP_FADE_FRAMES,
+    };
+
+    fn graph(rate: u32, effect: &BuiltinEffect) -> AudioGraph {
+        let mut builder = GraphBuilder::new(rate);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        node.effects = EffectRack::prepare_with_tempo(
+            std::slice::from_ref(effect),
+            rate,
+            RackTempo::default(),
+        );
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(9))
+            .route(1, 9, 1.0);
+        builder.build().unwrap()
+    }
+
+    fn render(graph: AudioGraph, blocks: usize) -> Vec<f32> {
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut out = Vec::new();
+        let mut buffer = [0.0_f32; 128 * 2];
+        for _ in 0..blocks {
+            engine.process_interleaved(&mut buffer, 2);
+            out.extend(buffer.chunks_exact(2).map(|frame| frame[0]));
+        }
+        controller.collect_retired();
+        out
+    }
+
+    const BLOCK: usize = 128;
+    const PRE_BLOCKS: usize = 24;
+    const POST_BLOCKS: usize = 96;
+
+    for rate in [48_000, 96_000] {
+        let mut normal = flanger(false);
+        normal.beat.flanger.sync = LfoSync::Free;
+        normal.beat.flanger.rate_hz = 0.8;
+        normal.beat.flanger.depth = 0.6;
+        normal.beat.flanger.delay_ms = 8.0;
+        normal.beat.flanger.feedback = 0.0;
+        normal.wet = 0.55;
+        let mut through_zero = normal.clone();
+        through_zero.beat.flanger.through_zero = true;
+
+        for (old_effect, new_effect, expected_latency) in [
+            (
+                &normal,
+                &through_zero,
+                flanger_reference_frames(rate) as u64,
+            ),
+            (&through_zero, &normal, 0),
+        ] {
+            let old_graph = graph(rate, old_effect);
+            let new_graph = graph(rate, new_effect);
+            assert_eq!(
+                new_graph.node_output_latency(9),
+                Some(expected_latency),
+                "declared latency at {rate}"
+            );
+            let mut pending_swap = Some(new_graph);
+            let (mut controller, mut engine) = create_engine(old_graph);
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut actual = Vec::new();
+            let mut buffer = [0.0_f32; BLOCK * 2];
+            let mut swap = None;
+            for block in 0..(PRE_BLOCKS + POST_BLOCKS) {
+                if block == PRE_BLOCKS {
+                    swap = Some(actual.len());
+                    let next = pending_swap.take().expect("one live swap");
+                    assert!(controller.replace_graph_live(next, 1).is_ok());
+                }
+                engine.process_interleaved(&mut buffer, 2);
+                actual.extend(buffer.chunks_exact(2).map(|frame| frame[0]));
+            }
+            controller.collect_retired();
+            let swap = swap.unwrap();
+            let settled = swap + LIVE_SWAP_FADE_FRAMES as usize;
+            let reference = render(graph(rate, new_effect), PRE_BLOCKS + POST_BLOCKS);
+
+            let steady = (actual[swap - 2048..swap]
+                .iter()
+                .map(|sample| sample * sample)
+                .sum::<f32>()
+                / 2048.0)
+                .sqrt();
+            assert!(steady > 0.02, "{rate}: tone is audible before swap");
+            let mut min_rms = f32::INFINITY;
+            for start in (swap..settled).step_by(32) {
+                let end = (start + 64).min(actual.len());
+                let rms = (actual[start..end]
+                    .iter()
+                    .map(|sample| sample * sample)
+                    .sum::<f32>()
+                    / (end - start) as f32)
+                    .sqrt();
+                min_rms = min_rms.min(rms);
+            }
+            assert!(
+                min_rms > steady * 0.35,
+                "live swap at {rate} dropped the signal: min rms {min_rms}, steady {steady}"
+            );
+            let max_step = actual[swap - 256..settled + 256]
+                .windows(2)
+                .map(|pair| (pair[1] - pair[0]).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_step < 0.05,
+                "live swap at {rate} clicked: step {max_step}"
+            );
+            let diff = actual[settled..]
+                .iter()
+                .zip(&reference[settled..])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                diff < 1e-5,
+                "live swap at {rate} lost compatible history: max diff {diff}"
+            );
+        }
+    }
+}
+
 /// Opt-in release timing probe for the PR's per-instance CPU table:
 /// `cargo test -p daw-engine --release --test modulation_renders -- --ignored --nocapture`
 #[test]

@@ -37,12 +37,7 @@ pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
 pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
-    // Both change the unit's reported latency, so they rebuild the graph.
-    param != P::GateLookahead as u16
-        && param != P::FlangerThroughZero as u16
-        && daw_core::params::effect_params(kind)
-            .iter()
-            .any(|entry| entry.0 == param)
+    daw_core::params::effect_param_supports_automation(kind, param)
 }
 
 /// Glide time of a knob change (seconds).
@@ -536,6 +531,9 @@ impl EffectRack {
             && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
         {
             let Some(kind) = unit.unit.kind() else { return };
+            if !supports_native_effect_automation(kind, param) {
+                return;
+            }
             let Some(info) = daw_core::params::effect_param_info(kind, param) else {
                 return;
             };
@@ -556,6 +554,9 @@ impl EffectRack {
             return;
         };
         let Some(kind) = unit.unit.kind() else { return };
+        if !supports_native_effect_automation(kind, param) {
+            return;
+        }
         let Some(info) = daw_core::params::effect_param_info(kind, param) else {
             return;
         };
@@ -3289,5 +3290,49 @@ mod tests {
             unreachable!()
         };
         assert_eq!(reverb.decay.next(), 8.0);
+    }
+    #[test]
+    fn structural_native_effect_automation_is_ignored_at_runtime() {
+        let gate = BuiltinEffect::new(daw_core::BuiltinEffectKind::Gate);
+        let uid = gate.uid;
+        let info = daw_core::params::effect_param_info(
+            daw_core::BuiltinEffectKind::Gate,
+            P::GateLookahead as u16,
+        )
+        .unwrap();
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&gate), 48_000);
+        let before = automation_value(&rack, P::GateLookahead as u16);
+        let target = if (before - info.min).abs() < f32::EPSILON {
+            1.0
+        } else {
+            0.0
+        };
+        rack.automate_native_effect(uid, P::GateLookahead as u16, target, 8);
+        for _ in 0..8 {
+            rack.process(StereoFrame::default());
+        }
+        assert_eq!(
+            automation_value(&rack, P::GateLookahead as u16),
+            before,
+            "structural gate lookahead automation must be inert"
+        );
+
+        let flanger = BuiltinEffect::new(daw_core::BuiltinEffectKind::Flanger);
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&flanger), 48_000);
+        rack.automate_native_effect(flanger.uid, P::FlangerThroughZero as u16, 1.0, 0);
+        rack.curve_native_parameter(
+            flanger.uid,
+            P::FlangerThroughZero as u16,
+            AutomationSpan::new(1.0, 1.0, daw_core::AutomationSegment::Linear, 1, 0),
+        );
+        assert!(rack.units[0].curves.is_empty());
+        assert!(
+            rack.process(StereoFrame {
+                left: 0.1,
+                right: -0.1
+            })
+            .left
+            .is_finite()
+        );
     }
 }
