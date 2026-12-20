@@ -631,7 +631,7 @@ fn rack_child_editor(
             });
             // Structural device parameters (for example the flanger's
             // through-zero reference delay) are not macro destinations and
-            // cannot be glided in the live bank; expose them as direct keys
+            // cannot be glided in the live bank; expose them as direct controls
             // that request the normal structural rebuild.
             ui.horizontal_wrapped(|ui| {
                 for info in daw_core::params::effect_param_infos(effect.kind) {
@@ -663,6 +663,32 @@ fn rack_child_editor(
                                 uid: effect.uid,
                                 param: info.index,
                                 value: if value >= 0.5 { 0.0 } else { 1.0 },
+                            });
+                        }
+                    } else {
+                        let mut structural_value = info.denormalize(value);
+                        let label = info.name.to_lowercase();
+                        let readout = automation_device_value_text(info, value);
+                        let response = eg_param_knob(
+                            ui,
+                            ("rack-structural", effect.uid, info.index),
+                            &mut structural_value,
+                            info.min..=info.max,
+                            info.default,
+                            &label,
+                            &readout,
+                            info.taper == daw_core::params::ParamTaper::Logarithmic,
+                        );
+                        if response.changed() {
+                            let value = if info.taper == daw_core::params::ParamTaper::Stepped {
+                                structural_value.round()
+                            } else {
+                                structural_value
+                            };
+                            *edit = Some(RackEdit::EffectStructural {
+                                uid: effect.uid,
+                                param: info.index,
+                                value: value.clamp(info.min, info.max),
                             });
                         }
                     }
@@ -760,6 +786,101 @@ mod rack_structural_editor_tests {
         output.shapes.iter().any(|shape| {
             matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
         })
+    }
+
+    #[test]
+    fn rack_gate_child_exposes_a_structural_lookahead_control() {
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut rack = DeviceRack {
+            uid: 1,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(2)],
+            macros: Default::default(),
+        };
+        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        gate.uid = 3;
+        gate.dynamics.gate_lookahead = 1.0;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(gate)));
+        let effect = rack.chains[0].devices[0].builtin().unwrap();
+        let mut edit = None;
+        let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        assert!(has_text(&output, "lookahead"));
+        let label_pos = text_center(&output, "lookahead");
+        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![
+                    egui::Event::PointerMoved(knob_pos),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: Vec2::new(0.0, 1.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let (param, value) = match edit {
+            Some(RackEdit::EffectStructural { uid, param, value }) => {
+                assert_eq!(uid, 3);
+                (param, value)
+            }
+            _ => panic!("changing gate lookahead must emit a structural edit"),
+        };
+        assert_eq!(param, daw_core::EffectParam::GateLookahead as u16);
+        assert!(value > 1.0 && value <= 5.0);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        let mut track = Track::new(1, "Gate", TrackKind::Audio);
+        track.racks.push(rack);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![daw_core::TrackEffectRef::Rack(1)],
+            ..Default::default()
+        });
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio
+            .apply_rack_edit(
+                1,
+                1,
+                RackEdit::EffectStructural {
+                    uid: 3,
+                    param,
+                    value,
+                },
+            )
+            .unwrap();
+        assert!(studio.fx_rebuild_pending, "structural rack edit rebuilds");
+        assert_eq!(
+            studio.project.tracks[0].racks[0]
+                .audio_effect(3)
+                .expect("rack gate")
+                .dynamics
+                .gate_lookahead,
+            value
+        );
     }
 
     #[test]
