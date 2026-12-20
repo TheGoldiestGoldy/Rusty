@@ -53,8 +53,8 @@ struct AudioSideChannels {
     control_rx: Consumer<HybridCommand>,
     out_midi_tx: Producer<MidiEvent>,
     param_tx: Producer<(u32, f64)>,
-    /// A younger control command whose event queue was temporarily full; retried at the start of
-    /// the next block instead of being dropped, preserving bounded progress and order.
+    /// A younger control command rejected by a temporarily full event queue or timed out; retried
+    /// at the start of the next block instead of being dropped, preserving bounded progress/order.
     deferred_command: Option<HybridCommand>,
     /// One `AtomicU32` per output channel holding the max per-block peak (f32 bits) since the
     /// UI last read it. Peaks are non-negative, so `fetch_max` on the bit pattern is a valid
@@ -82,8 +82,8 @@ impl AudioSideChannels {
     /// refills the ring as fast as this drains it, so an unbounded loop would pin the audio
     /// callback indefinitely. Anything still queued is applied on the next block. A deferred
     /// panic stops the drain so younger commands stay queued until the pending snapshot gets
-    /// priority next block; a command rejected by a temporarily full event queue is stashed and
-    /// retried next block instead of being lost or draining the ring.
+    /// priority next block; commands rejected by a temporarily full event queue or timed out are
+    /// stashed in one deferred slot and retried next block instead of being lost or reordered.
     ///
     /// Returns the first control error for diagnostics/tests. The playback callbacks deliberately
     /// discard the returned error: a MIDI-panic admission failure is retained as pending state in
@@ -94,7 +94,7 @@ impl AudioSideChannels {
         if let Some(command) = self.deferred_command.take() {
             match apply_hybrid_command(plugin, &command) {
                 Ok(()) => {}
-                Err(error @ Error::InputQueueRejected) => {
+                Err(error @ (Error::InputQueueRejected | Error::PluginTimeout)) => {
                     self.deferred_command = Some(command);
                     return Err(error);
                 }
@@ -119,12 +119,12 @@ impl AudioSideChannels {
                     failure.get_or_insert(error);
                     break;
                 }
-                Err(error @ Error::InputQueueRejected) => {
+                Err(error @ (Error::InputQueueRejected | Error::PluginTimeout)) => {
                     failure.get_or_insert(error);
                     self.deferred_command = Some(command);
                     break;
                 }
-                Err(error @ (Error::PluginCrashed | Error::PluginTimeout)) => {
+                Err(error @ Error::PluginCrashed) => {
                     failure.get_or_insert(error);
                 }
                 Err(error) => {
@@ -1894,16 +1894,16 @@ mod tests {
     }
 
     #[test]
-    fn apply_control_drops_timeout_and_drains_younger_commands() {
+    fn apply_control_retries_timeout_before_draining_younger_commands() {
         let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
         let (mut plugin, state) = callback_plugin();
         assert!(queue_command(
             &ui.control_tx,
             HybridCommand::Midi {
-                event: MidiEvent::NoteOn {
+                event: MidiEvent::NoteOff {
                     channel: MidiChannel::Ch1,
                     note: 64,
-                    velocity: 90,
+                    velocity: 0,
                 },
                 offset: 0,
             }
@@ -1921,31 +1921,45 @@ mod tests {
         ));
         let ((), logs) = test_log::capture(|| {
             let ((), counts) = test_alloc::measure(|| {
-                state.lock().unwrap().timeout_midi_sends_remaining = 1;
+                state.lock().unwrap().timeout_midi_sends_remaining = 2;
                 let error = side.apply_control(&mut plugin).unwrap_err();
                 assert!(matches!(error, Error::PluginTimeout));
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2);
-                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
+                    assert_eq!(guard.midi_send_calls, 1);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
                 }
+                assert!(side.deferred_command.is_some());
+
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::PluginTimeout));
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 2, "deferred timeout is retried");
+                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
+                }
+                assert!(side.deferred_command.is_some());
+
                 side.apply_control(&mut plugin).unwrap();
                 let guard = state.lock().unwrap();
-                assert_eq!(guard.midi_send_calls, 2, "timeout command is not retried");
+                assert_eq!(guard.midi_send_calls, 4);
+                assert_eq!(guard.input_events.remaining_capacity(), 4094);
+                assert!(side.deferred_command.is_none());
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
         });
         assert_eq!(logs, 0);
         let guard = state.lock().unwrap();
         let events = guard.input_events.events.lock().unwrap();
-        let pitches: Vec<i16> = events
+        let events: Vec<(u8, i16)> = events
             .iter()
             .map(|event| match &event.data {
-                PluginEventData::NoteOn { pitch, .. } => *pitch,
-                other => panic!("expected queued note-on, got {other:?}"),
+                PluginEventData::NoteOn { pitch, .. } => (0, *pitch),
+                PluginEventData::NoteOff { pitch, .. } => (1, *pitch),
+                other => panic!("expected queued note event, got {other:?}"),
             })
             .collect();
-        assert_eq!(pitches, vec![65]);
+        assert_eq!(events, vec![(1, 64), (0, 65)]);
     }
 
     fn run_output_or_duplex_callback_retry(duplex: bool) {
@@ -2722,6 +2736,49 @@ mod tests {
             vec![62],
             "fatal command is dropped while younger command is applied"
         );
+    }
+
+    #[test]
+    fn realtime_runner_retries_timeout_before_draining_younger_commands() {
+        let (plugin, state) = callback_plugin();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOff {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 0,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        state.lock().unwrap().timeout_midi_sends_remaining = 2;
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                assert!(runner.process(&mut buffers).is_ok());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 1);
+                    assert!(guard.observed.is_empty());
+                }
+                assert!(runner.process(&mut buffers).is_ok());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 2, "deferred timeout is retried");
+                    assert!(guard.observed.is_empty());
+                }
+                assert!(runner.process(&mut buffers).is_ok());
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 4);
+                assert_eq!(guard.observed.len(), 2);
+                assert_eq!((guard.observed[0].kind, guard.observed[0].pitch), (1, 60));
+                assert_eq!((guard.observed[1].kind, guard.observed[1].pitch), (0, 62));
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
     }
 
     #[test]

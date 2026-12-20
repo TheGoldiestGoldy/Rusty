@@ -172,8 +172,8 @@ fn apply_rt_command(plugin: &mut Plugin, command: &RtCommand) -> Result<()> {
 pub struct RealtimePluginRunner {
     plugin: Option<Plugin>,
     rx: Consumer<RtCommand>,
-    /// Younger command rejected by a temporarily full event queue; retried at the start of the
-    /// next block so bounded progress never drops or reorders queued control.
+    /// Younger command rejected by a temporarily full event queue or timed out; retried at the
+    /// start of the next block so bounded progress never drops or reorders queued control.
     deferred_command: Option<RtCommand>,
     teardown_tx: SyncSender<ManuallyDrop<Plugin>>,
 }
@@ -309,10 +309,10 @@ impl RealtimePluginRunner {
             if let Some(command) = self.deferred_command.take() {
                 match apply_rt_command(plugin, &command) {
                     Ok(()) => {}
-                    Err(Error::InputQueueRejected) => {
+                    Err(Error::InputQueueRejected | Error::PluginTimeout) => {
                         self.deferred_command = Some(command);
                     }
-                    Err(Error::PluginCrashed | Error::PluginTimeout) => {}
+                    Err(Error::PluginCrashed) => {}
                     Err(_) => {}
                 }
             }
@@ -331,7 +331,11 @@ impl RealtimePluginRunner {
                             self.deferred_command = Some(command);
                             break;
                         }
-                        Err(Error::PluginCrashed | Error::PluginTimeout) => {}
+                        Err(Error::PluginTimeout) => {
+                            self.deferred_command = Some(command);
+                            break;
+                        }
+                        Err(Error::PluginCrashed) => {}
                         Err(_) => {}
                     }
                 }
