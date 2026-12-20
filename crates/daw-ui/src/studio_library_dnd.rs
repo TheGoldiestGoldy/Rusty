@@ -10859,6 +10859,13 @@ mod library_dnd_tests {
             studio.project.master, after_master,
             "idle frame must not alter committed recipe state"
         );
+        assert!(
+            studio.midi_connections.is_empty(),
+            "suppressed MIDI discovery must not open physical connections"
+        );
+        if early_midi {
+            assert_eq!(studio.midi_receivers.len(), 1, "injected receiver retained");
+        }
         if early_midi {
             assert_eq!(
                 studio.history.undo_len(),
@@ -11201,6 +11208,11 @@ mod library_dnd_tests {
             }]),
             |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
         );
+        assert!(
+            studio.midi_connections.is_empty(),
+            "suppressed MIDI discovery must not open physical connections"
+        );
+        assert_eq!(studio.midi_receivers.len(), 1, "injected receiver retained");
         if same_target {
             assert_eq!(studio.project.master.volume, 4.0);
             assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
