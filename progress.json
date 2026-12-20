@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "c8d23951b71e3cf4a3b335cbb625be505f9851fa43d795789aa286cedb20ccc5",
-  "as_of": "2026-12-20T00:25:12+00:00",
+  "snapshot_sha256": "c5ef9149f1833ecef897232d9b51a26d328f54e1fb2623f984b292e735f8b2c5",
+  "as_of": "2026-12-20T02:38:16+00:00",
   "main": "7434bcf6cc2bb6e4260ff76221c597485504545e",
   "legend": [
     [
@@ -370,6 +370,10 @@
     ],
     [
       "Dec 20 00:25",
+      "#DBF59F"
+    ],
+    [
+      "Dec 20 02:38",
       "#FF9B54"
     ]
   ],
@@ -728,7 +732,7 @@
       "title": "Finish mixer controls, meters and solo",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "39": 75
@@ -832,7 +836,7 @@
       "now": 50,
       "delta": 0,
       "updated": true,
-      "stage": "partial",
+      "stage": "issue",
       "segments": {
         "26": 25,
         "73": 25
@@ -900,7 +904,7 @@
       "now": 50,
       "delta": 0,
       "updated": true,
-      "stage": "partial",
+      "stage": "issue",
       "segments": {
         "56": 25,
         "66": 25
@@ -946,7 +950,7 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {}
     },
