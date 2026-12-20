@@ -242,24 +242,31 @@ pub(crate) fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
 /// Best-effort stderr write for the worker's fatal error path.
 ///
 /// Regular files use the inherited descriptor to preserve its current offset and `O_APPEND`
-/// semantics. Pipes and ttys are reopened with `O_NONBLOCK` so a full/stalled stderr pipe (for
-/// example while the detached diagnostic reporter is blocked writing) returns `EAGAIN` and the
-/// worker exits promptly instead of hanging behind stderr output. Normal writable stderr receives
-/// the unchanged diagnostic line.
+/// semantics. Unix sockets also use the inherited descriptor with
+/// `send(MSG_DONTWAIT | MSG_NOSIGNAL)`: reopening a socket through `/proc/self/fd/2` fails with
+/// `ENXIO`, while a full socket must not block fatal exit, shared status flags must stay
+/// untouched, and a closed peer must not raise `SIGPIPE`. Pipes and ttys are reopened with
+/// `O_NONBLOCK` so a full/stalled stderr pipe (for example while the detached diagnostic reporter
+/// is blocked writing) returns `EAGAIN` and the worker exits promptly. Normal writable stderr
+/// receives the unchanged diagnostic line.
 fn write_worker_error_best_effort(message: &str) {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fstat` initializes `stat` on success, and short-circuiting ensures it is only read
-    // in that case.
-    let is_regular_file = unsafe {
-        libc::fstat(libc::STDERR_FILENO, stat.as_mut_ptr()) == 0
-            && (stat.assume_init().st_mode & libc::S_IFMT) == libc::S_IFREG
+    // SAFETY: `fstat` initializes `stat` on success, and `assume_init` runs only in that branch.
+    let file_type = unsafe {
+        if libc::fstat(libc::STDERR_FILENO, stat.as_mut_ptr()) == 0 {
+            Some(stat.assume_init().st_mode & libc::S_IFMT)
+        } else {
+            None
+        }
     };
+    let is_regular_file = file_type == Some(libc::S_IFREG);
+    let is_socket = file_type == Some(libc::S_IFSOCK);
 
-    // Regular files never block, and reopening one starts at offset zero rather than preserving
-    // the inherited descriptor's offset or append behavior.
-    let reopened_fd = if is_regular_file {
+    // Regular files preserve the inherited offset/O_APPEND; sockets cannot be reopened through
+    // procfs and use the inherited descriptor via nonblocking `send` below instead.
+    let reopened_fd = if is_regular_file || is_socket {
         None
     } else {
         // SAFETY: `/proc/self/fd/2` is a valid static NUL-terminated path string and no O_CREAT
@@ -282,13 +289,21 @@ fn write_worker_error_best_effort(message: &str) {
 
     let mut written = 0;
     while written < message.len() {
-        // SAFETY: the pointer/length cover the remaining valid bytes of `message`.
+        // SAFETY: the pointer/length cover the remaining valid bytes of `message`; `fd` is open
+        // for writing for the duration of the loop.
         let result = unsafe {
-            libc::write(
-                fd,
-                message[written..].as_ptr().cast(),
-                message.len() - written,
-            )
+            let buffer = message[written..].as_ptr().cast();
+            let remaining = message.len() - written;
+            if is_socket {
+                libc::send(
+                    fd,
+                    buffer,
+                    remaining,
+                    libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+                )
+            } else {
+                libc::write(fd, buffer, remaining)
+            }
         };
         if result > 0 {
             written += result as usize;
@@ -298,7 +313,7 @@ fn write_worker_error_best_effort(message: &str) {
         if error.kind() == std::io::ErrorKind::Interrupted {
             continue;
         }
-        // EAGAIN/full pipe or a closed stderr: diagnostics are best-effort, exit is not.
+        // EAGAIN/full pipe/socket or a closed stderr: diagnostics are best-effort, exit is not.
         break;
     }
 }

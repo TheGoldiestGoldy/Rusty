@@ -8,6 +8,7 @@ import mmap
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -322,6 +323,53 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
             os.close(stderr_write_fd)
         if stderr_read_fd is not None:
             os.close(stderr_read_fd)
+
+
+@contextmanager
+def start_worker_socket_stderr(executable, bundle, gate, instrument, full, nonblocking, expected_exit=0):
+    ring = SharedRing() if SHARED else None
+    mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
+    args = [executable, mode, bundle, str(RATE)]
+    env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    if instrument:
+        env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
+    else:
+        env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
+    env.pop("RUSTY_DEBUG_WORKER", None)
+    read_sock, write_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        write_sock.setblocking(False)
+        if full:
+            while True:
+                try:
+                    write_sock.send(b"x" * 4096)
+                except BlockingIOError:
+                    break
+        write_sock.setblocking(not nonblocking)
+        flags_before = fcntl.fcntl(write_sock.fileno(), fcntl.F_GETFL)
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=write_sock.fileno(), env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+            try:
+                worker = Worker(process, instrument, ring)
+                worker.socket_read = read_sock
+                worker.socket_write = write_sock
+                worker.socket_flags_before = flags_before
+                yield worker
+                if process.poll() is None:
+                    process.stdin.close()
+                if expected_exit is not None:
+                    rc = process.wait(timeout=4)
+                    assert rc == expected_exit, (
+                        f"worker exited with {rc}, expected {expected_exit}"
+                    )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=4)
+                if ring:
+                    ring.close()
+    finally:
+        read_sock.close()
+        write_sock.close()
 
 
 def capacity_held_events():
@@ -870,6 +918,47 @@ def check_full_stderr_bounds_fatal_error_exit(executable, bundle, directory):
     )
 
 
+def check_socket_stderr_fatal_diagnostics(executable, bundle, directory):
+    directory.mkdir()
+    for full in (False, True):
+        for nonblocking in (False, True):
+            label = f"{'full' if full else 'writable'}-{'nonblocking' if nonblocking else 'blocking'}"
+            subdir = directory / label
+            subdir.mkdir()
+            with start_worker_socket_stderr(
+                executable, bundle, subdir, True, full, nonblocking, expected_exit=None
+            ) as worker:
+                flags_before = worker.socket_flags_before
+                establish_3984_held(worker)
+                worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
+                try:
+                    rc = worker.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    worker.process.kill()
+                    worker.process.wait()
+                    raise AssertionError(
+                        f"socket stderr {label}: fatal worker exit blocked"
+                    )
+                assert rc == 1, f"socket stderr {label}: worker exited {rc}"
+                flags_after = fcntl.fcntl(worker.socket_write.fileno(), fcntl.F_GETFL)
+                assert flags_after == flags_before, (
+                    f"socket stderr {label}: shared flags mutated "
+                    f"{flags_before:#x} -> {flags_after:#x}"
+                )
+                if not full:
+                    worker.socket_read.settimeout(2)
+                    data = worker.socket_read.recv(4096)
+                    assert data == (
+                        b"Plugin worker error: the plug-in could not be processed "
+                        b"(details withheld)\n"
+                    ), (label, data)
+    print(
+        f"{bundle.stem} instrument: writable/full blocking/nonblocking socket stderr "
+        "fatal diagnostics, bounded exit and unchanged flags passed",
+        flush=True,
+    )
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -1080,6 +1169,9 @@ def main():
             )
             check_full_stderr_bounds_fatal_error_exit(
                 options.worker.resolve(), bundle, root / f"{name}-full-stderr-fatal"
+            )
+            check_socket_stderr_fatal_diagnostics(
+                options.worker.resolve(), bundle, root / f"{name}-socket-stderr"
             )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
