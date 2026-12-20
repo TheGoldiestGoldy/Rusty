@@ -191,6 +191,11 @@ pub struct PluginImpl {
     active_notes: Vec<(i32, i16, i16)>,
     /// Keep retrying a failed panic release admission on each process block.
     panic_pending: bool,
+    /// Snapshot of notes that were active when the pending panic was requested. Kept separate
+    /// from live tracking so later note-ons are not included in a deferred release.
+    pending_release_notes: Vec<(i32, i16, i16)>,
+    /// Snapshot of ordinary (noteId = -1) channel/pitch note counts for the pending panic.
+    pending_release_counts: [u16; MIDI_CHANNEL_COUNT * 128],
     /// Counts ordinary (noteId = -1) note-ons by channel/pitch. Fixed-size so MIDI tracking
     /// never allocates on the device callback.
     ordinary_note_counts: [u16; MIDI_CHANNEL_COUNT * 128],
@@ -1635,20 +1640,41 @@ fn enqueue_panic_note_releases(
     Ok(())
 }
 
+/// Capture the current note trackers as the release set for a panic request. Live tracking is
+/// cleared immediately, so notes sent after a rejected request are not included in its retry.
+fn snapshot_panic_releases(
+    panic_pending: &mut bool,
+    active_notes: &mut Vec<(i32, i16, i16)>,
+    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+    pending_release_notes: &mut Vec<(i32, i16, i16)>,
+    pending_release_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+) {
+    pending_release_notes.extend_from_slice(active_notes);
+    active_notes.clear();
+    for (pending, live) in pending_release_counts
+        .iter_mut()
+        .zip(ordinary_note_counts.iter_mut())
+    {
+        *pending = (*pending).saturating_add(*live);
+        *live = 0;
+    }
+    *panic_pending = true;
+}
+
 /// Attempt one pending panic note-release flush. The caller in `process_buffer_view` invokes
-/// this at most once per block; an admission failure leaves `panic_pending` set and allocation-free
-/// so the audio callback can quietly retry on the next block. Outside the callback,
-/// `midi_panic` maps the same result to a descriptive `Error` for its caller.
+/// this at most once per block; an admission failure leaves the snapshotted release set pending
+/// for the next block. Outside the callback, `midi_panic` maps the same result to a descriptive
+/// `Error` for its caller.
 pub(crate) fn flush_pending_panic_releases(
     panic_pending: &mut bool,
     input_events: &HostEventList,
-    active_notes: &mut Vec<(i32, i16, i16)>,
-    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+    pending_release_notes: &mut Vec<(i32, i16, i16)>,
+    pending_release_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
 ) -> Result<()> {
     if !*panic_pending {
         return Ok(());
     }
-    enqueue_panic_note_releases(input_events, active_notes, ordinary_note_counts)?;
+    enqueue_panic_note_releases(input_events, pending_release_notes, pending_release_counts)?;
     *panic_pending = false;
     Ok(())
 }
@@ -2264,6 +2290,8 @@ impl PluginImpl {
                 next_note_id: 1,
                 active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
                 panic_pending: false,
+                pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
+                pending_release_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 midi_mapping_cache: MidiMappingCache::default(),
                 program_change_cache: Vec::new(),
@@ -3134,8 +3162,8 @@ impl PluginImpl {
         let _ = flush_pending_panic_releases(
             &mut self.panic_pending,
             &self.input_events,
-            &mut self.active_notes,
-            &mut self.ordinary_note_counts,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
         );
 
         let _denormal = crate::internal::denormal::DenormalGuard::new();
@@ -4753,15 +4781,22 @@ impl PluginInternal for PluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        // A failed admission keeps the note-release set pending for the next processed block.
+        // Snapshot the notes active at this request before attempting admission. If the event
+        // queue is full, later note-ons stay in the live trackers and are excluded from the retry.
+        snapshot_panic_releases(
+            &mut self.panic_pending,
+            &mut self.active_notes,
+            &mut self.ordinary_note_counts,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
+        );
         // The failure carries only counters, so returning it from the audio callback allocates
         // nothing; normal callers still receive the descriptive Display message.
-        self.panic_pending = true;
         let note_releases = flush_pending_panic_releases(
             &mut self.panic_pending,
             &self.input_events,
-            &mut self.active_notes,
-            &mut self.ordinary_note_counts,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
         );
 
         // Also route the standard panic controllers through IMidiMapping for plugins that
@@ -6356,16 +6391,16 @@ mod panic_queue_tests {
         for _ in 0..MAX_QUEUED_EVENTS - 1 {
             assert!(list.add_event(filler.clone()));
         }
-        let mut active_notes = vec![(11, 0, 60), (12, 1, 64)];
-        let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
-        ordinary_note_counts[2 * 128 + 61] = 3;
+        let mut pending_release_notes = vec![(11, 0, 60), (12, 1, 64)];
+        let mut pending_release_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+        pending_release_counts[2 * 128 + 61] = 3;
         let mut panic_pending = true;
 
         let error = flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap_err();
         match &error {
@@ -6386,21 +6421,21 @@ mod panic_queue_tests {
             MAX_QUEUED_EVENTS - 1,
             "a rejected panic must not partially enqueue releases"
         );
-        assert_eq!(active_notes, vec![(11, 0, 60), (12, 1, 64)]);
-        assert_eq!(ordinary_note_counts[2 * 128 + 61], 3);
+        assert_eq!(pending_release_notes, vec![(11, 0, 60), (12, 1, 64)]);
+        assert_eq!(pending_release_counts[2 * 128 + 61], 3);
         assert!(panic_pending, "a rejected panic must remain pending");
 
         list.clear();
         flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap();
         assert!(!panic_pending, "successful admission clears the pending panic");
-        assert!(active_notes.is_empty());
-        assert_eq!(ordinary_note_counts[2 * 128 + 61], 0);
+        assert!(pending_release_notes.is_empty());
+        assert_eq!(pending_release_counts[2 * 128 + 61], 0);
         {
             let events = list.events.lock().unwrap();
             assert_eq!(events.len(), 3);
@@ -6442,8 +6477,8 @@ mod panic_queue_tests {
         flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap();
         assert_eq!(
@@ -6454,22 +6489,92 @@ mod panic_queue_tests {
     }
 
     #[test]
+    fn deferred_panic_retry_only_releases_notes_active_at_request_time() {
+        let list = HostEventList::new();
+        let filler = filler_note_on();
+        for _ in 0..MAX_QUEUED_EVENTS - 1 {
+            assert!(list.add_event(filler.clone()));
+        }
+        let mut active_notes = vec![(7, 0, 60)];
+        let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+        ordinary_note_counts[2 * 128 + 62] = 3;
+        let mut panic_pending = false;
+        let mut pending_release_notes = Vec::with_capacity(MAX_QUEUED_EVENTS);
+        let mut pending_release_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+
+        snapshot_panic_releases(
+            &mut panic_pending,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
+        );
+        assert!(active_notes.is_empty());
+        assert_eq!(ordinary_note_counts[2 * 128 + 62], 0);
+        assert_eq!(pending_release_notes, vec![(7, 0, 60)]);
+        assert_eq!(pending_release_counts[2 * 128 + 62], 3);
+
+        let error = flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
+        )
+        .unwrap_err();
+        assert!(matches!(error, Error::MidiPanicPending { .. }));
+        assert!(panic_pending);
+
+        // These notes arrive after the panic snapshot and must stay in live tracking while the
+        // older release set waits for enough event-list capacity.
+        active_notes.push((8, 1, 64));
+        ordinary_note_counts[3 * 128 + 65] = 1;
+        list.clear();
+        flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
+        )
+        .unwrap();
+
+        assert!(!panic_pending);
+        assert!(pending_release_notes.is_empty());
+        assert!(pending_release_counts.iter().all(|&count| count == 0));
+        assert_eq!(active_notes, vec![(8, 1, 64)]);
+        assert_eq!(ordinary_note_counts[3 * 128 + 65], 1);
+        let events = list.events.lock().unwrap();
+        let releases: Vec<_> = events
+            .iter()
+            .map(|event| match &event.data {
+                PluginEventData::NoteOff {
+                    note_id,
+                    channel,
+                    pitch,
+                    ..
+                } => (*note_id, *channel, *pitch),
+                other => panic!("expected note off, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(releases, vec![(7, 0, 60), (-1, 2, 62)]);
+    }
+
+    #[test]
     fn panic_waits_for_queue_capacity_and_retries_once_with_exact_ids() {
         let list = HostEventList::new();
         let filler = filler_note_on();
         for _ in 0..3000 {
             assert!(list.add_event(filler.clone()));
         }
-        let mut active_notes = vec![(42, 0, 60), (77, 1, 64)];
-        let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
-        ordinary_note_counts.fill(1);
+        let mut pending_release_notes = vec![(42, 0, 60), (77, 1, 64)];
+        let mut pending_release_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+        pending_release_counts.fill(1);
         let mut panic_pending = true;
 
         let error = flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap_err();
         match &error {
@@ -6485,21 +6590,21 @@ mod panic_queue_tests {
             "1096 free slots admit zero of 2050 releases"
         );
         assert!(panic_pending);
-        assert_eq!(active_notes, vec![(42, 0, 60), (77, 1, 64)]);
-        assert!(ordinary_note_counts.iter().all(|&count| count == 1));
+        assert_eq!(pending_release_notes, vec![(42, 0, 60), (77, 1, 64)]);
+        assert!(pending_release_counts.iter().all(|&count| count == 1));
 
         // The block drains its queued note-ons; the next block's single retry fits.
         list.clear();
         flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap();
         assert!(!panic_pending);
-        assert!(active_notes.is_empty());
-        assert!(ordinary_note_counts.iter().all(|&count| count == 0));
+        assert!(pending_release_notes.is_empty());
+        assert!(pending_release_counts.iter().all(|&count| count == 0));
         {
             let events = list.events.lock().unwrap();
             assert_eq!(events.len(), 2050);
@@ -6528,8 +6633,8 @@ mod panic_queue_tests {
         flush_pending_panic_releases(
             &mut panic_pending,
             &list,
-            &mut active_notes,
-            &mut ordinary_note_counts,
+            &mut pending_release_notes,
+            &mut pending_release_counts,
         )
         .unwrap();
         assert_eq!(
