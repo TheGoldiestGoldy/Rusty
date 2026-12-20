@@ -1666,6 +1666,7 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         self.poll_pad_swap(ctx);
+        self.poll_os_drop_route(ctx);
         if self.poll_import_tempo() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

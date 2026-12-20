@@ -181,7 +181,39 @@ fn pad_load_worker_loop(
 }
 
 fn execute_pad_load_job(job: &PadLoadJob) {
-    execute_pad_load_job_with(job, load_native_sample);
+    execute_pad_load_job_with(job, load_pad_sample);
+}
+
+/// Worker-side validation and decode for one pad source. Metadata and file
+/// kind checks happen here, never on the UI thread; non-regular paths are
+/// refused before opening so FIFOs/devices cannot block a decoder.
+fn load_pad_sample(sample: &SampleRef, rate: u32) -> Result<NativeSample, String> {
+    match sample {
+        SampleRef::File { path } => {
+            let metadata = std::fs::metadata(path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => format!("file missing: {}", path.display()),
+                _ => format!("{}: {error}", path.display()),
+            })?;
+            if !metadata.is_file() {
+                return Err(format!("not a regular audio file: {}", path.display()));
+            }
+        }
+        SampleRef::Content { pack, path } => {
+            if let Some(file) = sample.file_path() {
+                let metadata = std::fs::metadata(&file).map_err(|error| match error.kind() {
+                    std::io::ErrorKind::NotFound => {
+                        format!("factory pack missing: {pack} ({path}). install the pack to restore it.")
+                    }
+                    _ => format!("{pack}/{path}: {error}"),
+                })?;
+                if !metadata.is_file() {
+                    return Err(format!("not a regular audio file: {pack}/{path}"));
+                }
+            }
+        }
+        SampleRef::Factory { .. } => {}
+    }
+    load_native_sample(sample, rate)
 }
 
 fn execute_pad_load_job_with(
@@ -253,6 +285,7 @@ struct PadLoadPending {
 struct PadLoadManager {
     worker: Option<PadLoadWorker>,
     pending: Option<PadLoadPending>,
+    drop_classify: DropClassifyManager,
 }
 
 impl PadLoadManager {
@@ -276,6 +309,165 @@ impl PadLoadManager {
             worker.queue.submit(job);
         }
         self.pending = Some(pending);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SamplerDropTarget {
+    track: u64,
+    zones: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OsDropContext {
+    over_library: bool,
+    pad: Option<(u64, daw_core::drum_rack::DrumBank, usize)>,
+    sampler: Option<SamplerDropTarget>,
+}
+
+struct OsDropClassified {
+    context: OsDropContext,
+    /// Path plus whether the metadata classifier saw a directory. Errors and
+    /// missing paths classify as non-directories, matching `Path::is_dir`.
+    entries: Vec<(PathBuf, bool)>,
+}
+
+struct DropClassifyJob {
+    context: OsDropContext,
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Default)]
+struct DropClassifyQueueState {
+    jobs: std::collections::VecDeque<DropClassifyJob>,
+    shutdown: bool,
+}
+
+/// One persistent bounded classifier for OS drop paths. Metadata runs on this
+/// worker so a stalled mount cannot block the UI thread or the pad decoder.
+struct DropClassifyQueue {
+    state: PadMutex<DropClassifyQueueState>,
+    ready: PadCondvar,
+}
+
+impl DropClassifyQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: PadMutex::new(DropClassifyQueueState::default()),
+            ready: PadCondvar::new(),
+        })
+    }
+
+    fn push(&self, job: DropClassifyJob) {
+        let mut state = self.state.lock().unwrap();
+        state.jobs.push_back(job);
+        self.ready.notify_one();
+    }
+
+    fn next_job(&self) -> Option<DropClassifyJob> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return Some(job);
+            }
+            if state.shutdown {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        state.jobs.clear();
+        self.ready.notify_all();
+    }
+}
+
+struct DropClassifyWorker {
+    queue: Arc<DropClassifyQueue>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DropClassifyWorker {
+    fn spawn(results: std::sync::mpsc::Sender<OsDropClassified>) -> std::io::Result<Self> {
+        Self::spawn_with(results, |path| {
+            std::fs::metadata(path).map(|metadata| metadata.is_dir()).unwrap_or(false)
+        })
+    }
+
+    fn spawn_with(
+        results: std::sync::mpsc::Sender<OsDropClassified>,
+        classify: impl Fn(&Path) -> bool + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let queue = DropClassifyQueue::new();
+        let thread_queue = Arc::clone(&queue);
+        let handle = std::thread::Builder::new()
+            .name("rusty-drop-classify".into())
+            .spawn(move || {
+                while let Some(job) = thread_queue.next_job() {
+                    let entries = job
+                        .paths
+                        .iter()
+                        .map(|path| (path.clone(), classify(path)))
+                        .collect();
+                    if results
+                        .send(OsDropClassified {
+                            context: job.context,
+                            entries,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            queue,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for DropClassifyWorker {
+    fn drop(&mut self) {
+        self.queue.shutdown();
+        if let Some(handle) = self.handle.take() {
+            drop(handle);
+        }
+    }
+}
+
+const MAX_OUTSTANDING_DROPS: usize = 16;
+
+#[derive(Default)]
+struct DropClassifyManager {
+    worker: Option<DropClassifyWorker>,
+    receiver: Option<std::sync::mpsc::Receiver<OsDropClassified>>,
+    outstanding: usize,
+}
+
+impl DropClassifyManager {
+    fn submit(&mut self, paths: Vec<PathBuf>, context: OsDropContext) -> Result<(), String> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if self.outstanding >= MAX_OUTSTANDING_DROPS {
+            return Err("too many queued file drops; wait for the current drops".into());
+        }
+        if self.worker.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            self.worker = Some(
+                DropClassifyWorker::spawn(sender)
+                    .map_err(|error| format!("drop classifier: {error}"))?,
+            );
+            self.receiver = Some(receiver);
+        }
+        let worker = self.worker.as_ref().ok_or("drop classifier unavailable")?;
+        worker.queue.push(DropClassifyJob { context, paths });
+        self.outstanding += 1;
         Ok(())
     }
 }
@@ -788,7 +980,13 @@ impl Studio {
         }
         self.library.pad_load.cancel_pending();
         self.native_samples.set_rate(self.sample_rate);
-        if self.native_samples.ready(&sample).is_some() {
+        // Only synthesized factory voices have no filesystem identity and
+        // may use an already-decoded cached buffer directly. File-backed
+        // samples are always re-validated/re-decoded on the worker, even on
+        // a cache hit, so a deleted or invalid path is never persisted.
+        if matches!(&sample, SampleRef::Factory { .. })
+            && self.native_samples.ready(&sample).is_some()
+        {
             if self.apply_pad_sample_swap(&target, sample, select_pad) {
                 self.prune_native_sample_cache();
                 return PadSwapOutcome::Applied;
@@ -973,18 +1171,81 @@ impl Studio {
         Some((track, self.drum_ui.bank, pad))
     }
 
+    /// Sampler drop target for one OS path, resolved from geometry only so
+    /// the later classification result keeps the drop's original destination.
+    fn os_drop_sampler_target(&self, ctx: &egui::Context) -> Option<SamplerDropTarget> {
+        let rect = self.sampler_ui.drop_rect?;
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let track_id = self.selected_track?;
+        if self.detail != Detail::Channel
+            || self.native_kind(track_id) != Some(NativeKind::Sampler)
+            || !pointer.is_some_and(|pos| rect.contains(pos))
+        {
+            return None;
+        }
+        let zones = self
+            .sampler_ui
+            .zone_rect
+            .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
+        Some(SamplerDropTarget { track: track_id, zones })
+    }
+
     /// OS file-manager drops (paths from egui/winit `text/uri-list` parsing).
-    /// Folders dropped on the Library join the user's places; audio/MIDI
+    /// Folder/file classification runs on one bounded `rusty-drop-classify`
+    /// worker so stalled mount metadata cannot freeze the UI. On completion,
+    /// folders dropped on the Library join the user's places; audio/MIDI
     /// dropped on a DRUM RACK pad replaces that pad's sample; a MIDI file or
     /// audio file otherwise follows the existing import route onto tracks.
     /// Wired from `Studio::update` by the reserved `studio.rs` drop loop.
     #[cfg_attr(not(test), allow(dead_code))]
     fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
         let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let over_library = pointer.is_some_and(|at| self.library.panel.contains(at));
-        for path in paths {
-            if path.is_dir() {
-                if over_library {
+        let context = OsDropContext {
+            over_library: pointer.is_some_and(|at| self.library.panel.contains(at)),
+            pad: self.os_drop_pad_at(ctx),
+            sampler: self.os_drop_sampler_target(ctx),
+        };
+        match self.library.pad_load.drop_classify.submit(paths, context) {
+            Ok(()) => ctx.request_repaint(),
+            Err(error) => self.status = format!("drop unavailable: {error}"),
+        }
+    }
+
+    fn poll_os_drop_route(&mut self, ctx: &egui::Context) {
+        let mut results = Vec::new();
+        let mut disconnected = false;
+        if let Some(receiver) = self.library.pad_load.drop_classify.receiver.as_ref() {
+            loop {
+                match receiver.try_recv() {
+                    Ok(result) => results.push(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.library.pad_load.drop_classify.receiver = None;
+            self.library.pad_load.drop_classify.worker = None;
+            self.library.pad_load.drop_classify.outstanding = 0;
+            self.status = "drop classifier stopped".into();
+        }
+        for result in results {
+            self.library.pad_load.drop_classify.outstanding =
+                self.library.pad_load.drop_classify.outstanding.saturating_sub(1);
+            self.apply_os_drop_classified(result);
+        }
+        if self.library.pad_load.drop_classify.outstanding > 0 {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
+    fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
+        for (path, is_dir) in result.entries {
+            if is_dir {
+                if result.context.over_library {
                     self.add_library_place(path.clone());
                     self.status = format!("added folder to the library: {}", path.display());
                 } else {
@@ -996,10 +1257,15 @@ impl Studio {
                 self.import_midi_file(&path, None);
                 continue;
             }
-            if self.take_sampler_file_drop(ctx, &path) {
+            if let Some(target) = result.context.sampler {
+                if target.zones {
+                    self.add_sampler_zones(target.track, &[path]);
+                } else {
+                    self.set_sampler_file(target.track, path);
+                }
                 continue;
             }
-            if let Some((track, bank, pad)) = self.os_drop_pad_at(ctx) {
+            if let Some((track, bank, pad)) = result.context.pad {
                 let name = path
                     .file_name()
                     .unwrap_or_default()
@@ -1437,6 +1703,7 @@ mod library_dnd_tests {
         assert_eq!(studio.project, before, "a folder drop never imports audio");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
+            studio.poll_factory(&ctx);
             studio.pump_library_index();
             if studio.library.pending_saves == 0 && studio.settings.library_places.contains(&dir) {
                 break;
@@ -1450,6 +1717,9 @@ mod library_dnd_tests {
             events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 100.0))],
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![dir.clone()]));
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio.status.contains("drop a folder onto the library")
+        });
         assert_eq!(studio.settings.library_places, vec![dir.clone()], "a folder dropped elsewhere does not add a place");
         let _ = fs::remove_dir_all(dir);
         let _ = fs::remove_dir_all(config);
@@ -1474,6 +1744,14 @@ mod library_dnd_tests {
             events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == audio_track)
+                .is_some_and(|track| track.clips.len() == 1)
+        });
         let track = studio.project.tracks.iter().find(|track| track.id == audio_track).unwrap();
         assert_eq!(track.clips.len(), 1, "drop on the selected audio track");
         assert_eq!(studio.project.tracks.len(), 1, "no extra track created");
@@ -1490,7 +1768,7 @@ mod library_dnd_tests {
             events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
-        pump_pad_swap(&mut studio, &ctx, |studio| {
+        pump_os_drop(&mut studio, &ctx, |studio| {
             pad_sample(studio, drum_track, 2) == Some(SampleRef::File { path: wav.clone() })
         });
         assert_eq!(
@@ -1664,6 +1942,29 @@ mod library_dnd_tests {
         }
     }
 
+    fn os_drop_idle(studio: &Studio) -> bool {
+        studio.library.pad_load.drop_classify.outstanding == 0
+            && studio.library.pad_load.pending.is_none()
+    }
+
+    fn pump_os_drop(studio: &mut Studio, ctx: &egui::Context, done: impl Fn(&Studio) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.poll_factory(ctx);
+            if done(studio) && os_drop_idle(studio) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "os drop did not settle; outstanding {} pending {} status {}",
+                studio.library.pad_load.drop_classify.outstanding,
+                studio.library.pad_load.pending.is_some(),
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn rack_backed_studio(tag: &str) -> Studio {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new(tag, Tempo::from_bpm(120.0).unwrap());
@@ -1765,7 +2066,7 @@ mod library_dnd_tests {
             }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
             assert_eq!(studio.project, before, "invalid drop {} must preserve the pad immediately", path.display());
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while studio.library.pad_load.pending.is_some() {
+            while !os_drop_idle(&studio) {
                 assert!(std::time::Instant::now() < deadline, "invalid drop {} never settled", path.display());
                 studio.poll_factory(&ctx);
                 std::thread::sleep(Duration::from_millis(2));
@@ -2212,6 +2513,193 @@ mod library_dnd_tests {
         assert_ne!(studio.project, after_bank_a);
         assert!(studio.soundfont_rebuild_pending);
         assert!(studio.status.contains("hot-swapped pad 03"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cached_pad_sample_deleted_from_disk_is_not_reassigned_to_another_pad() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("cached-deleted");
+        let x_path = dir.join("cached-x.wav");
+        write_test_wav(&x_path, 2_400, 48_000);
+        let x_ref = SampleRef::File { path: x_path.clone() };
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 1,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(x_path.clone())));
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 1) == Some(x_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        assert!(
+            studio.native_samples.ready(&x_ref).is_some(),
+            "X is a real cached sample referenced by pad 1"
+        );
+        studio.dirty = false;
+        studio.soundfont_rebuild_pending = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 2,
+        });
+        let before = studio.project.clone();
+        let old_pad_two = pad_sample(&studio, track, 2);
+        fs::remove_file(&x_path).unwrap();
+        let started = std::time::Instant::now();
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(x_path.clone())));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "cached validation request blocked the UI: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            studio.library.pad_load.pending.is_some(),
+            "a cached sample path must still be validated off the UI thread: {}",
+            studio.status
+        );
+        assert_eq!(studio.project, before, "no stale cached path may commit before validation");
+        assert_eq!(pad_sample(&studio, track, 2), old_pad_two);
+        assert!(!studio.dirty);
+        assert!(!studio.soundfont_rebuild_pending);
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        studio.poll_factory(&ctx);
+        assert_eq!(studio.project, before, "deleted cached X must not be assigned to pad 2");
+        assert_eq!(studio.project.tracks[0], before.tracks[0]);
+        assert_eq!(pad_sample(&studio, track, 2), old_pad_two);
+        assert_eq!(pad_sample(&studio, track, 1), Some(x_ref));
+        assert!(!studio.dirty, "failed cached validation leaves dirty unchanged");
+        assert!(!studio.soundfont_rebuild_pending, "failed cached validation leaves rebuild unchanged");
+        assert!(!studio.history.can_undo(), "failed cached validation adds no undo step");
+        assert!(studio.status.contains("pad unchanged"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_os_drop_classifier_does_not_block_ui_and_applies_after_release() {
+        let ctx = eg_test_context();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<PathBuf>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let worker = DropClassifyWorker::spawn_with(result_tx, move |path| {
+            let _ = entered_tx.send(path.to_path_buf());
+            let _ = release_rx.recv();
+            std::fs::metadata(path).map(|metadata| metadata.is_dir()).unwrap_or(false)
+        })
+        .unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-460-blocked-classifier-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("blocked-classify.wav");
+        write_test_wav(&wav, 4_800, 48_000);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("classifier", Tempo::from_bpm(120.0).unwrap());
+        studio.add_audio_track();
+        let audio_track = studio.selected_track.unwrap();
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        studio.library.pad_load.drop_classify.worker = Some(worker);
+        studio.library.pad_load.drop_classify.receiver = Some(result_rx);
+        studio.library.pad_load.drop_classify.outstanding = 0;
+        let before = studio.project.clone();
+        let started = std::time::Instant::now();
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "handle_os_drop waited on blocked classifier metadata: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(studio.project, before, "the drop must not dispatch before classification");
+        assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            wav,
+            "classification runs on the bounded worker"
+        );
+        assert_eq!(studio.project, before);
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == audio_track)
+                .is_some_and(|track| track.clips.len() == 1)
+        });
+        let track = studio.project.tracks.iter().find(|track| track.id == audio_track).unwrap();
+        assert_eq!(track.clips.len(), 1, "released classification imports the audio drop");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn os_midi_drop_imports_through_the_classifier() {
+        let ctx = eg_test_context();
+        let source = Studio::with_sample_rate(48_000);
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-460-os-midi-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dropped.mid");
+        fs::write(&path, bytes).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("midi drop", Tempo::from_bpm(120.0).unwrap());
+        studio.selected_track = None;
+        studio.project.tracks.clear();
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        pump_os_drop(&mut studio, &ctx, |studio| !studio.project.tracks.is_empty());
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.project.tracks.iter().any(|track| {
+            track.kind == TrackKind::Midi
+                && track.clips.iter().any(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+        }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn os_sampler_drop_sets_the_sampler_sample_through_the_classifier() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-os-sampler-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("sampler-drop.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Midi)
+            .unwrap()
+            .id;
+        studio.selected_track = Some(track_id);
+        studio.load_native_device(Some(track_id), SAMPLER_BANK);
+        assert_eq!(studio.native_kind(track_id), Some(NativeKind::Sampler));
+        studio.detail = Detail::Channel;
+        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .and_then(|track| track.instrument.as_ref())
+                .and_then(|instrument| instrument.sampler.as_ref())
+                .and_then(|sampler| sampler.sample.clone())
+                == Some(SampleRef::File { path: wav.clone() })
+        });
         let _ = fs::remove_dir_all(dir);
     }
 }
