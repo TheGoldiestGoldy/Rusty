@@ -43,7 +43,6 @@ struct MasteringUi {
 enum MasteringPanelAction {
     Undo,
     OpenDevices,
-    SaveChain,
 }
 
 enum RowTrigger {
@@ -354,6 +353,9 @@ impl Studio {
     }
 
     fn set_active_recipe_control(&mut self, active: &ActiveMasteringRecipe, control: usize, value: f32) {
+        if self.mastering_capture_active() || self.read_only.is_some() {
+            return;
+        }
         let Some(mut ordered) = self.active_recipe_effects(active) else {
             return;
         };
@@ -757,6 +759,7 @@ impl Studio {
                             final_order.extend(added.iter().copied());
                             if duplicate {
                                 ui.label(egui::RichText::new("existing limiter found").font(eg_mono(9.5)).color(EG_REC));
+                                ui.label("automation and midi mappings targeting the old limiter remain in the project but are dormant until undo restores it.");
                             }
                             ui.label(format!("master chain becomes: {}", module_list(&final_order)));
                             ui.label("existing automation lanes and midi mappings are never deleted; undo restores the previous chain and targets.");
@@ -843,6 +846,7 @@ impl Studio {
             return;
         };
         let def = active.recipe.def();
+        let editable = !self.mastering_capture_active() && self.read_only.is_none();
         let mut action = None;
         let mut edits: Vec<(usize, f32)> = Vec::new();
         eg_panel_frame().show(ui, |ui| {
@@ -861,20 +865,13 @@ impl Studio {
                     )).font(eg_mono(8.5)).color(EG_ASH))
                         .help("RECIPE MODULES", "ordinary built-in effects in signal order. open devices below to edit every module.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if target.is_master()
-                            && ui.small_button("save chain…")
-                                .help("SAVE VARIATION", "save the current master chain as a rack/audio preset variation.")
-                                .clicked()
-                        {
-                            action = Some(MasteringPanelAction::SaveChain);
-                        }
                         if ui.small_button("open devices")
                             .help("OPEN DEVICES", "focus this channel so every inserted module can be edited.")
                             .clicked()
                         {
                             action = Some(MasteringPanelAction::OpenDevices);
                         }
-                        if ui.small_button("undo")
+                        if !target.is_master() && ui.small_button("undo")
                             .help("UNDO CHAIN", "undo the last edit; one undo restores the chain before this recipe was applied.")
                             .clicked()
                         {
@@ -885,7 +882,7 @@ impl Studio {
                 ui.label(egui::RichText::new(def.summary).color(EG_ASH).size(10.0));
                 ui.label(egui::RichText::new(format!("listen: {}", def.listen)).color(EG_ASH).size(9.5))
                     .help("HOW TO HEAR IT", def.listen);
-                ui.horizontal(|ui| {
+                ui.add_enabled_ui(editable, |ui| ui.horizontal(|ui| {
                     for (index, control) in def.controls.iter().enumerate() {
                         let mut value = daw_core::read_recipe_control(&ordered, active.recipe, index)
                             .unwrap_or(control.default);
@@ -903,7 +900,7 @@ impl Studio {
                             edits.push((index, value));
                         }
                     }
-                });
+                }));
                 if matches!(active.recipe, MasteringRecipe::StereoCheck | MasteringRecipe::ClearCentre)
                     && let Some((width_control, _)) = def
                         .controls
@@ -951,13 +948,6 @@ impl Studio {
                     self.status = "channel devices".into();
                 }
             },
-            Some(MasteringPanelAction::SaveChain) => {
-                if self.project.master.effects.is_empty() {
-                    self.status = "add master devices before saving a variation".into();
-                } else {
-                    self.mastering.variation_name = Some("master chain".into());
-                }
-            }
             None => {}
         }
     }
@@ -1023,8 +1013,7 @@ impl Studio {
             RecipeDestination::Master => "MASTER",
             RecipeDestination::Bus => "BUS",
         };
-        let search = format!("{} {} {} {} {}", def.name, def.summary, def.when, def.listen, tag);
-        if !self.library_matches(&id, &search, query) {
+        if !self.recipe_library_matches(recipe, query) {
             return None;
         }
         let idle = !self.mastering_capture_active() && self.read_only.is_none();
@@ -1061,6 +1050,14 @@ impl Studio {
             return Some(RowTrigger::Select(id));
         }
         None
+    }
+
+    fn recipe_library_matches(&self, recipe: MasteringRecipe, query: &str) -> bool {
+        let def = recipe.def();
+        let tag = match def.destination { RecipeDestination::Master => "MASTER", RecipeDestination::Bus => "BUS" };
+        let id = format!("recipe:{}", def.name);
+        let search = format!("{} {} {} {} {}", def.name, def.summary, def.when, def.listen, tag);
+        self.library_matches(&id, &search, query)
     }
 
     fn effect_browser_row(
@@ -1146,6 +1143,31 @@ impl Studio {
             RowTrigger::ApplyRecipe(recipe) => self.request_recipe(recipe, None),
             RowTrigger::ApplyEffect(kind) => self.insert_effect_from_library_keyboard(kind),
         }
+    }
+
+    /// Recipe rows in All use the same search and mark filters as their
+    /// dedicated categories, without repeating the built-in effect rows.
+    fn all_recipe_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+        let mut mark = None;
+        let mut trigger = None;
+        for (label, recipes) in [
+            ("master chains · one drop", &MasteringRecipe::MASTER[..]),
+            ("bus chains · one drop", &MasteringRecipe::BUS[..]),
+        ] {
+            let matching: Vec<_> = recipes.iter().copied()
+                .filter(|&recipe| self.recipe_library_matches(recipe, query))
+                .collect();
+            if matching.is_empty() { continue; }
+            eg_group_row(ui, label, Some(matching.len()));
+            for recipe in matching {
+                if let Some(action) = self.recipe_browser_row(ui, query, recipe, &mut mark) {
+                    trigger = Some(action);
+                }
+            }
+            ui.add_space(8.0);
+        }
+        if let Some(action) = mark { self.apply_mark(action); }
+        if let Some(action) = trigger { self.apply_browser_trigger(action); }
     }
 
     fn mixing_browser(&mut self, ui: &mut egui::Ui, query: &str) {
@@ -1250,7 +1272,7 @@ impl Studio {
     /// row, or press Enter with the pointer over the Library (Ctrl+Enter works
     /// anywhere). Existing Library selection semantics stay UI-only.
     fn library_mastering_keyboard(&mut self, ctx: &egui::Context) {
-        if !matches!(self.browser_section, BrowserSection::Mixing | BrowserSection::Mastering) {
+        if !matches!(self.browser_section, BrowserSection::All | BrowserSection::Effects | BrowserSection::Mixing | BrowserSection::Mastering) {
             return;
         }
         if self.mastering.pending.is_some() || self.mastering.variation_name.is_some() {
@@ -1276,12 +1298,38 @@ impl Studio {
                 .into_iter()
                 .find(|recipe| recipe.def().name == name)
         }) {
-            self.request_recipe(recipe, None);
+            let visible = match self.browser_section {
+                BrowserSection::All => true,
+                BrowserSection::Mixing => recipe.def().destination == RecipeDestination::Bus,
+                BrowserSection::Mastering => recipe.def().destination == RecipeDestination::Master,
+                _ => false,
+            };
+            if visible && self.recipe_library_matches(recipe, &self.search.trim().to_lowercase()) {
+                self.request_recipe(recipe, None);
+            }
         } else if let Some(kind) = id
             .strip_prefix("fx:")
             .and_then(|label| BUILTIN_EFFECTS.iter().copied().find(|kind| kind.label() == label))
         {
-            self.insert_effect_from_library_keyboard(kind);
+            let role = if matches!(kind, BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner) {
+                "measures only"
+            } else if kind == BuiltinEffectKind::Utility {
+                "channel utility"
+            } else {
+                "processes sound"
+            };
+            let visible = self.browser_section != BrowserSection::Mastering || matches!(kind,
+                BuiltinEffectKind::Eq3 | BuiltinEffectKind::Eq8 | BuiltinEffectKind::Compressor |
+                BuiltinEffectKind::Saturator | BuiltinEffectKind::Limiter | BuiltinEffectKind::Utility |
+                BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner);
+            let text = if matches!(self.browser_section, BrowserSection::All | BrowserSection::Effects) {
+                format!("{} {}", kind.label(), effect_description(kind))
+            } else {
+                format!("{} {} {}", kind.label(), effect_description(kind), role)
+            };
+            if visible && self.library_matches(&id, &text, &self.search.trim().to_lowercase()) {
+                self.insert_effect_from_library_keyboard(kind);
+            }
         }
     }
 
@@ -1298,6 +1346,37 @@ mod mastering_ui_tests {
         studio.master_focus = None;
         studio.history = ProjectHistory::new(&studio.project);
         studio
+    }
+
+    #[test]
+    fn master_actions_are_not_duplicated_and_bus_keeps_undo() {
+        fn labels(studio: &mut Studio, target: RecipeTarget) -> Vec<String> {
+            let ctx = eg_test_context();
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if target.is_master() { studio.mastering_master_tools(ui); }
+                    studio.mastering_recipe_panel(ui, target);
+                });
+            });
+            output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            }).collect()
+        }
+        let mut studio = studio_with_master();
+        for active in [false, true] {
+            if active { studio.request_recipe(MasteringRecipe::CleanFinish, None); }
+            let text = labels(&mut studio, RecipeTarget::Master);
+            assert_eq!(text.iter().filter(|label| *label == "save chain…").count(), 1, "{text:?}");
+            assert_eq!(text.iter().filter(|label| *label == "undo").count(), 1, "{text:?}");
+        }
+        studio.project.tracks.push(Track::new(7, "Bus", TrackKind::Group));
+        assert!(studio.apply_recipe_now(MasteringRecipe::DrumGlue, RecipeTarget::Track(7), false));
+        let text = labels(&mut studio, RecipeTarget::Track(7));
+        assert_eq!(text.iter().filter(|label| *label == "undo").count(), 1, "{text:?}");
     }
 
     #[test]
@@ -1340,6 +1419,77 @@ mod mastering_ui_tests {
         studio.set_active_recipe_control(&active, 1, 100.0);
         let comp = studio.project.master.effects.iter().find(|e| e.kind == BuiltinEffectKind::Compressor).unwrap();
         assert_eq!(comp.ratio, 4.0);
+    }
+
+    #[test]
+    fn recipe_controls_do_not_modify_the_project_during_capture() {
+        for kind in ["audio", "midi", "session"] {
+            let mut studio = studio_with_master();
+            studio.request_recipe(MasteringRecipe::CleanFinish, None);
+            let active = studio.mastering.active.clone().unwrap();
+            studio.dirty = false;
+            if kind == "audio" {
+                studio.recorder = Some(ActiveRecording {
+                    input_stream: None,
+                    #[cfg(feature = "native-pipewire")]
+                    native: None,
+                    tap: None,
+                    timing: None,
+                    stop: Arc::new(AtomicBool::new(false)),
+                    worker: None,
+                    dropped: Arc::new(AtomicU64::new(0)),
+                    path: PathBuf::new(),
+                    track_id: 1,
+                    start_frame: 0,
+                    arm_frame: 0,
+                    armed_ns: 0,
+                    clock: Arc::new(CaptureClock::default()),
+                    output_delay_frames: 0,
+                    calibration: None,
+                    preview: Arc::new(CapturePreview::new()),
+                    alignment: RecordingAlignment::default(),
+                    progress_frames: 0,
+                    progress_at: Instant::now(),
+                    passes: None,
+                });
+            } else if kind == "midi" {
+                studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+            } else {
+                let (control, _) = daw_engine::create_engine(studio.compiled_graph().unwrap());
+                studio.session_performance = Some(SessionPerformanceCapture {
+                    ticket: 1,
+                    telemetry: Arc::clone(control.telemetry()),
+                    graph_swaps: 0,
+                    awaiting_fresh_graph: false,
+                    interrupted_end: None,
+                    tracks: Vec::new(),
+                    mix: None,
+                    ending: false,
+                    return_to_arrangement: false,
+                    failure: None,
+                });
+            }
+            let before = studio.project.clone();
+            studio.set_active_recipe_control(&active, 0, 3.0);
+            assert!(studio.project == before, "{kind} capture changed the project");
+            assert!(!studio.dirty, "{kind} capture marked the project dirty");
+        }
+    }
+
+    #[test]
+    fn fresh_audio_driver_resends_unchanged_audition_state() {
+        let mut studio = studio_with_master();
+        studio.mastering.before = true;
+        studio.mastering.mono = true;
+        let key = (true, 0.0_f32.to_bits(), true);
+        studio.mastering.sent_monitor = Some(key);
+        let graph = studio.compiled_graph().unwrap();
+        let config = DriverConfig { promote_realtime: false, ..DriverConfig::default() };
+        let driver = studio.open_playback_route(graph, &config).expect("private null ALSA route");
+        studio.driver = Some(driver);
+        assert_eq!(studio.mastering.sent_monitor, None, "a new engine needs a fresh command");
+        studio.push_master_monitor();
+        assert_eq!(studio.mastering.sent_monitor, Some(key));
     }
 
     #[test]
@@ -1489,6 +1639,101 @@ mod mastering_ui_tests {
     }
 
     #[test]
+    fn all_recipe_rows_match_master_and_bus_queries() {
+        for (query, expected, absent) in [
+            ("clean finish", "Clean Finish", "Drum Glue"),
+            ("drum glue", "Drum Glue", "Clean Finish"),
+        ] {
+            let mut studio = studio_with_master();
+            let ctx = eg_test_context();
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.all_recipe_browser(ui, query));
+            });
+            let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            }).collect::<Vec<_>>().join(" ");
+            assert!(text.contains(expected), "query {query}: {text}");
+            assert!(!text.contains(absent), "query {query}: {text}");
+        }
+    }
+
+    #[test]
+    fn all_library_search_finds_and_activates_master_and_bus_recipes() {
+        for (query, name, bus) in [("clean finish", "Clean Finish", false), ("drum glue", "Drum Glue", true)] {
+            let mut studio = studio_with_master();
+            if bus {
+                studio.project.tracks.push(Track::new(7, "Drums", TrackKind::Group));
+                studio.selected_track = Some(7);
+                studio.master_focus = None;
+            } else {
+                studio.select_master();
+            }
+            studio.browser_section = BrowserSection::All;
+            studio.search = query.into();
+            let ctx = eg_test_context();
+            let labels = browser_texts(&mut studio, &ctx);
+            assert!(labels.iter().any(|label| label.contains(name)), "All search {query}: {labels:?}");
+            studio.library_selected = Some(format!("recipe:{name}"));
+            ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
+            let _ = ctx.run(egui::RawInput {
+                modifiers: egui::Modifiers::COMMAND,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            }, |ctx| studio.library_mastering_keyboard(ctx));
+            let effects = if bus { &studio.project.tracks[0].effects } else { &studio.project.master.effects };
+            assert!(!effects.is_empty(), "All search did not activate {name}");
+        }
+    }
+
+    #[test]
+    fn hidden_recipe_and_effect_rows_cannot_be_inserted_by_keyboard() {
+        fn enter(studio: &mut Studio) {
+            let ctx = eg_test_context();
+            let _ = ctx.run(egui::RawInput {
+                modifiers: egui::Modifiers::COMMAND,
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            }, |ctx| studio.library_mastering_keyboard(ctx));
+        }
+        for id in ["recipe:Clean Finish", "fx:EQ3"] {
+            for filter in ["search", "favourite", "colour", "category"] {
+                let mut studio = studio_with_master();
+                studio.select_master();
+                studio.browser_section = BrowserSection::Mastering;
+                studio.library_selected = Some(id.into());
+                match filter {
+                    "search" => studio.search = "no matching item at all".into(),
+                    "favourite" => studio.library.filter.favourites = true,
+                    "colour" => studio.library.filter.colour = Some(2),
+                    _ if id.starts_with("recipe:") => studio.browser_section = BrowserSection::Mixing,
+                    _ => studio.browser_section = BrowserSection::Instruments,
+                }
+                let before = studio.project.clone();
+                enter(&mut studio);
+                assert_eq!(studio.project, before, "hidden {id} inserted through {filter}");
+            }
+        }
+        for id in ["recipe:Clean Finish", "fx:EQ3"] {
+            let mut studio = studio_with_master();
+            studio.select_master();
+            studio.browser_section = BrowserSection::Mastering;
+            studio.library_selected = Some(id.into());
+            enter(&mut studio);
+            assert!(!studio.project.master.effects.is_empty(), "visible {id} did not insert");
+        }
+    }
+
+    #[test]
     fn mixing_and_mastering_browser_is_searchable_and_keyboard_can_insert() {
         let ctx = eg_test_context();
         let mut studio = studio_with_master();
@@ -1582,6 +1827,29 @@ mod mastering_ui_tests {
                 AutomationTarget::MasterDevice { device_uid: old_uid, param: 38 },
             ),
         });
+        let envelope = daw_core::model::ClipEnvelope {
+            lane: AutomationLane::new(AutomationTarget::MasterDevice { device_uid: old_uid, param: 38 }),
+            loop_ticks: None,
+        };
+        let clip = daw_core::Clip {
+            id: 100,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(daw_core::PPQ),
+            kind: daw_core::ClipKind::Audio(daw_core::AudioClip::new("take.wav".into())),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: vec![envelope],
+            session_capture: None,
+            take_id: None,
+        };
+        let mut track = Track::new(7, "Session automation", TrackKind::Audio);
+        track.session_slots.insert(1, clip.clone());
+        track.take_lanes.push(daw_core::model::TakeLane {
+            id: 101, take: daw_core::Clip { id: 102, ..clip }, partial: false,
+        });
+        studio.project.tracks.push(track);
+        studio.project.clone().prepare_session().expect("valid session and audio take");
         studio.history = ProjectHistory::new(&studio.project);
         let before = studio.project.clone();
         studio.request_recipe(MasteringRecipe::CleanFinish, None);

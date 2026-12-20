@@ -423,6 +423,8 @@ pub struct EngineTelemetry {
     pub master_dry_integrated_bits: AtomicU32,
     /// Live stereo correlation of the last callback (-1 anti-phase .. +1
     /// mono/in phase), for the Stereo Check / Clear Centre listening warning.
+    /// Positive-zero bits mean unavailable; valid exact zero uses negative-zero
+    /// bits so both the value and availability travel in a single atomic word.
     pub master_correlation_bits: AtomicU32,
     /// Per-node deepest compressor gain reduction (positive dB) of the latest
     /// callback block, same packing as `node_peaks`. 0 for nodes without one.
@@ -2811,7 +2813,8 @@ impl RenderEngine {
         }
         chunks.into_remainder().fill(0.0);
         let correlation = if corr_l2 > 0.0 && corr_r2 > 0.0 {
-            (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32
+            let value = (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32;
+            if value == 0.0 { -0.0 } else { value }
         } else {
             0.0
         };
@@ -4338,6 +4341,105 @@ mod master_monitor_tests {
     }
 
     #[test]
+    fn resetting_graph_clears_delayed_dry_audition_history() {
+        let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        let frames: Arc<[StereoFrame]> = (0..4096)
+            .map(|frame| {
+                if frame < 1024 {
+                    StereoFrame {
+                        left: 0.4,
+                        right: -0.2,
+                    }
+                } else {
+                    StereoFrame::ZERO
+                }
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut graph = master_graph(
+            &[limiter],
+            Source::Samples {
+                frames,
+                start_frame: 0,
+            },
+        );
+        for frame in 0..1024 {
+            graph.render_frame(frame);
+        }
+        assert!(graph.master_dry_frame().left.abs() > 0.1);
+        graph.reset();
+        graph.render_frame(2048);
+        let dry = graph.master_dry_frame();
+        assert_eq!(
+            (dry.left, dry.right),
+            (0.0, 0.0),
+            "reset must discard pre-seek audio"
+        );
+    }
+
+    #[test]
+    fn dry_tap_tracks_master_fader_at_the_output_frame() {
+        for block_mode in [false, true] {
+            let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+            let mut graph = master_graph(&[limiter], constant_source(0.2, -0.1, 4096));
+            if block_mode {
+                let mut block = [StereoFrame::ZERO; 128];
+                for start in (0..1024).step_by(block.len()) {
+                    graph.render_block(start as u64, &mut block);
+                }
+                graph.set_gain(10, 0.25);
+                graph.render_block(1024, &mut block);
+                let dry = graph.master_dry_block(block.len())[0];
+                assert!(
+                    (dry.left - block[0].left).abs() < 1e-5,
+                    "block dry {:?}, wet {:?}",
+                    dry,
+                    block[0]
+                );
+                let mut n = 0;
+                graph.fill_ramp_curve(10, false, block.len(), || {
+                    n += 1;
+                    n as f32 / 128.0
+                });
+                let mut n = 0;
+                graph.fill_ramp_curve(10, true, block.len(), || {
+                    n += 1;
+                    n as f32 / 128.0 - 0.5
+                });
+                graph.render_block(1152, &mut block);
+                for (dry, wet) in graph.master_dry_block(block.len()).iter().zip(block) {
+                    assert!(
+                        (dry.left - wet.left).abs() < 1e-5 && (dry.right - wet.right).abs() < 1e-5,
+                        "automated block dry {dry:?}, wet {wet:?}"
+                    );
+                }
+            } else {
+                for frame in 0..1024 {
+                    graph.render_frame(frame);
+                }
+                graph.set_gain(10, 0.25);
+                let wet = graph.render_frame(1024);
+                let dry = graph.master_dry_frame();
+                assert!(
+                    (dry.left - wet.left).abs() < 1e-5,
+                    "frame dry {dry:?}, wet {wet:?}"
+                );
+                for frame in 1025..1153 {
+                    let n = (frame - 1024) as f32 / 128.0;
+                    graph.set_gain(10, n);
+                    graph.set_pan(10, n - 0.5);
+                    let wet = graph.render_frame(frame);
+                    let dry = graph.master_dry_frame();
+                    assert!(
+                        (dry.left - wet.left).abs() < 1e-5 && (dry.right - wet.right).abs() < 1e-5,
+                        "automated frame dry {dry:?}, wet {wet:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dry_and_wet_loudness_telemetry_allow_level_matching() {
         let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
         gain.utility.gain_db = 12.0;
@@ -4431,6 +4533,34 @@ mod master_monitor_tests {
         let _ = render(&mut controller, &mut engine, 256);
         let anti_phase = controller.telemetry().master_correlation().unwrap();
         assert!(anti_phase < -0.99, "anti-phase correlation {anti_phase}");
+    }
+
+    #[test]
+    fn master_correlation_distinguishes_zero_from_missing_audio() {
+        let frames: Arc<[StereoFrame]> = (0..256)
+            .map(|n| StereoFrame {
+                left: 0.2,
+                right: if n % 2 == 0 { 0.2 } else { -0.2 },
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let source = Source::Samples {
+            frames,
+            start_frame: 0,
+        };
+        let (mut controller, mut engine) = create_engine(master_graph(&[], source));
+        assert_eq!(controller.telemetry().master_correlation(), None);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let _ = render(&mut controller, &mut engine, 256);
+        assert_eq!(controller.telemetry().master_correlation(), Some(0.0));
+
+        for (left, right) in [(0.0, 0.0), (0.2, 0.0)] {
+            let (mut controller, mut engine) =
+                create_engine(master_graph(&[], constant_source(left, right, 256)));
+            controller.immediate(EngineCommand::Play).unwrap();
+            let _ = render(&mut controller, &mut engine, 256);
+            assert_eq!(controller.telemetry().master_correlation(), None);
+        }
     }
 
     #[test]

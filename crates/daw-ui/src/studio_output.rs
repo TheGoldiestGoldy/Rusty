@@ -149,6 +149,9 @@ impl Studio {
         if config.backend_preference == Backend::Jack {
             self.audio_health.pinned_output = None;
         }
+        // The new engine has not received the previous engine's monitor
+        // command, even when the controls themselves have not changed.
+        self.mastering.sent_monitor = None;
         Ok(driver)
     }
 

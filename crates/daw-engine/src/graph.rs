@@ -1943,7 +1943,13 @@ impl AudioGraph {
                 timing.arrive(clock, input, &mut self.excessive_live_latency);
                 self.output_latency[index] = timing.output.arrival;
             }
-            let master = &self.timings[self.master].output;
+            let master_timing = &self.timings[self.master];
+            let dry_delay = master_timing
+                .pre_fx
+                .delay_to(clock, master_timing.output.arrival);
+            self.master_dry_delay
+                .plan(at, dry_delay, &mut self.excessive_live_latency);
+            let master = &master_timing.output;
             let hardware = self
                 .hardware_outputs
                 .iter()
@@ -2795,6 +2801,7 @@ impl AudioGraph {
             key.frames = [StereoFrame::ZERO; KEY_SLOTS];
         }
         self.hardware_master_delay.clear();
+        self.master_dry_delay.clear();
         for timing in &mut self.timings {
             timing.clear(self.timing_clock);
         }
@@ -3441,11 +3448,11 @@ impl AudioGraph {
             result.left *= left_gain;
             result.right *= right_gain;
             if index == self.master {
-                let dry = StereoFrame {
-                    left: dry_pre_fx.left * left_gain,
-                    right: dry_pre_fx.right * right_gain,
+                let dry = self.master_dry_delay.process(dry_pre_fx);
+                self.master_dry_block[0] = StereoFrame {
+                    left: dry.left * left_gain,
+                    right: dry.right * right_gain,
                 };
-                self.master_dry_block[0] = self.master_dry_delay.process(dry);
             }
             self.scratch[index] = result;
             self.node_energy[index] += f64::from(result.left) * f64::from(result.left)
@@ -3694,11 +3701,11 @@ impl BlockJob {
                 result.left *= left_gain;
                 result.right *= right_gain;
                 if node.kind == NodeKind::Master {
-                    let dry = StereoFrame {
-                        left: dry_pre_fx.left * left_gain,
-                        right: dry_pre_fx.right * right_gain,
+                    let dry = (*self.master_dry_delay).process_at(dry_pre_fx, i);
+                    *self.master_dry_out.add(i) = StereoFrame {
+                        left: dry.left * left_gain,
+                        right: dry.right * right_gain,
                     };
-                    *self.master_dry_out.add(i) = (*self.master_dry_delay).process_at(dry, i);
                 }
                 *self.node_out.add(base + i) = result;
                 energy += f64::from(result.left) * f64::from(result.left)
@@ -4300,6 +4307,11 @@ impl GraphBuilder {
             .enumerate()
             .filter_map(|(index, node)| node.effects.has_live().then_some(index))
             .collect();
+        // The dry tap is taken after any input instrument, but before all
+        // effects, including live insert bridges and their declared latency.
+        let master_dry_latency = arrival[master]
+            .saturating_sub(input[master] + self.nodes[master].effects.input_instrument_latency());
+        let mut master_dry_delay = DelayLine::new(master_dry_latency);
         let mut timings = Vec::new();
         if !live_nodes.is_empty() {
             // Long device callbacks can lengthen every bridge after this
@@ -4344,6 +4356,9 @@ impl GraphBuilder {
                     }
                 }
             }
+            if variable_pre_fx[master] || variable_output[master] {
+                master_dry_delay.reserve_history(history);
+            }
             if !hardware_outputs.is_empty()
                 && (variable_output[master]
                     || hardware_outputs
@@ -4385,7 +4400,6 @@ impl GraphBuilder {
                 session_curve_capacity += capacity;
             }
         }
-        let master_dry_latency = self.nodes[master].effects.latency_samples();
         let mut graph = AudioGraph {
             rack_macros: self.rack_macros,
             spatial_reservation: 0,
@@ -4441,7 +4455,7 @@ impl GraphBuilder {
             hardware_outputs,
             hardware_master_delay,
             hardware_output_delays,
-            master_dry_delay: DelayLine::new(master_dry_latency),
+            master_dry_delay,
             master_dry_block: vec![StereoFrame::ZERO; MAX_BLOCK],
             live_swap: None,
             live_arrangement_loop: None,
@@ -5792,7 +5806,59 @@ mod live_midi_graph_routing_tests {
 #[cfg(test)]
 mod live_plugin_adoption_tests {
     use super::*;
-    use crate::live_plugin::{LIVE_BLOCK, LIVE_DELAY, LivePluginWorker, live_plugin_pair};
+    use crate::live_plugin::{
+        LIVE_BLOCK, LIVE_DELAY, LivePluginWorker, PluginTiming, live_plugin_pair,
+    };
+
+    #[test]
+    fn master_dry_tap_tracks_live_insert_latency_and_changes() {
+        let (effect, mut worker) = live_plugin_pair();
+        let frames: std::sync::Arc<[StereoFrame]> = (0..8192)
+            .map(|n| StereoFrame {
+                left: ((n % 251) as f32 - 125.0) / 1000.0,
+                right: 0.0,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let mut master = NodeSpec::master(9);
+        master.effects.add_live(effect);
+        master.latency_samples = LIVE_DELAY;
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames,
+                start_frame: 0,
+            },
+        ));
+        builder.add_node(master).route(1, 9, 1.0);
+        let mut graph = builder.build().unwrap();
+        let mut history = [StereoFrame::ZERO; 256];
+        let mut processed = 0;
+        for frame in 0..6000_u64 {
+            let wet = graph.render_frame(frame);
+            let dry = graph.master_dry_frame();
+            if frame >= 1024 {
+                assert!(
+                    (wet.left - dry.left).abs() < 1e-6,
+                    "frame {frame}: wet {wet:?}, dry {dry:?}"
+                );
+            }
+            while let Some(mut block) = worker.recv() {
+                let latency = if processed >= 2048 { 256 } else { 0 };
+                block.timing = Some(PluginTiming { latency, tail: 0 });
+                for sample in &mut block.frames {
+                    let old = std::mem::replace(&mut history[processed % 256], *sample);
+                    if latency != 0 {
+                        *sample = old;
+                    }
+                    processed += 1;
+                }
+                assert!(worker.send(block));
+            }
+        }
+        assert_eq!(worker.missed_blocks(), 0);
+    }
 
     /// Return every queued block doubled, as the isolated worker bridge does,
     /// reporting the newest block sequence seen.

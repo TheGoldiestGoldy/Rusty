@@ -290,6 +290,9 @@ impl Studio {
                             );
                             ui.add_space(10.0);
                         }
+                        if section == BrowserSection::All {
+                            self.all_recipe_browser(ui, &query);
+                        }
                         if show_mixing {
                             self.mixing_browser(ui, &query);
                             ui.add_space(10.0);

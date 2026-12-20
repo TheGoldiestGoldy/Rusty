@@ -160,8 +160,14 @@ impl Studio {
         if options.normalize == ExportNormalize::Off || !self.export_includes_master(options) {
             return None;
         }
+        // Match the first enabled, nonempty MasterVolume lane used by the
+        // arrangement compiler; later lanes do not drive the export.
+        let automated_gain = self.project.master.automation.iter().find(|lane| {
+            lane.enabled && lane.target == AutomationTarget::MasterVolume && !lane.points.is_empty()
+        }).is_some_and(|lane| lane.points.iter().any(|point| (point.value - 1.0).abs() > 1.0e-4));
         let active = self.project.master.effects.iter().any(|effect| effect.enabled)
-            || (self.project.master.volume - 1.0).abs() > 1.0e-4;
+            || (self.project.master.volume - 1.0).abs() > 1.0e-4
+            || automated_gain;
         if !active {
             return None;
         }
@@ -815,6 +821,38 @@ mod export_job_tests {
 #[cfg(test)]
 mod master_export_guard_tests {
     use super::*;
+
+    #[test]
+    fn normalization_warns_for_effective_master_volume_automation() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("automated master", Tempo::default());
+        let mut lane = daw_core::AutomationLane::new(AutomationTarget::MasterVolume);
+        lane.set_point(MusicalTime::from_ticks(0), 1.0);
+        lane.set_point(MusicalTime::from_ticks(960), 1.2);
+        studio.project.master.automation.push(lane);
+        let mut options = ExportOptions { normalize: ExportNormalize::Peak, ..ExportOptions::default() };
+        assert!(studio.export_master_normalize_conflict(&options).is_some());
+
+        options.normalize = ExportNormalize::Off;
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        options.normalize = ExportNormalize::Peak;
+        options.content = ExportContent::Stems;
+        options.with_master = false;
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        options.with_master = true;
+        assert!(studio.export_master_normalize_conflict(&options).is_some());
+        studio.project.master.automation[0].enabled = false;
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        studio.project.master.automation[0].enabled = true;
+        studio.project.master.automation[0].points.clear();
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        studio.project.master.automation[0].set_point(MusicalTime::from_ticks(0), 1.0);
+        assert!(studio.export_master_normalize_conflict(&options).is_none());
+        let mut later = daw_core::AutomationLane::new(AutomationTarget::MasterVolume);
+        later.set_point(MusicalTime::from_ticks(0), 0.5);
+        studio.project.master.automation.push(later);
+        assert!(studio.export_master_normalize_conflict(&options).is_none(), "only the first active lane is compiled");
+    }
 
     fn mastered_studio() -> Studio {
         let mut studio = Studio::with_sample_rate(48_000);

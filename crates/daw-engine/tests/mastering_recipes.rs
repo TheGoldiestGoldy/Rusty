@@ -248,9 +248,8 @@ fn stereo_check_width_zero_is_mono_and_bass_mono_folds_the_low_band() {
 
 #[test]
 fn warm_finish_saturation_alias_measurement_is_recorded_in_the_assertion() {
-    // 10 kHz at 48 kHz places the 3rd (30 kHz) and 4th (40 kHz) harmonics
-    // above Nyquist, folding to 18 kHz and 8 kHz in a naive waveshaper. The
-    // oversampled saturator is driven at its maximum recipe drive.
+    // At 48 kHz, the third and higher harmonics of 10 kHz fold into
+    // these bins. Do not count 20 kHz: the second harmonic is in-band.
     let frames = 48_000;
     let input: Vec<StereoFrame> = (0..frames)
         .map(|n| {
@@ -263,11 +262,14 @@ fn warm_finish_saturation_alias_measurement_is_recorded_in_the_assertion() {
         .collect();
     let effects = recipe_effects(MasteringRecipe::WarmFinish);
     let rendered = render(&effects, &input);
-    let fundamental = dft_magnitude(&rendered, 10_000.0);
-    let aliases: f64 = [2_000.0, 8_000.0, 12_000.0, 18_000.0]
-        .into_iter()
-        .map(|hz| dft_magnitude(&rendered, hz))
-        .sum();
+    let settled = &rendered[4_800..];
+    let fundamental = dft_magnitude(settled, 10_000.0);
+    let aliases: f64 = [
+        2_000.0, 6_000.0, 8_000.0, 12_000.0, 14_000.0, 18_000.0, 22_000.0,
+    ]
+    .into_iter()
+    .map(|hz| dft_magnitude(settled, hz))
+    .sum();
     let ratio_db = 20.0 * (aliases.max(1.0e-12) / fundamental.max(1.0e-12)).log10();
     eprintln!("Warm Finish alias sum ratio at default: {ratio_db:.1} dBc");
     assert!(fundamental > 0.01);
@@ -293,11 +295,14 @@ fn warm_finish_saturation_alias_measurement_is_recorded_in_the_assertion() {
         drive_max
     ));
     let hot_rendered = render(&hot, &input);
-    let hot_fundamental = dft_magnitude(&hot_rendered, 10_000.0);
-    let hot_aliases: f64 = [2_000.0, 8_000.0, 12_000.0, 18_000.0]
-        .into_iter()
-        .map(|hz| dft_magnitude(&hot_rendered, hz))
-        .sum();
+    let hot_settled = &hot_rendered[4_800..];
+    let hot_fundamental = dft_magnitude(hot_settled, 10_000.0);
+    let hot_aliases: f64 = [
+        2_000.0, 6_000.0, 8_000.0, 12_000.0, 14_000.0, 18_000.0, 22_000.0,
+    ]
+    .into_iter()
+    .map(|hz| dft_magnitude(hot_settled, hz))
+    .sum();
     let hot_ratio_db = 20.0 * (hot_aliases.max(1.0e-12) / hot_fundamental.max(1.0e-12)).log10();
     eprintln!("Warm Finish alias sum ratio at maximum drive: {hot_ratio_db:.1} dBc");
     assert!(

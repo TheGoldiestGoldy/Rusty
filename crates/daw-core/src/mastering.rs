@@ -1133,11 +1133,11 @@ fn build_recipe_effects(recipe: MasteringRecipe, used: &mut HashSet<u64>) -> Vec
         let mut effect = BuiltinEffect::new(module.kind);
         effect.uid = unique_uid(used);
         for &(param, value) in module.fixed {
+            let applied = effect.set_param_value(param, value);
             debug_assert!(
-                effect.set_param_value(param, value),
+                applied,
                 "{} fixed param {param} is not on {:?}",
-                def.name,
-                module.kind
+                def.name, module.kind
             );
         }
         effects.push(effect);
@@ -1299,7 +1299,13 @@ fn limiter_conflicts(
                 .automation
                 .iter()
                 .filter(|lane| lane_targets_removed(lane.target, removed))
-                .count();
+                .count()
+                + project.tracks.iter().flat_map(|track| {
+                    track.all_clips().chain(track.take_lanes.iter().map(|lane| &lane.take))
+                }).flat_map(|clip| &clip.envelopes)
+                    .filter(|envelope| matches!(envelope.lane.target,
+                        AutomationTarget::MasterDevice { device_uid, .. } if removed.contains(&device_uid)))
+                    .count();
             let mappings = project
                 .midi_mappings
                 .iter()
@@ -1316,14 +1322,8 @@ fn limiter_conflicts(
                 .iter()
                 .chain(
                     track
-                        .clips
-                        .iter()
-                        .flat_map(|clip| clip.envelopes.iter().map(|envelope| &envelope.lane)),
-                )
-                .chain(
-                    track
-                        .session_slots
-                        .values()
+                        .all_clips()
+                        .chain(track.take_lanes.iter().map(|lane| &lane.take))
                         .flat_map(|clip| clip.envelopes.iter().map(|envelope| &envelope.lane)),
                 )
                 .filter(|lane| lane_targets_removed(lane.target, removed))
@@ -1701,6 +1701,33 @@ pub fn apply_master_variation(
 mod tests {
     use super::*;
 
+    #[test]
+    fn fixed_recipe_settings_are_applied_in_release_too() {
+        let mut checked = 0;
+        for recipe in MasteringRecipe::ALL {
+            let def = recipe.def();
+            let effects = recipe_effects(recipe);
+            for (index, module) in def.modules.iter().enumerate() {
+                for &(param, expected) in module.fixed {
+                    // Control defaults intentionally override fixed settings.
+                    if def.controls.iter().flat_map(|c| c.mappings).any(|mapping| {
+                        usize::from(mapping.module) == index && mapping.param == param
+                    }) {
+                        continue;
+                    }
+                    let actual = effects[index].param_values()[usize::from(param)];
+                    assert!(
+                        (actual - expected).abs() < 1e-4,
+                        "{} module {index}, param {param}: expected {expected}, got {actual}",
+                        def.name
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 0, "the fixture must cover fixed settings");
+    }
+
     fn sine_project(rate: u32) -> Project {
         let mut project = Project::new("recipe test", crate::Tempo::default());
         let mut track = crate::Track::new(1, "Synth", TrackKind::Midi);
@@ -2066,6 +2093,61 @@ mod tests {
             .is_err()
         );
         assert_eq!(project, before);
+    }
+
+    #[test]
+    fn master_limiter_preview_counts_session_and_dormant_take_envelopes() {
+        let mut project = sine_project(48_000);
+        project.tracks[0].kind = TrackKind::Audio;
+        let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        let uid = limiter.uid;
+        project.master.effects.push(limiter);
+        let envelope = crate::model::ClipEnvelope {
+            lane: crate::AutomationLane::new(AutomationTarget::MasterDevice {
+                device_uid: uid,
+                param: P::Ceiling as u16,
+            }),
+            loop_ticks: None,
+        };
+        let clip = crate::Clip {
+            id: 100,
+            start: crate::MusicalTime::ZERO,
+            duration: crate::MusicalTime::from_ticks(crate::PPQ),
+            kind: crate::ClipKind::Audio(crate::AudioClip::new("take.wav".into())),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: vec![envelope],
+            session_capture: None,
+            take_id: None,
+        };
+        project.tracks[0].session_slots.insert(1, clip.clone());
+        project.tracks[0].take_lanes.push(crate::model::TakeLane {
+            id: 101,
+            take: crate::Clip { id: 102, ..clip },
+            partial: false,
+        });
+        project
+            .clone()
+            .prepare_session()
+            .expect("valid session and audio take");
+        let plan = plan_recipe(
+            &project,
+            RecipeTarget::Master,
+            MasteringRecipe::CleanFinish,
+            true,
+        )
+        .unwrap();
+        assert_eq!(plan.affected_automation_lanes, 2);
+        let before = project.tracks[0].clone();
+        apply_recipe(
+            &mut project,
+            RecipeTarget::Master,
+            MasteringRecipe::CleanFinish,
+            true,
+        )
+        .unwrap();
+        assert_eq!(project.tracks[0], before, "references stay intact for undo");
     }
 
     #[test]
