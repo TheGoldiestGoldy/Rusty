@@ -379,14 +379,19 @@ impl Studio {
             }
             // One project key cannot play two versions. Keep the original
             // buffer when another voice is already using this path.
-            if referenced.contains(sample) && cache.slots.contains_key(sample)
-                && let Some(live) = cache.frames(sample, true)
-            {
-                if live != decoded {
-                    conflict = true;
-                    return None;
+            if referenced.contains(sample) && let Some(slot) = cache.slots.get(sample) {
+                let loading = matches!(slot, NativeSampleSlot::Loading(_));
+                if let Some(live) = cache.frames(sample, true) {
+                    // Waiting here can consume a completion before the normal
+                    // poll sees it. The running graph still needs that sample
+                    // even if the new zone is rejected or has no pitch.
+                    self.soundfont_rebuild_pending |= loading;
+                    if live != decoded {
+                        conflict = true;
+                        return None;
+                    }
+                    return Some(live);
                 }
-                return Some(live);
             }
             Some(decoded)
         }, rate, &existing);

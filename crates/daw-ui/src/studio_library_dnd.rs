@@ -1153,6 +1153,7 @@ struct DropEditorFocus {
     detail: Detail,
     master: Option<Option<u64>>,
     tracks: Vec<u64>,
+    piano_insertion: Option<i64>,
     selection: EditorSelection,
 }
 
@@ -1162,6 +1163,7 @@ impl DropEditorFocus {
             && self.detail == studio.detail
             && self.master == studio.master_focus
             && self.tracks == studio.selected_tracks
+            && self.piano_insertion == studio.piano_insertion
             && self.selection.track == studio.selected_track
             && self.selection.clip == studio.selected_clip
             && self.selection.clips == studio.arrangement_selection
@@ -3244,6 +3246,7 @@ impl Studio {
             detail: self.detail,
             master: self.master_focus,
             tracks: self.selected_tracks.clone(),
+            piano_insertion: self.piano_insertion,
             selection: self.editor_selection(),
         }
     }
@@ -3585,6 +3588,7 @@ impl Studio {
         if let Some(focus) = live_focus.filter(|_| preserve_focus) {
             self.selected_track = focus.selection.track;
             self.selected_tracks = focus.tracks;
+            self.piano_insertion = focus.piano_insertion;
             self.selected_clip = focus.selection.clip;
             self.arrangement_selection = focus.selection.clips;
             self.piano_selected = focus.selection.piano_note;
@@ -5730,6 +5734,111 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn astra4_rejected_zone_keeps_pending_base_playable_in_live_graph() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-pending-base-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("head.wav");
+        write_test_wav(&wav, 12_000, 48_000);
+        let sample = SampleRef::File { path: wav.clone() };
+        let mut studio = midi_drop_studio("pending base");
+        let mut track = Track::new(1, "Sampler", TrackKind::Midi);
+        let state = SamplerState { sample: Some(sample.clone()), ..Default::default() };
+        let root = state.root_note;
+        track.instrument = Some(BuiltinInstrument::sampler(state));
+        studio.project.tracks.push(track);
+        studio.native_samples.set_rate(48_000);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        studio.native_samples.slots.insert(sample.clone(), NativeSampleSlot::Loading(receiver));
+        let render = |graph: &mut daw_engine::AudioGraph| {
+            graph.note_on(Studio::track_midi_node(1).unwrap(), root, 112);
+            (0..8_192).map(|i| graph.render_frame(i)).collect::<Vec<_>>()
+        };
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        assert!(render(&mut graph).iter().all(|frame| *frame == StereoFrame::ZERO));
+        studio.soundfont_rebuild_pending = false;
+        // The loader finished after the graph was built, before the next UI poll.
+        let original = load_native_sample(&sample, 48_000).unwrap();
+        assert!(sender.send(Ok(original.clone())).is_ok());
+        write_test_tone(&wav, 12_000, 48_000, 220.0);
+        studio.sampler_ui.zone_picker_output = Some(wav.to_str().unwrap().as_bytes().to_vec());
+        studio.choose_sampler_zones(1);
+        assert!(sampler_zones(&studio, 1).is_empty());
+        assert!(studio.status.contains("different name"), "{}", studio.status);
+        studio.poll_native_samples(&eg_test_context());
+        assert!(Arc::ptr_eq(&studio.native_samples.ready(&sample).unwrap().frames, &original.frames));
+        assert!(studio.soundfont_rebuild_pending, "rejected addition lost the ready notification");
+        studio.soundfont_rebuild_pending = false;
+        graph = studio.compiled_graph_with_live(true).unwrap();
+        let frames = render(&mut graph);
+        assert_eq!(detected_note(&frames[1_024..], 48_000), Some(69), "live graph must play the original A4");
+        studio.poll_native_samples(&eg_test_context());
+        assert!(!studio.soundfont_rebuild_pending, "only one notification is needed");
+    }
+
+    #[test]
+    fn astra4_piano_ruler_click_while_classifying_retains_clip_and_paste_line() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-ruler-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("later.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Clip;
+        studio.select_arrangement_clip(1, 2, false, false);
+        studio.piano_zoom = 120.0;
+        studio.piano_snap = false;
+        for _ in 0..3 {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        }
+        studio.select_note(PianoNoteId { clip: 2, index: 0 }, false);
+        assert!(studio.piano_copy());
+        let output = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let ruler = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == EG_CARBON
+                && (rect.rect.height() - PIANO_RULER_H).abs() < 0.1
+                && rect.rect.width() > 500.0 => Some(rect.rect),
+            _ => None,
+        }).expect("visible pinned piano ruler");
+        let click = |offset: f32, studio: &mut Studio, frame: &mut eframe::Frame| {
+            let pos = Pos2::new(ruler.left() + PIANO_KEY_W + offset, ruler.center().y);
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = full_frame_step(&ctx, studio, frame,
+                    vec![egui::Event::PointerMoved(pos), event], Vec::new(), None);
+            }
+            let _ = full_frame_step(&ctx, studio, frame, Vec::new(), Vec::new(), None);
+        };
+        click(90.0, &mut studio, &mut frame);
+        let first = studio.piano_insertion.unwrap();
+        assert!(studio.piano_keyboard_focus);
+        let selection = studio.editor_selection();
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        click(210.0, &mut studio, &mut frame);
+        let chosen = studio.piano_insertion.unwrap();
+        assert_ne!(chosen, first);
+        assert_eq!(studio.editor_selection(), selection);
+        release.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        assert!(studio.project.tracks.iter().any(|t| clip_sources(t).contains(&wav)));
+        assert_eq!(studio.selected_clip, Some(2), "drop stole the current MIDI clip");
+        assert_eq!(studio.piano_insertion, Some(chosen));
+        assert_eq!(studio.editor_selection(), selection);
+        assert!(studio.piano_paste());
+        let ClipKind::Midi(notes) = &studio.piano_clip(2).unwrap().kind else { unreachable!() };
+        assert!(notes.notes.iter().any(|note| note.start.ticks() == chosen && note.pitch == 60));
+    }
+
+    #[test]
     fn astra3_warm_corrupt_zone_never_validates_against_live_base() {
         warm_zone_selection("corrupt");
     }
@@ -5758,6 +5867,7 @@ mod library_dnd_tests {
         }
         let old = studio.native_samples.frames(&sample, true).unwrap();
         assert_eq!(detected_note(&old, 48_000), Some(69));
+        studio.soundfont_rebuild_pending = false;
         let before = studio.project.clone();
         if case == "corrupt" {
             fs::write(&path, b"bad WAV, valid note name").unwrap();
@@ -5777,6 +5887,7 @@ mod library_dnd_tests {
             assert!(sampler_zones(&studio, track).is_empty(), "{case}: {}", studio.status);
             assert_eq!(studio.project, before);
             assert!(Arc::ptr_eq(&old, cached), "keep the base buffer alive");
+            assert!(!studio.soundfont_rebuild_pending, "already-ready conflicts need no rebuild");
             if case == "shared" {
                 assert!(studio.status.contains("different name"), "{}", studio.status);
             }
@@ -5894,6 +6005,8 @@ mod library_dnd_tests {
                 let note = *roll.notes.keys().next().unwrap();
                 studio.piano_selected = Some(note);
                 studio.piano_selection.insert(note);
+                // The first import clearing an old paste line is not a user click.
+                studio.piano_insertion = Some(PPQ);
             }
             let (entered, release) = inject_blocked_drop_classifier(&mut studio);
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![midi.clone()], None);
