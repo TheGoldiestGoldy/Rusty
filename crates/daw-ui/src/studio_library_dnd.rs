@@ -3973,14 +3973,19 @@ mod library_dnd_tests {
     fn mastering_recipe_gap_release_is_handled_by_enclosing_destination() {
         let ctx = eg_test_context();
         let pos = Pos2::new(30.0, 30.0);
-        for (recipe, kind) in [
-            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Master),
-            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Audio),
-            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Audio),
-            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Master),
-        ] {
+        let cases = [
+            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Master, true),
+            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Audio, false),
+            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Audio, true),
+            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Master, false),
+        ];
+        for (recipe, kind, expected_accept) in cases {
             let item = LibraryItem::MasteringRecipe(recipe);
-            let accepted = library_item_accepts(&item, Some(kind));
+            assert_eq!(
+                library_item_accepts(&item, Some(kind)),
+                expected_accept,
+                "explicit destination acceptance for {recipe:?} on {kind:?}"
+            );
             let mut gap_drops = Vec::new();
             let mut enclosing_drops = Vec::new();
             for pressed in [true, false] {
@@ -4015,13 +4020,99 @@ mod library_dnd_tests {
             assert_eq!(
                 enclosing_drops,
                 vec![item.clone()],
-                "enclosing channel destination receives recipe payload: {recipe:?} on {kind:?}"
+                "enclosing destination receives recipe payload: {recipe:?} on {kind:?}"
             );
-            assert_eq!(
-                library_item_accepts(&item, Some(kind)),
-                accepted,
-                "destination acceptance remains explicit: {recipe:?} on {kind:?}"
-            );
+            let expected_kinds: Vec<_> = daw_core::recipe_effects(recipe)
+                .into_iter()
+                .map(|effect| effect.kind)
+                .collect();
+            match (recipe, kind, expected_accept) {
+                (
+                    daw_core::MasteringRecipe::CleanFinish,
+                    TrackKind::Master,
+                    true,
+                ) => {
+                    let mut studio = Studio::with_sample_rate(48_000);
+                    studio.project.tracks.clear();
+                    studio.selected_track = None;
+                    studio.master_focus = None;
+                    studio.apply_master_drop(item);
+                    assert_eq!(
+                        studio
+                            .project
+                            .master
+                            .effects
+                            .iter()
+                            .map(|effect| effect.kind)
+                            .collect::<Vec<_>>(),
+                        expected_kinds,
+                        "master route applies CleanFinish to master inserts"
+                    );
+                    assert!(studio.project.tracks.is_empty());
+                }
+                (
+                    daw_core::MasteringRecipe::DrumGlue,
+                    TrackKind::Audio,
+                    true,
+                ) => {
+                    let mut studio = Studio::with_sample_rate(48_000);
+                    studio.project.tracks = vec![Track::new(1, "Bus", TrackKind::Audio)];
+                    studio.apply_library_drop(Some(1), item);
+                    assert_eq!(
+                        studio.project.tracks[0]
+                            .effects
+                            .iter()
+                            .map(|effect| effect.kind)
+                            .collect::<Vec<_>>(),
+                        expected_kinds,
+                        "bus route applies DrumGlue to the target track"
+                    );
+                    assert!(studio.project.master.effects.is_empty());
+                }
+                (
+                    daw_core::MasteringRecipe::CleanFinish,
+                    TrackKind::Audio,
+                    false,
+                ) => {
+                    let mut studio = Studio::with_sample_rate(48_000);
+                    studio.project.tracks = vec![Track::new(1, "Bus", TrackKind::Audio)];
+                    let before = studio.project.clone();
+                    studio.apply_library_drop(Some(1), item);
+                    assert_eq!(
+                        studio.project, before,
+                        "master recipe on an audio destination is refused without mutation"
+                    );
+                    assert!(
+                        studio
+                            .status
+                            .contains("master chains go on the master strip or its channel"),
+                        "{}",
+                        studio.status
+                    );
+                }
+                (
+                    daw_core::MasteringRecipe::DrumGlue,
+                    TrackKind::Master,
+                    false,
+                ) => {
+                    let mut studio = Studio::with_sample_rate(48_000);
+                    studio.project.tracks.clear();
+                    let before = studio.project.clone();
+                    studio.apply_master_drop(item);
+                    assert_eq!(
+                        studio.project, before,
+                        "bus recipe on master destination is refused without mutation"
+                    );
+                    assert!(
+                        studio
+                            .status
+                            .contains("bus chains go on an audio, midi or group track"),
+                        "{}",
+                        studio.status
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -10374,12 +10465,42 @@ mod library_dnd_tests {
                         .recv_timeout(Duration::from_secs(2))
                         .expect("initial X decoder entered");
                 }
+                let started_before = Arc::clone(
+                    &studio
+                        .library
+                        .pad_load
+                        .pending
+                        .as_ref()
+                        .expect("initial pending X")
+                        .started,
+                );
                 request_origin(
                     &mut studio,
                     final_origin,
                     &entered_rx,
                     &release_tx,
                 );
+                let pending_after = studio
+                    .library
+                    .pad_load
+                    .pending
+                    .as_ref()
+                    .expect("coalesced pending X");
+                assert!(
+                    !pending_after.started.load(std::sync::atomic::Ordering::Acquire),
+                    "{tag}: coalesced decode waits behind the blocked worker"
+                );
+                if queued {
+                    assert!(
+                        Arc::ptr_eq(&started_before, &pending_after.started),
+                        "{tag}: queued coalescing must mutate the existing not-started pending job"
+                    );
+                } else {
+                    assert!(
+                        !Arc::ptr_eq(&started_before, &pending_after.started),
+                        "{tag}: started coalescing must cancel and re-enqueue with a fresh pending Arc"
+                    );
+                }
                 if queued {
                     // Release the canceled dummy; the coalesced queued X job
                     // is next and starts from its own decoder barrier.
@@ -10448,153 +10569,489 @@ mod library_dnd_tests {
         }
     }
 
-    #[test]
-    #[ignore = "blocked on reserved studio.rs/studio_history.rs atomic programmatic history boundary; run --ignored to reproduce combined pad+recipe undo"]
-    fn async_pad_commit_and_recipe_confirm_are_separate_undo_steps() {
+    fn full_frame_raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1600.0, 1000.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn run_pad_recipe_frame_case(pad_ready_before_press: bool, early_midi: bool) {
         let ctx = eg_test_context();
-        for pad_ready_before_press in [false, true] {
-            let tag = if pad_ready_before_press {
-                "frame-history-held"
-            } else {
-                "frame-history-release"
-            };
-            let (mut studio, track, dir) = drum_rack_studio(tag);
-            let old_kick = dir.join("old-kick.wav");
-            let new_path = dir.join("frame-new.wav");
-            write_test_wav(&old_kick, 2_400, 48_000);
-            write_test_wav(&new_path, 2_400, 48_000);
-            let old_ref = SampleRef::File {
-                path: old_kick.clone(),
-            };
-            let new_ref = SampleRef::File {
-                path: new_path.clone(),
-            };
-            studio.view = View::Arrangement;
-            studio.detail = Detail::Channel;
-            studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
-            studio.history = ProjectHistory::new(&studio.project);
-            let baseline_selection = studio.editor_selection();
-            studio.history.observe(&mut studio.project, baseline_selection, false);
-            studio.library.hot_swap = Some(HotSwapTarget::Pad {
-                track,
-                bank: daw_core::drum_rack::DrumBank::A,
-                pad: 3,
-            });
-            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
-                barrier_pad_worker();
-            studio.library.pad_load.worker = Some(pad_worker);
-            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_path.clone())));
-            pad_entered_rx
-                .recv_timeout(Duration::from_secs(2))
-                .expect("armed pad decoder entered");
-            studio.request_recipe(daw_core::MasteringRecipe::CleanFinish, None);
-            assert!(
-                matches!(
-                    studio.mastering.pending,
-                    Some(PendingMasteringApply::Recipe { .. })
-                ),
-                "existing master chain must open recipe preview"
+        let tag = format!(
+            "frame-{}-{}",
+            if pad_ready_before_press { "press" } else { "release" },
+            if early_midi { "midi" } else { "plain" }
+        );
+        let (mut studio, track, dir) = drum_rack_studio(&tag);
+        let old_kick = dir.join("old-kick.wav");
+        let new_path = dir.join("frame-new.wav");
+        write_test_wav(&old_kick, 2_400, 48_000);
+        write_test_wav(&new_path, 2_400, 48_000);
+        let old_ref = SampleRef::File {
+            path: old_kick.clone(),
+        };
+        let new_ref = SampleRef::File {
+            path: new_path.clone(),
+        };
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Channel;
+        studio.project.master.volume = 1.0;
+        studio
+            .project
+            .master
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        let mut midi_tx = None;
+        if early_midi {
+            studio.midi_ports.insert(
+                "Virtual".into(),
+                MidiPortSetting {
+                    remote: true,
+                    ..Default::default()
+                },
             );
-            let before_master = studio.project.master.clone();
-            let mut frame = eframe::Frame::_new_kittest();
-            let raw = |events: Vec<egui::Event>| egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
-                events,
-                ..Default::default()
-            };
-            let mut button_pos = None;
-            let mut preview_texts = Vec::new();
-            for _ in 0..3 {
-                let preview = ctx.run(raw(Vec::new()), |ctx| {
-                    eframe::App::update(&mut studio, ctx, &mut frame)
-                });
-                for shape in &preview.shapes {
-                    if let egui::epaint::Shape::Text(text) = &shape.shape {
-                        preview_texts.push(text.galley.text().to_owned());
-                        if button_pos.is_none()
-                            && text.galley.text().contains("append chain")
-                        {
-                            button_pos = Some(text.pos + text.galley.size() / 2.0);
-                        }
-                    }
-                }
-                if button_pos.is_some() {
+            studio.project.midi_mappings.push(MidiMapping {
+                port: "Virtual".into(),
+                channel: None,
+                control: MidiControl::Cc(7),
+                mode: MidiLearnMode::Absolute,
+                min: 0.0,
+                max: 1.0,
+                takeover: MidiTakeover::Jump,
+                target: MidiTarget::Param(AutomationTarget::MasterVolume),
+            });
+            let (tx, rx) = std::sync::mpsc::channel::<RoutedMidi>();
+            studio.midi_receivers.push(("Virtual".into(), rx));
+            midi_tx = Some(tx);
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        let baseline_selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, baseline_selection, false);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_path.clone())));
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("armed pad decoder entered");
+        studio.request_recipe(daw_core::MasteringRecipe::CleanFinish, None);
+        assert!(
+            matches!(
+                studio.mastering.pending,
+                Some(PendingMasteringApply::Recipe { .. })
+            ),
+            "existing master chain must open recipe preview"
+        );
+        let before_master = studio.project.master.clone();
+        let recipe_kinds: Vec<_> = daw_core::recipe_effects(
+            daw_core::MasteringRecipe::CleanFinish,
+        )
+        .into_iter()
+        .map(|effect| effect.kind)
+        .collect();
+        let expected_kinds: Vec<_> = before_master
+            .effects
+            .iter()
+            .map(|effect| effect.kind)
+            .chain(recipe_kinds)
+            .collect();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut button_pos = None;
+        for _ in 0..3 {
+            let preview = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            for shape in &preview.shapes {
+                if let egui::epaint::Shape::Text(text) = &shape.shape
+                    && text.galley.text().contains("append chain")
+                {
+                    button_pos = Some(text.pos + text.galley.size() / 2.0);
                     break;
                 }
             }
-            let button_pos = button_pos.unwrap_or_else(|| {
-                panic!("append chain button text in recipe preview: {preview_texts:?}")
-            });
-            if pad_ready_before_press {
-                pad_release_tx.send(()).unwrap();
-                pad_done_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("pad decode result delivered before press frame");
+            if button_pos.is_some() {
+                break;
             }
-            let _ = ctx.run(
-                raw(vec![
-                    egui::Event::PointerMoved(button_pos),
-                    egui::Event::PointerButton {
-                        pos: button_pos,
-                        button: egui::PointerButton::Primary,
-                        pressed: true,
-                        modifiers: egui::Modifiers::NONE,
+        }
+        let button_pos = button_pos.expect("append chain button text in recipe preview");
+        let send_midi = |tx: &Option<std::sync::mpsc::Sender<RoutedMidi>>| {
+            if let Some(tx) = tx {
+                tx.send(RoutedMidi {
+                    port: std::sync::Arc::from("Virtual"),
+                    event: MidiInputEvent::ControlChange {
+                        channel: 0,
+                        controller: 7,
+                        value: 127,
                     },
-                ]),
-                |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
-            );
-            assert!(
-                studio.mastering.pending.is_some(),
-                "confirm button must not apply on press"
-            );
-            if !pad_ready_before_press {
-                pad_release_tx.send(()).unwrap();
-                pad_done_rx
-                    .recv_timeout(Duration::from_secs(2))
-                    .expect("pad decode result delivered before release frame");
+                    time_ns: 0,
+                    node: None,
+                    delivered: false,
+                })
+                .unwrap();
             }
-            let _ = ctx.run(
-                raw(vec![egui::Event::PointerButton {
+        };
+        if pad_ready_before_press {
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("pad decode result delivered before press frame");
+            send_midi(&midi_tx);
+        }
+        let _ = ctx.run(
+            full_frame_raw(vec![
+                egui::Event::PointerMoved(button_pos),
+                egui::Event::PointerButton {
                     pos: button_pos,
                     button: egui::PointerButton::Primary,
-                    pressed: false,
+                    pressed: true,
                     modifiers: egui::Modifiers::NONE,
-                }]),
-                |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+                },
+            ]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        assert!(
+            studio.mastering.pending.is_some(),
+            "confirm button must not apply on press"
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(if pad_ready_before_press {
+                new_ref.clone()
+            } else {
+                old_ref.clone()
+            }),
+            "pad state after press frame"
+        );
+        if early_midi {
+            assert_eq!(
+                studio.project.master.volume,
+                if pad_ready_before_press { 4.0 } else { 1.0 },
+                "MIDI edit timing after press frame"
             );
-            let _ = ctx.run(raw(Vec::new()), |ctx| {
+        }
+        if !pad_ready_before_press {
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("pad decode result delivered before release frame");
+            send_midi(&midi_tx);
+        }
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: button_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert!(
+            studio.mastering.pending.is_none(),
+            "release frame should confirm recipe"
+        );
+        assert_eq!(
+            studio
+                .project
+                .master
+                .effects
+                .iter()
+                .map(|effect| effect.kind)
+                .collect::<Vec<_>>(),
+            expected_kinds,
+            "exact recipe append order"
+        );
+        assert_eq!(
+            studio.project.master.effects[..before_master.effects.len()],
+            before_master.effects[..],
+            "existing master effect preserved at prefix"
+        );
+        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        if early_midi {
+            assert_eq!(studio.project.master.volume, 4.0);
+        }
+        let after_master = studio.project.master.clone();
+        if early_midi {
+            assert_eq!(
+                studio.history.undo_len(),
+                3,
+                "MIDI edit, pad commit and recipe must be separate undo steps"
+            );
+            studio.history_step(false);
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            studio.history_step(false);
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            studio.history_step(false);
+            assert_eq!(studio.project.master.volume, 1.0);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            studio.history_step(true);
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            studio.history_step(true);
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            studio.history_step(true);
+            assert_eq!(studio.project.master, after_master);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        } else {
+            assert_eq!(
+                studio.history.undo_len(),
+                2,
+                "pad commit and recipe must be separate undo steps"
+            );
+            studio.history_step(false);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(studio.project.master.volume, 1.0);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            studio.history_step(false);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            studio.history_step(true);
+            assert_eq!(studio.project.master.effects, before_master.effects);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            studio.history_step(true);
+            assert_eq!(studio.project.master, after_master);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        }
+        drop(midi_tx);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn run_active_master_drag_case(return_to_origin: bool) {
+        let ctx = eg_test_context();
+        let tag = if return_to_origin {
+            "frame-drag-origin"
+        } else {
+            "frame-drag-changed"
+        };
+        let (mut studio, track, dir) = drum_rack_studio(tag);
+        let old_kick = dir.join("old-kick.wav");
+        let new_path = dir.join("frame-drag-new.wav");
+        write_test_wav(&old_kick, 2_400, 48_000);
+        write_test_wav(&new_path, 2_400, 48_000);
+        let old_ref = SampleRef::File {
+            path: old_kick.clone(),
+        };
+        let new_ref = SampleRef::File {
+            path: new_path.clone(),
+        };
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Mixer;
+        studio.project.master.volume = 1.5;
+        studio.history = ProjectHistory::new(&studio.project);
+        let baseline_selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, baseline_selection, false);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_path.clone())));
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("armed pad decoder entered");
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut fader_slot = None;
+        for _ in 0..3 {
+            let output = ctx.run(full_frame_raw(Vec::new()), |ctx| {
                 eframe::App::update(&mut studio, ctx, &mut frame)
             });
-            assert!(
-                studio.mastering.pending.is_none(),
-                "release frame should confirm recipe"
-            );
-            assert_ne!(
-                studio.project.master.effects,
-                before_master.effects,
-                "recipe chain should be appended"
-            );
-            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
-
-            studio.history_step(false);
-            assert_eq!(
-                studio.project.master.effects, before_master.effects,
-                "first undo removes the recipe chain"
-            );
-            assert_eq!(
-                pad_sample(&studio, track, 3),
-                Some(new_ref.clone()),
-                "first undo keeps the async pad sample"
-            );
-            studio.history_step(false);
-            assert_eq!(
-                pad_sample(&studio, track, 3),
-                Some(old_ref),
-                "second undo restores the old pad sample"
-            );
-            drop(pad_release_tx);
-            let _ = fs::remove_dir_all(dir);
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text().contains("LEVEL · PEAK") =>
+                {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            });
+            let Some(label) = label else { continue };
+            let mut candidates: Vec<Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.rect.width() >= 3.0
+                            && rect.rect.width() <= 5.0
+                            && rect.rect.height() >= 60.0
+                            && rect.rect.top() > label.y
+                            && rect.rect.center().x < label.x =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                (label.x - a.center().x)
+                    .abs()
+                    .partial_cmp(&(label.x - b.center().x).abs())
+                    .unwrap()
+            });
+            if let Some(slot) = candidates.into_iter().next() {
+                fader_slot = Some(slot);
+                break;
+            }
         }
+        let slot = fader_slot.expect("master level fader slot");
+        let center = slot.center();
+        let press_frame = ctx.run(
+            full_frame_raw(vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        drop(press_frame);
+        assert_eq!(studio.project.master.volume, 1.5);
+        let drag_pos = Pos2::new(center.x, center.y + 30.0);
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerMoved(drag_pos)]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let dragged_volume = studio.project.master.volume;
+        assert!(
+            dragged_volume < 1.5 && dragged_volume > 0.5,
+            "live master drag changed level: {dragged_volume}"
+        );
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("pad decode result delivered during active drag");
+        let frame_c_events = if return_to_origin {
+            vec![egui::Event::PointerMoved(Pos2::new(center.x, center.y - 20.0))]
+        } else {
+            Vec::new()
+        };
+        let _ = ctx.run(full_frame_raw(frame_c_events), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        if return_to_origin {
+            assert_eq!(studio.project.master.volume, 1.5);
+        } else {
+            assert_eq!(studio.project.master.volume, dragged_volume);
+        }
+        let release_pos = if return_to_origin {
+            Pos2::new(center.x, center.y - 20.0)
+        } else {
+            drag_pos
+        };
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: release_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        if return_to_origin {
+            assert_eq!(studio.project.master.volume, 1.5);
+            assert_eq!(
+                studio.history.undo_len(),
+                1,
+                "net-zero drag must not swallow or duplicate the pad entry"
+            );
+            studio.history_step(false);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            assert_eq!(studio.project.master.volume, 1.5);
+            studio.history_step(true);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            assert_eq!(studio.project.master.volume, 1.5);
+        } else {
+            assert_eq!(studio.project.master.volume, dragged_volume);
+            assert_eq!(
+                studio.history.undo_len(),
+                2,
+                "active fader drag and pad commit must be independent undo entries"
+            );
+            studio.history_step(false);
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(old_ref.clone()),
+                "first undo restores pad"
+            );
+            assert_eq!(
+                studio.project.master.volume, dragged_volume,
+                "first undo preserves the active drag's final level"
+            );
+            studio.history_step(false);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            assert_eq!(studio.project.master.volume, 1.5);
+            studio.history_step(true);
+            assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+            assert_eq!(studio.project.master.volume, dragged_volume);
+            studio.history_step(true);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+            assert_eq!(studio.project.master.volume, dragged_volume);
+        }
+        drop(pad_release_tx);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs robust transaction semantics for pad+recipe release frame"]
+    fn async_pad_commit_and_recipe_release_frame_are_separate_undo_steps() {
+        run_pad_recipe_frame_case(false, false);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs robust transaction semantics for pad+recipe pointer-held press frame"]
+    fn async_pad_commit_and_recipe_pointer_press_frame_are_separate_undo_steps() {
+        run_pad_recipe_frame_case(true, false);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs active-gesture transaction separation for master fader drag"]
+    fn active_master_level_drag_keeps_pad_undo_independent() {
+        run_active_master_drag_case(false);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs active-gesture transaction separation for net-zero master drag"]
+    fn active_master_level_drag_returning_to_origin_does_not_swallow_pad_undo() {
+        run_active_master_drag_case(true);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs + studio_midi_map.rs discrete transaction boundary before pad/recipe"]
+    fn same_frame_discrete_midi_edit_pad_and_recipe_release_frame_are_separate_undo_steps() {
+        run_pad_recipe_frame_case(false, true);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs + studio_midi_map.rs discrete transaction boundary before pad/recipe"]
+    fn same_frame_discrete_midi_edit_pad_and_recipe_pointer_press_frame_are_separate_undo_steps() {
+        run_pad_recipe_frame_case(true, true);
     }
 
     #[test]
