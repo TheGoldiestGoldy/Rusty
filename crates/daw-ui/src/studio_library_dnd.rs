@@ -3970,6 +3970,62 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn mastering_recipe_gap_release_is_handled_by_enclosing_destination() {
+        let ctx = eg_test_context();
+        let pos = Pos2::new(30.0, 30.0);
+        for (recipe, kind) in [
+            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Master),
+            (daw_core::MasteringRecipe::CleanFinish, TrackKind::Audio),
+            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Audio),
+            (daw_core::MasteringRecipe::DrumGlue, TrackKind::Master),
+        ] {
+            let item = LibraryItem::MasteringRecipe(recipe);
+            let accepted = library_item_accepts(&item, Some(kind));
+            let mut gap_drops = Vec::new();
+            let mut enclosing_drops = Vec::new();
+            for pressed in [true, false] {
+                let input = egui::RawInput {
+                    events: vec![egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if pressed {
+                            egui::DragAndDrop::set_payload(ctx, item.clone());
+                        }
+                        let gap = Rect::from_center_size(pos, Vec2::new(20.0, 16.0));
+                        if let Some(drop) = library_effect_drop_on(ui, gap) {
+                            gap_drops.push(drop);
+                        }
+                        if let Some(drop) = library_drop_on(ui, ui.max_rect(), Some(kind)) {
+                            enclosing_drops.push(drop);
+                        }
+                    });
+                });
+            }
+            assert!(
+                gap_drops.is_empty(),
+                "recipe gap must not consume the release: {recipe:?} on {kind:?}"
+            );
+            assert_eq!(
+                enclosing_drops,
+                vec![item.clone()],
+                "enclosing channel destination receives recipe payload: {recipe:?} on {kind:?}"
+            );
+            assert_eq!(
+                library_item_accepts(&item, Some(kind)),
+                accepted,
+                "destination acceptance remains explicit: {recipe:?} on {kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn library_items_only_drop_where_they_fit() {
         let piano = PRESETS[0];
         let fx = LibraryItem::Effect(BuiltinEffectKind::Eq3);
@@ -6969,6 +7025,7 @@ mod library_dnd_tests {
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
             let a_ref = a_ref(&dir);
+            let os_label = a_ref.label();
             assert!(matches!(
                 studio.request_pad_sample_swap(
                     track,
@@ -7004,6 +7061,14 @@ mod library_dnd_tests {
                 studio.drum_ui.selected_pad, 3,
                 "coalesced OS drop selects pad A3"
             );
+            assert!(
+                studio.status.contains(&format!(
+                    "pad 04 now plays {os_label} · undo restores the previous sample"
+                )),
+                "OS-latest coalescing completion copy: {}",
+                studio.status
+            );
+            assert!(!studio.status.contains("hot-swapped pad"), "{}", studio.status);
             let _ = fs::remove_dir_all(dir);
         }
 
@@ -7027,6 +7092,7 @@ mod library_dnd_tests {
                 .expect("OS A decoder entered");
             studio.drum_ui.selected_pad = 4;
             let a_ref = a_ref(&dir);
+            let unarmed_label = a_ref.label();
             assert!(matches!(
                 studio.request_pad_sample_swap(
                     track,
@@ -7054,6 +7120,15 @@ mod library_dnd_tests {
                 studio.drum_ui.selected_pad, 4,
                 "newer Library activation preserves the user's A4 selection"
             );
+            assert!(
+                studio.status.contains(
+                    "loaded into pad 04 · undo restores the previous sample"
+                ),
+                "unarmed-Library-latest coalescing completion copy: {}",
+                studio.status
+            );
+            assert!(!studio.status.contains("hot-swapped pad"), "{}", studio.status);
+            assert!(!studio.status.contains(&unarmed_label), "{}", studio.status);
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -7651,6 +7726,15 @@ mod library_dnd_tests {
                 && studio.library.pad_load.pending.is_none()
         });
         assert_eq!(studio.drum_ui.selected_pad, 3);
+        let queued_label = a_ref.label();
+        assert!(
+            studio.status.contains(&format!(
+                "pad 04 now plays {queued_label} · undo restores the previous sample"
+            )),
+            "queued OS-latest coalescing completion copy: {}",
+            studio.status
+        );
+        assert!(!studio.status.contains("hot-swapped pad"), "{}", studio.status);
         assert_eq!(pad_sample(&studio, track, 5), Some(SampleRef::File { path: dir.join("old-hit.wav") }));
         let _ = fs::remove_dir_all(dir);
     }
@@ -9446,6 +9530,7 @@ mod library_dnd_tests {
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
             let x_ref = SampleRef::File { path: x.clone() };
+            let x_label = x_ref.label();
             let old_kick = SampleRef::File {
                 path: dir.join("old-kick.wav"),
             };
@@ -9527,6 +9612,16 @@ mod library_dnd_tests {
                         pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
                         Some(x_ref.clone())
                     );
+                    assert!(
+                        studio.status.contains(
+                            "hot-swapped pad 04 · undo restores the previous sample"
+                        ),
+                        "armed-Library-latest completion copy: {}",
+                        studio.status
+                    );
+                    assert!(!studio.status.contains("now plays"), "{}", studio.status);
+                    assert!(!studio.status.contains(&x_label), "{}", studio.status);
+                    assert!(!studio.status.contains("loaded into pad"), "{}", studio.status);
                     release_tx.send(()).unwrap();
                     wait_drop_classifier_idle(&mut studio, &ctx);
                     assert_eq!(studio.library.pad_load.drop_classify.outstanding, 0);
@@ -9596,6 +9691,16 @@ mod library_dnd_tests {
                 studio.drum_ui.selected_pad, 4,
                 "all three schedules preserve A4 while updating A3"
             );
+            assert!(
+                studio.status.contains(
+                    "hot-swapped pad 04 · undo restores the previous sample"
+                ),
+                "armed-Library-latest completion copy ({schedule}): {}",
+                studio.status
+            );
+            assert!(!studio.status.contains("now plays"), "{}", studio.status);
+            assert!(!studio.status.contains(&x_label), "{}", studio.status);
+            assert!(!studio.status.contains("loaded into pad"), "{}", studio.status);
             assert!(studio.library.pad_load.context_pins.is_empty());
             assert!(studio.library.pad_load.active_pad_gestures.is_empty());
             drop(release_tx);
@@ -10171,6 +10276,322 @@ mod library_dnd_tests {
             assert!(!studio.status.contains("hot-swapped"), "{}", studio.status);
             assert!(!studio.status.contains("now plays"), "{}", studio.status);
             assert!(!studio.status.contains(&label), "{}", studio.status);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn identical_coalescing_origin_changes_assert_completion_copy() {
+        let ctx = eg_test_context();
+        let pairs = [
+            ("os", "armed"),
+            ("os", "unarmed"),
+            ("armed", "unarmed"),
+            ("unarmed", "armed"),
+            ("armed", "os"),
+            ("unarmed", "os"),
+        ];
+        for queued in [false, true] {
+            for (initial_origin, final_origin) in pairs {
+                let tag = format!(
+                    "coalesce-origin-{}-{}-{}",
+                    if queued { "queued" } else { "started" },
+                    initial_origin,
+                    final_origin
+                );
+                let (mut studio, track, dir) = drum_rack_studio(&tag);
+                let x = dir.join("origin-x.wav");
+                let dummy = dir.join("origin-dummy.wav");
+                write_test_wav(&x, 2_400, 48_000);
+                write_test_wav(&dummy, 2_400, 48_000);
+                prepare_pad_drop_ui(&mut studio, track);
+                studio.drum_ui.selected_pad = 3;
+                let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                    barrier_pad_worker();
+                studio.library.pad_load.worker = Some(pad_worker);
+                let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+                let x_ref = SampleRef::File { path: x.clone() };
+                let x_label = x_ref.label();
+
+                let request_origin = |studio: &mut Studio,
+                                      origin: &str,
+                                      classifier: &std::sync::mpsc::Receiver<PathBuf>,
+                                      release: &std::sync::mpsc::Sender<()>| {
+                    match origin {
+                        "os" => {
+                            send_drop_at(studio, &ctx, Pos2::new(30.0, 20.0), x.clone());
+                            assert_eq!(
+                                classifier.recv_timeout(Duration::from_secs(2)).unwrap(),
+                                x
+                            );
+                            release.send(()).unwrap();
+                            wait_drop_classifier_idle(studio, &ctx);
+                        }
+                        "armed" => {
+                            studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                                track,
+                                bank: daw_core::drum_rack::DrumBank::A,
+                                pad: 3,
+                            });
+                            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(
+                                x.clone()
+                            )));
+                        }
+                        "unarmed" => {
+                            studio.library.hot_swap = None;
+                            studio.drum_ui.selected_pad = 3;
+                            studio.activate_library_item(LibraryItem::Sample(x.clone()));
+                        }
+                        _ => unreachable!(),
+                    }
+                };
+
+                if queued {
+                    assert!(matches!(
+                        studio.request_pad_sample_swap(
+                            track,
+                            daw_core::drum_rack::DrumBank::A,
+                            5,
+                            SampleRef::File { path: dummy },
+                            false,
+                        ),
+                        PadSwapOutcome::Pending
+                    ));
+                    pad_entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("dummy decoder entered");
+                    assert!(studio.library.pad_load.pending.is_some());
+                }
+                request_origin(
+                    &mut studio,
+                    initial_origin,
+                    &entered_rx,
+                    &release_tx,
+                );
+                if !queued {
+                    pad_entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("initial X decoder entered");
+                }
+                request_origin(
+                    &mut studio,
+                    final_origin,
+                    &entered_rx,
+                    &release_tx,
+                );
+                if queued {
+                    // Release the canceled dummy; the coalesced queued X job
+                    // is next and starts from its own decoder barrier.
+                    pad_release_tx.send(()).unwrap();
+                    pad_entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("coalesced queued X decoder entered");
+                } else {
+                    // Release the canceled initial X; the restarted latest-origin
+                    // job enters next.
+                    pad_release_tx.send(()).unwrap();
+                    pad_entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("restarted coalesced X decoder entered");
+                }
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("coalesced X decode result delivered");
+                pump_pad_load(&mut studio, &ctx, |studio| {
+                    pad_sample(studio, track, 3) == Some(x_ref.clone())
+                        && studio.library.pad_load.pending.is_none()
+                });
+                match final_origin {
+                    "os" => {
+                        assert!(
+                            studio.status.contains(&format!(
+                                "pad 04 now plays {x_label} · undo restores the previous sample"
+                            )),
+                            "{tag}: OS completion copy: {}",
+                            studio.status
+                        );
+                        assert!(!studio.status.contains("hot-swapped pad"), "{tag}: {}", studio.status);
+                        assert!(!studio.status.contains("loaded into pad"), "{tag}: {}", studio.status);
+                    }
+                    "armed" => {
+                        assert!(
+                            studio.status.contains(
+                                "hot-swapped pad 04 · undo restores the previous sample"
+                            ),
+                            "{tag}: armed Library completion copy: {}",
+                            studio.status
+                        );
+                        assert!(!studio.status.contains("now plays"), "{tag}: {}", studio.status);
+                        assert!(!studio.status.contains(&x_label), "{tag}: {}", studio.status);
+                        assert!(!studio.status.contains("loaded into pad"), "{tag}: {}", studio.status);
+                    }
+                    "unarmed" => {
+                        assert!(
+                            studio.status.contains(
+                                "loaded into pad 04 · undo restores the previous sample"
+                            ),
+                            "{tag}: unarmed Library completion copy: {}",
+                            studio.status
+                        );
+                        assert!(!studio.status.contains("now plays"), "{tag}: {}", studio.status);
+                        assert!(!studio.status.contains("hot-swapped"), "{tag}: {}", studio.status);
+                        assert!(!studio.status.contains(&x_label), "{tag}: {}", studio.status);
+                    }
+                    _ => unreachable!(),
+                }
+                drop(release_tx);
+                drop(pad_release_tx);
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio.rs/studio_history.rs atomic programmatic history boundary; run --ignored to reproduce combined pad+recipe undo"]
+    fn async_pad_commit_and_recipe_confirm_are_separate_undo_steps() {
+        let ctx = eg_test_context();
+        for pad_ready_before_press in [false, true] {
+            let tag = if pad_ready_before_press {
+                "frame-history-held"
+            } else {
+                "frame-history-release"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let old_kick = dir.join("old-kick.wav");
+            let new_path = dir.join("frame-new.wav");
+            write_test_wav(&old_kick, 2_400, 48_000);
+            write_test_wav(&new_path, 2_400, 48_000);
+            let old_ref = SampleRef::File {
+                path: old_kick.clone(),
+            };
+            let new_ref = SampleRef::File {
+                path: new_path.clone(),
+            };
+            studio.view = View::Arrangement;
+            studio.detail = Detail::Channel;
+            studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+            studio.history = ProjectHistory::new(&studio.project);
+            let baseline_selection = studio.editor_selection();
+            studio.history.observe(&mut studio.project, baseline_selection, false);
+            studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                track,
+                bank: daw_core::drum_rack::DrumBank::A,
+                pad: 3,
+            });
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_path.clone())));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("armed pad decoder entered");
+            studio.request_recipe(daw_core::MasteringRecipe::CleanFinish, None);
+            assert!(
+                matches!(
+                    studio.mastering.pending,
+                    Some(PendingMasteringApply::Recipe { .. })
+                ),
+                "existing master chain must open recipe preview"
+            );
+            let before_master = studio.project.master.clone();
+            let mut frame = eframe::Frame::_new_kittest();
+            let raw = |events: Vec<egui::Event>| egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1600.0, 1000.0))),
+                events,
+                ..Default::default()
+            };
+            let mut button_pos = None;
+            let mut preview_texts = Vec::new();
+            for _ in 0..3 {
+                let preview = ctx.run(raw(Vec::new()), |ctx| {
+                    eframe::App::update(&mut studio, ctx, &mut frame)
+                });
+                for shape in &preview.shapes {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        preview_texts.push(text.galley.text().to_owned());
+                        if button_pos.is_none()
+                            && text.galley.text().contains("append chain")
+                        {
+                            button_pos = Some(text.pos + text.galley.size() / 2.0);
+                        }
+                    }
+                }
+                if button_pos.is_some() {
+                    break;
+                }
+            }
+            let button_pos = button_pos.unwrap_or_else(|| {
+                panic!("append chain button text in recipe preview: {preview_texts:?}")
+            });
+            if pad_ready_before_press {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("pad decode result delivered before press frame");
+            }
+            let _ = ctx.run(
+                raw(vec![
+                    egui::Event::PointerMoved(button_pos),
+                    egui::Event::PointerButton {
+                        pos: button_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]),
+                |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+            );
+            assert!(
+                studio.mastering.pending.is_some(),
+                "confirm button must not apply on press"
+            );
+            if !pad_ready_before_press {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("pad decode result delivered before release frame");
+            }
+            let _ = ctx.run(
+                raw(vec![egui::Event::PointerButton {
+                    pos: button_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]),
+                |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+            );
+            let _ = ctx.run(raw(Vec::new()), |ctx| {
+                eframe::App::update(&mut studio, ctx, &mut frame)
+            });
+            assert!(
+                studio.mastering.pending.is_none(),
+                "release frame should confirm recipe"
+            );
+            assert_ne!(
+                studio.project.master.effects,
+                before_master.effects,
+                "recipe chain should be appended"
+            );
+            assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+
+            studio.history_step(false);
+            assert_eq!(
+                studio.project.master.effects, before_master.effects,
+                "first undo removes the recipe chain"
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(new_ref.clone()),
+                "first undo keeps the async pad sample"
+            );
+            studio.history_step(false);
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(old_ref),
+                "second undo restores the old pad sample"
+            );
             drop(pad_release_tx);
             let _ = fs::remove_dir_all(dir);
         }
