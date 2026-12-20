@@ -512,6 +512,8 @@ enum LibraryItem {
     FactoryInstrument(String, String, String),
     /// A factory drum kit: pack id and kit index.
     FactoryKit(String, usize),
+    /// A one-drop mastering or bus chain from the Mixing/Mastering Library.
+    MasteringRecipe(daw_core::MasteringRecipe),
 }
 
 impl LibraryItem {
@@ -530,6 +532,11 @@ impl LibraryItem {
             Self::FactorySample(_, _, path) => file(path),
             Self::FactoryInstrument(_, _, name) => name.clone(),
             Self::FactoryKit(pack, kit) => format!("{pack} kit {}", kit + 1),
+            Self::MasteringRecipe(recipe) => format!(
+                "{} → {}",
+                recipe.def().name,
+                recipe.destination().label()
+            ),
         }
     }
 }
@@ -558,6 +565,8 @@ fn library_item_accepts(item: &LibraryItem, kind: Option<TrackKind>) -> bool {
         (LibraryItem::FactorySample(..), _) => false,
         (LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..), Some(TrackKind::Midi) | None) => true,
         (LibraryItem::FactoryInstrument(..) | LibraryItem::FactoryKit(..), _) => false,
+        (LibraryItem::MasteringRecipe(recipe), Some(kind)) => recipe.destination().accepts(kind),
+        (LibraryItem::MasteringRecipe(_), None) => false,
     }
 }
 
@@ -599,10 +608,12 @@ fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<Result<LibraryIte
     // These items use the enclosing track target even when released over an audio effect gap.
     if matches!(&*item,
         LibraryItem::MidiEffect(_) | LibraryItem::Midi(_) | LibraryItem::Sample(_) | LibraryItem::FactorySample(..))
+        || matches!(&*item, LibraryItem::MasteringRecipe(_))
     {
         return None;
     }
     let fits = matches!(&*item, LibraryItem::Effect(_))
+        || matches!(&*item, LibraryItem::MasteringRecipe(recipe) if recipe.destination().accepts(TrackKind::Master))
         || matches!(&*item, LibraryItem::Plugin(path) if live_plugin_format(path).is_some());
     let item = library_drop_payload_on(ui, rect, &item, fits)?;
     // A rejection belongs to the gap as well. Don't forward it to the
@@ -1327,6 +1338,14 @@ impl Studio {
                 LibraryItem::Plugin(_) if kind == Some(TrackKind::Master) => {
                     "the master takes built-in effects. put plug-ins on a return or group.".into()
                 }
+                LibraryItem::MasteringRecipe(recipe) => match recipe.destination() {
+                    daw_core::RecipeDestination::Master => {
+                        "master chains go on the master strip or its channel. select MASTER first.".into()
+                    }
+                    daw_core::RecipeDestination::Bus => {
+                        "bus chains go on an audio, midi or group bus track".into()
+                    }
+                },
                 _ => "drop effects onto a track, the fx chain or a mixer strip".into(),
             };
             return;
@@ -1408,6 +1427,10 @@ impl Studio {
                 if let Some(kit) = kit {
                     self.load_factory_kit(target, &pack, &kit);
                 }
+            }
+            LibraryItem::MasteringRecipe(recipe) => {
+                let target = target.map(daw_core::RecipeTarget::Track);
+                self.request_recipe(recipe, target);
             }
         }
     }
