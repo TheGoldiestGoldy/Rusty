@@ -83,6 +83,24 @@ fn spawn_transport(
     gate: Option<&Path>,
     transport_fixture: bool,
 ) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport_configured(mode, state, shared, gate, transport_fixture, false)
+}
+
+fn spawn_raw_midi(
+    mode: &str,
+    shared: Option<&HostShm>,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport_configured(mode, None, shared, None, false, true)
+}
+
+fn spawn_transport_configured(
+    mode: &str,
+    state: Option<&Path>,
+    shared: Option<&HostShm>,
+    gate: Option<&Path>,
+    transport_fixture: bool,
+    raw_midi: bool,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
     command
         .arg(mode)
@@ -92,12 +110,17 @@ fn spawn_transport(
     if transport_fixture {
         command.env("RUSTY_TEST_CLAP_TRANSPORT", "1");
     }
+    if raw_midi {
+        command.env("RUSTY_TEST_CLAP_RAW_MIDI", "1");
+    }
     if let Some(state) = state {
         command.arg(state);
     }
     if let Some(shared) = shared {
         shared.configure_child(&mut command).unwrap();
-        command.env("RUSTY_TEST_CLAP_LARGE_STATE", "1");
+        if !raw_midi {
+            command.env("RUSTY_TEST_CLAP_LARGE_STATE", "1");
+        }
     }
     if let Some(gate) = gate {
         command.env("RUSTY_TEST_CLAP_STATE_GATE", gate);
@@ -805,6 +828,246 @@ fn malformed_trailing_midi_event_rejects_the_whole_shared_block() {
             .iter()
             .all(|frame| (frame.left - 0.5).abs() < 1e-6)
     );
+}
+
+fn raw_midi_block_pipe(
+    worker: &mut Worker,
+    events: &[LiveMidiEvent],
+    params: &[LiveParamEvent],
+) -> Reply {
+    let opcode = if params.is_empty() { 0 } else { OPCODE_PARAMS };
+    let mut packet = vec![opcode];
+    packet.extend_from_slice(&PluginTransport::default().encode());
+    packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
+    packet.extend_from_slice(&encode_midi_packet(events));
+    if !params.is_empty() {
+        let mut param_bytes = vec![0_u8; daw_engine::plugin_params::LIVE_PARAM_PACKET_BYTES];
+        let used = encode_param_events(params, &mut param_bytes);
+        packet.extend_from_slice(&param_bytes[..used]);
+    }
+    worker.input.write_all(&packet).unwrap();
+    worker.input.flush().unwrap();
+    let mut status = [0_u8; 1];
+    worker.output.read_exact(&mut status).unwrap();
+    let mut audio = [0_u8; AUDIO_BYTES];
+    worker.output.read_exact(&mut audio).unwrap();
+    let left = (0..BLOCK)
+        .map(|i| f32::from_le_bytes(audio[i * 8..i * 8 + 4].try_into().unwrap()))
+        .collect();
+    Reply {
+        left,
+        ..read_trailers(worker, status[0])
+    }
+}
+
+fn decode_raw_midi_state(state: &[u8]) -> Vec<RawMidiRecord> {
+    assert!(state.len() >= 28, "short raw MIDI state: {}", state.len());
+    let count = u32::from_le_bytes(state[24..28].try_into().unwrap()) as usize;
+    assert_eq!(
+        state.len(),
+        28 + count * 12,
+        "raw MIDI state length does not match its event count"
+    );
+    state[28..]
+        .chunks_exact(12)
+        .map(|chunk| {
+            let time = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
+            let port = u16::from_le_bytes(chunk[4..6].try_into().unwrap());
+            let data = [chunk[6], chunk[7], chunk[8]];
+            assert_eq!(&chunk[9..12], &[0, 0, 0]);
+            (time, port, data)
+        })
+        .collect()
+}
+
+fn expected_raw_midi(events: &[LiveMidiEvent]) -> Vec<RawMidiRecord> {
+    let mut out = Vec::new();
+    for event in events {
+        let time = u32::from(event.offset);
+        let channel = event.channel & 0x0f;
+        match event.kind {
+            0 => out.push((time, 0, [0x80 | channel, event.note, 0])),
+            1 => out.push((time, 0, [0x90 | channel, event.note, event.velocity])),
+            2 => {
+                for target in 0..16u8 {
+                    for controller in [64u8, 123, 120] {
+                        out.push((time, 0, [0xb0 | target, controller, 0]));
+                    }
+                }
+            }
+            3 => out.push((time, 0, [0xb0 | channel, 64, event.velocity])),
+            4 => out.push((time, 0, [0xe0 | channel, event.note, event.velocity])),
+            5 => out.push((time, 0, [0xb0 | channel, 123, 0])),
+            6 => out.push((time, 0, [0xb0 | channel, event.note, event.velocity])),
+            7 => out.push((time, 0, [0xd0 | channel, event.velocity, 0])),
+            8 => out.push((time, 0, [0xa0 | channel, event.note, event.velocity])),
+            other => panic!("unexpected event kind {other}"),
+        }
+    }
+    out
+}
+
+fn clap_rpn_note_panic_events() -> Vec<LiveMidiEvent> {
+    let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+    let mut events = Vec::new();
+    for channel in 0..16u8 {
+        for (controller, value) in setup {
+            events.push(LiveMidiEvent {
+                offset: 0,
+                note: controller,
+                velocity: value,
+                channel,
+                kind: 6,
+            });
+        }
+    }
+    events.push(LiveMidiEvent {
+        offset: 17,
+        note: 60,
+        velocity: 101,
+        channel: 1,
+        kind: 1,
+    });
+    events.push(LiveMidiEvent {
+        offset: 29,
+        note: 60,
+        velocity: 102,
+        channel: 2,
+        kind: 1,
+    });
+    events.push(LiveMidiEvent {
+        offset: 63,
+        note: 0,
+        velocity: 0,
+        channel: 0,
+        kind: 2,
+    });
+    events.push(LiveMidiEvent {
+        offset: 99,
+        note: 64,
+        velocity: 77,
+        channel: 3,
+        kind: 1,
+    });
+    events
+}
+
+fn clap_maximum_panic_events() -> Vec<LiveMidiEvent> {
+    let mut events = Vec::with_capacity(255);
+    for _ in 0..254 {
+        events.push(LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        });
+    }
+    events.push(LiveMidiEvent {
+        offset: 117,
+        note: 72,
+        velocity: 90,
+        channel: 5,
+        kind: 1,
+    });
+    events
+}
+
+type RawMidiRecord = (u32, u16, [u8; 3]);
+type RawMidiReceipt = (Vec<f32>, Vec<RawMidiRecord>);
+
+fn raw_midi_receipt(
+    shared: bool,
+    events: &[LiveMidiEvent],
+    params: &[LiveParamEvent],
+) -> RawMidiReceipt {
+    if !shared {
+        let (mut worker, _) = spawn_raw_midi("stream-clap-instrument", None);
+        let reply = raw_midi_block_pipe(&mut worker, events, params);
+        let state_reply = block(&mut worker, 1, &[], true);
+        let state_reply =
+            wait_for_control_reply(&mut worker, state_reply, |reply| reply.state.is_some());
+        let state = state_reply.state.expect("state reply with MIDI log");
+        return (reply.left, decode_raw_midi_state(&state));
+    }
+    let (mut ring, _) = HostShm::create(48_000).unwrap();
+    let (mut worker, _) = spawn_raw_midi("stream-clap-shm-instrument", Some(&ring));
+    let mut audio = LiveAudioBlock::new(0);
+    for (index, event) in events.iter().enumerate() {
+        audio.midi[index] = *event;
+    }
+    audio.midi_count = events.len() as u8;
+    for (index, param) in params.iter().enumerate() {
+        audio.params[index] = *param;
+    }
+    audio.param_count = params.len() as u8;
+    let sequence = ring.publish(&audio, FLAG_WANT_STATE).unwrap();
+    let output = ring
+        .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+        .expect("shared raw MIDI worker answered");
+    let left = output.frames.iter().map(|frame| frame.left).collect();
+    let flags = ring.output_flags(sequence);
+    let mut reply = Reply::default();
+    if flags & FLAG_PARAMS_REPORT != 0 {
+        reply.report = decode_param_report(&read_sized(&mut worker.output)).unwrap();
+    }
+    if flags & FLAG_STATE_REPLY != 0 {
+        let mut marker = [0_u8; 1];
+        worker.output.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, [STATE_SAVED_MARKER]);
+        reply.state = Some(read_sized(&mut worker.output));
+    }
+    let reply = wait_for_control_reply(&mut worker, reply, |reply| reply.state.is_some());
+    let state = reply.state.expect("shared state reply with MIDI log");
+    (left, decode_raw_midi_state(&state))
+}
+
+#[test]
+fn raw_midi_rpn_same_pitch_members_panic_and_offsets_survive_both_clap_transports() {
+    let events = clap_rpn_note_panic_events();
+    let param = LiveParamEvent {
+        offset: 43,
+        id: 7,
+        value: 0.75,
+    };
+    for shared in [false, true] {
+        let (left, actual) = raw_midi_receipt(shared, &events, &[param]);
+        let expected = expected_raw_midi(&events);
+        assert_eq!(
+            actual, expected,
+            "raw MIDI receipt/order mismatch (shared={shared})"
+        );
+        assert!(
+            left[..43].iter().all(|sample| sample.abs() < 1e-6),
+            "shared={shared}: {:?}",
+            &left[..4]
+        );
+        assert!(
+            left[43..].iter().all(|sample| (*sample - 0.5).abs() < 1e-6),
+            "shared={shared}: {:?}",
+            &left[43..47]
+        );
+    }
+}
+
+#[test]
+fn maximum_panic_packet_reaches_the_trailing_raw_midi_note_in_both_clap_transports() {
+    let events = clap_maximum_panic_events();
+    assert_eq!(events.len(), 255);
+    let expected = expected_raw_midi(&events);
+    assert_eq!(expected.len(), 254 * 48 + 1);
+    for shared in [false, true] {
+        let (_left, actual) = raw_midi_receipt(shared, &events, &[]);
+        assert_eq!(
+            actual, expected,
+            "maximum panic expansion mismatch (shared={shared})"
+        );
+        assert_eq!(
+            actual.last().copied(),
+            Some((117, 0, [0x95, 72, 90])),
+            "trailing note lost or reordered (shared={shared})"
+        );
+    }
 }
 
 #[test]

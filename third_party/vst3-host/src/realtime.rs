@@ -33,7 +33,12 @@
 //! # }
 //! ```
 
-use crate::{audio::AudioBuffers, error::Result, midi::MidiEvent, plugin::Plugin};
+use crate::{
+    audio::AudioBuffers,
+    error::{Error, Result},
+    midi::MidiEvent,
+    plugin::Plugin,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     mem::ManuallyDrop,
@@ -58,6 +63,7 @@ pub(crate) fn is_normalized(value: f64) -> bool {
 /// a drain keeps pace with it, so an unbounded `while let Ok(..) = pop()` lets a control thread
 /// pushing in a tight loop pin the callback for as long as it keeps pushing. Commands still
 /// queued when the budget runs out are applied on the next block.
+#[cfg(test)]
 pub(crate) fn drain_commands<T>(rx: &mut Consumer<T>, mut apply: impl FnMut(T)) -> usize {
     let budget = rx.buffer().capacity();
     let mut applied = 0;
@@ -118,6 +124,26 @@ enum RtCommand {
     Param { id: u32, value: f64 },
     /// Apply a transport change (tempo / time signature / playing) on the next block.
     Transport(TransportCommand),
+    /// Request a MIDI panic (all notes off, all sounds off, reset controllers).
+    Panic,
+}
+
+/// Retryable command bound to the plugin generation that rejected it.
+struct DeferredRtCommand {
+    command: RtCommand,
+    generation: u64,
+}
+
+fn apply_rt_command(plugin: &mut Plugin, command: &RtCommand) -> Result<()> {
+    match command {
+        RtCommand::Midi { event, offset } => plugin.send_midi_event_at(*event, *offset),
+        RtCommand::Param { id, value } => plugin.queue_processor_parameter_at(*id, *value, 0),
+        RtCommand::Transport(change) => {
+            (*change).apply(plugin);
+            Ok(())
+        }
+        RtCommand::Panic => plugin.midi_panic(),
+    }
 }
 
 /// Owns a [`Plugin`] on the audio thread and applies queued control commands before each
@@ -157,6 +183,10 @@ enum RtCommand {
 pub struct RealtimePluginRunner {
     plugin: Option<Plugin>,
     rx: Consumer<RtCommand>,
+    /// Younger command rejected by a temporarily full event queue, tagged with the plugin
+    /// generation; retried only if that generation is unchanged. Crashes/timeouts drop fatal
+    /// commands instead of crossing helper generations.
+    deferred_command: Option<DeferredRtCommand>,
     teardown_tx: SyncSender<ManuallyDrop<Plugin>>,
 }
 
@@ -245,6 +275,7 @@ impl RealtimePluginRunner {
             Self {
                 plugin: Some(plugin),
                 rx,
+                deferred_command: None,
                 teardown_tx,
             },
             RtControl {
@@ -282,18 +313,84 @@ impl RealtimePluginRunner {
     /// the audio callback; anything still queued is applied on the next block instead.
     pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         let plugin = self.plugin.as_mut().expect("runner plugin missing");
-        let rx = &mut self.rx;
-        drain_commands(rx, |command| match command {
-            RtCommand::Midi { event, offset } => {
-                let _ = plugin.send_midi_event_at(event, offset);
+        // Give a deferred direct panic release set priority over younger queued controls. If
+        // the snapshot is still pending, leave the ring untouched this block: process_audio
+        // drains the events already staged and the next block retries the snapshot first.
+        let panic_still_pending = plugin.flush_pending_midi_panic_for_callback().is_err();
+        if !panic_still_pending {
+            let mut ring_blocked = false;
+            if let Some(deferred) = self.deferred_command.take() {
+                if plugin.generation() == deferred.generation {
+                    let deferred_is_panic = matches!(&deferred.command, RtCommand::Panic);
+                    match apply_rt_command(plugin, &deferred.command) {
+                        Ok(()) => {}
+                        Err(Error::MidiPanicPending { .. }) => {
+                            if !deferred_is_panic {
+                                self.deferred_command = Some(deferred);
+                            }
+                            ring_blocked = true;
+                        }
+                        Err(Error::InputQueueRejected) if deferred_is_panic => {
+                            // Obligations captured/retained inside the processor; dropping the
+                            // deferred command avoids duplicate snapshot replay while the
+                            // pending callback gate keeps younger controls queued.
+                            ring_blocked = true;
+                        }
+                        Err(Error::MidiPanicBacklogFull) if deferred_is_panic => {
+                            self.deferred_command = Some(deferred);
+                            ring_blocked = true;
+                        }
+                        Err(Error::InputQueueRejected | Error::MidiPanicBacklogFull) => {
+                            self.deferred_command = Some(deferred);
+                            ring_blocked = true;
+                        }
+                        Err(_) => {
+                            if plugin.has_pending_midi_panic() {
+                                ring_blocked = true;
+                            }
+                        }
+                    }
+                }
             }
-            RtCommand::Param { id, value } => {
-                let _ = plugin.queue_processor_parameter_at(id, value, 0);
+            if !ring_blocked && self.deferred_command.is_none() {
+                let budget = self.rx.buffer().capacity();
+                for _ in 0..budget {
+                    let Ok(command) = self.rx.pop() else {
+                        break;
+                    };
+                    let is_panic = matches!(&command, RtCommand::Panic);
+                    let generation = plugin.generation();
+                    match apply_rt_command(plugin, &command) {
+                        Ok(()) => {}
+                        Err(Error::MidiPanicPending { .. }) => break,
+                        Err(Error::InputQueueRejected) if is_panic => break,
+                        Err(Error::MidiPanicBacklogFull) if is_panic => {
+                            self.deferred_command = Some(DeferredRtCommand {
+                                command,
+                                generation,
+                            });
+                            break;
+                        }
+                        Err(Error::InputQueueRejected) => {
+                            self.deferred_command = Some(DeferredRtCommand {
+                                command,
+                                generation,
+                            });
+                            break;
+                        }
+                        Err(_) => {
+                            // Crash/timeout are fatal (the helper exchange kills or latches the
+                            // helper) and are dropped rather than retried across generations.
+                            // Preserve pending-panic priority if the command left an
+                            // authoritative obligation retained before younger controls drain.
+                            if plugin.has_pending_midi_panic() {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            RtCommand::Transport(change) => {
-                change.apply(plugin);
-            }
-        });
+        }
         plugin.process_audio(buffers)
     }
 
@@ -364,6 +461,13 @@ impl RtControl {
                 offset: sample_offset.max(0),
             })
             .is_ok();
+        self.track(ok)
+    }
+
+    /// Queue an all-notes-off panic for the next block. Returns `false` if the command queue
+    /// is full.
+    pub fn midi_panic(&mut self) -> bool {
+        let ok = self.tx.push(RtCommand::Panic).is_ok();
         self.track(ok)
     }
 

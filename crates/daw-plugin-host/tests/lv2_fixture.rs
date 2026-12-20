@@ -592,6 +592,47 @@ fn full_mpe_setup_burst_reaches_the_lv2_instrument_note() {
 }
 
 #[test]
+fn maximum_size_panic_packet_keeps_the_trailing_lv2_note() {
+    let (mut worker, _list) = start("stream-lv2-instrument", INSTRUMENT_URI, &[]);
+    let mut midi = Vec::with_capacity(LIVE_MIDI_CAPACITY);
+    for _ in 0..LIVE_MIDI_CAPACITY - 1 {
+        midi.push(LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        });
+    }
+    midi.push(LiveMidiEvent {
+        offset: 10,
+        note: 60,
+        velocity: 100,
+        channel: 1,
+        kind: 1,
+    });
+    assert_eq!(midi.len(), LIVE_MIDI_CAPACITY);
+    let reply = send(
+        &mut worker,
+        0,
+        &silence(),
+        &midi,
+        &[],
+        transport(120.0, 0.0, 0, false),
+    );
+    let expected = 61.0 / 128.0;
+    assert_eq!(reply.left[9], 0.0);
+    assert!(
+        (reply.left[10] - expected).abs() < 1e-6,
+        "maximum-size panic burst lost the trailing note: {}",
+        reply.left[10]
+    );
+    assert!((reply.left[127] - expected).abs() < 1e-6);
+    let (status, stderr) = worker.finish();
+    assert!(status.success(), "{status}: {stderr}");
+}
+
+#[test]
 fn lv2_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
     let (mut child, mut input, mut output, mut stderr) = spawn_worker(
         "stream-lv2-instrument",

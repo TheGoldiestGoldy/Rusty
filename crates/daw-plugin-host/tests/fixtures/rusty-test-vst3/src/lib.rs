@@ -10,8 +10,8 @@ use std::ffi::{c_char, c_void, CStr, CString};
 use std::rc::Rc;
 use std::slice;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
@@ -20,6 +20,293 @@ static OWNER: OnceLock<std::thread::ThreadId> = OnceLock::new();
 // A worker loads exactly one fixture instance. For its dual-component
 // class this stands in for the component/controller message connection.
 static REQUESTED_LATENCY: AtomicU32 = AtomicU32::new(0);
+
+fn fixture_observe_enabled() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_OBSERVE").is_some()
+}
+
+fn fixture_quantize(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * 127.0).round() as u16
+}
+
+/// Test-only MIDI mapping: when observation mode is enabled, CC1 and CC64
+/// route to observation-only parameters 1 and 2. Other controllers remain
+/// unmapped, matching VST3's parameter-queue route for unmapped controllers.
+unsafe fn fixture_midi_mapping(
+    bus_index: int32,
+    channel: int16,
+    midi_controller_number: CtrlNumber,
+    id: *mut ParamID,
+) -> tresult {
+    if fixture_midi2_fallback_mode().is_some() {
+        if bus_index != 0 || channel != 0 {
+            return kResultFalse;
+        }
+        // Differentiated legacy fallback IDs (parameter 0 is the audible gain reset).
+        let mapped = match midi_controller_number as u32 {
+            1 => 11u32,
+            64 => 12u32,
+            123 => 0u32,
+            _ => return kResultFalse,
+        };
+        if !id.is_null() {
+            unsafe { *id = mapped };
+        }
+        return kResultOk;
+    }
+    if !fixture_observe_enabled() || bus_index != 0 || !(0..16).contains(&channel) {
+        return kResultFalse;
+    }
+    let mapped = match midi_controller_number as u32 {
+        1 => 1u32,
+        64 => 2u32,
+        _ => return kResultFalse,
+    };
+    if !id.is_null() {
+        unsafe { *id = mapped };
+    }
+    kResultOk
+}
+
+fn fixture_midi2_full() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_MIDI2_FULL").is_some()
+}
+
+const MIDI2_FULL_COUNT: usize = 4097;
+const MIDI2_FULL_LATE: usize = 4096;
+
+fn fixture_midi2_fallback_mode() -> Option<String> {
+    std::env::var("RUSTY_VST3_TEST_MIDI2_FALLBACK").ok()
+}
+
+fn fixture_midi2_fallback_failed(mode: &str, direction: BusDirections) -> bool {
+    let input = direction == BusDirections_::kInput as BusDirections;
+    match mode {
+        "input-invalid" | "input-overbound" => input,
+        "output-invalid" | "output-overbound" => !input,
+        _ => false,
+    }
+}
+
+fn fixture_midi2_fallback_overbound(mode: &str, direction: BusDirections) -> bool {
+    let input = direction == BusDirections_::kInput as BusDirections;
+    (mode == "input-overbound" && input) || (mode == "output-overbound" && !input)
+}
+
+fn fixture_panic_batch_mode() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_PANIC_BATCHES").is_some()
+}
+
+fn fixture_midi_mapping2_count(direction: BusDirections, panic_batch_phase: u32) -> u32 {
+    if fixture_panic_batch_mode() {
+        if direction != BusDirections_::kInput as BusDirections {
+            return 0;
+        }
+        return if panic_batch_phase == 0 { 3000 } else { 1500 };
+    }
+    if fixture_midi2_full() {
+        return MIDI2_FULL_COUNT as u32;
+    }
+    if let Some(mode) = fixture_midi2_fallback_mode() {
+        if fixture_midi2_fallback_overbound(&mode, direction) {
+            return 16_385;
+        }
+        return if fixture_midi2_fallback_failed(&mode, direction) {
+            1
+        } else {
+            2
+        };
+    }
+    if direction == BusDirections_::kInput as BusDirections && fixture_observe_enabled() {
+        32
+    } else {
+        0
+    }
+}
+
+/// IMidiMapping2 test mapping. Full mode exposes 4097 entries in each direction so the host must
+/// retain entries beyond the old 4096 truncation point; the late input entry is a panic CC123
+/// reset targeting gain parameter 0 (audible DSP result), and the late output entry is a
+/// distinct mapping discoverable through the output API. Default mode returns the same CC1/CC64
+/// assignments as the legacy IMidiMapping fixture when observation is enabled. Fallback modes
+/// fail either input or output independently with an invalid list status or an over-SDK-bound
+/// count while the other direction returns differentiated IMidiMapping2 ids; the legacy
+/// IMidiMapping fixture then exposes distinct IDs for discovery, lookup and panic DSP checks.
+unsafe fn fixture_midi_mapping2(
+    direction: BusDirections,
+    list: *const Midi1ControllerParamIDAssignmentList,
+    panic_batch_phase: u32,
+) -> tresult {
+    if list.is_null() {
+        return kInvalidArgument;
+    }
+    let list = unsafe { &*list };
+    let expected = fixture_midi_mapping2_count(direction, panic_batch_phase) as usize;
+    if list.count as usize != expected || (expected > 0 && list.map.is_null()) {
+        return kInvalidArgument;
+    }
+    if expected == 0 {
+        return kResultOk;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(list.map, expected) };
+    if fixture_panic_batch_mode() {
+        let base = if panic_batch_phase == 0 { 10_000 } else { 20_000 };
+        for (index, entry) in out.iter_mut().enumerate() {
+            *entry = Midi1ControllerParamIDAssignment {
+                pId: base + index as u32,
+                busIndex: 0,
+                channel: 0,
+                controller: 123,
+            };
+        }
+        return kResultOk;
+    }
+    if fixture_midi2_full() {
+        if direction == BusDirections_::kInput as BusDirections {
+            for (index, entry) in out.iter_mut().enumerate() {
+                *entry = if index == MIDI2_FULL_LATE {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 0,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 123,
+                    }
+                } else {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 10_000 + index as u32,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 7,
+                    }
+                };
+            }
+        } else {
+            for (index, entry) in out.iter_mut().enumerate() {
+                *entry = if index == MIDI2_FULL_LATE {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 7001,
+                        busIndex: 0,
+                        channel: 15,
+                        controller: 64,
+                    }
+                } else {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 20_000 + index as u32,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 1,
+                    }
+                };
+            }
+        }
+        return kResultOk;
+    }
+    if let Some(mode) = fixture_midi2_fallback_mode() {
+        if fixture_midi2_fallback_failed(&mode, direction) {
+            return kInvalidArgument;
+        }
+        if direction == BusDirections_::kInput as BusDirections {
+            out[0] = Midi1ControllerParamIDAssignment {
+                pId: 9001,
+                busIndex: 0,
+                channel: 0,
+                controller: 1,
+            };
+            out[1] = Midi1ControllerParamIDAssignment {
+                pId: 9003,
+                busIndex: 0,
+                channel: 0,
+                controller: 123,
+            };
+        } else {
+            out[0] = Midi1ControllerParamIDAssignment {
+                pId: 9101,
+                busIndex: 0,
+                channel: 0,
+                controller: 64,
+            };
+            out[1] = Midi1ControllerParamIDAssignment {
+                pId: 9102,
+                busIndex: 0,
+                channel: 15,
+                controller: 64,
+            };
+        }
+        return kResultOk;
+    }
+    for channel in 0..16u8 {
+        out[channel as usize * 2] = Midi1ControllerParamIDAssignment {
+            pId: 1,
+            busIndex: 0,
+            channel,
+            controller: 1,
+        };
+        out[channel as usize * 2 + 1] = Midi1ControllerParamIDAssignment {
+            pId: 2,
+            busIndex: 0,
+            channel,
+            controller: 64,
+        };
+    }
+    kResultOk
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedEvent {
+    block: u32,
+    offset: i32,
+    kind: u8,
+    channel: u8,
+    pitch: u8,
+    value: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedParam {
+    block: u32,
+    id: u32,
+    offset: i32,
+    value: f32,
+}
+
+struct Observation {
+    next_block: u32,
+    events: Vec<ObservedEvent>,
+    params: Vec<ObservedParam>,
+}
+
+impl Observation {
+    fn new() -> Self {
+        Self {
+            next_block: 0,
+            events: Vec::with_capacity(16 * 1024),
+            params: Vec::with_capacity(4 * 1024),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(12 + self.events.len() * 16 + self.params.len() * 16);
+        bytes.extend_from_slice(b"OBS1");
+        bytes.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.params.len() as u32).to_le_bytes());
+        for event in &self.events {
+            bytes.extend_from_slice(&event.block.to_le_bytes());
+            bytes.extend_from_slice(&event.offset.to_le_bytes());
+            bytes.push(event.kind);
+            bytes.push(event.channel);
+            bytes.push(event.pitch);
+            bytes.extend_from_slice(&event.value.to_le_bytes());
+            bytes.extend_from_slice(&[0_u8; 3]);
+        }
+        for param in &self.params {
+            bytes.extend_from_slice(&param.block.to_le_bytes());
+            bytes.extend_from_slice(&param.id.to_le_bytes());
+            bytes.extend_from_slice(&param.offset.to_le_bytes());
+            bytes.extend_from_slice(&param.value.to_bits().to_le_bytes());
+        }
+        bytes
+    }
+}
 
 struct Lookahead {
     frames: [[f32; 2]; 256],
@@ -59,17 +346,28 @@ fn gate(name: &str) -> bool {
     false
 }
 
-unsafe fn write_gain(state: *mut IBStream, gain: f64) -> tresult {
-    let mut bytes = gain.to_le_bytes();
-    let mut count = 0;
-    let result = ComRef::from_raw(state)
-        .unwrap()
-        .write(bytes.as_mut_ptr().cast(), 8, &mut count);
-    if result == kResultOk && count == 8 {
-        kResultOk
-    } else {
-        kResultFalse
+unsafe fn write_bytes(state: *mut IBStream, bytes: &[u8]) -> tresult {
+    let Some(stream) = ComRef::from_raw(state) else {
+        return kResultFalse;
+    };
+    let mut sent = 0usize;
+    while sent < bytes.len() {
+        let mut count = 0;
+        let result = stream.write(
+            bytes[sent..].as_ptr() as *mut c_void,
+            (bytes.len() - sent) as i32,
+            &mut count,
+        );
+        if result != kResultOk || count <= 0 {
+            return kResultFalse;
+        }
+        sent += count as usize;
     }
+    kResultOk
+}
+
+unsafe fn write_gain(state: *mut IBStream, gain: f64) -> tresult {
+    unsafe { write_bytes(state, &gain.to_le_bytes()) }
 }
 
 unsafe fn read_gain(state: *mut IBStream) -> Option<f64> {
@@ -123,10 +421,13 @@ const PLUGIN_NAME: &'static str = "Gain (vst3-rs example plugin)";
 struct GainProcessor {
     gain: AtomicU64,
     instrument: bool,
-    note_held: AtomicBool,
+    // Repeated NoteOns are distinct voices in the capacity-boundary fixture.
+    note_count: AtomicUsize,
     latency: AtomicU32,
     lookahead: Option<RefCell<Lookahead>>,
     transport_echo: bool,
+    observe: bool,
+    observation: Mutex<Observation>,
     #[cfg(feature = "single-component")]
     controller: GainController,
 }
@@ -140,6 +441,9 @@ impl Class for GainProcessor {
         IAudioProcessor,
         IProcessContextRequirements,
         IEditController,
+        IMidiMapping,
+        IMidiMapping2,
+        IMidiLearn,
     );
 }
 
@@ -150,7 +454,7 @@ impl GainProcessor {
         GainProcessor {
             gain: AtomicU64::new(1.0f64.to_bits()),
             instrument: std::env::var_os("RUSTY_VST3_TEST_INSTRUMENT").is_some(),
-            note_held: AtomicBool::new(false),
+            note_count: AtomicUsize::new(0),
             latency: AtomicU32::new(0),
             transport_echo: std::env::var_os("RUSTY_VST3_TEST_TRANSPORT").is_some(),
             lookahead: std::env::var_os("RUSTY_VST3_TEST_LATENCY").map(|_| {
@@ -159,8 +463,83 @@ impl GainProcessor {
                     cursor: 0,
                 })
             }),
+            observe: fixture_observe_enabled(),
+            observation: Mutex::new(Observation::new()),
             #[cfg(feature = "single-component")]
             controller: GainController::new(),
+        }
+    }
+
+    fn observe_process(&self, data: &ProcessData) {
+        let mut observed = self
+            .observation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let block = observed.next_block;
+        observed.next_block = observed.next_block.wrapping_add(1);
+        unsafe {
+            if let Some(param_changes) = ComRef::from_raw(data.inputParameterChanges) {
+                let param_count = param_changes.getParameterCount();
+                for param_index in 0..param_count {
+                    if let Some(param_queue) =
+                        ComRef::from_raw(param_changes.getParameterData(param_index))
+                    {
+                        let id = param_queue.getParameterId();
+                        let point_count = param_queue.getPointCount();
+                        for point_index in 0..point_count {
+                            let mut offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_index, &mut offset, &mut value)
+                                == kResultTrue
+                            {
+                                observed.params.push(ObservedParam {
+                                    block,
+                                    id,
+                                    offset,
+                                    value: value as f32,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(events) = ComRef::from_raw(data.inputEvents) {
+                for index in 0..events.getEventCount() {
+                    let mut event = std::mem::MaybeUninit::<Event>::uninit();
+                    if events.getEvent(index, event.as_mut_ptr()) == kResultOk {
+                        let event = event.assume_init();
+                        let (kind, channel, pitch, value) = match event.r#type as u32 {
+                            Event_::EventTypes_::kNoteOnEvent => (
+                                0,
+                                event.__field0.noteOn.channel.clamp(0, 15) as u8,
+                                event.__field0.noteOn.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.noteOn.velocity),
+                            ),
+                            Event_::EventTypes_::kNoteOffEvent => (
+                                1,
+                                event.__field0.noteOff.channel.clamp(0, 15) as u8,
+                                event.__field0.noteOff.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.noteOff.velocity),
+                            ),
+                            Event_::EventTypes_::kPolyPressureEvent => (
+                                2,
+                                event.__field0.polyPressure.channel.clamp(0, 15) as u8,
+                                event.__field0.polyPressure.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.polyPressure.pressure),
+                            ),
+                            other => (3, 0, 0, other as u16),
+                        };
+                        observed.events.push(ObservedEvent {
+                            block,
+                            offset: event.sampleOffset,
+                            kind,
+                            channel,
+                            pitch,
+                            value,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -199,9 +578,10 @@ impl IComponentTrait for GainProcessor {
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
-            MediaTypes_::kEvent => {
-                i32::from(self.instrument && dir == BusDirections_::kInput as BusDirection)
-            }
+            MediaTypes_::kEvent => i32::from(
+                (self.instrument || fixture_midi2_full())
+                    && dir == BusDirections_::kInput as BusDirection,
+            ),
             _ => 0,
         }
     }
@@ -261,7 +641,7 @@ impl IComponentTrait for GainProcessor {
                 _ => kInvalidArgument,
             },
             MediaTypes_::kEvent
-                if self.instrument
+                if (self.instrument || fixture_midi2_full())
                     && dir == BusDirections_::kInput as BusDirection
                     && index == 0 =>
             {
@@ -322,7 +702,20 @@ impl IComponentTrait for GainProcessor {
         if !gate("state") {
             return kResultFalse;
         }
-        write_gain(state, f64::from_bits(self.gain.load(Ordering::Relaxed)))
+        if unsafe { write_gain(state, f64::from_bits(self.gain.load(Ordering::Relaxed))) }
+            != kResultOk
+        {
+            return kResultFalse;
+        }
+        if self.observe {
+            let observed = self
+                .observation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bytes = observed.encode();
+            return unsafe { write_bytes(state, &bytes) };
+        }
+        kResultOk
     }
 }
 
@@ -399,6 +792,9 @@ impl IAudioProcessorTrait for GainProcessor {
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let process_data = &*data;
+        if self.observe {
+            self.observe_process(process_data);
+        }
 
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
@@ -440,10 +836,14 @@ impl IAudioProcessorTrait for GainProcessor {
                     if events.getEvent(index, event.as_mut_ptr()) == kResultOk {
                         match event.assume_init().r#type as u32 {
                             Event_::EventTypes_::kNoteOnEvent => {
-                                self.note_held.store(true, Ordering::Relaxed)
+                                self.note_count.fetch_add(1, Ordering::Relaxed);
                             }
                             Event_::EventTypes_::kNoteOffEvent => {
-                                self.note_held.store(false, Ordering::Relaxed)
+                                let _ = self.note_count.fetch_update(
+                                    Ordering::Relaxed,
+                                    Ordering::Relaxed,
+                                    |count| Some(count.saturating_sub(1)),
+                                );
                             }
                             _ => {}
                         }
@@ -452,7 +852,7 @@ impl IAudioProcessorTrait for GainProcessor {
             }
             if process_data.numOutputs == 1 {
                 let bus = &*process_data.outputs;
-                let value = if self.note_held.load(Ordering::Relaxed) {
+                let value = if self.note_count.load(Ordering::Relaxed) > 0 {
                     0.125 * gain
                 } else {
                     0.0
@@ -506,7 +906,13 @@ impl IAudioProcessorTrait for GainProcessor {
         if self.transport_echo {
             let context = &*process_data.processContext;
             use ProcessContext_::StatesAndFlags_ as F;
-            let flag = |bit| if context.state & bit as u32 != 0 { 1.0 } else { 0.0 };
+            let flag = |bit| {
+                if context.state & bit as u32 != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
             let values = [
                 context.projectTimeSamples as f32 / 48_000.0,
                 context.projectTimeMusic as f32 / 16.0,
@@ -594,10 +1000,135 @@ struct GainController {
     gain: Rc<Cell<f64>>,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     dynamic_latency: bool,
+    panic_batch_mode: bool,
+    panic_batch_phase: Cell<u32>,
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, IMidiMapping, IMidiMapping2, IMidiLearn);
+}
+
+impl IMidiMappingTrait for GainController {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_controller_number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping(bus_index, channel, midi_controller_number, id) }
+    }
+}
+
+impl IMidiMapping2Trait for GainController {
+    unsafe fn getNumMidi2ControllerAssignments(&self, _direction: BusDirections) -> uint32 {
+        0
+    }
+
+    unsafe fn getMidi2ControllerAssignments(
+        &self,
+        _direction: BusDirections,
+        _list: *const Midi2ControllerParamIDAssignmentList,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
+        fixture_midi_mapping2_count(direction, self.panic_batch_phase.get())
+    }
+
+    unsafe fn getMidi1ControllerAssignments(
+        &self,
+        direction: BusDirections,
+        list: *const Midi1ControllerParamIDAssignmentList,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping2(direction, list, self.panic_batch_phase.get()) }
+    }
+}
+
+impl IMidiLearnTrait for GainController {
+    unsafe fn onLiveMIDIControllerInput(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_cc: CtrlNumber,
+    ) -> tresult {
+        if self.panic_batch_mode
+            && bus_index == 0
+            && channel == 0
+            && midi_cc as u32 == 123
+            && self.panic_batch_phase.get() == 0
+        {
+            self.panic_batch_phase.set(1);
+            if let Some(handler) = self.handler.borrow().as_ref() {
+                return handler.restartComponent(RestartFlags_::kMidiCCAssignmentChanged);
+            }
+        }
+        kResultFalse
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiMappingTrait for GainProcessor {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_controller_number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping(bus_index, channel, midi_controller_number, id) }
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiMapping2Trait for GainProcessor {
+    unsafe fn getNumMidi2ControllerAssignments(&self, _direction: BusDirections) -> uint32 {
+        0
+    }
+
+    unsafe fn getMidi2ControllerAssignments(
+        &self,
+        _direction: BusDirections,
+        _list: *const Midi2ControllerParamIDAssignmentList,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
+        fixture_midi_mapping2_count(direction, self.controller.panic_batch_phase.get())
+    }
+
+    unsafe fn getMidi1ControllerAssignments(
+        &self,
+        direction: BusDirections,
+        list: *const Midi1ControllerParamIDAssignmentList,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping2(direction, list, self.controller.panic_batch_phase.get()) }
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiLearnTrait for GainProcessor {
+    unsafe fn onLiveMIDIControllerInput(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_cc: CtrlNumber,
+    ) -> tresult {
+        if self.controller.panic_batch_mode
+            && bus_index == 0
+            && channel == 0
+            && midi_cc as u32 == 123
+            && self.controller.panic_batch_phase.get() == 0
+        {
+            self.controller.panic_batch_phase.set(1);
+            if let Some(handler) = self.controller.handler.borrow().as_ref() {
+                return handler.restartComponent(RestartFlags_::kMidiCCAssignmentChanged);
+            }
+        }
+        kResultFalse
+    }
 }
 
 impl GainController {
@@ -608,6 +1139,8 @@ impl GainController {
             gain: Rc::new(Cell::new(1.0)),
             handler: RefCell::new(None),
             dynamic_latency: std::env::var_os("RUSTY_VST3_TEST_LATENCY").is_some(),
+            panic_batch_mode: fixture_panic_batch_mode(),
+            panic_batch_phase: Cell::new(0),
         }
     }
 }
@@ -630,7 +1163,10 @@ impl GainController {
 
     fn create_view(&self) -> *mut IPlugView {
         let feedback = if std::env::var_os("RUSTY_VST3_TEST_FEEDBACK").is_some() {
-            Some((Rc::clone(&self.gain), self.handler.borrow().clone().expect("component handler")))
+            Some((
+                Rc::clone(&self.gain),
+                self.handler.borrow().clone().expect("component handler"),
+            ))
         } else {
             None
         };
@@ -942,12 +1478,17 @@ impl IPlugViewTrait for SlowView {
         }
         if let Some((gain, handler)) = &self.feedback {
             assert_eq!(handler.beginEdit(0), kResultOk);
-            let state_handler = handler.cast::<IComponentHandler2>().expect("dirty-state interface");
+            let state_handler = handler
+                .cast::<IComponentHandler2>()
+                .expect("dirty-state interface");
             assert_eq!(state_handler.setDirty(1), kResultOk);
             // A preset changes a controller value without performEdit. The
             // host can discover it only by honoring kParamValuesChanged.
             gain.set(0.625);
-            assert_eq!(handler.restartComponent(RestartFlags_::kParamValuesChanged), kResultOk);
+            assert_eq!(
+                handler.restartComponent(RestartFlags_::kParamValuesChanged),
+                kResultOk
+            );
         }
         kResultOk
     }

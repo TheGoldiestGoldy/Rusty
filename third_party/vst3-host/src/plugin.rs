@@ -747,12 +747,20 @@ pub struct SuspendedLiveProcessor<'a>(&'a mut Plugin);
 impl<'a> SuspendedLiveProcessor<'a> {
     /// Apply the requested latency change on the original control thread.
     pub fn reactivate(&mut self) -> Result<(u32, u32)> {
-        self.0.internal.as_mut().expect("an open split has a host").reactivate_live_latency()
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .reactivate_live_latency()
     }
 
     /// Resume on the audio thread after the owner reactivated the component.
     pub fn resume(self) -> Result<LiveProcessor<'a>> {
-        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(true)?;
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .set_live_processing(true)?;
         Ok(LiveProcessor(self.0))
     }
 }
@@ -760,12 +768,20 @@ impl<'a> SuspendedLiveProcessor<'a> {
 impl<'a> LiveProcessor<'a> {
     /// Consume only the latency flag, leaving unrelated host requests intact.
     pub fn take_latency_change(&self) -> bool {
-        self.0.internal.as_ref().expect("an open split has a host").take_live_latency_change()
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .take_live_latency_change()
     }
 
     /// Stop the processor at a block boundary and hand it to the owner.
     pub fn suspend_for_latency(self) -> Result<SuspendedLiveProcessor<'a>> {
-        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(false)?;
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .set_live_processing(false)?;
         Ok(SuspendedLiveProcessor(self.0))
     }
 }
@@ -803,6 +819,25 @@ impl LiveProcessor<'_> {
     /// Queue a MIDI event at an offset within the next block.
     pub fn send_midi_event_at(&mut self, event: MidiEvent, offset: i32) -> Result<()> {
         self.0.send_midi_event_at(event, offset)
+    }
+
+    /// Remaining input-event slots before the processor's fixed event queue cap.
+    pub fn remaining_input_event_capacity(&self) -> usize {
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .remaining_input_event_capacity()
+    }
+
+    /// Remaining cross-block MIDI voice slots before the host's bounded panic-release budget,
+    /// when the backing implementation can report it.
+    pub fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .remaining_midi_voice_capacity()
     }
 
     /// Process one block without acquiring the host meter lock.
@@ -858,7 +893,9 @@ pub struct LiveTransportContext {
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
     fn set_live_transport_context(&mut self, _context: LiveTransportContext) -> Result<()> {
-        Err(Error::Other("live transport context is not supported".into()))
+        Err(Error::Other(
+            "live transport context is not supported".into(),
+        ))
     }
     fn scoped_live_control(&mut self) -> Result<LiveControl> {
         Err(Error::Other(
@@ -871,11 +908,15 @@ pub(crate) trait PluginInternal: Send {
     }
 
     fn set_live_processing(&mut self, _processing: bool) -> Result<()> {
-        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
+        Err(Error::Other(
+            "A latency restart requires a local VST3 instance".into(),
+        ))
     }
 
     fn reactivate_live_latency(&mut self) -> Result<(u32, u32)> {
-        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
+        Err(Error::Other(
+            "A latency restart requires a local VST3 instance".into(),
+        ))
     }
 
     fn midi_controller_assignments(
@@ -943,6 +984,16 @@ pub(crate) trait PluginInternal: Send {
     fn get_parameter(&self, id: u32) -> Result<f64>;
     fn get_all_parameters(&self) -> Result<Vec<Parameter>>;
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String>;
+    /// Remaining input-event slots for the next processing block.
+    fn remaining_input_event_capacity(&self) -> usize {
+        0
+    }
+    /// Remaining cross-block MIDI voice slots before the bounded panic-release capacity, when
+    /// known. In-process hosts report the exact combined ordinary/exact/pending obligation
+    /// remainder; implementations that cannot query it return `None`.
+    fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        None
+    }
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
     /// Query the current per-bus channel counts and activation state.
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {
@@ -1048,6 +1099,10 @@ pub(crate) trait PluginInternal: Send {
             .is_ok()
     }
     /// Silence all notes currently tracked by the implementation.
+    ///
+    /// Implementations with bounded input-event queues may return
+    /// [`Error::MidiPanicPending`] while retaining the unqueued notes for a retry once per
+    /// processed block; callers outside the audio callback receive the error for diagnostics.
     fn midi_panic(&mut self) -> Result<()> {
         for i in 0..16 {
             if let Some(channel) = MidiChannel::from_index(i) {
@@ -1061,6 +1116,24 @@ pub(crate) trait PluginInternal: Send {
             }
         }
         Ok(())
+    }
+    /// Enqueue note releases retained from a previously deferred MIDI panic before newer
+    /// control events are queued for the next block.
+    ///
+    /// Allocation-free for in-process plugins; an admission failure leaves the snapshot pending
+    /// for another block. Isolated plugins implement the command over IPC for direct callers.
+    fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Callback-path flush gate. In-process plugins attempt the allocation-free flush; isolated
+    /// plugins answer from local pending state without a synchronous helper round trip so the
+    /// next Process command performs the retry and reports whether it remains pending.
+    fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
+        self.flush_pending_midi_panic()
+    }
+    /// Whether a deferred MIDI panic snapshot is still retained for the processor to retry.
+    fn midi_panic_pending(&self) -> bool {
+        false
     }
     /// Start a note and return a per-voice [`NoteId`] for targeting note-expression. Default:
     /// unsupported, for implementations that don't support per-note expression.
@@ -1314,6 +1387,15 @@ pub(crate) trait PluginInternal: Send {
         Err(Error::Other(
             "recovery is only supported for process-isolated plugins".to_string(),
         ))
+    }
+    /// Monotonic identity/fault generation of the backing plugin instance.
+    ///
+    /// Isolated plugins advance this whenever the helper becomes fatally unusable or is
+    /// replaced by recovery. Deferred audio-callback controls carry the generation in which
+    /// they were rejected and are discarded if it changes, so a stale event is never replayed
+    /// into a fresh helper. In-process plugins are a single stable generation (0).
+    fn generation(&self) -> u64 {
+        0
     }
     /// The size the plugin's editor has requested (via `IPlugFrame`) since the last poll.
     fn take_editor_resize_request(&self) -> Option<(i32, i32)> {
@@ -2461,12 +2543,67 @@ impl Plugin {
         update.apply()
     }
 
-    /// Send MIDI panic (all notes off, all sounds off, reset controllers)
+    /// Remaining cross-block MIDI voice slots before the bounded panic-release capacity.
+    /// Returns `None` when the backing implementation cannot report the exact combined
+    /// ordinary/exact/pending obligation count (for example an isolated helper).
+    pub fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        self.internal
+            .as_ref()
+            .and_then(|internal| internal.remaining_midi_voice_capacity())
+    }
+
+    /// Send MIDI panic (all notes off, all sounds off, reset controllers).
+    ///
+    /// If the processor's bounded input-event queue cannot admit all pending note releases yet,
+    /// this snapshots the notes active at the request, clears the live trackers, and returns
+    /// [`Error::MidiPanicPending`] with the required/available slot counts. The snapshot stays
+    /// pending and is retried at the start of each subsequent processed block; playback callers
+    /// flush it before applying younger control commands so its releases keep chronological
+    /// priority. The error carries no heap allocation, so playback callbacks can discard it
+    /// without formatting or logging; direct callers still get the descriptive `Display` message.
     pub fn midi_panic(&mut self) -> Result<()> {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .midi_panic()
+    }
+
+    /// Try to enqueue note releases retained from a previously deferred MIDI panic before newer
+    /// control events are queued for the next block.
+    ///
+    /// Direct callers can use this to try admission immediately; playback callbacks use a
+    /// priority gate so a deferred panic's snapshot is admitted ahead of younger commands rather
+    /// than starved by a saturated control stream. For in-process plugins that gate performs the
+    /// allocation-free admission check; for isolated plugins it reads local pending state and
+    /// lets the next `Process` command retry and report status without an extra synchronous IPC
+    /// round trip. If the queue still cannot fit the snapshot, it returns
+    /// [`Error::MidiPanicPending`] (or [`Error::InputQueueRejected`]) and leaves the releases
+    /// pending for another block.
+    pub fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .flush_pending_midi_panic()
+    }
+
+    /// Callback-path gate: in-process plugins try the allocation-free flush now; isolated
+    /// plugins report local pending state without a helper round trip (their next Process
+    /// command retries the snapshot and returns its status).
+    pub(crate) fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .flush_pending_midi_panic_for_callback()
+    }
+
+    /// Whether the processor still retains a deferred MIDI panic release snapshot.
+    ///
+    /// Isolated helpers also report this after each Process response so the host can leave
+    /// younger controls queued without an extra synchronous pre-flush IPC call.
+    pub fn has_pending_midi_panic(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|internal| internal.midi_panic_pending())
     }
 
     /// Drain the parameter values that changed behind the host's back, as
@@ -2791,6 +2928,12 @@ impl Plugin {
             .as_ref()
             .map(|i| i.recovery_count())
             .unwrap_or(0)
+    }
+
+    /// Internal lifecycle/fault generation used to invalidate deferred callback controls
+    /// when an isolated helper dies or is replaced.
+    pub(crate) fn generation(&self) -> u64 {
+        self.internal.as_ref().map(|i| i.generation()).unwrap_or(0)
     }
 
     /// Total number of output audio channels across the plugin's output buses.

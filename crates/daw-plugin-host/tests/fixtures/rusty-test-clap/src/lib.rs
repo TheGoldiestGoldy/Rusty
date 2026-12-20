@@ -19,8 +19,8 @@
 use clap_sys::{
     entry::clap_plugin_entry,
     events::{
-        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_PARAM_VALUE, clap_event_header,
-        clap_event_param_value, clap_input_events, clap_output_events,
+        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_VALUE, clap_event_header,
+        clap_event_midi, clap_event_param_value, clap_input_events, clap_output_events,
     },
     ext::{
         audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports},
@@ -28,6 +28,10 @@ use clap_sys::{
             CLAP_EXT_GUI, CLAP_WINDOW_API_X11, clap_gui_resize_hints, clap_plugin_gui, clap_window,
         },
         latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency},
+        note_ports::{
+            CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_MIDI, clap_note_port_info,
+            clap_plugin_note_ports,
+        },
         params::{
             CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN,
             CLAP_PARAM_IS_STEPPED, clap_param_info, clap_plugin_params,
@@ -239,6 +243,8 @@ struct Plugin {
     gui: Gui,
     delay: Option<DynamicDelay>,
     transport_and_callbacks: bool,
+    raw_midi: bool,
+    midi_log: Vec<(u32, u16, [u8; 3])>,
     host: *const clap_host,
     flush_pending: bool,
     tail: u32,
@@ -272,6 +278,56 @@ unsafe fn param_events(
             visit(unsafe {
                 &*(header as *const clap_event_header as *const clap_event_param_value)
             });
+        }
+    }
+}
+
+static NOTE_PORTS_EXT: clap_plugin_note_ports = clap_plugin_note_ports {
+    count: Some(note_ports_count),
+    get: Some(note_ports_get),
+};
+
+unsafe extern "C" fn note_ports_count(_: *const clap_plugin, is_input: bool) -> u32 {
+    u32::from(is_input)
+}
+
+unsafe extern "C" fn note_ports_get(
+    _: *const clap_plugin,
+    index: u32,
+    is_input: bool,
+    info: *mut clap_note_port_info,
+) -> bool {
+    if !is_input || index != 0 {
+        return false;
+    }
+    // SAFETY: the host passes a writable note port info record.
+    let info = unsafe { &mut *info };
+    info.id = 0;
+    info.supported_dialects = CLAP_NOTE_DIALECT_MIDI;
+    info.preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+    info.name = [0; clap_sys::string_sizes::CLAP_NAME_SIZE];
+    for (slot, byte) in b"MIDI In".iter().enumerate() {
+        info.name[slot] = *byte as c_char;
+    }
+    true
+}
+
+/// Append every raw MIDI event in input order, including offsets and port.
+unsafe fn raw_midi_events(list: *const clap_input_events, out: &mut Vec<(u32, u16, [u8; 3])>) {
+    // SAFETY: the host gives a valid input list for the duration of process().
+    let list = unsafe { &*list };
+    let (Some(size), Some(get)) = (list.size, list.get) else {
+        return;
+    };
+    for index in 0..unsafe { size(list) } {
+        let header = unsafe { get(list, index) };
+        if header.is_null() {
+            continue;
+        }
+        let header = unsafe { &*header };
+        if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_MIDI {
+            let event = unsafe { &*(header as *const clap_event_header as *const clap_event_midi) };
+            out.push((header.time, event.port_index, event.data));
         }
     }
 }
@@ -436,6 +492,9 @@ unsafe extern "C" fn process(
     }
     let mut events = Vec::new();
     unsafe { param_events(process.in_events, |event| events.push(*event)) };
+    if plugin.raw_midi {
+        unsafe { raw_midi_events(process.in_events, &mut plugin.midi_log) };
+    }
     let mut next = 0;
     let frames = process.frames_count as usize;
     let outputs = if process.audio_outputs_count > 0 && !process.audio_outputs.is_null() {
@@ -620,12 +679,22 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
         }
     }
     // SAFETY: valid plugin and stream for the call.
-    let state = &unsafe { this(plugin) }.state;
-    let mut bytes = Vec::with_capacity(24);
+    let plugin = unsafe { this(plugin) };
+    let state = &plugin.state;
+    let mut bytes = Vec::with_capacity(24 + if plugin.raw_midi { 4 } else { 0 });
     for value in [state.level, state.follower, state.mode] {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
-    if std::env::var_os("RUSTY_TEST_CLAP_LARGE_STATE").is_some() {
+    if plugin.raw_midi {
+        bytes.extend_from_slice(&(plugin.midi_log.len() as u32).to_le_bytes());
+        for (time, port, data) in &plugin.midi_log {
+            bytes.extend_from_slice(&time.to_le_bytes());
+            bytes.extend_from_slice(&port.to_le_bytes());
+            bytes.extend_from_slice(data);
+            bytes.extend_from_slice(&[0_u8; 3]);
+        }
+    }
+    if std::env::var_os("RUSTY_TEST_CLAP_LARGE_STATE").is_some() && !plugin.raw_midi {
         bytes.resize(128 * 1024, 0);
     }
     let stream = unsafe { &*stream };
@@ -866,6 +935,8 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         (&TAIL_EXT as *const clap_sys::ext::tail::clap_plugin_tail).cast()
     } else if id == CLAP_EXT_LATENCY && unsafe { (*plugin).desc } == &LATENCY_DESCRIPTOR.0 {
         &LATENCY_EXT as *const _ as *const c_void
+    } else if id == CLAP_EXT_NOTE_PORTS && unsafe { this(plugin).raw_midi } {
+        &NOTE_PORTS_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_AUDIO_PORTS && unsafe { (*plugin).desc } == &SIDECHAIN_DESCRIPTOR.0 {
         &AUDIO_PORTS_EXT as *const _ as *const c_void
     } else {
@@ -931,6 +1002,8 @@ unsafe extern "C" fn factory_create(
         gui: Gui::default(),
         delay,
         transport_and_callbacks: std::env::var_os("RUSTY_TEST_CLAP_TRANSPORT").is_some(),
+        raw_midi: std::env::var_os("RUSTY_TEST_CLAP_RAW_MIDI").is_some(),
+        midi_log: Vec::with_capacity(16 * 1024),
         host,
         flush_pending: false,
         tail: 0,

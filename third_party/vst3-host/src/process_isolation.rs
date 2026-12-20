@@ -12,6 +12,31 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Version of the JSON request/response protocol spoken by `vst3-host-helper`.
+///
+/// Earlier messages were unversioned: the host sent commands immediately and a mismatched peer
+/// could flatten typed queue errors, misparse new responses, or wait until the response deadline.
+/// This version requires a [`HostCommand::Hello`] / [`HostResponse::Hello`] negotiation before any
+/// plugin command, and both peers reject unknown peers deterministically. Version 3 added the
+/// typed permanent-batch and voice-limit responses so a version-2 peer cannot accept a newer
+/// helper and then fail to decode one of those error replies. Version 4 added structured panic
+/// outcomes carrying the helper's authoritative pending latch and the transient panic-backlog
+/// response, so older peers reject rather than misdecode those replies.
+pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 4;
+
+/// Helper supports typed `MidiPanicPending` / `InputQueueRejected` replies.
+pub const PROCESS_ISOLATION_CAP_TYPED_QUEUE_ERRORS: u32 = 1 << 0;
+
+/// Helper reports the actual pending-panic latch on `Process` / `ProcessBuses` error replies.
+pub const PROCESS_ISOLATION_CAP_PROCESS_ERROR_PENDING_STATUS: u32 = 1 << 1;
+
+/// Capabilities required by this host/helper generation.
+pub const PROCESS_ISOLATION_REQUIRED_CAPABILITIES: u32 =
+    PROCESS_ISOLATION_CAP_TYPED_QUEUE_ERRORS | PROCESS_ISOLATION_CAP_PROCESS_ERROR_PENDING_STATUS;
+
+/// Capabilities implemented by this host/helper generation.
+pub const PROCESS_ISOLATION_CAPABILITIES: u32 = PROCESS_ISOLATION_REQUIRED_CAPABILITIES;
+
 /// Default time to wait for a helper response before treating the plugin as hung.
 pub(crate) const DEFAULT_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -433,6 +458,17 @@ fn clamped_bus_count<'de, D: Deserializer<'de>>(deserializer: D) -> Result<i32, 
 /// can never drift apart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostCommand {
+    /// Negotiate the JSON helper protocol before any plugin command.
+    ///
+    /// This must be the first command sent to a fresh helper. Helpers reject legacy hosts
+    /// that skip it with an ordinary `Error` reply (which an old host can parse) and exit,
+    /// rather than trying to interpret an unnegotiated plugin command.
+    Hello {
+        /// Host protocol version ([`PROCESS_ISOLATION_PROTOCOL_VERSION`]).
+        protocol_version: u32,
+        /// Capability bits the host requires from the helper.
+        required_capabilities: u32,
+    },
     /// Query cached MIDI controller assignments.
     MidiControllerAssignments {
         /// Input or output mapping direction.
@@ -596,6 +632,8 @@ pub enum HostCommand {
     },
     /// Release all notes currently tracked by the plugin.
     MidiPanic,
+    /// Flush note releases retained from a previously deferred MIDI panic before newer controls.
+    FlushPendingMidiPanic,
     /// Process one block of audio. `inputs` is per-channel; `frames` is the block length.
     Process {
         /// Per-channel input samples (`[channel][frame]`), carried as base64 bit patterns.
@@ -820,6 +858,13 @@ pub enum HostCommand {
 /// Responses from the isolated plugin process
 #[derive(Debug, Serialize, Deserialize)]
 pub enum HostResponse {
+    /// Successful response to [`HostCommand::Hello`].
+    Hello {
+        /// Helper protocol version.
+        protocol_version: u32,
+        /// Capability bits implemented by the helper.
+        capabilities: u32,
+    },
     /// Reply to MidiControllerAssignments.
     MidiControllerAssignments {
         /// Returned assignments.
@@ -851,6 +896,45 @@ pub enum HostResponse {
         /// Error detail.
         message: String,
     },
+    /// `Process` failed inside the live helper; carries the actual deferred-panic latch so the
+    /// host can reconcile without an extra synchronous helper round trip.
+    ProcessError {
+        /// Error detail.
+        message: String,
+        /// Whether the helper still retains a deferred MIDI panic release snapshot.
+        pending_midi_panic: bool,
+    },
+    /// `ProcessBuses` failed inside the live helper; same latch contract as `ProcessError`.
+    ProcessBusesError {
+        /// Error detail.
+        message: String,
+        /// Whether the helper still retains a deferred MIDI panic release snapshot.
+        pending_midi_panic: bool,
+    },
+    /// MIDI panic releases could not fit in the plugin's input-event queue yet.
+    MidiPanicPending {
+        /// Release events required for all tracked notes.
+        required: usize,
+        /// Input-event slots that were free when admission was attempted.
+        available: usize,
+    },
+    /// The plugin's input-event queue rejected an event.
+    InputQueueRejected,
+    /// A mapped MIDI controller batch is permanently larger than bounded staging capacity.
+    MappingBatchTooLarge,
+    /// The bounded mapped-panic controller backlog is temporarily full; older reset batches
+    /// remain retained and the panic command should be retried.
+    MidiPanicBacklogFull,
+    /// Structured MIDI panic or priority-flush outcome carrying the helper's authoritative
+    /// pending latch alongside the typed inner response.
+    MidiPanicError {
+        /// Typed response produced for the panic or flush operation.
+        response: Box<HostResponse>,
+        /// Whether the helper still retains a deferred MIDI panic obligation.
+        pending_midi_panic: bool,
+    },
+    /// A note admission exceeds the bounded panic-release voice capacity.
+    MidiVoiceLimitExceeded,
     /// Plugin crashed
     Crashed {
         /// Crash detail.
@@ -864,6 +948,10 @@ pub enum HostResponse {
         outputs: Vec<Vec<f32>>,
         /// Owned VST3 events the plugin emitted this block, in order.
         output_events: Vec<crate::midi::PluginEvent>,
+        /// Whether a deferred MIDI panic release snapshot is still pending after this block's
+        /// retry. Defaults to false for compatibility with older helpers' responses.
+        #[serde(default)]
+        pending_midi_panic: bool,
     },
     /// Bus-preserving audio output from a `ProcessBuses` request.
     BusAudioOutput {
@@ -871,6 +959,10 @@ pub enum HostResponse {
         outputs: Vec<crate::audio::AudioBusBuffer>,
         /// Owned VST3 events emitted during the block.
         output_events: Vec<crate::midi::PluginEvent>,
+        /// Whether a deferred MIDI panic release snapshot is still pending after this block's
+        /// retry. Defaults to false for compatibility with older helpers' responses.
+        #[serde(default)]
+        pending_midi_panic: bool,
     },
     /// Current audio-bus layout and activation state.
     AudioBusLayout {
@@ -1161,29 +1253,106 @@ const LOAD_CRASH_RETRY_BACKOFF: Duration = Duration::from_millis(250);
 
 /// Why one host↔helper exchange failed.
 ///
-/// The variants exist to tell "the helper died while handling *this* command" — the only case
-/// worth replaying against a fresh child — from a timeout, a helper that was already gone, or
-/// a local transport failure. Each carries the message the public API reports, unchanged:
-/// [`crate::internal::isolated_plugin_impl`] classifies those strings into
-/// [`crate::Error::PluginCrashed`] / [`crate::Error::PluginTimeout`].
-enum ExchangeError {
+/// Common fault paths carry no diagnostic `String`: an already-dead helper or a timed-out
+/// exchange must be representable without heap allocation or logging so audio callbacks can
+/// classify it safely. Human-readable text is formatted only when a control-plane caller asks
+/// for `Display`/`to_string()`.
+pub(crate) enum ExchangeError {
     /// The helper was already known dead; nothing was sent.
-    AlreadyDead(String),
+    AlreadyDead(AlreadyDeadReason),
     /// The helper crashed or exited while this command was in flight.
-    DiedDuringCommand(String),
+    DiedDuringCommand(DiedReason),
     /// No answer within the deadline; the child has been killed.
-    TimedOut(String),
+    TimedOut(Duration),
     /// The command could not be encoded (never reached the helper).
-    Encoding(String),
+    Encoding(serde_json::Error),
 }
 
-impl From<ExchangeError> for String {
-    fn from(error: ExchangeError) -> String {
-        match error {
-            ExchangeError::AlreadyDead(message)
-            | ExchangeError::DiedDuringCommand(message)
-            | ExchangeError::TimedOut(message)
-            | ExchangeError::Encoding(message) => message,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlreadyDeadReason {
+    NoLongerRunning,
+    NoStdin,
+}
+
+pub(crate) enum DiedReason {
+    WriteFailed(std::io::Error),
+    TruncatedResponse {
+        status: std::process::ExitStatus,
+        parse_error: serde_json::Error,
+    },
+    Crashed {
+        status: std::process::ExitStatus,
+    },
+    CheckFailed(std::io::Error),
+    UnexpectedExit,
+}
+
+impl ExchangeError {
+    /// True when the helper is gone (dead, crashed or exited) and cannot answer again.
+    pub(crate) fn is_crash(&self) -> bool {
+        matches!(self, Self::AlreadyDead(_) | Self::DiedDuringCommand(_))
+    }
+
+    /// True when the response deadline expired and the child was killed.
+    pub(crate) fn is_timeout(&self) -> bool {
+        matches!(self, Self::TimedOut(_))
+    }
+
+    /// True when the helper instance is fatally unusable (crashed/exited or timed out).
+    pub(crate) fn is_fatal_helper_failure(&self) -> bool {
+        self.is_crash() || self.is_timeout()
+    }
+
+    /// Map directly to the typed library error without string classification or allocation
+    /// on crash/timeout paths. An encoding error is local and non-fatal.
+    pub(crate) fn into_plugin_error(self) -> crate::Error {
+        match self {
+            Self::AlreadyDead(_) | Self::DiedDuringCommand(_) => crate::Error::PluginCrashed,
+            Self::TimedOut(_) => crate::Error::PluginTimeout,
+            Self::Encoding(error) => {
+                crate::Error::Other(format!("Failed to serialize command: {error}"))
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for ExchangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyDead(AlreadyDeadReason::NoLongerRunning) => {
+                formatter.write_str("Helper process is no longer running")
+            }
+            Self::AlreadyDead(AlreadyDeadReason::NoStdin) => {
+                formatter.write_str("No stdin available")
+            }
+            Self::DiedDuringCommand(reason) => match reason {
+                DiedReason::WriteFailed(error) => {
+                    write!(formatter, "Failed to write command (helper gone?): {error}")
+                }
+                DiedReason::TruncatedResponse {
+                    status,
+                    parse_error,
+                } => write!(
+                    formatter,
+                    "Helper process crashed: exited with {status} while writing a response ({parse_error})"
+                ),
+                DiedReason::Crashed { status } => write!(
+                    formatter,
+                    "Helper process crashed: Helper process exited with status: {status}"
+                ),
+                DiedReason::CheckFailed(error) => write!(
+                    formatter,
+                    "Helper process crashed: Failed to check process status: {error}"
+                ),
+                DiedReason::UnexpectedExit => {
+                    formatter.write_str("Helper process exited unexpectedly")
+                }
+            },
+            Self::TimedOut(timeout) => write!(
+                formatter,
+                "Timed out after {timeout:?} waiting for helper response (plugin may have hung)"
+            ),
+            Self::Encoding(error) => write!(formatter, "Failed to serialize command: {error}"),
         }
     }
 }
@@ -1311,26 +1480,99 @@ impl PluginHostProcess {
         // over the heuristic search below — and a missing one is reported clearly here.
         let override_path = helper_override
             .or_else(|| std::env::var_os("VST3_HOST_HELPER_PATH").map(std::path::PathBuf::from));
-        if let Some(p) = override_path {
+        let helper_path = if let Some(p) = override_path {
             if !p.exists() {
                 return Err(format!(
                     "Configured helper path does not exist: {}",
                     p.display()
                 ));
             }
-            return Self::spawn(p, timeout);
+            p
+        } else {
+            // Get the path to our helper executable
+            let exe_path =
+                std::env::current_exe().map_err(|e| format!("Failed to get current exe: {}", e))?;
+
+            let exe_dir = exe_path.parent().ok_or("Failed to get exe directory")?;
+
+            find_helper_binary(exe_dir).ok_or_else(|| format!("Helper executable not found. Searched in {:?} and parent directories. Make sure to build with --bins flag.", exe_dir))?
+        };
+
+        Self::connect(helper_path, timeout)
+    }
+
+    /// Spawn a helper and complete protocol/capability negotiation before returning a handle.
+    /// Any mismatch is rejected immediately and the unnegotiated child is terminated.
+    fn connect(helper_path: std::path::PathBuf, timeout: Duration) -> Result<Self, String> {
+        let mut process = Self::spawn(helper_path, timeout)?;
+        if let Err(error) = process.negotiate() {
+            process.terminate_now();
+            return Err(error);
         }
+        Ok(process)
+    }
 
-        // Get the path to our helper executable
-        let exe_path =
-            std::env::current_exe().map_err(|e| format!("Failed to get current exe: {}", e))?;
+    /// Negotiate the helper JSON protocol. The host requires the current protocol version and
+    /// every capability it depends on; a legacy helper replies with an ordinary `Error` to the
+    /// unknown `Hello` command, which is reported deterministically instead of timing out.
+    fn negotiate(&mut self) -> Result<(), String> {
+        let response = self
+            .exchange(HostCommand::Hello {
+                protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+                required_capabilities: PROCESS_ISOLATION_REQUIRED_CAPABILITIES,
+            })
+            .map_err(|error| format!("vst3-host helper protocol handshake failed: {error}"))?;
+        match response {
+            HostResponse::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                if protocol_version != PROCESS_ISOLATION_PROTOCOL_VERSION {
+                    return Err(format!(
+                        "vst3-host helper protocol mismatch: host expects version {}, helper reports version {protocol_version}",
+                        PROCESS_ISOLATION_PROTOCOL_VERSION
+                    ));
+                }
+                let missing =
+                    PROCESS_ISOLATION_REQUIRED_CAPABILITIES & !capabilities;
+                if missing != 0 {
+                    return Err(format!(
+                        "vst3-host helper protocol mismatch: helper capabilities {capabilities:#x} lack required {missing:#x}"
+                    ));
+                }
+                Ok(())
+            }
+            HostResponse::Error { message } => Err(format!(
+                "vst3-host helper protocol mismatch: helper rejected version {} handshake ({message})",
+                PROCESS_ISOLATION_PROTOCOL_VERSION
+            )),
+            other => Err(format!(
+                "vst3-host helper protocol mismatch: unexpected handshake response {other:?}"
+            )),
+        }
+    }
 
-        let exe_dir = exe_path.parent().ok_or("Failed to get exe directory")?;
-
-        let helper_path = find_helper_binary(exe_dir)
-            .ok_or_else(|| format!("Helper executable not found. Searched in {:?} and parent directories. Make sure to build with --bins flag.", exe_dir))?;
-
-        Self::spawn(helper_path, timeout)
+    /// Kill the child immediately without sending `Shutdown`. Used when negotiation fails so an
+    /// old or incompatible helper cannot make rejection wait on a graceful-exit deadline.
+    fn terminate_now(&mut self) {
+        self.stdin = None;
+        if let Some(mut process) = self.process.take() {
+            let _ = process.kill();
+            let _ = process.wait();
+        }
+        if let Some(reader) = self.reader.take() {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            while !self.reader_finished.load(Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if self.reader_finished.load(Ordering::Acquire) {
+                let _ = reader.join();
+            }
+        }
+        self.dead = true;
     }
 
     /// Spawn the helper at `helper_path` and wire up the response reader thread.
@@ -1406,17 +1648,22 @@ impl PluginHostProcess {
     /// Put a freshly spawned helper in place of the current (dead) child, keeping the
     /// deadlines and the diagnostic counters this handle has accumulated.
     fn respawn(&mut self) -> Result<(), String> {
-        self.shutdown();
         let slow_timeout = self.slow_timeout;
         let unparsed_lines = self.unparsed_lines;
         let discarded = self.discarded_by_reader.load(Ordering::Relaxed);
+        self.shutdown();
 
-        *self = Self::spawn(self.helper_path.clone(), self.timeout)?;
-
-        self.slow_timeout = slow_timeout;
-        self.unparsed_lines = unparsed_lines;
-        self.discarded_by_reader
+        let mut fresh = Self::spawn(self.helper_path.clone(), self.timeout)?;
+        if let Err(error) = fresh.negotiate() {
+            fresh.terminate_now();
+            return Err(error);
+        }
+        fresh.slow_timeout = slow_timeout;
+        fresh.unparsed_lines = unparsed_lines;
+        fresh
+            .discarded_by_reader
             .fetch_add(discarded, Ordering::Relaxed);
+        *self = fresh;
         Ok(())
     }
 
@@ -1488,29 +1735,41 @@ impl PluginHostProcess {
     /// loading will hang again), and no other command is: those run against a helper holding
     /// live plugin state that a fresh process would not have.
     pub fn send_command(&mut self, command: HostCommand) -> Result<HostResponse, String> {
+        self.send_command_raw(command)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Typed exchange used by the audio callback/control paths. Fault paths carry no diagnostic
+    /// strings so a latched-dead helper stays allocation-free.
+    pub(crate) fn send_command_raw(
+        &mut self,
+        command: HostCommand,
+    ) -> Result<HostResponse, ExchangeError> {
         if !matches!(command, HostCommand::LoadPlugin { .. }) {
-            return self.exchange(command).map_err(String::from);
+            return self.exchange(command);
         }
 
         let mut retries_left = LOAD_CRASH_RETRIES;
         loop {
-            match self.exchange(command.clone()) {
+            let failure = match self.exchange(command.clone()) {
                 Ok(response) => return Ok(response),
-                Err(ExchangeError::DiedDuringCommand(detail)) if retries_left > 0 => {
-                    retries_left -= 1;
-                    log::warn!(
-                        "isolation: the helper died while loading the plugin ({detail}); \
-                         retrying once with a fresh helper"
-                    );
-                    std::thread::sleep(LOAD_CRASH_RETRY_BACKOFF);
-                    if let Err(spawn_error) = self.respawn() {
-                        // No fresh helper to retry against — report the crash, not the spawn.
-                        log::warn!("isolation: could not respawn the helper: {spawn_error}");
-                        return Err(detail);
-                    }
+                Err(failure) => failure,
+            };
+            if matches!(&failure, ExchangeError::DiedDuringCommand(_)) && retries_left > 0 {
+                retries_left -= 1;
+                log::warn!(
+                    "isolation: the helper died while loading the plugin ({failure}); \
+                     retrying once with a fresh helper"
+                );
+                std::thread::sleep(LOAD_CRASH_RETRY_BACKOFF);
+                if let Err(spawn_error) = self.respawn() {
+                    // No fresh helper to retry against — report the crash, not the spawn.
+                    log::warn!("isolation: could not respawn the helper: {spawn_error}");
+                    return Err(failure);
                 }
-                Err(other) => return Err(String::from(other)),
+                continue;
             }
+            return Err(failure);
         }
     }
 
@@ -1518,25 +1777,23 @@ impl PluginHostProcess {
     fn exchange(&mut self, command: HostCommand) -> Result<HostResponse, ExchangeError> {
         if self.dead {
             return Err(ExchangeError::AlreadyDead(
-                "Helper process is no longer running".to_string(),
+                AlreadyDeadReason::NoLongerRunning,
             ));
         }
 
-        let command_json = serde_json::to_string(&command)
-            .map_err(|e| ExchangeError::Encoding(format!("Failed to serialize command: {}", e)))?;
+        let command_json = serde_json::to_string(&command).map_err(ExchangeError::Encoding)?;
 
         // Anything already queued predates this command.
         self.drop_stale_lines();
 
         {
             let Some(stdin) = self.stdin.as_mut() else {
-                return Err(ExchangeError::AlreadyDead("No stdin available".to_string()));
+                return Err(ExchangeError::AlreadyDead(AlreadyDeadReason::NoStdin));
             };
-            if let Err(e) = writeln!(stdin, "{}", command_json).and_then(|()| stdin.flush()) {
+            if let Err(error) = writeln!(stdin, "{}", command_json).and_then(|()| stdin.flush()) {
                 self.dead = true;
-                return Err(ExchangeError::DiedDuringCommand(format!(
-                    "Failed to write command (helper gone?): {}",
-                    e
+                return Err(ExchangeError::DiedDuringCommand(DiedReason::WriteFailed(
+                    error,
                 )));
             }
         }
@@ -1555,9 +1812,12 @@ impl PluginHostProcess {
                             // that is a crash, not noise, and must be reported as one.
                             if let Some(status) = self.exit_status() {
                                 self.dead = true;
-                                return Err(ExchangeError::DiedDuringCommand(format!(
-                                    "Helper process crashed: exited with {status} while writing a response ({parse_error})"
-                                )));
+                                return Err(ExchangeError::DiedDuringCommand(
+                                    DiedReason::TruncatedResponse {
+                                        status,
+                                        parse_error,
+                                    },
+                                ));
                             }
                             self.unparsed_lines += 1;
                             log::warn!(
@@ -1572,19 +1832,20 @@ impl PluginHostProcess {
                     if let Some(ref mut process) = self.process {
                         let _ = process.kill();
                     }
-                    return Err(ExchangeError::TimedOut(format!(
-                        "Timed out after {:?} waiting for helper response (plugin may have hung)",
-                        timeout
-                    )));
+                    return Err(ExchangeError::TimedOut(timeout));
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     // Reader thread ended => stdout closed => helper exited/crashed.
                     self.dead = true;
-                    let detail = match self.check_process_status() {
-                        Err(status) => format!("Helper process crashed: {}", status),
-                        Ok(()) => "Helper process exited unexpectedly".to_string(),
+                    let reason = match self.process.as_mut() {
+                        None => DiedReason::UnexpectedExit,
+                        Some(process) => match process.try_wait() {
+                            Ok(Some(status)) if !status.success() => DiedReason::Crashed { status },
+                            Ok(Some(_)) | Ok(None) => DiedReason::UnexpectedExit,
+                            Err(error) => DiedReason::CheckFailed(error),
+                        },
                     };
-                    return Err(ExchangeError::DiedDuringCommand(detail));
+                    return Err(ExchangeError::DiedDuringCommand(reason));
                 }
             }
         }
@@ -1732,6 +1993,7 @@ mod wire_tests {
         // round-trips through the JSON transport host and helper share.
         let resp = HostResponse::AudioOutput {
             outputs: vec![vec![0.0, 0.5], vec![-0.5, 0.0]],
+            pending_midi_panic: false,
             output_events: vec![
                 MidiEvent::NoteOn {
                     channel: MidiChannel::Ch1,
@@ -1753,6 +2015,7 @@ mod wire_tests {
             HostResponse::AudioOutput {
                 outputs,
                 output_events,
+                ..
             } => {
                 assert_eq!(outputs, vec![vec![0.0, 0.5], vec![-0.5, 0.0]]);
                 assert_eq!(output_events.len(), 2);
@@ -1882,6 +2145,7 @@ mod wire_tests {
         let response = HostResponse::AudioOutput {
             outputs: Vec::new(),
             output_events: vec![event.clone()],
+            pending_midi_panic: false,
         };
         let json = serde_json::to_string(&response).expect("serialize owned output");
         match serde_json::from_str::<HostResponse>(&json).expect("deserialize owned output") {
@@ -2437,6 +2701,7 @@ mod wire_tests {
         let resp = HostResponse::AudioOutput {
             outputs: vec![channel.clone(), vec![]],
             output_events: Vec::new(),
+            pending_midi_panic: false,
         };
         let json = serde_json::to_string(&resp).expect("serialize");
         assert!(
@@ -2582,6 +2847,7 @@ mod wire_tests {
         let encoded = serde_json::to_string(&HostResponse::AudioOutput {
             outputs: block,
             output_events: Vec::new(),
+            pending_midi_panic: false,
         })
         .expect("encoded json")
         .len();
@@ -2745,6 +3011,7 @@ mod wire_tests {
                 "#!/bin/sh\n\
                  while IFS= read -r line; do\n\
                  \x20 case \"$line\" in\n\
+                 \x20   *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":4,\"capabilities\":3}}}}' ;;\n\
                  \x20   *LoadPlugin*)\n\
                  \x20     n=$(cat '{attempts}' 2>/dev/null || echo 0)\n\
                  \x20     n=$((n+1))\n\
@@ -2863,6 +3130,271 @@ mod wire_tests {
             "no other command may respawn the helper"
         );
         assert!(!proc.is_alive());
+    }
+
+    #[cfg(unix)]
+    fn write_handshake_script(
+        name: &str,
+        hello_reply: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "vst3_handshake_{name}_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let script = dir.join("helper");
+        let log = dir.join("requests.log");
+        let mut f = std::fs::File::create(&script).expect("create script");
+        write!(
+            f,
+            "#!/bin/sh\nwhile IFS= read -r line; do\n\
+             \x20 printf '%s\\n' \"$line\" >> '{log}'\n\
+             \x20 case \"$line\" in\n\
+             \x20   *Hello*) printf '%s\\n' '{hello_reply}' ;;\n\
+             \x20   *Shutdown*) exit 0 ;;\n\
+             \x20   *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n\
+             \x20 esac\n\
+             done\n",
+            log = log.display(),
+            hello_reply = hello_reply,
+        )
+        .expect("write script");
+        drop(f);
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        (dir, script, log)
+    }
+
+    /// A legacy helper answers the unknown Hello command with its old generic `Error`. The new
+    /// host rejects that mismatch promptly (no timeout, no LoadPlugin sent) and terminates it.
+    #[cfg(unix)]
+    #[test]
+    fn host_rejects_legacy_helper_handshake_deterministically_without_timeout() {
+        let (dir, script, log) = write_handshake_script(
+            "legacy",
+            r#"{"Error":{"message":"Invalid command: unknown variant `Hello`"}}"#,
+        );
+        let started = Instant::now();
+        let error = match PluginHostProcess::new(Some(script), Duration::from_secs(5)) {
+            Ok(_) => panic!("legacy helper must be rejected during negotiation"),
+            Err(error) => error,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "mismatch rejection waited for timeout: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("protocol mismatch") || error.contains("protocol handshake failed"),
+            "error must name the protocol mismatch deterministically, got: {error}"
+        );
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            requests.contains("Hello") && !requests.contains("LoadPlugin"),
+            "host must negotiate before sending plugin commands: {requests}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A peer that answers Hello with a wrong version or without required capabilities is
+    /// rejected with the specific mismatch instead of running plugin commands.
+    #[cfg(unix)]
+    #[test]
+    fn host_rejects_wrong_version_and_missing_capabilities() {
+        for (name, reply, needle) in [
+            (
+                "version",
+                r#"{"Hello":{"protocol_version":99,"capabilities":3}}"#,
+                "version",
+            ),
+            (
+                "version_v2",
+                r#"{"Hello":{"protocol_version":2,"capabilities":3}}"#,
+                "version",
+            ),
+            (
+                "version_v3",
+                r#"{"Hello":{"protocol_version":3,"capabilities":3}}"#,
+                "version",
+            ),
+            (
+                "capabilities",
+                r#"{"Hello":{"protocol_version":4,"capabilities":1}}"#,
+                "capabilities",
+            ),
+        ] {
+            let (dir, script, _log) = write_handshake_script(name, reply);
+            let error = match PluginHostProcess::new(Some(script), Duration::from_secs(5)) {
+                Ok(_) => panic!("{name}: mismatched helper must be rejected"),
+                Err(error) => error,
+            };
+            assert!(
+                error.contains("protocol mismatch") && error.contains(needle),
+                "{name}: unexpected error: {error}"
+            );
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matched_helper_handshake_succeeds_before_commands() {
+        let (dir, script, log) = write_handshake_script(
+            "matched",
+            r#"{"Hello":{"protocol_version":4,"capabilities":3}}"#,
+        );
+        let mut process = PluginHostProcess::new(Some(script), Duration::from_secs(5))
+            .expect("matched helper must negotiate");
+        assert!(process.is_alive());
+        assert!(process.send_command(HostCommand::GetAllParameters).is_ok());
+        let requests = std::fs::read_to_string(&log).unwrap_or_default();
+        let mut lines = requests.lines();
+        assert!(
+            lines.next().is_some_and(|line| line.contains("Hello")),
+            "handshake must be the first command: {requests}"
+        );
+        assert!(
+            requests.contains("GetAllParameters"),
+            "negotiated process must accept later commands: {requests}"
+        );
+        drop(process);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hello_and_process_error_responses_round_trip_with_pending_state() {
+        let hello = HostResponse::Hello {
+            protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+            capabilities: PROCESS_ISOLATION_CAPABILITIES,
+        };
+        let json = serde_json::to_string(&hello).expect("serialize Hello");
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize Hello") {
+            HostResponse::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                assert_eq!(protocol_version, PROCESS_ISOLATION_PROTOCOL_VERSION);
+                assert_eq!(capabilities, PROCESS_ISOLATION_CAPABILITIES);
+            }
+            other => panic!("Hello changed shape: {other:?}"),
+        }
+        for response in [
+            HostResponse::ProcessError {
+                message: "Process: failed".to_string(),
+                pending_midi_panic: true,
+            },
+            HostResponse::ProcessBusesError {
+                message: "ProcessBuses: failed".to_string(),
+                pending_midi_panic: false,
+            },
+        ] {
+            let json = serde_json::to_string(&response).expect("serialize process error");
+            assert!(json.contains("pending_midi_panic"));
+            match serde_json::from_str::<HostResponse>(&json).expect("decode process error") {
+                HostResponse::ProcessError {
+                    message,
+                    pending_midi_panic,
+                } => {
+                    assert_eq!(message, "Process: failed");
+                    assert!(pending_midi_panic);
+                }
+                HostResponse::ProcessBusesError {
+                    message,
+                    pending_midi_panic,
+                } => {
+                    assert_eq!(message, "ProcessBuses: failed");
+                    assert!(!pending_midi_panic);
+                }
+                other => panic!("process error changed variant: {other:?}"),
+            }
+        }
+    }
+
+    /// The typed queue errors must survive the JSON host/helper wire exactly, while the older
+    /// generic `Error { message }` reply still deserializes as an ordinary error (so mismatched
+    /// helpers are not mistaken for the typed pending state).
+    #[test]
+    fn typed_midi_panic_queue_responses_round_trip_and_old_error_stays_generic() {
+        for response in [
+            HostResponse::MidiPanicPending {
+                required: 2050,
+                available: 1096,
+            },
+            HostResponse::InputQueueRejected,
+            HostResponse::MappingBatchTooLarge,
+            HostResponse::MidiPanicBacklogFull,
+            HostResponse::MidiVoiceLimitExceeded,
+        ] {
+            let json = serde_json::to_string(&response).expect("serialize typed response");
+            match serde_json::from_str::<HostResponse>(&json).expect("deserialize typed response") {
+                HostResponse::MidiPanicPending {
+                    required,
+                    available,
+                } => assert_eq!((required, available), (2050, 1096)),
+                HostResponse::InputQueueRejected => {}
+                HostResponse::MappingBatchTooLarge => {}
+                HostResponse::MidiPanicBacklogFull => {}
+                HostResponse::MidiVoiceLimitExceeded => {}
+                other => panic!("typed queue response changed variant: {other:?}"),
+            }
+        }
+
+        let wrapped = HostResponse::MidiPanicError {
+            response: Box::new(HostResponse::MidiPanicBacklogFull),
+            pending_midi_panic: true,
+        };
+        let json = serde_json::to_string(&wrapped).expect("serialize wrapped panic response");
+        assert!(json.contains("pending_midi_panic"));
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize wrapped response") {
+            HostResponse::MidiPanicError {
+                response,
+                pending_midi_panic,
+            } => {
+                assert!(pending_midi_panic);
+                assert!(matches!(*response, HostResponse::MidiPanicBacklogFull));
+            }
+            other => panic!("wrapped panic response changed shape: {other:?}"),
+        }
+
+        let legacy: HostResponse = serde_json::from_str(
+            r#"{"Error":{"message":"MidiPanic: VST3 input event queue cannot admit MIDI panic: requires 3 release events, 1 slots available"}}"#,
+        )
+        .expect("old helper generic error still parses");
+        assert!(matches!(legacy, HostResponse::Error { .. }));
+
+        assert!(
+            serde_json::from_str::<HostResponse>(r#""FutureResponse""#).is_err(),
+            "an unknown/mismatched response must be rejected rather than guessed"
+        );
+
+        // New helpers add the pending flag to audio responses; old-shaped responses without it
+        // still decode as not pending, preserving wire compatibility both ways.
+        let legacy_audio: HostResponse =
+            serde_json::from_str(r#"{"AudioOutput":{"outputs":[],"output_events":[]}}"#)
+                .expect("old AudioOutput without pending field still parses");
+        match legacy_audio {
+            HostResponse::AudioOutput {
+                pending_midi_panic, ..
+            } => assert!(!pending_midi_panic),
+            other => panic!("AudioOutput changed variant: {other:?}"),
+        }
+        let with_pending = HostResponse::AudioOutput {
+            outputs: Vec::new(),
+            output_events: Vec::new(),
+            pending_midi_panic: true,
+        };
+        let json = serde_json::to_string(&with_pending).expect("serialize pending response");
+        assert!(json.contains(r#""pending_midi_panic":true"#));
+        match serde_json::from_str::<HostResponse>(&json).expect("decode pending response") {
+            HostResponse::AudioOutput {
+                pending_midi_panic, ..
+            } => assert!(pending_midi_panic),
+            other => panic!("pending AudioOutput changed variant: {other:?}"),
+        }
     }
 }
 

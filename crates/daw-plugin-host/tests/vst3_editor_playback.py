@@ -8,6 +8,7 @@ import mmap
 import os
 import select
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
@@ -28,6 +29,20 @@ NOTICES = 8
 SUBSTITUTED = 16
 TIMING = 32
 TRANSPORT = struct.pack("<BBBB8dQi", 1, 4, 4, 0, 120.0, *([0.0] * 7), 0, 0)
+MIDI_PACKET_BYTES = 1 + 255 * 4
+
+
+def encode_midi_events(events):
+    """Encode (offset, note, velocity, channel, kind) records into the v4 packet."""
+    assert len(events) <= 255, "the live protocol carries at most 255 events"
+    packet = bytearray(MIDI_PACKET_BYTES)
+    packet[0] = len(events)
+    for index, (offset, note, velocity, channel, kind) in enumerate(events):
+        at = 1 + index * 4
+        packet[at:at + 4] = bytes(
+            (offset, note, velocity, ((channel & 0xF) << 4) | (kind & 0xF))
+        )
+    return bytes(packet)
 
 
 def read_exact(fd, size):
@@ -83,17 +98,22 @@ class SharedRing:
         for source, dest in zip(self.sources, (3, 4, 5)):
             os.dup2(source, dest)
 
-    def exchange(self, level, opcode, note_on, gain, transport):
+    def prepare(self, level, opcode, midi, gain, transport):
         self.sequence += 1
         at = 64 + (self.sequence - 1) % 3 * self.slot_bytes
         struct.pack_into("<I", self.map, at + 16, (opcode & STATE) | (2 if opcode & 4 else 0))
         self.map[at+24:at+104] = transport
         self.map[at+104:at+1128] = struct.pack(f"<{BLOCK*2}f", *([level]*(BLOCK*2)))
-        midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
+        midi = midi or b""
+        assert len(midi) <= self.midi_bytes, len(midi)
         self.map[at+self.midi_at:at+self.midi_at+self.midi_bytes] = midi.ljust(self.midi_bytes, b"\0")
         params = struct.pack("<BBId", 1, 0, 0, gain) if gain is not None else b""
         self.map[at+self.params_at:at+self.params_at+self.params_bytes] = params.ljust(self.params_bytes, b"\0")
         struct.pack_into("<Q", self.map, at, self.sequence)
+        return at
+
+    def exchange(self, level, opcode, midi, gain, transport):
+        at = self.prepare(level, opcode, midi, gain, transport)
         os.eventfd_write(self.ready, 1)
         assert select.select([self.done], [], [], 2)[0], "shared worker deadline"
         os.eventfd_read(self.done)
@@ -123,8 +143,18 @@ class Worker:
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
         self.notice_records = []
+        self.stderr = None
 
-    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None, transport=TRANSPORT):
+    def midi_packet(self, note_on, midi_events):
+        if not self.instrument:
+            return None
+        if midi_events is not None:
+            return encode_midi_events(midi_events)
+        if note_on:
+            return encode_midi_events([(0, 60, 100, 0, 1)])
+        return None
+
+    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, midi_events=None, gain=None, transport=TRANSPORT):
         command_notices = []
         if self.ring is not None and level is not None and command is not None:
             command_notices = self.exchange(command=command)[3]
@@ -136,13 +166,13 @@ class Worker:
             opcode |= COMMAND
         if gain is not None:
             opcode |= PARAMS
+        midi = self.midi_packet(note_on, midi_events)
         packet = bytearray([opcode])
         if not control:
             packet.extend(transport)
             packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
             if self.instrument:
-                midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
-                packet.extend(midi.ljust(1 + 255 * 4, b"\0"))
+                packet.extend((midi or b"").ljust(MIDI_PACKET_BYTES, b"\0"))
             if gain is not None:
                 packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
         if command is not None:
@@ -150,7 +180,7 @@ class Worker:
         start = time.monotonic()
         if self.ring is not None and not control:
             assert command is None, "shared editor commands use the control pipe"
-            pcm, flags = self.ring.exchange(level, opcode, note_on, gain, transport)
+            pcm, flags = self.ring.exchange(level, opcode, midi, gain, transport)
             status = (TIMING if flags & 16 else 0) | (REPORT if flags & 1 else 0) | (NOTICES if flags & 8 else 0)
             if status & TIMING:
                 self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
@@ -185,6 +215,33 @@ class Worker:
         assert 3 not in notices, "worker refused the editor"
         return pcm, state, report, command_notices + notices
 
+    def snapshot(self):
+        deadline = time.monotonic() + 2
+        reply = self.exchange(opcode=STATE)
+        while reply[1] is None:
+            assert time.monotonic() < deadline, "state snapshot did not arrive"
+            reply = self.exchange()
+        return reply[1]
+
+    def send_block_no_wait(self, level, *, midi_events=None, gain=None, transport=TRANSPORT):
+        """Send one block without waiting, so a fatal worker error is visible."""
+        midi = self.midi_packet(False, midi_events)
+        opcode = PARAMS if gain is not None else 0
+        if self.ring is not None:
+            assert self.instrument, "event capacity test uses an instrument"
+            self.ring.prepare(level, opcode, midi, gain, transport)
+            os.eventfd_write(self.ring.ready, 1)
+            return
+        packet = bytearray([opcode])
+        packet.extend(transport)
+        packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
+        if self.instrument:
+            packet.extend((midi or b"").ljust(MIDI_PACKET_BYTES, b"\0"))
+        if gain is not None:
+            packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
+        self.process.stdin.write(packet)
+        self.process.stdin.flush()
+
     def wet(self, level, expected_gain=1.0, **kwargs):
         pcm, state, report, notices = self.exchange(level, **kwargs)
         expected = 0.125 * expected_gain if self.instrument else 0.5 * expected_gain * level
@@ -193,7 +250,8 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0):
+    assert not (capture_stderr and full_stderr)
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
     args = [executable, mode, bundle, str(RATE)]
@@ -206,22 +264,699 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_TRANSPORT"] = "1"
     if edit_feedback:
         env["RUSTY_VST3_TEST_FEEDBACK"] = "1"
+    if observe:
+        env["RUSTY_VST3_TEST_OBSERVE"] = "1"
+        env["RUSTY_DEBUG_WORKER"] = "1"
     if instrument:
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
         env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+    stderr_read_fd = None
+    stderr_write_fd = None
+    filled_stderr_bytes = 0
+    if full_stderr:
+        # Fill a private pipe to capacity before the worker inherits its write end. The read
+        # end stays open and intentionally undrained, forcing any synchronous stderr writer to
+        # block exactly like a stalled log consumer while the worker must still reply and exit.
+        stderr_read_fd, stderr_write_fd = os.pipe()
+        flags = fcntl.fcntl(stderr_write_fd, fcntl.F_GETFL)
+        fcntl.fcntl(stderr_write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         try:
-            yield Worker(process, instrument, ring)
-            if process.poll() is None:
-                process.stdin.close()
-                assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
+            while True:
+                try:
+                    filled_stderr_bytes += os.write(stderr_write_fd, b"x" * 4096)
+                except BlockingIOError:
+                    break
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=4)
-            if ring:
-                ring.close()
+            fcntl.fcntl(stderr_write_fd, fcntl.F_SETFL, flags)
+        if hasattr(fcntl, "F_GETPIPE_SZ"):
+            capacity = fcntl.fcntl(stderr_write_fd, fcntl.F_GETPIPE_SZ)
+            assert filled_stderr_bytes == capacity, (filled_stderr_bytes, capacity)
+        stderr = stderr_write_fd
+    else:
+        stderr = subprocess.PIPE if capture_stderr else None
+    try:
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+            if stderr_write_fd is not None:
+                os.close(stderr_write_fd)
+                stderr_write_fd = None
+            try:
+                worker = Worker(process, instrument, ring)
+                worker.stderr = process.stderr
+                worker.full_stderr_bytes = filled_stderr_bytes
+                yield worker
+                if process.poll() is None:
+                    process.stdin.close()
+                if expected_exit is not None:
+                    rc = process.wait(timeout=4)
+                    assert rc == expected_exit, (
+                        f"worker exited with {rc}, expected {expected_exit}"
+                    )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=4)
+                if ring:
+                    ring.close()
+    finally:
+        if stderr_write_fd is not None:
+            os.close(stderr_write_fd)
+        if stderr_read_fd is not None:
+            os.close(stderr_read_fd)
+
+
+@contextmanager
+def start_worker_socket_stderr(executable, bundle, gate, instrument, full, nonblocking, expected_exit=0):
+    ring = SharedRing() if SHARED else None
+    mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
+    args = [executable, mode, bundle, str(RATE)]
+    env = {**os.environ, "RUSTY_VST3_TEST_GATE": str(gate)}
+    if instrument:
+        env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
+    else:
+        env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
+    env.pop("RUSTY_DEBUG_WORKER", None)
+    read_sock, write_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        write_sock.setblocking(False)
+        if full:
+            while True:
+                try:
+                    write_sock.send(b"x" * 4096)
+                except BlockingIOError:
+                    break
+        write_sock.setblocking(not nonblocking)
+        flags_before = fcntl.fcntl(write_sock.fileno(), fcntl.F_GETFL)
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=write_sock.fileno(), env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+            try:
+                worker = Worker(process, instrument, ring)
+                worker.socket_read = read_sock
+                worker.socket_write = write_sock
+                worker.socket_flags_before = flags_before
+                yield worker
+                if process.poll() is None:
+                    process.stdin.close()
+                if expected_exit is not None:
+                    rc = process.wait(timeout=4)
+                    assert rc == expected_exit, (
+                        f"worker exited with {rc}, expected {expected_exit}"
+                    )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=4)
+                if ring:
+                    ring.close()
+    finally:
+        read_sock.close()
+        write_sock.close()
+
+
+def capacity_held_events():
+    # 249 distinct (channel, pitch) slots, repeated in each of 16 blocks:
+    # 249 * 16 = 3984 held note-ons in the worker's panic/release accounting.
+    slots = [(channel, pitch) for channel in range(16) for pitch in range(60, 76)]
+    assert len(slots) == 256
+    return [(0, pitch, 100, channel, 1) for channel, pitch in slots[:249]]
+
+
+def capacity_block(pressure_count, pressures_before=False):
+    panic = (0, 0, 0, 0, 2)
+    pressures = [
+        (1 + (index % 120), 60, 100, index % 16, 8)
+        for index in range(pressure_count)
+    ]
+    note = (64, 60, 100, 0, 1)
+    if pressures_before:
+        return pressures + [panic, note]
+    return [panic] + pressures + [note]
+
+
+def establish_3984_held(worker):
+    held = capacity_held_events()
+    for _ in range(16):
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=held)
+        assert set(pcm) == {0.125}, set(pcm)
+
+
+VST3HOST_STATE_MAGIC = b"VST3HOST_STATE\0\0"
+
+
+def decode_observation(state):
+    assert state[:16] == VST3HOST_STATE_MAGIC, state[:16]
+    version, component_len, _controller_len = struct.unpack_from("<III", state, 16)
+    assert version == 1, version
+    component = state[28:28 + component_len]
+    assert len(component) >= 20 and component[8:12] == b"OBS1", component[8:20]
+    gain = struct.unpack_from("<d", component, 0)[0]
+    event_count, param_count = struct.unpack_from("<II", component, 12)
+    pos = 20
+    events = [
+        struct.unpack_from("<IiBBBH3x", component, pos + index * 16)
+        for index in range(event_count)
+    ]
+    pos += event_count * 16
+    params = [
+        struct.unpack_from("<IIif", component, pos + index * 16)
+        for index in range(param_count)
+    ]
+    assert pos + param_count * 16 == len(component), (len(component), pos, param_count)
+    return gain, events, params
+
+
+def expected_held_observation(start_block=0):
+    expected = []
+    for block in range(start_block, start_block + 16):
+        for offset, note, velocity, channel, kind in capacity_held_events():
+            assert (offset, kind) == (0, 1)
+            expected.append((block, offset, 0, channel, note, velocity))
+    return expected
+
+
+def expected_panic_release_observation(block, offset=0):
+    counts = {}
+    for _, note, _, channel, _ in capacity_held_events():
+        counts[(channel, note)] = counts.get((channel, note), 0) + 16
+    expected = []
+    for channel in range(16):
+        for note in range(128):
+            for _ in range(counts.get((channel, note), 0)):
+                expected.append((block, offset, 1, channel, note, 0))
+    return expected
+
+
+def expected_pressure_observation(block, pressure_count):
+    return [
+        (block, 1 + (index % 120), 2, index % 16, 60, 100)
+        for index in range(pressure_count)
+    ]
+
+
+def controller_capacity_block():
+    panic = (0, 0, 0, 0, 2)
+    mapped_cc1 = [(10, 1, 100, index % 16, 6) for index in range(112)]
+    unmapped_cc2 = [(20, 2, 64, 0, 6) for _ in range(8)]
+    tail = (64, 60, 100, 0, 1)
+    return [panic] + mapped_cc1 + unmapped_cc2 + [tail]
+
+
+def check_midi_capacity(executable, bundle, directory):
+    directory.mkdir()
+    tail_after_panic = (16, 64, 0, 0, 60, 100)
+
+    # Real plugin observations: 3984 releases + 111 poly-pressure + tail note.
+    with start_worker(executable, bundle, directory / "fits", True, observe=True) as worker:
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111))
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(0)
+            + expected_panic_release_observation(16)
+            + expected_pressure_observation(16, 111)
+            + [tail_after_panic]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
+    # Pressure before the panic keeps the same releases and trailing note.
+    with start_worker(executable, bundle, directory / "ordered", True, observe=True) as worker:
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111, pressures_before=True))
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(0)
+            + expected_pressure_observation(16, 111)
+            + expected_panic_release_observation(16)
+            + [tail_after_panic]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+    # Mapped CC1 and sustain CC64 update the parameter queue; unmapped CC2
+    # adds nothing, and only panic releases + tail note use IEventList slots.
+    with start_worker(executable, bundle, directory / "controllers", True, observe=True) as worker:
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(5, 0, 127, 0, 3)])
+        assert set(pcm) == {0.0}, set(pcm)
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=controller_capacity_block())
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(1)
+            + expected_panic_release_observation(17)
+            + [(17, 64, 0, 0, 60, 100)]
+        )
+        assert events == expected, (len(events), len(expected))
+        expected_params = (
+            [(0, 2, 5, 1.0)]
+            + [(17, 2, 0, 0.0)]
+            + [(17, 1, 10, 100 / 127)] * 112
+        )
+        assert len(params) == len(expected_params), (len(params), len(expected_params))
+        for actual, wanted in zip(params, expected_params):
+            assert actual[:3] == wanted[:3], (actual, wanted)
+            assert abs(actual[3] - wanted[3]) < 1e-6, (actual, wanted)
+    # Zero-velocity note-on releases a held note and leaves no outstanding
+    # voice: the following panic emits nothing before the trailing note.
+    with start_worker(executable, bundle, directory / "zero-release", True, observe=True) as worker:
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 100, 0, 1)])
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 0, 0, 1)])
+        assert set(pcm) == {0.0}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 0, 0, 0, 2), (20, 64, 77, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        assert params == [], params
+        assert events == [
+            (0, 0, 0, 0, 60, 100),
+            (1, 0, 1, 0, 60, 0),
+            (2, 20, 0, 0, 64, 77),
+        ], events
+    # 17 blocks of 255 zero-velocity note-ons are note-offs, not 4,335 held
+    # voices; panic remains accepted and observes no spurious releases.
+    with start_worker(executable, bundle, directory / "zero-burst", True, observe=True) as worker:
+        zero_block = [(0, 60, 0, 0, 1)] * 255
+        for _ in range(17):
+            pcm, _, _, _ = worker.exchange(0.0, midi_events=zero_block)
+            assert set(pcm) == {0.0}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = []
+        for block in range(17):
+            expected.extend((block, 0, 1, 0, 60, 0) for _ in range(255))
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+    # 3984 releases + 112 pressure + note = 4097: must fail explicitly, not succeed.
+    with start_worker(
+        executable,
+        bundle,
+        directory / "overflow",
+        True,
+        capture_stderr=True,
+        observe=True,
+        expected_exit=None,
+    ) as worker:
+        establish_3984_held(worker)
+        worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "VST3 worker reported success after overflowing the 4096-event queue"
+            )
+        assert rc != 0, "VST3 worker exited successfully after overflowing the 4096-event queue"
+        text = worker.stderr.read().decode(errors="replace") if worker.stderr else ""
+        assert "VST3 MIDI capacity exceeded" in text, text
+    print(
+        f"{bundle.stem} instrument: plugin-observed 3984 held note releases, pressure "
+        "and note ordering, mapped/unmapped controllers + sustain release, "
+        "zero-velocity note normalization, and explicit 4097 capacity rejection passed",
+        flush=True,
+    )
+
+
+def check_cross_packet_same_pitch(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, True, observe=True) as worker:
+        first_packet = [(0, 60, 100, 0, 1)] * 255
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=first_packet)
+        assert set(pcm) == {0.125}, set(pcm)
+        # A 256th held note on the same channel/pitch in the next packet is
+        # legal: it must be sent and remembered, not rejected or clamped.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 60, 101, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0,
+            midi_events=[(0, 0, 0, 0, 2), (64, 62, 90, 0, 1)],
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            [(0, 0, 0, 0, 60, 100)] * 255
+            + [(1, 0, 0, 0, 60, 101)]
+            + [(2, 0, 1, 0, 60, 0)] * 256
+            + [(2, 64, 0, 0, 62, 90)]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: cross-packet 256th same-pitch voice, "
+        "exact 256 releases and trailing note observed passed",
+        flush=True,
+    )
+
+
+def check_same_pitch_capacity_boundary(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(executable, bundle, directory / "exact", True, observe=True) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # 4096 held same-pitch voices need exactly 4096 release slots: fits.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = []
+        for block, count in enumerate(held_blocks):
+            expected.extend((block, 0, 0, 0, 60, 100) for _ in range(count))
+        expected.extend((len(held_blocks), 0, 1, 0, 60, 0) for _ in range(4096))
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
+
+    with start_worker(
+        executable,
+        bundle,
+        directory / "overflow",
+        True,
+        capture_stderr=True,
+        observe=True,
+        expected_exit=None,
+    ) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # 4096 held releases + panic + trailing note = 4097 > 4096: fail closed.
+        worker.send_block_no_wait(
+            0.0, midi_events=[(0, 0, 0, 0, 2), (64, 62, 90, 0, 1)]
+        )
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "VST3 worker reported success after overflowing 4096 release slots"
+            )
+        assert rc != 0, "VST3 worker exited successfully after overflowing 4096 release slots"
+        text = worker.stderr.read().decode(errors="replace") if worker.stderr else ""
+        assert "VST3 MIDI capacity exceeded" in text, text
+    print(
+        f"{bundle.stem} instrument: 4096 same-pitch held voices fit exactly and "
+        "4097 release expansion fails closed passed",
+        flush=True,
+    )
+
+
+def check_cross_block_voice_overflow(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(
+        executable,
+        bundle,
+        directory,
+        True,
+        capture_stderr=True,
+        observe=True,
+    ) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # At the 4096-voice limit, skip only the first NoteOn and preserve the
+        # following NoteOff in this packet. The fixture tracks same-pitch
+        # voices independently, so releasing one leaves 4095 active.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 60, 100, 0, 1), (64, 60, 0, 0, 0)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        # Drain the remaining 4095 voices: 16 blocks of 255 leave 15 active and
+        # the final 15 release the last voices. The observation check below
+        # confirms only the overflow packet's NoteOff reached the plug-in.
+        for _ in range(16):
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 0, 0, 0)] * 255
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 60, 0, 0, 0)] * 15
+        )
+        assert set(pcm) == {0.0}, set(pcm)
+        # A new voice can be admitted after the releases, and panic still clears it.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 100, 0, 1)])
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        assert params == [], params
+        # Blocks 0..16 hold the 4096 voices; block 17 is the overflow packet,
+        # where only the NoteOff at its original offset must be observed.
+        overflow_events = [event for event in events if event[0] == 17]
+        assert overflow_events == [(17, 64, 1, 0, 60, 0)], overflow_events
+        assert sum(1 for event in events if event[2] == 0) == 4096 + 1
+        assert sum(1 for event in events if event[2] == 1) == 4097
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: cross-block overflow dropped only the "
+        "over-budget NoteOn while preserving the release and recovery passed",
+        flush=True,
+    )
+
+
+def check_cross_block_overflow_with_panic(executable, bundle, directory):
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    for label, panic_event in (
+        ("panic", (64, 0, 0, 0, 2)),
+        ("channel-panic", (64, 0, 0, 0, 5)),
+    ):
+        subdir = directory / label
+        subdir.mkdir(parents=True)
+        with start_worker(
+            executable,
+            bundle,
+            subdir,
+            True,
+            capture_stderr=True,
+            observe=True,
+        ) as worker:
+            for count in held_blocks:
+                pcm, _, _, _ = worker.exchange(
+                    0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+                )
+                assert set(pcm) == {0.125}, (label, set(pcm))
+            # At the 4096-voice limit the positive NoteOn is omitted before event-budget
+            # counting, while the panic still expands to all 4096 held releases.
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1), panic_event]
+            )
+            assert set(pcm) == {0.0}, (label, set(pcm))
+            # Liveness after the combined overflow+panic packet.
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 100, 0, 1)]
+            )
+            assert set(pcm) == {0.125}, (label, set(pcm))
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 0, 0, 0)]
+            )
+            assert set(pcm) == {0.0}, (label, set(pcm))
+            gain, events, params = decode_observation(worker.snapshot())
+            assert abs(gain - 1.0) < 1e-9, gain
+            assert params == [], params
+            combined = [event for event in events if event[0] == 17]
+            assert len(combined) == 4096, (label, len(combined))
+            assert all(
+                event[1] == 64
+                and event[2] == 1
+                and event[3] == 0
+                and event[4] == 60
+                and event[5] == 0
+                for event in combined
+            ), (label, combined[:4])
+            assert sum(1 for event in events if event[2] == 0) == 4096 + 1
+            assert sum(1 for event in events if event[2] == 1) == 4096 + 1
+            assert worker.substitutions == 0
+        print(
+            f"{bundle.stem} instrument: combined 4096-voice overflow + {label} "
+            "omitted NoteOn, delivered 4096 releases and stayed live passed",
+            flush=True,
+        )
+
+
+def check_overflow_diagnostics_do_not_block_stream(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    # stderr is captured but intentionally not drained; per-event synchronous logging would
+    # fill the pipe and stall the worker before later exchanges/releases, while the deferred,
+    # rate-limited aggregate reports once after the audio reply.
+    with start_worker(
+        executable,
+        bundle,
+        directory,
+        True,
+        capture_stderr=True,
+        observe=False,
+    ) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        for _ in range(20):
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 100, 0, 1)] * 255
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: rate-limited drop diagnostics did not block or "
+        "delay 5100 dropped NoteOns and final 4096-voice release passed",
+        flush=True,
+    )
+
+
+def check_full_stderr_does_not_block_panic_and_clean_exit(
+    executable, bundle, directory
+):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(
+        executable, bundle, directory, True, full_stderr=True, observe=False
+    ) as worker:
+        filled_stderr_bytes = worker.full_stderr_bytes
+        assert filled_stderr_bytes >= 4096, filled_stderr_bytes
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # Drop-only packet triggers a diagnostic while the inherited stderr pipe is full and
+        # undrained; the reporter must not block the realtime/audio thread.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 64, 100, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        # Panic reply must still complete promptly with stderr still deliberately full.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        assert worker.substitutions == 0
+    # Context exit closed stdin and waited: clean worker exit must not join a blocked stderr
+    # reporter while the pipe remains full and unread.
+    print(
+        f"{bundle.stem} instrument: full-stderr ({filled_stderr_bytes} bytes) panic reply "
+        "and clean worker exit passed",
+        flush=True,
+    )
+
+
+def check_full_stderr_bounds_fatal_error_exit(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(
+        executable,
+        bundle,
+        directory,
+        True,
+        full_stderr=True,
+        observe=False,
+        expected_exit=None,
+    ) as worker:
+        filled_stderr_bytes = worker.full_stderr_bytes
+        assert filled_stderr_bytes >= 4096, filled_stderr_bytes
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # The over-budget drop publishes a diagnostic while stderr is full and unread.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 64, 100, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        time.sleep(0.05)
+        # Disconnect the reply reader, then request a control reply. The failed reply write
+        # is fatal, but the worker must still exit promptly with nonzero status while the
+        # inherited stderr pipe stays full and undrained.
+        worker.process.stdout.close()
+        try:
+            os.write(worker.process.stdin.fileno(), bytes([CONTROL]))
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "fatal worker error exit blocked while inherited stderr was full"
+            )
+        assert rc != 0, f"worker exited successfully after reply disconnect: {rc}"
+    print(
+        f"{bundle.stem} instrument: full-stderr ({filled_stderr_bytes} bytes) fatal error "
+        "exit bounded and nonzero passed",
+        flush=True,
+    )
+
+
+def check_socket_stderr_fatal_diagnostics(executable, bundle, directory):
+    directory.mkdir()
+    for full in (False, True):
+        for nonblocking in (False, True):
+            label = f"{'full' if full else 'writable'}-{'nonblocking' if nonblocking else 'blocking'}"
+            subdir = directory / label
+            subdir.mkdir()
+            with start_worker_socket_stderr(
+                executable, bundle, subdir, True, full, nonblocking, expected_exit=None
+            ) as worker:
+                flags_before = worker.socket_flags_before
+                establish_3984_held(worker)
+                worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
+                try:
+                    rc = worker.process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    worker.process.kill()
+                    worker.process.wait()
+                    raise AssertionError(
+                        f"socket stderr {label}: fatal worker exit blocked"
+                    )
+                assert rc == 1, f"socket stderr {label}: worker exited {rc}"
+                flags_after = fcntl.fcntl(worker.socket_write.fileno(), fcntl.F_GETFL)
+                assert flags_after == flags_before, (
+                    f"socket stderr {label}: shared flags mutated "
+                    f"{flags_before:#x} -> {flags_after:#x}"
+                )
+                if not full:
+                    worker.socket_read.settimeout(2)
+                    data = worker.socket_read.recv(4096)
+                    assert data == (
+                        b"Plugin worker error: the plug-in could not be processed "
+                        b"(details withheld)\n"
+                    ), (label, data)
+    print(
+        f"{bundle.stem} instrument: writable/full blocking/nonblocking socket stderr "
+        "fatal diagnostics, bounded exit and unchanged flags passed",
+        flush=True,
+    )
 
 
 def wait_for(description, check):
@@ -291,7 +1026,9 @@ def check_case(executable, bundle, directory, instrument):
         )
         assert worker.late == worker.substitutions == 0
 
-    with start_worker(executable, bundle, directory, instrument, path) as worker:
+    with start_worker(
+        executable, bundle, directory, instrument, path, expected_exit=None
+    ) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
         wait_for("restored worker editor opening", lambda: 1 in worker.wet(0.5, gain)[2])
         worker.process.kill()
@@ -409,6 +1146,33 @@ def main():
             shutil.copyfile(options.target_dir / "debug/librusty_slow_view_fixture.so", contents / f"{name}.so")
             for instrument in (False, True):
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
+            check_midi_capacity(
+                options.worker.resolve(), bundle, root / f"{name}-midi-capacity"
+            )
+            check_cross_packet_same_pitch(
+                options.worker.resolve(), bundle, root / f"{name}-cross-packet"
+            )
+            check_same_pitch_capacity_boundary(
+                options.worker.resolve(), bundle, root / f"{name}-same-pitch-capacity"
+            )
+            check_cross_block_voice_overflow(
+                options.worker.resolve(), bundle, root / f"{name}-cross-block-voice"
+            )
+            check_cross_block_overflow_with_panic(
+                options.worker.resolve(), bundle, root / f"{name}-cross-block-panic"
+            )
+            check_overflow_diagnostics_do_not_block_stream(
+                options.worker.resolve(), bundle, root / f"{name}-drop-diagnostics"
+            )
+            check_full_stderr_does_not_block_panic_and_clean_exit(
+                options.worker.resolve(), bundle, root / f"{name}-full-stderr"
+            )
+            check_full_stderr_bounds_fatal_error_exit(
+                options.worker.resolve(), bundle, root / f"{name}-full-stderr-fatal"
+            )
+            check_socket_stderr_fatal_diagnostics(
+                options.worker.resolve(), bundle, root / f"{name}-socket-stderr"
+            )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
             check_edit_feedback(options.worker.resolve(), bundle, root / f"{name}-feedback")
