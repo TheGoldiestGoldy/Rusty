@@ -643,6 +643,101 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
     )
 
 
+def check_cross_block_overflow_with_panic(executable, bundle, directory):
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    for label, panic_event in (
+        ("panic", (64, 0, 0, 0, 2)),
+        ("channel-panic", (64, 0, 0, 0, 5)),
+    ):
+        subdir = directory / label
+        subdir.mkdir(parents=True)
+        with start_worker(
+            executable,
+            bundle,
+            subdir,
+            True,
+            capture_stderr=True,
+            observe=True,
+        ) as worker:
+            for count in held_blocks:
+                pcm, _, _, _ = worker.exchange(
+                    0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+                )
+                assert set(pcm) == {0.125}, (label, set(pcm))
+            # At the 4096-voice limit the positive NoteOn is omitted before event-budget
+            # counting, while the panic still expands to all 4096 held releases.
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1), panic_event]
+            )
+            assert set(pcm) == {0.0}, (label, set(pcm))
+            # Liveness after the combined overflow+panic packet.
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 100, 0, 1)]
+            )
+            assert set(pcm) == {0.125}, (label, set(pcm))
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 0, 0, 0)]
+            )
+            assert set(pcm) == {0.0}, (label, set(pcm))
+            gain, events, params = decode_observation(worker.snapshot())
+            assert abs(gain - 1.0) < 1e-9, gain
+            assert params == [], params
+            combined = [event for event in events if event[0] == 17]
+            assert len(combined) == 4096, (label, len(combined))
+            assert all(
+                event[1] == 64
+                and event[2] == 1
+                and event[3] == 0
+                and event[4] == 60
+                and event[5] == 0
+                for event in combined
+            ), (label, combined[:4])
+            assert sum(1 for event in events if event[2] == 0) == 4096 + 1
+            assert sum(1 for event in events if event[2] == 1) == 4096 + 1
+            assert worker.substitutions == 0
+        print(
+            f"{bundle.stem} instrument: combined 4096-voice overflow + {label} "
+            "omitted NoteOn, delivered 4096 releases and stayed live passed",
+            flush=True,
+        )
+
+
+def check_overflow_diagnostics_do_not_block_stream(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    # stderr is captured but intentionally not drained; per-event synchronous logging would
+    # fill the pipe and stall the worker before later exchanges/releases, while the deferred,
+    # rate-limited aggregate reports once after the audio reply.
+    with start_worker(
+        executable,
+        bundle,
+        directory,
+        True,
+        capture_stderr=True,
+        observe=False,
+    ) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        for _ in range(20):
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 64, 100, 0, 1)] * 255
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: rate-limited drop diagnostics did not block or "
+        "delay 5100 dropped NoteOns and final 4096-voice release passed",
+        flush=True,
+    )
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -839,6 +934,12 @@ def main():
             )
             check_cross_block_voice_overflow(
                 options.worker.resolve(), bundle, root / f"{name}-cross-block-voice"
+            )
+            check_cross_block_overflow_with_panic(
+                options.worker.resolve(), bundle, root / f"{name}-cross-block-panic"
+            )
+            check_overflow_diagnostics_do_not_block_stream(
+                options.worker.resolve(), bundle, root / f"{name}-drop-diagnostics"
             )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")

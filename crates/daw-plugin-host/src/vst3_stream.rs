@@ -44,6 +44,72 @@ const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
 /// Fixed host panic-release/voice budget mirrored as a fallback when the inner host cannot
 /// report a combined exact/ordinary capacity query.
 const LIVE_MIDI_VOICE_BUDGET: usize = 4096;
+/// Minimum audio blocks between aggregated VST3 MIDI drop diagnostics. Reporting is deferred
+/// until after the block's audio reply/editor command is sent so a blocked stderr cannot delay
+/// releases or audio in the packet that observed the drop.
+const MIDI_DROP_REPORT_INTERVAL_BLOCKS: u32 = 1024;
+
+/// Deferred, rate-limited VST3 MIDI diagnostics for the realtime worker. Counters are bounded
+/// integers; the only allocation/formatting happens when a report is actually emitted after the
+/// audio reply, never per dropped event inside the delivery loop.
+#[derive(Default)]
+struct DeferredMidiDiagnostics {
+    pending_note_ons: u64,
+    total_note_ons: u64,
+    pending_delivery_errors: u64,
+    total_delivery_errors: u64,
+    last_delivery_error: Option<String>,
+    cooldown_blocks: u32,
+    suppressed_blocks: u64,
+}
+
+impl DeferredMidiDiagnostics {
+    fn record_note_ons(&mut self, dropped: u64) {
+        if dropped > 0 {
+            self.pending_note_ons = self.pending_note_ons.saturating_add(dropped);
+            self.total_note_ons = self.total_note_ons.saturating_add(dropped);
+        }
+    }
+
+    fn record_delivery_error(&mut self, error: String) {
+        self.pending_delivery_errors = self.pending_delivery_errors.saturating_add(1);
+        self.total_delivery_errors = self.total_delivery_errors.saturating_add(1);
+        self.last_delivery_error = Some(error);
+    }
+
+    fn finish_block(&mut self) -> Option<String> {
+        if self.cooldown_blocks > 0 {
+            self.cooldown_blocks -= 1;
+            if self.pending_note_ons > 0 || self.pending_delivery_errors > 0 {
+                self.suppressed_blocks = self.suppressed_blocks.saturating_add(1);
+            }
+            return None;
+        }
+        if self.pending_note_ons == 0 && self.pending_delivery_errors == 0 {
+            return None;
+        }
+        let note_ons = std::mem::take(&mut self.pending_note_ons);
+        let delivery_errors = std::mem::take(&mut self.pending_delivery_errors);
+        let suppressed = std::mem::take(&mut self.suppressed_blocks);
+        let message = if delivery_errors == 0 {
+            format!(
+                "VST3 MIDI diagnostics: dropped {note_ons} over-budget NoteOn event(s) in the reporting window ({} total; {suppressed} suppressed block(s))",
+                self.total_note_ons
+            )
+        } else {
+            let detail = self
+                .last_delivery_error
+                .take()
+                .unwrap_or_else(|| "unknown host refusal".to_string());
+            format!(
+                "VST3 MIDI diagnostics: dropped {note_ons} over-budget NoteOn event(s) and {delivery_errors} host-rejected packet(s) in the reporting window ({} NoteOn drops, {} rejected packets total; {suppressed} suppressed block(s)); last refusal: {detail}",
+                self.total_note_ons, self.total_delivery_errors
+            )
+        };
+        self.cooldown_blocks = MIDI_DROP_REPORT_INTERVAL_BLOCKS;
+        Some(message)
+    }
+}
 
 /// VST3 parameter flag bits (`ParameterInfo::ParameterFlags`).
 const VST3_CAN_AUTOMATE: u32 = 1;
@@ -429,6 +495,7 @@ fn audio_loop(
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
     let mut midi_voice_admissions = [true; LIVE_MIDI_CAPACITY];
+    let mut midi_diagnostics = DeferredMidiDiagnostics::default();
     let mut held = [[0_u32; 128]; 16];
     let mut sustained = [false; 16];
     let mut reply = Vec::with_capacity(BYTES + 64);
@@ -528,6 +595,7 @@ fn audio_loop(
         let want_state = opcode & 1 != 0;
         params.refresh_pending |= opcode & OPCODE_REFRESH != 0;
         let mut status = if control { STATUS_CONTROL } else { 0 };
+        let audio_block = transport.is_some();
         let mut timing = None;
         if let Some(transport) = transport {
             timing = restart.service()?;
@@ -556,18 +624,11 @@ fn audio_loop(
             params.apply(processor)?;
             buffers.clear();
             if instrument {
-                // Validate the whole packet and every panic expansion before
-                // queueing any event, so an oversized block fails explicitly
-                // rather than silently dropping releases or the trailing note.
+                // Validate the whole packet before queueing any event. Voice admissions are
+                // resolved first so the raw event-budget preflight counts only admitted events
+                // and the actual panic expansions they produce (an over-budget NoteOn omitted
+                // before a Panic must not count against the panic's 4096 release slots).
                 let count = LiveMidiEvent::decode_packet_into(&notes, &mut midi_events)?;
-                check_midi_event_budget(
-                    &midi_events[..count],
-                    &held,
-                    &sustained,
-                    processor.remaining_input_event_capacity(),
-                )?;
-                // Simulate admissions and releases in order, but preserve release events even
-                // when the host's combined ordinary/exact/pending voice capacity is exhausted.
                 let remaining_voices =
                     processor
                         .remaining_midi_voice_capacity()
@@ -585,12 +646,20 @@ fn audio_loop(
                     remaining_voices,
                     &mut midi_voice_admissions[..count],
                 )?;
+                check_midi_event_budget_admitted(
+                    &midi_events[..count],
+                    &held,
+                    &sustained,
+                    Some(&midi_voice_admissions[..count]),
+                    processor.remaining_input_event_capacity(),
+                )?;
+                let mut dropped_note_ons = 0u64;
                 for (event, admitted) in midi_events[..count]
                     .iter()
                     .zip(&midi_voice_admissions[..count])
                 {
                     if !*admitted {
-                        eprintln!("Dropped VST3 NoteOn: voice budget exhausted");
+                        dropped_note_ons = dropped_note_ons.saturating_add(1);
                         continue;
                     }
                     if let Err(error) =
@@ -604,10 +673,11 @@ fn audio_loop(
                         // contraction), stop this packet at the accepted prefix; deliver_midi
                         // commits accounting only after accepted sends, so worker state stays
                         // coherent and later release packets/stream liveness continue.
-                        eprintln!("Dropped remaining VST3 MIDI packet: {error}");
+                        midi_diagnostics.record_delivery_error(error);
                         break;
                     }
                 }
+                midi_diagnostics.record_note_ons(dropped_note_ons);
             } else {
                 for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
                     // Flat channel order is active buses in VST3 bus order:
@@ -733,6 +803,12 @@ fn audio_loop(
         if let Some(command) = command {
             link.send([MainJob::Editor(command)]);
         }
+        if audio_block && let Some(notice) = midi_diagnostics.finish_block() {
+            // The audio reply and editor wakeup are already delivered. The notice is
+            // aggregated and rate-limited so a slow/blocked stderr cannot delay per-event
+            // releases or audio work.
+            let _ = writeln!(io::stderr().lock(), "{notice}");
+        }
     }
     Ok(())
 }
@@ -856,11 +932,15 @@ pub fn save_state_instrument(
 /// must reject an oversized block before any release is dropped. Held-note
 /// counts are truthful across packets; admission is bounded by the actual
 /// event-list capacity, not by an arbitrary per-pitch cap.
-fn required_midi_events(
+fn required_midi_events_with_admissions(
     events: &[LiveMidiEvent],
     held: &[[u32; 128]; 16],
     sustained: &[bool; 16],
+    admissions: Option<&[bool]>,
 ) -> Result<usize, String> {
+    if admissions.is_some_and(|admissions| admissions.len() != events.len()) {
+        return Err("VST3 MIDI admission buffer length mismatch".into());
+    }
     let mut held = *held;
     let mut sustained = *sustained;
     let mut required = 0usize;
@@ -870,7 +950,12 @@ fn required_midi_events(
             .ok_or_else(|| "VST3 MIDI event count overflow".to_string())?;
         Ok(())
     };
-    for event in events {
+    for (index, event) in events.iter().enumerate() {
+        if admissions.is_some_and(|admissions| !admissions[index]) {
+            // Omitted over-budget NoteOns neither consume an event slot nor add a held voice
+            // for a later panic expansion.
+            continue;
+        }
         let channel = usize::from(event.channel);
         if channel >= 16 {
             return Err("Invalid VST3 MIDI channel".into());
@@ -933,19 +1018,39 @@ fn required_midi_events(
     Ok(required)
 }
 
-fn check_midi_event_budget(
+#[cfg(test)]
+fn required_midi_events(
     events: &[LiveMidiEvent],
     held: &[[u32; 128]; 16],
     sustained: &[bool; 16],
+) -> Result<usize, String> {
+    required_midi_events_with_admissions(events, held, sustained, None)
+}
+
+fn check_midi_event_budget_admitted(
+    events: &[LiveMidiEvent],
+    held: &[[u32; 128]; 16],
+    sustained: &[bool; 16],
+    admissions: Option<&[bool]>,
     capacity: usize,
 ) -> Result<(), String> {
-    let required = required_midi_events(events, held, sustained)?;
+    let required = required_midi_events_with_admissions(events, held, sustained, admissions)?;
     if required > capacity {
         return Err(format!(
             "VST3 MIDI capacity exceeded: block expands to {required} events; input queue has {capacity} slots"
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn check_midi_event_budget(
+    events: &[LiveMidiEvent],
+    held: &[[u32; 128]; 16],
+    sustained: &[bool; 16],
+    capacity: usize,
+) -> Result<(), String> {
+    check_midi_event_budget_admitted(events, held, sustained, None, capacity)
 }
 
 /// Simulate one packet's sequential voice admissions/releases against the host's cross-block
@@ -1995,6 +2100,112 @@ mod tests {
         .expect("panic releases held voices before a trailing NoteOn");
         assert_eq!(panic_admissions, [true, true]);
     }
+    #[test]
+    fn admitted_event_budget_counts_admitted_note_ons_and_actual_panic_expansions() {
+        let note_on = LiveMidiEvent {
+            offset: 0,
+            note: 61,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+        for panic_kind in [2u8, 5u8] {
+            let panic = LiveMidiEvent {
+                offset: 64,
+                note: 0,
+                velocity: 0,
+                channel: 0,
+                kind: panic_kind,
+            };
+            let mut held = [[0_u32; 128]; 16];
+            held[0][60] = 4096;
+            let sustained = [false; 16];
+            let events = [note_on, panic];
+            // The raw preflight counted the omitted NoteOn plus 4097 releases; admitted
+            // counting must skip that NoteOn and charge exactly the 4096 actual releases.
+            assert_eq!(
+                required_midi_events(&events, &held, &sustained).unwrap(),
+                4098
+            );
+            let mut admissions = [true; 2];
+            check_midi_voice_budget(&events, &held, 0, &mut admissions).unwrap();
+            assert_eq!(admissions, [false, true]);
+            assert_eq!(
+                required_midi_events_with_admissions(&events, &held, &sustained, Some(&admissions))
+                    .unwrap(),
+                4096
+            );
+            check_midi_event_budget_admitted(&events, &held, &sustained, Some(&admissions), 4096)
+                .expect("omitted NoteOn must not block panic release expansion");
+
+            let mut live_held = held;
+            let mut live_sustained = sustained;
+            let mut released = 0usize;
+            for (event, admitted) in events.iter().zip(admissions) {
+                if !admitted {
+                    continue;
+                }
+                deliver_midi(*event, &mut live_held, &mut live_sustained, |message, _| {
+                    assert!(matches!(
+                        message,
+                        MidiEvent::NoteOff {
+                            channel: MidiChannel::Ch1,
+                            note: 60,
+                            velocity: 0
+                        }
+                    ));
+                    released += 1;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            assert_eq!(released, 4096);
+            assert_eq!(live_held[0][60], 0);
+        }
+    }
+
+    #[test]
+    fn midi_drop_diagnostics_are_deferred_aggregated_and_rate_limited() {
+        let mut diagnostics = DeferredMidiDiagnostics::default();
+        diagnostics.record_note_ons(255);
+        let first = diagnostics
+            .finish_block()
+            .expect("first dropped burst reports one aggregate notice");
+        assert!(first.contains("255 over-budget"), "{first}");
+        assert!(
+            !first.contains('\n'),
+            "diagnostic must be one aggregate line"
+        );
+
+        let mut suppressed = 0u32;
+        for _ in 0..MIDI_DROP_REPORT_INTERVAL_BLOCKS {
+            diagnostics.record_note_ons(1);
+            assert!(
+                diagnostics.finish_block().is_none(),
+                "diagnostics must remain rate-limited during cooldown"
+            );
+            suppressed += 1;
+        }
+        assert_eq!(suppressed, MIDI_DROP_REPORT_INTERVAL_BLOCKS);
+        diagnostics.record_note_ons(1);
+        let second = diagnostics
+            .finish_block()
+            .expect("aggregate report after cooldown");
+        assert!(second.contains("1025 over-budget"), "{second}");
+        assert!(second.contains("1024 suppressed"), "{second}");
+        assert!(second.contains("1280 total"), "{second}");
+
+        for _ in 0..MIDI_DROP_REPORT_INTERVAL_BLOCKS {
+            assert!(diagnostics.finish_block().is_none());
+        }
+        diagnostics.record_delivery_error("injected refusal".into());
+        let third = diagnostics
+            .finish_block()
+            .expect("host refusal reports through the same aggregate path");
+        assert!(third.contains("1 host-rejected"), "{third}");
+        assert!(third.contains("injected refusal"), "{third}");
+    }
+
     #[test]
     fn delivery_failure_commits_only_accepted_prefix_and_keeps_state_coherent() {
         let mut held = [[0_u32; 128]; 16];

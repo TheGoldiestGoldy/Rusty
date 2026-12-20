@@ -399,6 +399,15 @@ pub struct PluginImpl {
     live_ordinary_voices: usize,
     /// Total ordinary note-off obligations in `pending_release_counts`.
     pending_ordinary_voices: usize,
+    /// Queue-index ranges `[start, end)` of panic-generated release events appended to
+    /// `input_events`. Recorded when a pending panic flushes and consumed when the queue is
+    /// moved into `chunk_events`, so only unattempted panic releases can be reclaimed after a
+    /// recoverable split-block failure.
+    queued_panic_release_ranges: Vec<(usize, usize)>,
+    /// Parallel marker for the current `chunk_events` slots: true when the slot initially held
+    /// a panic-generated release. Cleared slots are already attempted/staged; remaining true
+    /// slots are unattempted and restored to pending release obligations on block failure.
+    chunk_panic_release_flags: Vec<bool>,
 
     // Controller-derived routing tables. Both are built outside process() and only read from
     // the callback; `restartComponent` merely records invalidation flags atomically.
@@ -2101,6 +2110,7 @@ impl PluginImpl {
     fn flush_pending_panic(&mut self) -> Result<()> {
         let mut failure = None;
         if self.panic_pending {
+            let before = MAX_QUEUED_EVENTS.saturating_sub(self.input_events.remaining_capacity());
             let sample_offset = self.input_events.max_sample_offset();
             let result = flush_pending_panic_releases_at(
                 &mut self.panic_pending,
@@ -2109,6 +2119,12 @@ impl PluginImpl {
                 &mut self.pending_release_counts,
                 sample_offset,
             );
+            let after = MAX_QUEUED_EVENTS.saturating_sub(self.input_events.remaining_capacity());
+            if after > before {
+                // Every event appended by the release helper is a panic-generated NoteOff;
+                // retain its queue-index range until the block is split into chunk slots.
+                self.queued_panic_release_ranges.push((before, after));
+            }
             // Partial progress of the rare unexpected-rejection path clears some ordinary
             // counts; keep the admission counter exact on both success and failure.
             self.pending_ordinary_voices = ordinary_voice_total(&self.pending_release_counts);
@@ -2124,6 +2140,54 @@ impl PluginImpl {
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
+        }
+    }
+
+    /// Reclaim panic-generated releases that remained in never-attempted chunk slots after a
+    /// recoverable processor failure. Ordinary events are intentionally left to be recycled
+    /// (dropped) and already-attempted chunk events were consumed by their chunk; only
+    /// unattempted panic NoteOffs return to pending release obligations, in slot order, so the
+    /// next block retries them without replaying unrelated controls or stale releases.
+    fn recover_unattempted_panic_releases(&mut self) {
+        let mut restored = false;
+        let mut exact_insert = 0usize;
+        for (slot_index, slot) in self.chunk_events.iter().enumerate() {
+            if !self
+                .chunk_panic_release_flags
+                .get(slot_index)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let Some(event) = slot.as_ref() else {
+                continue;
+            };
+            let crate::midi::PluginEventData::NoteOff {
+                channel, pitch, note_id, ..
+            } = event.data
+            else {
+                continue;
+            };
+            if note_id != -1 {
+                if self.pending_release_notes.len() < MAX_QUEUED_EVENTS {
+                    self.pending_release_notes
+                        .insert(exact_insert, (note_id, channel, pitch));
+                    exact_insert += 1;
+                    restored = true;
+                }
+            } else if (0..MIDI_CHANNEL_COUNT as i16).contains(&channel)
+                && (0..128).contains(&pitch)
+            {
+                let index = channel as usize * 128 + pitch as usize;
+                self.pending_release_counts[index] =
+                    self.pending_release_counts[index].saturating_add(1);
+                restored = true;
+            }
+        }
+        if restored {
+            self.pending_ordinary_voices = ordinary_voice_total(&self.pending_release_counts);
+            self.panic_pending = true;
         }
     }
 
@@ -2926,6 +2990,8 @@ impl PluginImpl {
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 live_ordinary_voices: 0,
                 pending_ordinary_voices: 0,
+                queued_panic_release_ranges: Vec::with_capacity(MAX_QUEUED_EVENTS),
+                chunk_panic_release_flags: Vec::with_capacity(MAX_QUEUED_EVENTS),
                 midi_mapping_cache: MidiMappingCache::default(),
                 program_change_cache: Vec::new(),
                 dirty_caches: DirtyCaches::default(),
@@ -3807,6 +3873,17 @@ impl PluginImpl {
         let _denormal = crate::internal::denormal::DenormalGuard::new();
         let total = buffers.frame_count(self.block_size);
         self.input_events.take_into_slots(&mut self.chunk_events);
+        self.chunk_panic_release_flags.clear();
+        self.chunk_panic_release_flags
+            .resize(self.chunk_events.len(), false);
+        for &(start, end) in &self.queued_panic_release_ranges {
+            let start = start.min(self.chunk_panic_release_flags.len());
+            let end = end.min(self.chunk_panic_release_flags.len());
+            for flag in &mut self.chunk_panic_release_flags[start..end] {
+                *flag = true;
+            }
+        }
+        self.queued_panic_release_ranges.clear();
 
         let result = if total == 0 {
             stage_chunk_events(&mut self.chunk_events, &self.input_events, 0, 0, true);
@@ -3815,6 +3892,9 @@ impl PluginImpl {
             self.process_chunks(buffers, total)
         };
 
+        if result.is_err() {
+            self.recover_unattempted_panic_releases();
+        }
         return_unstaged_events(&mut self.chunk_events, &self.input_events);
         self.pending_param_changes.clear();
         self.panic_controllers_staged = false;
@@ -7581,6 +7661,7 @@ pub(crate) mod real_processor_tests {
         param_sequence_values: [AtomicU64; 64],
         param_sequence_chunks: [AtomicUsize; 64],
         process_call_count: AtomicUsize,
+        process_failures_remaining: AtomicUsize,
         event_sequence_count: AtomicUsize,
         event_sequence_chunks: [AtomicUsize; 64],
         event_sequence_kinds: [AtomicUsize; 64],
@@ -7614,6 +7695,7 @@ pub(crate) mod real_processor_tests {
                 param_sequence_values: std::array::from_fn(|_| AtomicU64::new(0)),
                 param_sequence_chunks: std::array::from_fn(|_| AtomicUsize::new(0)),
                 process_call_count: AtomicUsize::new(0),
+                process_failures_remaining: AtomicUsize::new(0),
                 event_sequence_count: AtomicUsize::new(0),
                 event_sequence_chunks: std::array::from_fn(|_| AtomicUsize::new(0)),
                 event_sequence_kinds: std::array::from_fn(|_| AtomicUsize::new(0)),
@@ -7698,6 +7780,11 @@ pub(crate) mod real_processor_tests {
             self.event_sequence_count.store(0, Ordering::Relaxed);
         }
 
+        pub(crate) fn fail_next_process_calls(&self, count: usize) {
+            self.process_failures_remaining
+                .store(count, Ordering::Relaxed);
+        }
+
         pub(crate) fn param_points(&self) -> usize {
             self.param_points.load(Ordering::Relaxed)
         }
@@ -7764,6 +7851,17 @@ pub(crate) mod real_processor_tests {
                 .observation
                 .process_call_count
                 .fetch_add(1, Ordering::Relaxed);
+            if self
+                .observation
+                .process_failures_remaining
+                .load(Ordering::Relaxed)
+                > 0
+            {
+                self.observation
+                    .process_failures_remaining
+                    .fetch_sub(1, Ordering::Relaxed);
+                return kResultFalse;
+            }
             let mut queues = 0usize;
             let mut points = 0usize;
             let mut point_errors = 0usize;
@@ -8245,6 +8343,8 @@ pub(crate) mod real_processor_tests {
             ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
             live_ordinary_voices: 0,
             pending_ordinary_voices: 0,
+            queued_panic_release_ranges: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            chunk_panic_release_flags: Vec::with_capacity(MAX_QUEUED_EVENTS),
             midi_mapping_cache,
             program_change_cache: Vec::new(),
             dirty_caches: DirtyCaches::default(),
@@ -10363,6 +10463,105 @@ pub(crate) mod real_processor_tests {
     }
 
     #[test]
+    fn recoverable_chunk_failure_preserves_unattempted_panic_release_without_replay_noalloc() {
+        let (mut plugin, observation, _param_changes) =
+            test_plugin_impl(TestMapping::None, false);
+        plugin.block_size = 64;
+        let mut buffers = AudioBuffers::new(16, 0, 128, 48_000.0);
+        // Previously sounding ordinary and exact-voice notes delivered in an earlier block.
+        plugin
+            .send_midi_event_at(
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 100,
+                },
+                0,
+            )
+            .expect("ordinary sounding note");
+        let exact = plugin
+            .note_on(MidiChannel::Ch1, 62, 100, 0)
+            .expect("exact sounding note");
+        plugin
+            .process(&mut buffers)
+            .expect("initial sounding block");
+        assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 1);
+        assert_eq!(observation.exact_active_count(), 1);
+        observation.reset_recorded_events();
+
+        // One ordinary event is attempted in chunk 0; another unrelated event at frame 96
+        // forces both generated panic releases into unattempted chunk 1.
+        plugin
+            .send_midi_event_at(
+                MidiEvent::PolyAftertouch {
+                    channel: MidiChannel::Ch1,
+                    note: 64,
+                    pressure: 64,
+                },
+                0,
+            )
+            .expect("chunk 0 ordinary event");
+        plugin
+            .send_midi_event_at(
+                MidiEvent::PolyAftertouch {
+                    channel: MidiChannel::Ch1,
+                    note: 64,
+                    pressure: 65,
+                },
+                96,
+            )
+            .expect("frame 96 unrelated event");
+        plugin
+            .midi_panic()
+            .expect("panic queues releases at frame 96");
+        assert!(!plugin.panic_pending);
+
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                observation.fail_next_process_calls(1);
+                let error = plugin
+                    .process(&mut buffers)
+                    .expect_err("chunk 0 recoverable processor failure");
+                assert!(matches!(error, Error::ProcessFailed(_)), "{error:?}");
+                assert!(
+                    plugin.panic_pending,
+                    "unattempted releases must return to pending panic obligations"
+                );
+                assert_eq!(plugin.release_obligations(), 2);
+                assert_eq!(
+                    plugin.pending_release_notes.as_slice(),
+                    &[(exact.raw(), 0, 62)]
+                );
+                assert_eq!(plugin.pending_release_counts[60], 1);
+                assert_eq!(plugin.pending_ordinary_voices, 1);
+                assert!(
+                    plugin.input_events.events.lock().unwrap().is_empty(),
+                    "ordinary unattempted and attempted events must not be replayed"
+                );
+                plugin
+                    .process(&mut buffers)
+                    .expect("subsequent block retries and delivers panic releases");
+                assert!(!plugin.panic_pending);
+                assert_eq!(plugin.release_obligations(), 0);
+                assert_eq!(plugin.pending_release_notes.len(), 0);
+                assert_eq!(plugin.pending_release_counts[60], 0);
+                assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 0);
+                assert_eq!(observation.exact_active_count(), 0);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let events = observation.recorded_events();
+        assert_eq!(
+            events.len(),
+            2,
+            "only unattempted panic releases deliver on retry: {events:?}"
+        );
+        assert_eq!((events[0].1, events[0].3, events[0].4, events[0].5), (1, 62, exact.raw(), 0));
+        assert_eq!((events[1].1, events[1].3, events[1].4, events[1].5), (1, 60, -1, 0));
+    }
+
+    #[test]
     fn split_block_pending_mapped_panic_resets_after_delivered_future_cc() {
         let (mut plugin, observation, _param_changes) =
             test_plugin_impl(TestMapping::None, false);
@@ -10373,7 +10572,14 @@ pub(crate) mod real_processor_tests {
             controller: crate::midi::MidiController::Midi1(1),
             parameter_id: 1,
         });
-        for index in 0..49u32 {
+        // One pending panic reset targets the same parameter as the future mapped CC.
+        mappings.push(crate::midi::MidiControllerAssignment {
+            bus: 0,
+            channel: MidiChannel::Ch1,
+            controller: crate::midi::MidiController::Midi1(123),
+            parameter_id: 1,
+        });
+        for index in 0..48u32 {
             mappings.push(crate::midi::MidiControllerAssignment {
                 bus: 0,
                 channel: MidiChannel::Ch1,
@@ -10404,17 +10610,32 @@ pub(crate) mod real_processor_tests {
             Err(Error::InputQueueRejected)
         ));
         assert!(plugin.panic_controllers_pending);
+        assert_eq!(plugin.pending_panic_batches.len(), 1);
+        assert_eq!(plugin.pending_panic_batches[0].parameters.len(), 49);
+        observation.reset_recorded_param1();
         plugin.process(&mut buffers).expect("deliver future cc block");
         assert!(plugin.panic_controllers_pending);
+        assert_eq!(
+            observation.recorded_param1(),
+            vec![(32, 1.0)],
+            "first block delivers the future CC for parameter 1 without the pending reset"
+        );
+        observation.reset_recorded_param1();
         observation.reset_recorded_params();
         plugin
             .process(&mut buffers)
             .expect("retry pending mapped panic next block");
         assert!(!plugin.panic_controllers_pending);
+        assert_eq!(
+            observation.recorded_param1(),
+            vec![(0, 0.0)],
+            "next block retries the pending parameter-1 panic reset"
+        );
         let recorded = observation.recorded_params();
         assert_eq!(recorded.len(), 49);
-        assert_eq!(recorded[0], (500, 0, 0.0));
-        assert_eq!(recorded[48], (548, 0, 0.0));
+        assert_eq!(recorded[0], (1, 0, 0.0));
+        assert_eq!(recorded[1], (500, 0, 0.0));
+        assert_eq!(recorded[48], (547, 0, 0.0));
     }
 
     #[test]
