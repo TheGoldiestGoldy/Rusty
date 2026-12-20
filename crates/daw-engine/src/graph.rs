@@ -1413,6 +1413,8 @@ pub enum GraphError {
     /// Sidechain to or from an unknown node, a self-key, or a bad slot.
     InvalidSidechain,
     InvalidRackMidiRoute,
+    /// The project tempo/meter timeline could not be compiled.
+    InvalidTimeline(daw_core::TimeError),
 }
 
 #[derive(Debug)]
@@ -3738,6 +3740,7 @@ pub struct GraphBuilder {
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
     modulation_timeline: Option<Arc<crate::beat_effects::RackTimeline>>,
+    pending_timeline_error: Option<daw_core::TimeError>,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
@@ -3758,6 +3761,7 @@ impl GraphBuilder {
                 TimeSignature::default(),
             ),
             modulation_timeline: None,
+            pending_timeline_error: None,
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
@@ -3795,14 +3799,21 @@ impl GraphBuilder {
     ) -> &mut Self {
         self.plugin_transport =
             PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
-        self.modulation_timeline = crate::beat_effects::RackTimeline::new(
+        self.modulation_timeline = match crate::beat_effects::RackTimeline::new(
             tempo_map,
             self.sample_rate,
             time_signature,
             &[],
-        )
-        .ok()
-        .map(Arc::new);
+        ) {
+            Ok(timeline) => {
+                self.pending_timeline_error = None;
+                Some(Arc::new(timeline))
+            }
+            Err(error) => {
+                self.pending_timeline_error = Some(error);
+                None
+            }
+        };
         self
     }
 
@@ -3818,14 +3829,21 @@ impl GraphBuilder {
             time_signature,
             meters,
         );
-        self.modulation_timeline = crate::beat_effects::RackTimeline::new(
+        self.modulation_timeline = match crate::beat_effects::RackTimeline::new(
             tempo_map,
             self.sample_rate,
             time_signature,
             meters,
-        )
-        .ok()
-        .map(Arc::new);
+        ) {
+            Ok(timeline) => {
+                self.pending_timeline_error = None;
+                Some(Arc::new(timeline))
+            }
+            Err(error) => {
+                self.pending_timeline_error = Some(error);
+                None
+            }
+        };
         if meters.is_empty() && tempo_map.changes().count() == 1 {
             return Source::Metronome {
                 bpm: tempo_map
@@ -3921,6 +3939,9 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
+        if let Some(error) = self.pending_timeline_error {
+            return Err(GraphError::InvalidTimeline(error));
+        }
         if let Some(timeline) = &self.modulation_timeline {
             for node in &mut self.nodes {
                 node.effects.set_modulation_timeline(Arc::clone(timeline));
@@ -4633,7 +4654,12 @@ mod tests {
             click.sample(frame + 5, 48_000),
             metronome_sample(5, 48_000, true)
         );
-        let transport = builder.plugin_transport.at(frame, true, false, None);
+        builder
+            .add_node(NodeSpec::audio(1, click))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let graph = builder.build().unwrap();
+        let transport = graph.plugin_transport.at(frame, true, false, None);
         assert_eq!(
             (
                 transport.time_signature_numerator,
