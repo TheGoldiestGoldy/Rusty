@@ -1747,6 +1747,11 @@ fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, veloc
     event.__field0.noteOff.tuning = 0.0;
 }
 
+/// Total ordinary note-off obligations across all channel/pitch counts.
+fn ordinary_voice_total(counts: &[u16; MIDI_CHANNEL_COUNT * 128]) -> usize {
+    counts.iter().map(|&count| usize::from(count)).sum()
+}
+
 /// Queue the tracked note releases for a MIDI panic into the bounded input event list.
 ///
 /// Admission is checked up front so an undersized queue rejects the whole note release set
@@ -1755,10 +1760,6 @@ fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, veloc
 /// remaining notes instead of duplicating already queued releases. Both failure variants are
 /// allocation-free, so this helper is safe on the audio callback; descriptive text is formatted
 /// only if a caller actually renders the returned error.
-fn ordinary_voice_total(counts: &[u16; MIDI_CHANNEL_COUNT * 128]) -> usize {
-    counts.iter().map(|&count| usize::from(count)).sum()
-}
-
 fn enqueue_panic_note_releases(
     input_events: &HostEventList,
     active_notes: &mut Vec<(i32, i16, i16)>,
