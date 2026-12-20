@@ -4705,6 +4705,7 @@ impl Studio {
         // call, even before the next frame poll. Also disarm a stale hot-swap
         // target because same track/pad IDs may exist in the new project.
         self.publish_os_drop_generation();
+        self.library.pad_load.cancel_pending();
         self.library.hot_swap = None;
         self.history = ProjectHistory::new(&project);
         if let Some(job) = &mut self.autosave_job {
@@ -5410,6 +5411,7 @@ impl Studio {
         self.push_master_monitor();
         // Apply queued hardware Record commands before any New/Discard guard.
         self.poll_midi_events();
+        self.finish_mapped_controls();
         self.editor_shortcuts(ctx);
         self.computer_keyboard(ctx);
 
@@ -5714,6 +5716,11 @@ impl Studio {
         if let Some(left) = self.tap.burst_remaining(tap_now) {
             ctx.request_repaint_after(left + Duration::from_millis(20));
         }
+        // The pointer release ends a TOUCH automation write (LATCH continues
+        // until stop or disarm); the write is one undo step either way.
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.automation_pointer_released();
+        }
         let gesture_active = ctx.input(|i| i.pointer.any_down())
             || ctx.wants_keyboard_input()
             || self.tap.burst_active(tap_now)
@@ -5721,11 +5728,6 @@ impl Studio {
                 .automation_gesture
                 .as_ref()
                 .is_some_and(|gesture| gesture.latch_holding);
-        // The pointer release ends a TOUCH automation write (LATCH continues
-        // until stop or disarm); the write is one undo step either way.
-        if ctx.input(|i| i.pointer.any_released()) {
-            self.automation_pointer_released();
-        }
         // Returns live below every other track; a track added after a
         // return moves above it in the same undo step.
         self.project.keep_returns_last();
@@ -5759,6 +5761,11 @@ impl Studio {
             self.piano_lane_gesture = None;
             self.piano_rubber = None;
             self.piano_note_drag = None;
+        }
+        // A waiting sample must land after the final drag value, before
+        // save completion checks the document revision.
+        if !gesture_active {
+            self.drain_decoded_pad();
         }
         // Apply save results after the visible project's input and history.
         // An edit or Record action delivered on this frame belongs to it.

@@ -123,6 +123,90 @@ fn load_global_midi_mappings(dir: Option<&Path>) -> Vec<MidiMapping> {
         .unwrap_or_default()
 }
 
+/// Copy only the field written by a mapping. A different value on entry
+/// means the active gesture owns that parameter. Never copy a whole channel
+/// or effect, which could include changes from a concurrent gesture.
+fn project_mapped_control(
+    start: &mut ProjectSnapshot,
+    previous: &ProjectSnapshot,
+    live: &Project,
+    owner: u64,
+    target: AutomationTarget,
+) {
+    fn effect_param(
+        start: &mut [BuiltinEffect], previous: &[BuiltinEffect], live: &[BuiltinEffect],
+        uid: u64, param: u16,
+    ) {
+        let Some(base) = start.iter_mut().find(|e| e.uid == uid) else { return };
+        let matching = |e: &&BuiltinEffect| e.uid == uid && e.kind == base.kind;
+        let Some(old) = previous.iter().find(matching) else { return };
+        let Some(new) = live.iter().find(matching) else { return };
+        let index = usize::from(param);
+        if daw_core::params::effect_param_info(base.kind, param).is_some()
+            && base.param_values()[index] == old.param_values()[index]
+            && old.param_values()[index] != new.param_values()[index]
+        {
+            base.set_param_value(param, new.param_values()[index]);
+        }
+    }
+
+    match target {
+        AutomationTarget::MasterVolume => {
+            if start.master().volume == previous.master().volume {
+                start.master_mut().volume = live.master.volume;
+            }
+            return;
+        }
+        AutomationTarget::MasterDevice { device_uid, param } => {
+            effect_param(&mut start.master_mut().effects, &previous.master().effects,
+                &live.master.effects, device_uid, param);
+            return;
+        }
+        _ => {}
+    }
+    let Some(old) = previous.tracks().find(|t| t.id == owner) else { return };
+    let Some(new) = live.tracks.iter().find(|t| t.id == owner) else { return };
+    let Some(base) = start.track_mut(owner) else { return };
+    match target {
+        AutomationTarget::Volume if base.volume == old.volume => base.volume = new.volume,
+        AutomationTarget::Pan if base.pan == old.pan => base.pan = new.pan,
+        AutomationTarget::Send { return_id } => {
+            let level = |t: &Track| t.sends.iter().find(|s| s.return_id == return_id).map(|s| s.level);
+            if level(base) == level(old) && let Some(value) = level(new) {
+                if let Some(send) = base.sends.iter_mut().find(|s| s.return_id == return_id) {
+                    send.level = value;
+                } else {
+                    base.sends.push(daw_core::TrackSend::post_fader(return_id, value));
+                }
+            }
+        }
+        AutomationTarget::DeviceParam { device_uid, param } => {
+            if let Some(rack) = base.racks.iter_mut().find_map(|r| r.rack_mut(device_uid)) {
+                if rack.control_value(param) == Studio::rack_control_value(old, device_uid, param)
+                    && let Some(value) = Studio::rack_control_value(new, device_uid, param)
+                {
+                    rack.set_control_value(param, value);
+                }
+            } else if let Some(instrument) = base.instrument.as_mut().filter(|i| i.uid == device_uid) {
+                let Some(old) = old.instrument.as_ref().filter(|i| i.uid == device_uid && i.bank == instrument.bank) else { return };
+                let Some(new) = new.instrument.as_ref().filter(|i| i.uid == device_uid && i.bank == instrument.bank) else { return };
+                let n = usize::from(param);
+                let Some(values) = new.native_params.as_ref().filter(|v| v.len() > n) else { return };
+                if instrument.native_params == old.native_params {
+                    instrument.native_params = Some(values.clone());
+                } else if let Some(dst) = instrument.native_params.as_mut().and_then(|v| v.get_mut(n))
+                    && Some(&*dst) == old.native_params.as_ref().and_then(|v| v.get(n))
+                {
+                    *dst = values[n];
+                }
+            } else {
+                effect_param(&mut base.effects, &old.effects, &new.effects, device_uid, param);
+            }
+        }
+        _ => {}
+    }
+}
+
 enum MidiMappingAction {
     Param(AutomationTarget, f32),
     Transport(TransportAction),
@@ -438,7 +522,9 @@ impl Studio {
                     let info = daw_core::params::instrument_param_info(instrument, param);
                     let default = info.map_or(stored, |info| info.default);
                     let mut values = instrument.native_params.clone().unwrap_or_default();
-                    values.resize(usize::from(param) + 1, default);
+                    if values.len() <= usize::from(param) {
+                        values.resize(usize::from(param) + 1, default);
+                    }
                     values[usize::from(param)] = stored;
                     self.set_native_values(id, &values, None);
                 } else {
@@ -516,7 +602,20 @@ impl Studio {
         }
         for action in actions {
             match action {
-                MidiMappingAction::Param(target, value) => self.midi_apply_param(target, value),
+                MidiMappingAction::Param(target, value) => {
+                    let owner = match target {
+                        AutomationTarget::MasterVolume | AutomationTarget::MasterDevice { .. } => Some(MASTER_CHANNEL_KEY),
+                        AutomationTarget::DeviceParam { device_uid, .. } =>
+                            self.rack_control_owner(device_uid).map(|t| t.id).or(self.selected_track),
+                        // A live plugin message doesn't write a project field here.
+                        AutomationTarget::PluginParam { .. } => None,
+                        _ => self.selected_track,
+                    };
+                    if let Some(owner) = owner {
+                        self.history.mapped_controls.insert((owner, target));
+                    }
+                    self.midi_apply_param(target, value);
+                }
                 MidiMappingAction::Transport(action) => self.midi_transport_action(action),
             }
         }
@@ -1383,6 +1482,96 @@ mod midi_map_ui_tests {
 
     fn mapped(cc: u8, value: u8) -> MidiInputEvent {
         MidiInputEvent::ControlChange { channel: 0, controller: cc, value }
+    }
+
+    #[test]
+    fn disjoint_midi_frames_preserve_the_drag_and_earlier_save_snapshot() {
+        let mut studio = studio();
+        let id = selected_midi_track(&studio);
+        studio.selected_track = Some(id);
+        studio.midi_global_mappings.clear();
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        let return_id = 90_000;
+        studio.project.tracks.push(Track::new(return_id, "A Return", TrackKind::Return));
+        let threshold = daw_core::EffectParam::Threshold as u16;
+        let gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        let master_gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        let preset = &BuiltinKind::Fm.presets()[0];
+        let instrument = BuiltinInstrument::native(BuiltinKind::Fm.bank(), preset.name, preset.values.to_vec());
+        studio.project.midi_mappings.extend([
+            MidiMapping { target: MidiTarget::Param(AutomationTarget::Pan), ..volume_mapping("Keys", None) },
+            MidiMapping { target: MidiTarget::Param(AutomationTarget::Send { return_id }),
+                control: MidiControl::Cc(8), ..volume_mapping("Keys", None) },
+            gate_mapping(gate.uid, false, threshold, 9),
+            gate_mapping(master_gate.uid, true, threshold, 10),
+            gate_mapping(instrument.uid, false, 0, 11),
+        ]);
+        studio.project.master.effects.push(master_gate);
+        let track = studio.project.track_mut(id).unwrap();
+        track.effects.push(gate);
+        track.instrument = Some(instrument);
+        let initial = studio.project.clone();
+        let mut expected = vec![initial.clone()];
+        studio.history = ProjectHistory::new(&initial);
+        let selection = studio.editor_selection();
+        studio.project.master.volume = 1.53;
+        studio.project.track_mut(id).unwrap().volume = 0.39;
+        studio.history.observe(&mut studio.project, selection.clone(), true);
+        let in_flight = studio.history.snapshot(&mut studio.project);
+        let saved = studio.project.clone();
+        for raw in [17, 91] {
+            for cc in 7..=11 {
+                studio.midi_remote_event("Keys", mapped(cc, raw));
+            }
+            studio.finish_mapped_controls();
+            assert!(studio.history.pending.is_some());
+            let mut midi_only = studio.project.clone();
+            midi_only.master.volume = initial.master.volume;
+            let track = midi_only.track_mut(id).unwrap();
+            track.volume = initial.tracks.iter().find(|t| t.id == id).unwrap().volume;
+            assert_eq!(track.sends.iter().find(|s| s.return_id == return_id).unwrap().level, f32::from(raw) / 127.0);
+            let native = track.instrument.as_ref().unwrap().native_params.as_ref().unwrap();
+            assert_eq!(&native[1..], &preset.values[1..]);
+            assert_ne!(midi_only.master.effects, expected.last().unwrap().master.effects);
+            expected.push(midi_only);
+        }
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.history.position(), 3);
+        expected.push(studio.project.clone());
+        for project in expected[..3].iter().rev() {
+            studio.history.undo(&mut studio.project, selection.clone()).unwrap();
+            assert_eq!(&studio.project, project);
+        }
+        for project in &expected[1..] {
+            studio.history.redo(&mut studio.project, selection.clone()).unwrap();
+            assert_eq!(&studio.project, project);
+        }
+        assert_eq!(in_flight.to_project(), saved);
+    }
+
+    #[test]
+    fn held_fader_still_owns_its_midi_mapping_after_crossing_the_start() {
+        let mut studio = studio();
+        studio.midi_global_mappings.clear();
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.project.midi_mappings.push(MidiMapping {
+            target: MidiTarget::Param(AutomationTarget::MasterVolume), ..volume_mapping("Keys", None)
+        });
+        let initial = studio.project.clone();
+        studio.history = ProjectHistory::new(&initial);
+        let selection = studio.editor_selection();
+        for value in [1.73, initial.master.volume] {
+            studio.project.master.volume = value;
+            studio.history.observe(&mut studio.project, selection.clone(), true);
+        }
+        studio.midi_remote_event("Keys", mapped(7, 127));
+        studio.finish_mapped_controls();
+        assert_eq!(studio.history.position(), 0);
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        assert_eq!(studio.project.master.volume, 4.0);
+        assert_eq!(studio.history.position(), 1);
+        studio.history.undo(&mut studio.project, selection).unwrap();
+        assert_eq!(studio.project, initial);
     }
 
     /// A MIDI-mapped GATE lookahead is structural: it must reach the live

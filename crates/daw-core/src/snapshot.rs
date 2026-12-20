@@ -117,6 +117,30 @@ impl ProjectSnapshot {
                 .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
     }
 
+    /// Inspect channels without materializing a project during gesture history.
+    pub fn tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().map(Arc::as_ref)
+    }
+
+    /// The master channel from this revision.
+    pub fn master(&self) -> &crate::MasterChannel {
+        &self.meta.master
+    }
+
+    /// Rebase a concurrent edit on one track while sharing untouched tracks
+    /// with older history entries and in-flight saves.
+    pub fn track_mut(&mut self, id: u64) -> Option<&mut Track> {
+        self.tracks
+            .iter_mut()
+            .find(|track| track.id == id)
+            .map(Arc::make_mut)
+    }
+
+    /// As for [`Self::track_mut`], but copy only the project metadata.
+    pub fn master_mut(&mut self) -> &mut crate::MasterChannel {
+        &mut Arc::make_mut(&mut self.meta).master
+    }
+
     /// A full project copy (for tests and the rare caller that needs one).
     pub fn to_project(&self) -> Project {
         let mut project = (*self.meta).clone();
