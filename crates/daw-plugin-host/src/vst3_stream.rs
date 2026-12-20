@@ -28,7 +28,7 @@ use daw_engine::plugin_editor::{
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use vst3_host::{
@@ -45,10 +45,12 @@ const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
 /// report a combined exact/ordinary capacity query.
 const LIVE_MIDI_VOICE_BUDGET: usize = 4096;
 /// Minimum audio blocks between aggregated VST3 MIDI drop diagnostics. Reporting is deferred
-/// until after the block's audio reply/editor command is sent. A separate bounded queue hands
-/// notices to a non-realtime reporter, so formatting and stderr writes stay off the audio thread.
+/// until after the block's audio reply/editor command is sent. A separate preallocated lock-free
+/// queue hands notices to a non-realtime reporter, so formatting and stderr writes stay off the
+/// audio thread.
 const MIDI_DROP_REPORT_INTERVAL_BLOCKS: u32 = 1024;
 const MIDI_DIAGNOSTIC_QUEUE_CAPACITY: usize = 8;
+const _: () = assert!(MIDI_DIAGNOSTIC_QUEUE_CAPACITY.is_power_of_two());
 
 /// Copy-only diagnostic snapshot. It can be handed off from the audio thread without allocating.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,19 +82,181 @@ fn write_midi_diagnostic(output: &mut impl Write, notice: MidiDiagnosticNotice) 
     }
 }
 
-fn report_midi_diagnostics(receiver: mpsc::Receiver<MidiDiagnosticNotice>) {
-    let stderr = io::stderr();
-    let mut output = stderr.lock();
-    while let Ok(notice) = receiver.recv() {
-        let _ = write_midi_diagnostic(&mut output, notice);
+/// One fixed slot in the preallocated diagnostic handoff. The payload fields are plain atomics
+/// so a producer never takes a lock or allocates; `sequence` publishes/consumes the slot.
+struct DiagnosticSlot {
+    note_ons: AtomicU64,
+    total_note_ons: AtomicU64,
+    delivery_errors: AtomicU64,
+    total_delivery_errors: AtomicU64,
+    suppressed_blocks: AtomicU64,
+    sequence: AtomicUsize,
+}
+
+impl DiagnosticSlot {
+    fn new(sequence: usize) -> Self {
+        Self {
+            note_ons: AtomicU64::new(0),
+            total_note_ons: AtomicU64::new(0),
+            delivery_errors: AtomicU64::new(0),
+            total_delivery_errors: AtomicU64::new(0),
+            suppressed_blocks: AtomicU64::new(0),
+            sequence: AtomicUsize::new(sequence),
+        }
+    }
+
+    fn store(&self, notice: MidiDiagnosticNotice) {
+        self.note_ons.store(notice.note_ons, Ordering::Relaxed);
+        self.total_note_ons
+            .store(notice.total_note_ons, Ordering::Relaxed);
+        self.delivery_errors
+            .store(notice.delivery_errors, Ordering::Relaxed);
+        self.total_delivery_errors
+            .store(notice.total_delivery_errors, Ordering::Relaxed);
+        self.suppressed_blocks
+            .store(notice.suppressed_blocks, Ordering::Relaxed);
+    }
+
+    fn load(&self) -> MidiDiagnosticNotice {
+        MidiDiagnosticNotice {
+            note_ons: self.note_ons.load(Ordering::Relaxed),
+            total_note_ons: self.total_note_ons.load(Ordering::Relaxed),
+            delivery_errors: self.delivery_errors.load(Ordering::Relaxed),
+            total_delivery_errors: self.total_delivery_errors.load(Ordering::Relaxed),
+            suppressed_blocks: self.suppressed_blocks.load(Ordering::Relaxed),
+        }
     }
 }
 
-fn publish_midi_diagnostic(
-    sender: &mpsc::SyncSender<MidiDiagnosticNotice>,
-    notice: MidiDiagnosticNotice,
-) -> Result<(), mpsc::TrySendError<MidiDiagnosticNotice>> {
-    sender.try_send(notice)
+/// Preallocated bounded single-producer/single-consumer handoff for diagnostics notices.
+///
+/// The audio thread publishes with atomic slot/position operations only: there is no `Mutex`,
+/// no condition variable/waker lock, no blocking call, and no allocation or deallocation on the
+/// producer path. `try_send` on `std::sync::mpsc::SyncSender` was replaced because notifying
+/// the standard receiver can acquire its internal `Mutex<Waker>` from the audio thread. A full
+/// queue simply returns the snapshot to the caller so it can be dropped.
+struct DiagnosticQueue {
+    slots: [DiagnosticSlot; MIDI_DIAGNOSTIC_QUEUE_CAPACITY],
+    enqueue_pos: AtomicUsize,
+    dequeue_pos: AtomicUsize,
+}
+
+impl DiagnosticQueue {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(DiagnosticSlot::new),
+            enqueue_pos: AtomicUsize::new(0),
+            dequeue_pos: AtomicUsize::new(0),
+        }
+    }
+
+    /// Audio-thread producer: lock-free, allocation-free, and never blocks. Returns the notice
+    /// unchanged when all slots are full.
+    fn publish(&self, notice: MidiDiagnosticNotice) -> Result<(), MidiDiagnosticNotice> {
+        let mut position = self.enqueue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[position % MIDI_DIAGNOSTIC_QUEUE_CAPACITY];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            let difference = sequence as isize - position as isize;
+            if difference == 0 {
+                if self
+                    .enqueue_pos
+                    .compare_exchange(
+                        position,
+                        position.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    slot.store(notice);
+                    slot.sequence
+                        .store(position.wrapping_add(1), Ordering::Release);
+                    return Ok(());
+                }
+                position = self.enqueue_pos.load(Ordering::Relaxed);
+            } else if difference < 0 {
+                return Err(notice);
+            } else {
+                position = self.enqueue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Reporter-side consumer: returns the oldest notice without blocking when empty.
+    fn take(&self) -> Option<MidiDiagnosticNotice> {
+        let mut position = self.dequeue_pos.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[position % MIDI_DIAGNOSTIC_QUEUE_CAPACITY];
+            let sequence = slot.sequence.load(Ordering::Acquire);
+            let difference = sequence as isize - position.wrapping_add(1) as isize;
+            if difference == 0 {
+                if self
+                    .dequeue_pos
+                    .compare_exchange(
+                        position,
+                        position.wrapping_add(1),
+                        Ordering::Relaxed,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    let notice = slot.load();
+                    slot.sequence.store(
+                        position.wrapping_add(MIDI_DIAGNOSTIC_QUEUE_CAPACITY),
+                        Ordering::Release,
+                    );
+                    return Some(notice);
+                }
+                position = self.dequeue_pos.load(Ordering::Relaxed);
+            } else if difference < 0 {
+                return None;
+            } else {
+                position = self.dequeue_pos.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Reporter-side direct stderr writer. It intentionally does not hold `io::stderr().lock()`:
+/// a stalled stderr pipe may block only the detached reporter's write syscall, never another
+/// thread's standard stderr lock or the worker's fatal error exit path.
+struct StderrFd;
+
+impl Write for StderrFd {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        loop {
+            // SAFETY: writes from `bytes`' valid slice bounds to the process stderr descriptor.
+            let written =
+                unsafe { libc::write(libc::STDERR_FILENO, bytes.as_ptr().cast(), bytes.len()) };
+            if written >= 0 {
+                return Ok(written as usize);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn report_midi_diagnostics(queue: &DiagnosticQueue) {
+    let mut output = StderrFd;
+    loop {
+        let mut drained = false;
+        while let Some(notice) = queue.take() {
+            let _ = write_midi_diagnostic(&mut output, notice);
+            drained = true;
+        }
+        if !drained {
+            std::thread::park_timeout(Duration::from_millis(25));
+        }
+    }
 }
 
 /// Deferred, rate-limited VST3 MIDI diagnostics for the realtime worker. Only bounded integer
@@ -393,15 +557,15 @@ fn run_stream(
     let result = plugin
         .with_live_split(|processor, control| {
             std::thread::scope(|scope| {
-                let (diagnostic_tx, diagnostic_rx) =
-                    mpsc::sync_channel(MIDI_DIAGNOSTIC_QUEUE_CAPACITY);
+                let diagnostics = Arc::new(DiagnosticQueue::new());
+                let reporter_diagnostics = Arc::clone(&diagnostics);
                 // Detached reporter: stderr writes stay off the audio thread, and a deliberately
                 // full/stalled stderr pipe can only block this best-effort reporter. Dropping the
                 // handle detaches it, so worker shutdown never joins a blocked writer; process
                 // exit terminates the reporter without delaying the clean exit code.
                 let reporter = std::thread::Builder::new()
                     .name("rusty-vst3-diagnostics".into())
-                    .spawn(move || report_midi_diagnostics(diagnostic_rx))
+                    .spawn(move || report_midi_diagnostics(&reporter_diagnostics))
                     .map_err(|e| format!("Start VST3 diagnostic reporter: {e}"))?;
                 drop(reporter);
                 let (waker, wake_reader) = crate::worker_link::wake_pipe()?;
@@ -430,7 +594,7 @@ fn run_stream(
                                     rate,
                                     instrument,
                                     sidechain_inputs,
-                                    diagnostic_tx,
+                                    diagnostics,
                                 },
                                 shm,
                             )
@@ -521,7 +685,7 @@ struct AudioLoopConfig {
     rate: u32,
     instrument: bool,
     sidechain_inputs: bool,
-    diagnostic_tx: mpsc::SyncSender<MidiDiagnosticNotice>,
+    diagnostics: Arc<DiagnosticQueue>,
 }
 
 fn audio_loop(
@@ -537,7 +701,7 @@ fn audio_loop(
         rate,
         instrument,
         sidechain_inputs,
-        diagnostic_tx,
+        diagnostics,
     } = config;
     let _ = daw_engine::realtime::request_realtime_for_tid(
         daw_engine::realtime::current_kernel_tid(),
@@ -865,9 +1029,9 @@ fn audio_loop(
             link.send([MainJob::Editor(command)]);
         }
         if audio_block && let Some(notice) = midi_diagnostics.finish_block() {
-            // The audio reply and editor wakeup are already delivered. A full reporter queue
-            // drops this snapshot rather than delaying audio processing.
-            let _ = publish_midi_diagnostic(&diagnostic_tx, notice);
+            // The audio reply and editor wakeup are already delivered. Publishing touches only
+            // preallocated slot atomics; a full queue drops this snapshot without blocking.
+            let _ = diagnostics.publish(notice);
         }
     }
     Ok(())
@@ -2282,7 +2446,34 @@ mod tests {
     }
 
     #[test]
-    fn midi_diagnostic_handoff_drops_when_bounded_queue_is_full() {
+    fn midi_diagnostic_handoff_preserves_order_and_drops_when_full() {
+        let queue = DiagnosticQueue::new();
+        let notice = |note_ons| MidiDiagnosticNotice {
+            note_ons,
+            total_note_ons: note_ons,
+            delivery_errors: 0,
+            total_delivery_errors: 0,
+            suppressed_blocks: 0,
+        };
+        for index in 1..=MIDI_DIAGNOSTIC_QUEUE_CAPACITY as u64 {
+            assert_eq!(queue.publish(notice(index)), Ok(()));
+        }
+        let extra = notice(999);
+        assert_eq!(queue.publish(extra), Err(extra));
+        for index in 1..=MIDI_DIAGNOSTIC_QUEUE_CAPACITY as u64 {
+            assert_eq!(queue.take(), Some(notice(index)));
+        }
+        assert_eq!(queue.take(), None);
+        // Reuse slots after wrap-around without reallocating.
+        for index in 0..64u64 {
+            assert_eq!(queue.publish(notice(index)), Ok(()));
+            assert_eq!(queue.take(), Some(notice(index)));
+        }
+    }
+
+    #[test]
+    fn midi_diagnostic_producer_is_allocation_free_and_nonblocking_when_full() {
+        let queue = DiagnosticQueue::new();
         let notice = MidiDiagnosticNotice {
             note_ons: 1,
             total_note_ons: 1,
@@ -2290,13 +2481,55 @@ mod tests {
             total_delivery_errors: 0,
             suppressed_blocks: 0,
         };
-        let (sender, receiver) = mpsc::sync_channel(1);
-        assert!(publish_midi_diagnostic(&sender, notice).is_ok());
-        assert!(matches!(
-            publish_midi_diagnostic(&sender, notice),
-            Err(mpsc::TrySendError::Full(full)) if full == notice
-        ));
-        assert_eq!(receiver.try_recv(), Ok(notice));
+        assert_no_alloc::assert_no_alloc(|| {
+            for _ in 0..MIDI_DIAGNOSTIC_QUEUE_CAPACITY {
+                assert_eq!(queue.publish(notice), Ok(()));
+            }
+            for _ in 0..100_000 {
+                assert_eq!(queue.publish(notice), Err(notice));
+            }
+            for _ in 0..MIDI_DIAGNOSTIC_QUEUE_CAPACITY {
+                assert_eq!(queue.take(), Some(notice));
+            }
+            assert_eq!(queue.take(), None);
+        });
+    }
+
+    #[test]
+    fn midi_diagnostic_full_publish_does_not_wait_for_consumer() {
+        let queue = Arc::new(DiagnosticQueue::new());
+        let notice = MidiDiagnosticNotice {
+            note_ons: 7,
+            total_note_ons: 7,
+            delivery_errors: 0,
+            total_delivery_errors: 0,
+            suppressed_blocks: 0,
+        };
+        for _ in 0..MIDI_DIAGNOSTIC_QUEUE_CAPACITY {
+            assert_eq!(queue.publish(notice), Ok(()));
+        }
+        let (started_tx, started_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let producer_queue = Arc::clone(&queue);
+        let producer = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            assert_no_alloc::assert_no_alloc(|| {
+                for _ in 0..100_000 {
+                    assert_eq!(producer_queue.publish(notice), Err(notice));
+                }
+            });
+            done_tx.send(()).unwrap();
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("producer started");
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("full-queue publish blocked waiting for a consumer");
+        producer.join().unwrap();
+        for _ in 0..MIDI_DIAGNOSTIC_QUEUE_CAPACITY {
+            assert_eq!(queue.take(), Some(notice));
+        }
     }
 
     #[test]

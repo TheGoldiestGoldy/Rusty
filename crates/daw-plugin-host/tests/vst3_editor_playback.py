@@ -249,7 +249,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False, expected_exit=0):
     assert not (capture_stderr and full_stderr)
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
@@ -306,7 +306,11 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
                 yield worker
                 if process.poll() is None:
                     process.stdin.close()
-                    assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
+                if expected_exit is not None:
+                    rc = process.wait(timeout=4)
+                    assert rc == expected_exit, (
+                        f"worker exited with {rc}, expected {expected_exit}"
+                    )
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -504,7 +508,15 @@ def check_midi_capacity(executable, bundle, directory):
         assert events == expected, (len(events), len(expected))
         assert params == [], params
     # 3984 releases + 112 pressure + note = 4097: must fail explicitly, not succeed.
-    with start_worker(executable, bundle, directory / "overflow", True, capture_stderr=True, observe=True) as worker:
+    with start_worker(
+        executable,
+        bundle,
+        directory / "overflow",
+        True,
+        capture_stderr=True,
+        observe=True,
+        expected_exit=None,
+    ) as worker:
         establish_3984_held(worker)
         worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
         try:
@@ -591,6 +603,7 @@ def check_same_pitch_capacity_boundary(executable, bundle, directory):
         True,
         capture_stderr=True,
         observe=True,
+        expected_exit=None,
     ) as worker:
         for count in held_blocks:
             pcm, _, _, _ = worker.exchange(
@@ -807,6 +820,56 @@ def check_full_stderr_does_not_block_panic_and_clean_exit(
     )
 
 
+def check_full_stderr_bounds_fatal_error_exit(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(
+        executable,
+        bundle,
+        directory,
+        True,
+        full_stderr=True,
+        observe=False,
+        expected_exit=None,
+    ) as worker:
+        filled_stderr_bytes = worker.full_stderr_bytes
+        assert filled_stderr_bytes >= 4096, filled_stderr_bytes
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # The over-budget drop publishes a diagnostic while stderr is full and unread.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 64, 100, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        time.sleep(0.05)
+        # Disconnect the reply reader, then request a control reply. The failed reply write
+        # is fatal, but the worker must still exit promptly with nonzero status while the
+        # inherited stderr pipe stays full and undrained.
+        worker.process.stdout.close()
+        try:
+            os.write(worker.process.stdin.fileno(), bytes([CONTROL]))
+        except (BrokenPipeError, OSError):
+            pass
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "fatal worker error exit blocked while inherited stderr was full"
+            )
+        assert rc != 0, f"worker exited successfully after reply disconnect: {rc}"
+    print(
+        f"{bundle.stem} instrument: full-stderr ({filled_stderr_bytes} bytes) fatal error "
+        "exit bounded and nonzero passed",
+        flush=True,
+    )
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -874,7 +937,9 @@ def check_case(executable, bundle, directory, instrument):
         )
         assert worker.late == worker.substitutions == 0
 
-    with start_worker(executable, bundle, directory, instrument, path) as worker:
+    with start_worker(
+        executable, bundle, directory, instrument, path, expected_exit=None
+    ) as worker:
         worker.wet(0.5, gain, note_on=True, command=1)
         wait_for("restored worker editor opening", lambda: 1 in worker.wet(0.5, gain)[2])
         worker.process.kill()
@@ -1012,6 +1077,9 @@ def main():
             )
             check_full_stderr_does_not_block_panic_and_clean_exit(
                 options.worker.resolve(), bundle, root / f"{name}-full-stderr"
+            )
+            check_full_stderr_bounds_fatal_error_exit(
+                options.worker.resolve(), bundle, root / f"{name}-full-stderr-fatal"
             )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")

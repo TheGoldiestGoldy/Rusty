@@ -25,6 +25,10 @@ mod vst3_editor;
 mod vst3_stream;
 mod worker_link;
 
+#[cfg(test)]
+#[global_allocator]
+static TEST_ALLOCATOR: assert_no_alloc::AllocDisabler = assert_no_alloc::AllocDisabler;
+
 const RATE: u32 = 48_000;
 const BLOCK: usize = 512;
 const MAX_RENDER_FRAMES: u64 = 48_000 * 60 * 10;
@@ -235,6 +239,52 @@ pub(crate) fn read_native_state(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Best-effort nonblocking stderr write for the worker's fatal error path.
+///
+/// Reopening `/proc/self/fd/2` yields an independent open file description for the inherited
+/// stderr target, so `O_NONBLOCK` does not alter the parent's descriptor flags. A full/stalled
+/// stderr pipe (for example while the detached diagnostic reporter is blocked writing) then
+/// returns `EAGAIN` and the worker still exits promptly with its failure status instead of
+/// hanging behind stderr output. Normal writable stderr receives the unchanged diagnostic line.
+fn write_worker_error_best_effort(message: &str) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    // SAFETY: `/proc/self/fd/2` is a valid static NUL-terminated path string and no O_CREAT
+    // mode is required.
+    let raw = unsafe {
+        libc::open(
+            c"/proc/self/fd/2".as_ptr(),
+            libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return;
+    }
+    // SAFETY: `raw` is a freshly opened descriptor we exclusively own.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut written = 0;
+    while written < message.len() {
+        // SAFETY: the pointer/length cover the remaining valid bytes of `message`.
+        let result = unsafe {
+            libc::write(
+                fd.as_raw_fd(),
+                message[written..].as_ptr().cast(),
+                message.len() - written,
+            )
+        };
+        if result > 0 {
+            written += result as usize;
+            continue;
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        // EAGAIN/full pipe or a closed stderr: diagnostics are best-effort, exit is not.
+        break;
+    }
+}
+
 fn main() -> ExitCode {
     let args = std::env::args_os().collect::<Vec<_>>();
     let status = match args.get(1).and_then(|s| s.to_str()) {
@@ -412,13 +462,13 @@ fn main() -> ExitCode {
             } else {
                 "the plug-in could not be processed (details withheld)"
             };
-            if std::env::var_os("RUSTY_DEBUG_WORKER").is_some() {
-                eprintln!("Plugin worker error: {diagnostic}");
+            let message = if std::env::var_os("RUSTY_DEBUG_WORKER").is_some() {
+                format!("Plugin worker error: {diagnostic}\n")
             } else {
-                eprintln!(
-                    "Plugin worker error: the plug-in could not be processed (details withheld)"
-                );
-            }
+                "Plugin worker error: the plug-in could not be processed (details withheld)\n"
+                    .to_string()
+            };
+            write_worker_error_best_effort(&message);
             ExitCode::FAILURE
         }
     }

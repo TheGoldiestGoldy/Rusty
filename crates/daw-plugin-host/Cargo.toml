@@ -23,6 +23,7 @@ x11rb = "0.13"
 cc = "1"
 
 [dev-dependencies]
+assert_no_alloc = { version = "1.1.2", default-features = false }
 # In-tree CLAP test plug-in (GPL-3.0-or-later); built as a shared object
 # for the parameter tests.
 rusty-test-clap = { path = "tests/fixtures/rusty-test-clap" }
