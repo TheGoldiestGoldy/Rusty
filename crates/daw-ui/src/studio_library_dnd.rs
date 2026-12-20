@@ -1157,8 +1157,7 @@ struct OsDropContext {
     selection_nav: u64,
     view: View,
     over_library: bool,
-    /// The pointer is over a rendered pointer-bound target (pad or sampler)
-    /// covered by a higher egui layer; reject covered non-MIDI paths only.
+    /// The release may be covered by a higher layer. Reject non-MIDI paths only.
     pointer_covered_target: bool,
     pad: Option<PadDropIntent>,
     sampler: Option<SamplerDropTarget>,
@@ -1174,38 +1173,6 @@ struct OsDropClassified {
     /// True when this project-only batch stopped early because the project
     /// generation changed between path classifications.
     aborted_stale: bool,
-}
-
-/// Position source for a desktop drop frame. A native X11 query is
-/// authoritative even when it fails (so stale egui pointer state is never
-/// reused); unsupported backends (for example Wayland here) fall back to the
-/// existing same-pass PointerMoved rule.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum FrameDropPointer {
-    Unsupported,
-    Queried(Option<Pos2>),
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_FRAME_DROP_POINTER: std::cell::Cell<Option<Option<(i32, i32)>>> =
-        const { std::cell::Cell::new(None) };
-}
-
-#[cfg(test)]
-struct TestFrameDropPointerGuard(Option<Option<(i32, i32)>>);
-
-#[cfg(test)]
-impl Drop for TestFrameDropPointerGuard {
-    fn drop(&mut self) {
-        TEST_FRAME_DROP_POINTER.with(|cell| cell.set(self.0));
-    }
-}
-
-#[cfg(test)]
-fn set_test_frame_drop_pointer(pointer: Option<(i32, i32)>) -> TestFrameDropPointerGuard {
-    let previous = TEST_FRAME_DROP_POINTER.with(|cell| cell.replace(Some(pointer)));
-    TestFrameDropPointerGuard(previous)
 }
 
 struct DropClassifyJob {
@@ -2496,21 +2463,39 @@ impl Studio {
         }
     }
 
-    /// Pointer pad target for an OS file drop onto the open DRUM RACK. The
-    /// hit geometry must come from the immediately preceding rendered frame,
-    /// use the current project generation/track/instrument/bank/detail layout
-    /// and be clipped to the actually visible widget. Missing/stale pointer
-    /// positions never target a pad.
-    /// True when the pointer is over the rendered visible portion of a
-    /// pad or sampler target whose topmost layer is some other egui layer
-    /// (for example the floating History window). Such covered targets must
-    /// not fall through to global audio import behind the overlay.
-    fn os_drop_pointer_over_covered_target(
+    /// A covered pad/sampler must not fall through to audio import. If the
+    /// backend supplies no release point, any overlap with a visible floating
+    /// layer is ambiguous. Reject that WAV rather than guessing which part
+    /// of the target the user could see. MIDI is position-independent.
+    fn os_drop_target_covered(
         &self,
         ctx: &egui::Context,
-        pointer: Pos2,
+        release: Option<Pos2>,
     ) -> bool {
-        let top = ctx.layer_id_at(pointer);
+        let overlays = if release.is_none() {
+            ctx.memory(|memory| {
+                memory.layer_ids()
+                    .filter(|layer| layer.order > egui::Order::Background)
+                    .filter(|layer| memory.areas().is_visible(layer))
+                    .filter_map(|layer| memory.area_rect(layer.id).map(|rect| (layer, rect)))
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            Vec::new()
+        };
+        let covered = |rect: Rect, layer: egui::LayerId| {
+            if !rect.is_positive() {
+                return false;
+            }
+            if let Some(at) = release {
+                return rect.contains(at) && ctx.layer_id_at(at) != Some(layer);
+            }
+            overlays.iter().any(|&(other, area)| {
+                let area = ctx.layer_transform_to_global(other).map_or(area, |t| t * area);
+                let overlap = rect.intersect(area);
+                overlap.is_positive() && ctx.layer_id_at(overlap.center()) != Some(layer)
+            })
+        };
         let generation = self.factory.previewer.clear_generation;
         if self.detail == Detail::Channel
             && !self.master_selected()
@@ -2536,8 +2521,7 @@ impl Studio {
             && geometry
                 .visible_pad_rects
                 .iter()
-                .any(|rect| rect.is_positive() && rect.contains(pointer))
-            && top != Some(geometry.layer_id)
+                .any(|rect| covered(*rect, geometry.layer_id))
         {
             return true;
         }
@@ -2560,12 +2544,8 @@ impl Studio {
                     && (geometry.detail_height - self.detail_height).abs() <= 0.01
                     && geometry.detail_rect == self.detail_rect
                     && geometry.content_rect == ctx.content_rect()
-                    && ((geometry.base_rect.is_positive()
-                        && geometry.base_rect.contains(pointer))
-                        || geometry.zone_rect.is_some_and(|zone| {
-                            zone.is_positive() && zone.contains(pointer)
-                        }))
-                    && top != Some(geometry.layer_id)
+                    && (covered(geometry.base_rect, geometry.layer_id)
+                        || geometry.zone_rect.is_some_and(|zone| covered(zone, geometry.layer_id)))
             })
     }
 
@@ -3065,171 +3045,27 @@ impl Studio {
         }
     }
 
-    /// Fallback for backends where a native drop pointer query is not
-    /// supported. A same-frame PointerMoved plus a recent timestamp is the
-    /// only trustworthy egui source; missing/stale positions fall back to
-    /// unbound file import instead of guessing a hidden or wrong target.
-    fn fresh_os_drop_pointer(ctx: &egui::Context) -> Option<Pos2> {
-        ctx.input(|input| {
-            let moved = input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::PointerMoved(_)));
-            if !moved {
-                return None;
-            }
-            let pos = input.pointer.latest_pos()?;
-            (input.pointer.time_since_last_movement() <= 0.25).then_some(pos)
-        })
-    }
-
-    /// Query the live X11 pointer for a stationary release: pinned winit 0.30
-    /// XDND ignores drag coordinates and delivers `DroppedFile` paths without
-    /// a same-frame PointerMoved event. The native query returns window-local
-    /// physical pixels, converted with the current egui pixels-per-point.
-    #[cfg(target_os = "linux")]
-    fn query_x11_pointer(
-        display: *mut std::ffi::c_void,
-        window: std::ffi::c_ulong,
-    ) -> Option<(i32, i32)> {
-        use std::ffi::{c_int, c_uint, c_ulong, c_void};
-        type XQueryPointer = unsafe extern "C" fn(
-            *mut c_void,
-            c_ulong,
-            *mut c_ulong,
-            *mut c_ulong,
-            *mut c_int,
-            *mut c_int,
-            *mut c_int,
-            *mut c_int,
-            *mut c_uint,
-        ) -> c_int;
-        if display.is_null() || window == 0 {
-            return None;
-        }
-        // SAFETY: libX11 is already the X11 client library loaded by winit on
-        // this display. The resolved symbol matches the Xlib XQueryPointer
-        // ABI, and display/window come from the live frame's raw handles.
-        let library = unsafe { libloading::Library::new("libX11.so.6") }.ok()?;
-        let query = unsafe { library.get::<XQueryPointer>(b"XQueryPointer") }.ok()?;
-        let mut root = 0;
-        let mut child = 0;
-        let mut root_x = 0;
-        let mut root_y = 0;
-        let mut win_x = 0;
-        let mut win_y = 0;
-        let mut mask = 0;
-        // SAFETY: every out-pointer is valid for the call on the UI thread.
-        let same_screen = unsafe {
-            query(
-                display,
-                window,
-                &mut root,
-                &mut child,
-                &mut root_x,
-                &mut root_y,
-                &mut win_x,
-                &mut win_y,
-                &mut mask,
-            )
-        };
-        (same_screen != 0).then_some((win_x, win_y))
-    }
-
-    /// Convert X11 window-local physical pixels into egui points and reject
-    /// invalid or outside-window positions instead of reusing stale state.
-    fn x11_pointer_to_points(ctx: &egui::Context, x: i32, y: i32) -> Option<Pos2> {
-        if x < 0 || y < 0 {
-            return None;
-        }
-        let pixels_per_point = ctx.pixels_per_point();
-        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
-            return None;
-        }
-        let pos = Pos2::new(x as f32 / pixels_per_point, y as f32 / pixels_per_point);
-        let content = ctx.content_rect();
-        (content.contains(pos) && pos.x >= 0.0 && pos.y >= 0.0).then_some(pos)
-    }
-
-    #[cfg(any(test, target_os = "linux"))]
-    fn pointer_moved_this_frame(ctx: &egui::Context) -> bool {
-        ctx.input(|input| {
-            input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::PointerMoved(_)))
-        })
-    }
-
-    fn frame_drop_pointer(
-        ctx: &egui::Context,
-        frame: &eframe::Frame,
-    ) -> FrameDropPointer {
-        #[cfg(test)]
-        if let Some(pointer) = TEST_FRAME_DROP_POINTER.with(|cell| cell.get()) {
-            if Self::pointer_moved_this_frame(ctx) {
-                return FrameDropPointer::Queried(None);
-            }
-            return FrameDropPointer::Queried(
-                pointer.and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y)),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use raw_window_handle::{
-                HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-            };
-            let (Ok(window), Ok(display)) = (frame.window_handle(), frame.display_handle())
-            else {
-                return FrameDropPointer::Unsupported;
-            };
-            match (window.as_raw(), display.as_raw()) {
-                (RawWindowHandle::Xlib(window), RawDisplayHandle::Xlib(display)) => {
-                    let Some(display) = display.display else {
-                        return FrameDropPointer::Queried(None);
-                    };
-                    // A same-frame pointer move with the drop cannot be
-                    // ordered against the XDND release (winit discards
-                    // XdndPosition coordinates). A post-release move may
-                    // already be at the next target before redraw, so bind
-                    // only stationary queries and otherwise use the safe
-                    // unbound fallback instead of targeting that new point.
-                    let queried = if Self::pointer_moved_this_frame(ctx) {
-                        None
-                    } else {
-                        Self::query_x11_pointer(display.as_ptr(), window.window)
-                            .and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y))
-                    };
-                    FrameDropPointer::Queried(queried)
-                }
-                _ => FrameDropPointer::Unsupported,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (ctx, frame);
-            FrameDropPointer::Unsupported
-        }
-    }
-
-    /// OS file-manager drops (paths from egui/winit `text/uri-list` parsing),
-    /// called as one multi-path batch from `Studio::update` `dropped_files`.
-    /// Folder/file classification runs on one bounded `rusty-drop-classify`
-    /// worker so stalled mount metadata cannot freeze the UI. The drop's
-    /// project generation, gesture order and destination intent are captured
-    /// before classification; delivery rejects results that became stale.
-    /// Test/direct entry point for callers with a same-frame PointerMoved
-    /// source; production frames use the native frame pointer query.
+    /// Direct routing fixtures use a synthetic move as their explicit release
+    /// coordinate. Real desktop input always enters through Studio::update.
     #[cfg(test)]
     fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
-        self.handle_os_drop_with_frame_pointer(ctx, paths, FrameDropPointer::Unsupported);
+        let release = ctx.input(|input| {
+            input.events.iter().rev().find_map(|event| match event {
+                egui::Event::PointerMoved(pos) => Some(*pos),
+                _ => None,
+            })
+        });
+        self.handle_os_drop_at(ctx, paths, release);
     }
 
-    fn handle_os_drop_with_frame_pointer(
+    /// Capture one batch and its destination before bounded asynchronous
+    /// classification. Only coordinates supplied with the drop itself can
+    /// authorize a pad/sampler replacement or a Library Places change.
+    fn handle_os_drop_at(
         &mut self,
         ctx: &egui::Context,
         paths: Vec<PathBuf>,
-        frame_pointer: FrameDropPointer,
+        release: Option<Pos2>,
     ) {
         let generation = self.factory.previewer.clear_generation;
         if paths.is_empty() {
@@ -3240,16 +3076,12 @@ impl Studio {
             self.status = format!("drop unavailable: {error}");
             return;
         }
-        let pointer = match frame_pointer {
-            FrameDropPointer::Queried(pointer) => pointer,
-            FrameDropPointer::Unsupported => Self::fresh_os_drop_pointer(ctx),
-        };
-        let pointer_covered_target = pointer
-            .is_some_and(|at| self.os_drop_pointer_over_covered_target(ctx, at));
+        let pointer = release.filter(|at| at.is_finite() && ctx.content_rect().contains(*at));
+        let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
+        let pointer_covered_target = has_non_midi && self.os_drop_target_covered(ctx, pointer);
         let over_library = pointer
             .is_some_and(|at| self.os_drop_pointer_over_library(ctx, at));
         let selection_nav = self.sync_pad_selection_navigation();
-        let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
         // MIDI paths route before pad samples, so a MIDI-only drop must not
         // capture or block the pad beneath the pointer. Non-MIDI drops still
         // capture pad geometry so unsupported files are refused in place.
@@ -3395,7 +3227,7 @@ impl Studio {
                     self.add_library_place(path.clone());
                     self.status = format!("added folder to the library: {}", path.display());
                 } else {
-                    self.status = "drop a folder onto the library to add it to your places".into();
+                    self.status = "use + folder in the library to add a place".into();
                 }
                 continue;
             }
@@ -4371,7 +4203,7 @@ mod library_dnd_tests {
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![dir.clone()]));
         pump_os_drop(&mut studio, &ctx, |studio| {
-            studio.status.contains("drop a folder onto the library")
+            studio.status.contains("use + folder in the library")
         });
         assert_eq!(studio.settings.library_places, vec![dir.clone()], "a folder dropped elsewhere does not add a place");
         let _ = fs::remove_dir_all(dir);
@@ -12746,7 +12578,7 @@ mod library_dnd_tests {
         studio.midi_last_scan = Some(Instant::now());
         let started = Instant::now();
         let _ = ctx.run(raw, |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
+            studio.update_with_drop_release(ctx, Some(base_pos))
         });
         assert!(started.elapsed() < Duration::from_millis(400));
         assert_eq!(studio.project, before, "sampler base drop cannot mutate before classification");
@@ -12816,7 +12648,7 @@ mod library_dnd_tests {
         studio.midi_last_scan = Some(Instant::now());
         let started = Instant::now();
         let _ = ctx.run(raw, |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
+            studio.update_with_drop_release(ctx, Some(zone_pos))
         });
         assert!(started.elapsed() < Duration::from_millis(400));
         assert_eq!(studio.project, before, "sampler zone drop cannot mutate before classification");
@@ -12883,7 +12715,7 @@ mod library_dnd_tests {
         ];
         studio.midi_last_scan = Some(Instant::now());
         let _ = ctx.run(raw, |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
+            studio.update_with_drop_release(ctx, Some(base_pos))
         });
         assert_eq!(studio.project, before);
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
@@ -13385,7 +13217,7 @@ mod library_dnd_tests {
         studio.midi_last_scan = Some(Instant::now());
         let started = Instant::now();
         let _ = ctx.run(raw, |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
+            studio.update_with_drop_release(ctx, Some(center))
         });
         assert!(started.elapsed() < Duration::from_millis(400));
         assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
@@ -13456,7 +13288,7 @@ mod library_dnd_tests {
             }];
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(raw, |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                studio.update_with_drop_release(ctx, Some(center))
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while !os_drop_idle(&studio) && Instant::now() < deadline {
@@ -13506,7 +13338,7 @@ mod library_dnd_tests {
             }];
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(raw, |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                studio.update_with_drop_release(ctx, Some(center))
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while !os_drop_idle(&studio) && Instant::now() < deadline {
@@ -13549,7 +13381,7 @@ mod library_dnd_tests {
             }];
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(raw, |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                studio.update_with_drop_release(ctx, Some(center))
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while !os_drop_idle(&studio) && Instant::now() < deadline {
@@ -13603,7 +13435,7 @@ mod library_dnd_tests {
             }];
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(raw, |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                studio.update_with_drop_release(ctx, Some(center))
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while !os_drop_idle(&studio) && Instant::now() < deadline {
@@ -13673,7 +13505,7 @@ mod library_dnd_tests {
             }];
             studio.midi_last_scan = Some(Instant::now());
             let _ = ctx.run(raw, |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
+                studio.update_with_drop_release(ctx, Some(center))
             });
             let deadline = Instant::now() + Duration::from_secs(5);
             while !os_drop_idle(&studio) && Instant::now() < deadline {
@@ -13906,6 +13738,23 @@ mod library_dnd_tests {
         ctx.run(raw, |ctx| eframe::App::update(studio, ctx, frame))
     }
 
+    fn full_frame_drop_at(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        release: Pos2,
+        dropped: Vec<PathBuf>,
+        time: f64,
+    ) {
+        let mut raw = full_frame_raw(Vec::new());
+        raw.time = Some(time);
+        raw.dropped_files = dropped.into_iter().map(|path| egui::DroppedFile {
+            path: Some(path),
+            ..Default::default()
+        }).collect();
+        studio.midi_last_scan = Some(Instant::now());
+        let _ = ctx.run(raw, |ctx| studio.update_with_drop_release(ctx, Some(release)));
+    }
+
     fn pump_full_frame_idle(
         ctx: &egui::Context,
         studio: &mut Studio,
@@ -13988,7 +13837,7 @@ mod library_dnd_tests {
     }
 
     #[test]
-    fn sol897_stationary_release_targets_pad() {
+    fn sol897_explicit_stationary_release_targets_pad() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
             "rusty-460-files-stationary-pad-{}",
@@ -14019,27 +13868,19 @@ mod library_dnd_tests {
         );
         // Intervening repaint with no pointer motion.
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
-        // Stationary release: winit X11 delivers DroppedFile without coordinates.
-        // The native query returns physical pixels at the current 2x scale.
-        let ppp = ctx.pixels_per_point();
-        let physical = (
-            (center.x * ppp).round() as i32,
-            (center.y * ppp).round() as i32,
-        );
-        let native_pointer = set_test_frame_drop_pointer(Some(physical));
-        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], Some(3.0));
-        drop(native_pointer);
+        // An event-correlated point is already in egui units at this scale.
+        full_frame_drop_at(&ctx, &mut studio, center, vec![wav.clone()], 3.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             pad_sample(&studio, track, 3),
             Some(SampleRef::File { path: wav }),
-            "stationary native release after an intervening repaint must target the visible pad; status {}",
+            "explicit stationary release after an intervening repaint must target the visible pad; status {}",
             studio.status
         );
     }
 
     #[test]
-    fn sol897_stationary_release_targets_sampler_base_and_zone() {
+    fn sol897_explicit_stationary_release_targets_sampler_base_and_zone() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
             "rusty-460-stationary-sampler-{}",
@@ -14067,17 +13908,7 @@ mod library_dnd_tests {
             Some(1.1),
         );
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
-        let physical = (base_pos.x.round() as i32, base_pos.y.round() as i32);
-        let native_pointer = set_test_frame_drop_pointer(Some(physical));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            Vec::new(),
-            vec![base_wav.clone()],
-            Some(3.0),
-        );
-        drop(native_pointer);
+        full_frame_drop_at(&ctx, &mut studio, base_pos, vec![base_wav.clone()], 3.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             sampler_sample(&studio, track_id),
@@ -14100,17 +13931,7 @@ mod library_dnd_tests {
             Some(4.1),
         );
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
-        let physical = (zone_pos.x.round() as i32, zone_pos.y.round() as i32);
-        let native_pointer = set_test_frame_drop_pointer(Some(physical));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            Vec::new(),
-            vec![zone_wav.clone()],
-            Some(6.0),
-        );
-        drop(native_pointer);
+        full_frame_drop_at(&ctx, &mut studio, zone_pos, vec![zone_wav.clone()], 6.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             sampler_zones(&studio, track_id),
@@ -14121,7 +13942,7 @@ mod library_dnd_tests {
     }
 
     #[test]
-    fn sol897_stationary_release_adds_library_place() {
+    fn sol897_explicit_stationary_release_adds_library_place() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
             "rusty-460-stationary-library-{}",
@@ -14157,17 +13978,7 @@ mod library_dnd_tests {
             Some(1.1),
         );
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
-        let physical = (library_pos.x.round() as i32, library_pos.y.round() as i32);
-        let native_pointer = set_test_frame_drop_pointer(Some(physical));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            Vec::new(),
-            vec![dir.clone()],
-            Some(3.0),
-        );
-        drop(native_pointer);
+        full_frame_drop_at(&ctx, &mut studio, library_pos, vec![dir.clone()], 3.0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
@@ -14207,14 +14018,7 @@ mod library_dnd_tests {
         let center = studio.drum_ui.pad_rects[3].center();
         assert!(studio.detail_rect.contains(center));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(center)],
-            vec![wav.clone()],
-            Some(2.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, center, vec![wav.clone()], 2.0);
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
         studio.project.track_mut(track).unwrap().frozen = Some(daw_core::FrozenRender {
             path: dir.join("freeze.wav"),
@@ -14258,14 +14062,7 @@ mod library_dnd_tests {
         let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
         studio.library.pad_load.worker = Some(pad_worker);
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(center)],
-            vec![wav.clone()],
-            Some(2.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, center, vec![wav.clone()], 2.0);
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
         release_tx.send(()).unwrap();
         pump_until(&mut studio, &ctx, "pad decoder entered", |studio| {
@@ -14315,14 +14112,7 @@ mod library_dnd_tests {
         let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
         let base_pos = sampler_base_point(drop_rect, zone_rect);
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(base_pos)],
-            vec![wav.clone()],
-            Some(2.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, base_pos, vec![wav.clone()], 2.0);
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
         studio.project.track_mut(track_id).unwrap().frozen = Some(daw_core::FrozenRender {
             path: dir.join("freeze.wav"),
@@ -14514,14 +14304,16 @@ mod library_dnd_tests {
         );
         let before_covered = studio.project.clone();
         let selection_before_covered = studio.selected_track;
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(center)],
-            vec![covered_wav],
-            Some(4.0),
-        );
+        // A missing event or a later move away cannot defeat the overlay veto.
+        for events in [Vec::new(), vec![egui::Event::PointerMoved(Pos2::ZERO)]] {
+            let _ = full_frame_step(
+                &ctx, &mut studio, &mut frame, events, vec![covered_wav.clone()], None,
+            );
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(studio.project, before_covered, "path-only WAV behind History");
+            assert_eq!(studio.selected_track, selection_before_covered);
+        }
+        full_frame_drop_at(&ctx, &mut studio, center, vec![covered_wav], 4.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             pad_sample(&studio, track, 3),
@@ -14538,14 +14330,7 @@ mod library_dnd_tests {
         studio.history_panel_open = false;
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(center)],
-            vec![visible_wav.clone()],
-            Some(6.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, center, vec![visible_wav.clone()], 6.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             pad_sample(&studio, track, 3),
@@ -14582,14 +14367,7 @@ mod library_dnd_tests {
         drag_history_window_over(&ctx, &mut studio, &mut frame, base_pos);
         let before_covered_base = studio.project.clone();
         let selection_before_covered_base = studio.selected_track;
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(base_pos)],
-            vec![base_wav],
-            Some(4.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, base_pos, vec![base_wav], 4.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             sampler_sample(&studio, track_id),
@@ -14605,14 +14383,7 @@ mod library_dnd_tests {
         studio.history_panel_open = false;
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(base_pos)],
-            vec![visible_base.clone()],
-            Some(6.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, base_pos, vec![visible_base.clone()], 6.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             sampler_sample(&studio, track_id),
@@ -14630,14 +14401,7 @@ mod library_dnd_tests {
         drag_history_window_over(&ctx, &mut studio, &mut frame, zone_pos);
         let before_covered_zone = studio.project.clone();
         let selection_before_covered_zone = studio.selected_track;
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(zone_pos)],
-            vec![zone_wav],
-            Some(7.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, zone_pos, vec![zone_wav], 7.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert!(
             sampler_zones(&studio, track_id).is_empty(),
@@ -14652,14 +14416,7 @@ mod library_dnd_tests {
         studio.history_panel_open = false;
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(8.0));
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(8.1));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(zone_pos)],
-            vec![visible_zone.clone()],
-            Some(9.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, zone_pos, vec![visible_zone.clone()], 9.0);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             sampler_zones(&studio, track_id),
@@ -14822,39 +14579,47 @@ mod library_dnd_tests {
     }
 
     #[test]
-    fn sol897_native_x11_pointer_conversion_respects_scale_and_bounds() {
-        let ctx = eg_test_context();
-        ctx.set_pixels_per_point(1.5);
-        for _ in 0..3 {
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
-                    ..Default::default()
-                },
-                |_| {},
-            );
+    fn astra_native_stationary_path_only_drop_never_replaces_sampler_or_adds_a_place() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-path-only-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("stationary.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        for folder in [false, true] {
+            let ctx = eg_test_context();
+            let (mut studio, track) = sampler_drop_studio();
+            studio.settings = AppSettings::load(Some(dir.join("config")));
+            let before_places = studio.settings.library_places.clone();
+            let before_sample = sampler_sample(&studio, track);
+            let before_zones = sampler_zones(&studio, track);
+            let mut frame = eframe::Frame::_new_kittest();
+            let (base, zone) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+            let at = if folder {
+                assert!(studio.library.panel.is_positive());
+                studio.library.panel.center()
+            } else {
+                sampler_base_point(base, zone)
+            };
+            assert!(at.is_finite());
+            let path = if folder { dir.clone() } else { wav.clone() };
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame,
+                vec![egui::Event::PointerMoved(at)], Vec::new(), Some(1.1));
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame,
+                Vec::new(), vec![path], Some(2.0));
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(studio.settings.library_places, before_places);
+            assert_eq!(sampler_sample(&studio, track), before_sample);
+            assert_eq!(sampler_zones(&studio, track), before_zones);
+            if folder {
+                assert!(studio.status.contains("+ folder"), "{}", studio.status);
+            } else {
+                assert!(studio.project.tracks.iter().any(|track| clip_sources(track).contains(&wav)));
+            }
         }
-        assert!((ctx.pixels_per_point() - 1.5).abs() < 0.001);
-        assert!((ctx.content_rect().width() - 1000.0).abs() < 0.5);
-        assert_eq!(
-            Studio::x11_pointer_to_points(&ctx, 150, 90),
-            Some(Pos2::new(100.0, 60.0)),
-            "physical pixels scale by egui pixels-per-point"
-        );
-        assert_eq!(
-            Studio::x11_pointer_to_points(&ctx, 1600, 1400),
-            None,
-            "out-of-window physical coordinates are rejected"
-        );
-        assert_eq!(
-            Studio::x11_pointer_to_points(&ctx, -1, 10),
-            None,
-            "negative window coordinates are rejected"
-        );
     }
 
     #[test]
-    fn sol897_failed_native_pointer_query_does_not_reuse_stale_pad_target() {
+    fn sol897_native_path_only_drop_does_not_reuse_stale_pad_target() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
             "rusty-460-files-failed-pointer-pad-{}",
@@ -14881,7 +14646,6 @@ mod library_dnd_tests {
             Some(1.1),
         );
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
-        let failed_query = set_test_frame_drop_pointer(None);
         let _ = full_frame_step(
             &ctx,
             &mut studio,
@@ -14890,21 +14654,29 @@ mod library_dnd_tests {
             vec![wav],
             Some(3.0),
         );
-        drop(failed_query);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
-         assert_eq!(
+        assert_eq!(
             pad_sample(&studio, track, 3),
             old_pad,
-            "a failed native query must not fall back to stale egui pointer state; status {}",
+            "a path-only drop must not fall back to stale egui pointer state; status {}",
             studio.status
         );
     }
 
     #[test]
     fn sol9b_move_after_release_uses_safe_unbound_fallback() {
+        move_after_release_unbound(false);
+    }
+
+    #[test]
+    fn astra_native_drop_before_motion_event_stays_unbound() {
+        move_after_release_unbound(true);
+    }
+
+    fn move_after_release_unbound(move_next_frame: bool) {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
-            "rusty-460-files-9b-move-after-release-{}",
+            "rusty-460-files-9b-move-after-release-{move_next_frame}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -14913,7 +14685,7 @@ mod library_dnd_tests {
         let wav = dir.join("move-after-release.wav");
         write_test_wav(&wav, 2_400, 48_000);
         let (mut studio, track, drum_dir) =
-            geometry_drum_rack_studio("9b-move-after-release");
+            geometry_drum_rack_studio(&format!("9b-move-after-release-{move_next_frame}"));
         let _drum_scratch = ScratchDir(drum_dir);
         let mut frame = eframe::Frame::_new_kittest();
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
@@ -14944,22 +14716,23 @@ mod library_dnd_tests {
         );
         // Release over A, then move to B before the redraw that consumes the
         // desktop drop. XDND has no coordinates for the release itself.
-        let ppp = ctx.pixels_per_point();
-        let physical = (
-            (pos_b.x * ppp).round() as i32,
-            (pos_b.y * ppp).round() as i32,
-        );
-        let native_pointer = set_test_frame_drop_pointer(Some(physical));
         let before_tracks = studio.project.tracks.len();
         let _ = full_frame_step(
             &ctx,
             &mut studio,
             &mut frame,
-            vec![egui::Event::PointerMoved(pos_b)],
+            if move_next_frame { Vec::new() } else { vec![egui::Event::PointerMoved(pos_b)] },
             vec![wav.clone()],
             Some(2.0),
         );
-        drop(native_pointer);
+        // The server has moved but winit won't deliver this
+        // motion until after egui consumed the path-only drop.
+        if move_next_frame {
+            let _ = full_frame_step(
+                &ctx, &mut studio, &mut frame,
+                vec![egui::Event::PointerMoved(pos_b)], Vec::new(), Some(2.1),
+            );
+        }
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         assert_eq!(
             pad_sample(&studio, track, pad_a),
@@ -15097,8 +14870,17 @@ mod library_dnd_tests {
 
     #[test]
     fn sol9b_covered_overlay_keeps_midi_order_and_rejects_covered_wav() {
+        covered_overlay_mixed_drop(false);
+    }
+
+    #[test]
+    fn astra_native_covered_overlay_keeps_midi_order_and_rejects_covered_wav() {
+        covered_overlay_mixed_drop(true);
+    }
+
+    fn covered_overlay_mixed_drop(native: bool) {
         let dir = std::env::temp_dir().join(format!(
-            "rusty-460-files-9b-covered-midi-{}",
+            "rusty-460-files-9b-covered-midi-{native}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -15132,7 +14914,7 @@ mod library_dnd_tests {
             ("wav-midi", vec![wav.clone(), midi.clone()]),
         ] {
             let ctx = eg_test_context();
-            let (mut studio, track, drum_dir) = geometry_drum_rack_studio(&format!("9b-{tag}"));
+            let (mut studio, track, drum_dir) = geometry_drum_rack_studio(&format!("9b-{native}-{tag}"));
             let _drum_scratch = ScratchDir(drum_dir);
             let old_pad = pad_sample(&studio, track, 3);
             let before_midi_tracks = midi_track_count(&studio);
@@ -15140,14 +14922,14 @@ mod library_dnd_tests {
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
             let center = studio.drum_ui.pad_rects[3].center();
             drag_history_window_over(&ctx, &mut studio, &mut frame, center);
-            let _ = full_frame_step(
-                &ctx,
-                &mut studio,
-                &mut frame,
-                vec![egui::Event::PointerMoved(center)],
-                order,
-                Some(4.0),
-            );
+            if native {
+                let _ = full_frame_step(
+                    &ctx, &mut studio, &mut frame,
+                    vec![egui::Event::PointerMoved(center)], order, Some(4.0),
+                );
+            } else {
+                full_frame_drop_at(&ctx, &mut studio, center, order, 4.0);
+            }
             pump_full_frame_idle(&ctx, &mut studio, &mut frame);
             assert_eq!(
                 pad_sample(&studio, track, 3),
@@ -15207,14 +14989,7 @@ mod library_dnd_tests {
             history_window_rect(&ctx).is_some_and(|rect| rect.contains(library_pos)),
             "History window covers the Library hit point"
         );
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(library_pos)],
-            vec![folder.clone()],
-            Some(4.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, library_pos, vec![folder.clone()], 4.0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
@@ -15234,14 +15009,7 @@ mod library_dnd_tests {
         studio.history_panel_open = false;
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
         let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(library_pos)],
-            vec![folder.clone()],
-            Some(6.0),
-        );
+        full_frame_drop_at(&ctx, &mut studio, library_pos, vec![folder.clone()], 6.0);
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);

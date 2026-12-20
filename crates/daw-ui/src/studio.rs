@@ -5383,7 +5383,16 @@ impl Studio {
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit 0.30 reports DroppedFile(path) without a release point.
+        // Neither same-frame motion nor a later XQueryPointer sample is
+        // ordered with that drop, even if the pointer appears stationary.
+        self.update_with_drop_release(ctx, None);
+    }
+}
+
+impl Studio {
+    fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
         self.midi_fx_editor.preview_visible = false;
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5416,8 +5425,7 @@ impl eframe::App for Studio {
             // Route the whole desktop batch through the bounded classifier so
             // stalled mount metadata never blocks the UI frame, while keeping
             // MIDI, audio, sampler/pad and folder/library destination rules.
-            let frame_pointer = Self::frame_drop_pointer(ctx, frame);
-            self.handle_os_drop_with_frame_pointer(ctx, dropped, frame_pointer);
+            self.handle_os_drop_at(ctx, dropped, release);
         }
         self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);

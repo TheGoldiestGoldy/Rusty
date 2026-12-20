@@ -909,7 +909,6 @@ dependencies = [
  "libloading 0.8.9",
  "midir",
  "pulseaudio",
- "raw-window-handle",
  "rtrb 0.4.1",
  "rubato",
  "serde_json",
