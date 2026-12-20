@@ -898,6 +898,8 @@ struct PadLoadManager {
     context_pins: HashMap<u64, ContextPinTokens>,
     selection_nav: u64,
     observed_selection: Option<PadSelectionSnapshot>,
+    editor_nav: u64,
+    observed_editor: Option<DropEditorFocus>,
 }
 
 impl PadLoadManager {
@@ -1144,16 +1146,30 @@ struct MidiTempoMeterSnapshot {
     baseline_epoch: u64,
 }
 
-/// Import helpers select the new clip as a side effect. Keep these fields
-/// together so a completed batch can give focus back to a later user choice
-/// without copying the entire arrangement or piano selection into a worker.
-#[derive(Clone, Copy, PartialEq)]
+/// Keep one snapshot on the UI side, never one per queued worker job.
+/// A group can change while its primary clip or note stays the same.
 struct DropEditorFocus {
-    track: Option<u64>,
-    clip: Option<u64>,
+    view: View,
     detail: Detail,
-    piano_note: Option<PianoNoteId>,
     master: Option<Option<u64>>,
+    tracks: Vec<u64>,
+    selection: EditorSelection,
+}
+
+impl DropEditorFocus {
+    fn matches(&self, studio: &Studio) -> bool {
+        self.view == studio.view
+            && self.detail == studio.detail
+            && self.master == studio.master_focus
+            && self.tracks == studio.selected_tracks
+            && self.selection.track == studio.selected_track
+            && self.selection.clip == studio.selected_clip
+            && self.selection.clips == studio.arrangement_selection
+            && self.selection.piano_note == studio.piano_selected
+            && self.selection.piano_notes == studio.piano_selection
+            && self.selection.piano_span == studio.piano_span
+            && self.selection.piano_note_owned == studio.piano_note_owned
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -1168,7 +1184,7 @@ struct OsDropContext {
     /// a later explicit navigation overrides its delayed selection intent.
     selection_nav: u64,
     view: View,
-    focus: DropEditorFocus,
+    editor_nav: u64,
     over_library: bool,
     /// The release may be covered by a higher layer. Reject non-MIDI paths only.
     pointer_covered_target: bool,
@@ -3152,7 +3168,7 @@ impl Studio {
             drop_seq,
             selection_nav,
             view: self.view,
-            focus: self.drop_editor_focus(),
+            editor_nav: self.sync_drop_editor_navigation(),
             over_library,
             pointer_covered_target,
             pad,
@@ -3171,6 +3187,7 @@ impl Studio {
         self.publish_os_drop_generation();
         if self.library.pad_load.drop_classify.outstanding > 0 {
             self.library.pad_load.reclaim_stale_classifiers(generation);
+            self.sync_drop_editor_navigation();
         }
         if self.library.pad_load.drop_classify.outstanding > 0
             || self.library.pad_load.pending.is_some()
@@ -3216,26 +3233,42 @@ impl Studio {
         }
         if self.library.pad_load.drop_classify.outstanding > 0 {
             ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            self.library.pad_load.observed_editor = None;
         }
     }
 
     fn drop_editor_focus(&self) -> DropEditorFocus {
         DropEditorFocus {
-            track: self.selected_track,
-            clip: self.selected_clip,
+            view: self.view,
             detail: self.detail,
-            piano_note: self.piano_selected,
             master: self.master_focus,
+            tracks: self.selected_tracks.clone(),
+            selection: self.editor_selection(),
         }
+    }
+
+    /// Compare by reference on busy frames. Copy selection only at admission
+    /// or on a change, and count only changes outside managed imports.
+    fn sync_drop_editor_navigation(&mut self) -> u64 {
+        let observed = self.library.pad_load.observed_editor.as_ref();
+        if !observed.is_some_and(|focus| focus.matches(self)) {
+            if observed.is_some() {
+                let nav = &mut self.library.pad_load.editor_nav;
+                *nav = nav.saturating_add(1);
+            }
+            self.library.pad_load.observed_editor = Some(self.drop_editor_focus());
+        }
+        self.library.pad_load.editor_nav
     }
 
     fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
         let generation = result.context.generation;
         let view = result.context.view;
-        let live_focus = self.drop_editor_focus();
-        let preserve_focus = self.view != view
-            || live_focus != result.context.focus
-            || self.sync_pad_selection_navigation() != result.context.selection_nav;
+        let selection_nav = self.sync_pad_selection_navigation();
+        let preserve_focus = self.sync_drop_editor_navigation() != result.context.editor_nav
+            || selection_nav != result.context.selection_nav;
+        let live_focus = self.library.pad_load.observed_editor.take();
         if result.aborted_stale {
             self.status = "drop ignored: project changed while classifying".into();
         }
@@ -3539,12 +3572,33 @@ impl Studio {
         // A MIDI import and a new audio lane use the temporary selection
         // to route later entries. Restore only once, after the complete batch.
         // Imports append tracks/clips and cannot remove the live selection.
-        if preserve_focus {
-            self.selected_track = live_focus.track;
-            self.selected_clip = live_focus.clip;
-            self.detail = live_focus.detail;
-            self.piano_selected = live_focus.piano_note;
-            self.master_focus = live_focus.master;
+        if !preserve_focus && live_focus.as_ref().is_some_and(|prior| prior.selection.clip != self.selected_clip) {
+            // Clear the outgoing clip's notes now. Otherwise the next piano
+            // roll paint clears them and looks like intervening navigation.
+            self.piano_selected = None;
+            self.piano_selection.clear();
+            self.piano_span = None;
+            self.piano_insertion = None;
+            self.piano_note_owned = false;
+            self.piano_keyboard_focus = false;
+        }
+        if let Some(focus) = live_focus.filter(|_| preserve_focus) {
+            self.selected_track = focus.selection.track;
+            self.selected_tracks = focus.tracks;
+            self.selected_clip = focus.selection.clip;
+            self.arrangement_selection = focus.selection.clips;
+            self.piano_selected = focus.selection.piano_note;
+            self.piano_selection = focus.selection.piano_notes;
+            self.piano_span = focus.selection.piano_span;
+            self.piano_note_owned = focus.selection.piano_note_owned;
+            self.detail = focus.detail;
+            self.master_focus = focus.master;
+        }
+        // Importing can select a new track and clip. Publish that state as
+        // managed so it cannot veto the next queued import's selection.
+        self.library.pad_load.observed_selection = Some(self.pad_selection_snapshot());
+        if self.library.pad_load.drop_classify.outstanding != 0 {
+            self.library.pad_load.observed_editor = Some(self.drop_editor_focus());
         }
         self.library
             .pad_load
@@ -4190,6 +4244,10 @@ mod library_dnd_tests {
     }
 
     fn write_test_wav(path: &Path, frames: usize, rate: u32) {
+        write_test_tone(path, frames, rate, 440.0);
+    }
+
+    fn write_test_tone(path: &Path, frames: usize, rate: u32, hz: f32) {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: rate,
@@ -4198,7 +4256,7 @@ mod library_dnd_tests {
         };
         let mut writer = hound::WavWriter::create(path, spec).unwrap();
         for i in 0..frames {
-            let sample = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 0.2;
+            let sample = (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * 0.2;
             writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
@@ -5669,6 +5727,245 @@ mod library_dnd_tests {
         });
         assert_eq!(pad_sample(&studio, track, 3), Some(y_ref), "newer Y wins, not older X");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn astra3_warm_corrupt_zone_never_validates_against_live_base() {
+        warm_zone_selection("corrupt");
+    }
+
+    #[test]
+    fn astra3_warm_changed_zone_must_not_replace_shared_base() {
+        warm_zone_selection("shared");
+    }
+
+    #[test]
+    fn astra3_warm_unreferenced_zone_uses_replacement_pitch_and_frames() {
+        warm_zone_selection("unreferenced");
+    }
+
+    fn warm_zone_selection(case: &str) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-warm-{case}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let path = dir.join("base-A4.wav");
+        write_test_wav(&path, 4_800, 48_000);
+        let sample = SampleRef::File { path: path.clone() };
+        let (mut studio, track) = sampler_drop_studio();
+        studio.native_samples.set_rate(48_000);
+        if case != "unreferenced" {
+            studio.set_sampler_file(track, path.clone());
+        }
+        let old = studio.native_samples.frames(&sample, true).unwrap();
+        assert_eq!(detected_note(&old, 48_000), Some(69));
+        let before = studio.project.clone();
+        if case == "corrupt" {
+            fs::write(&path, b"bad WAV, valid note name").unwrap();
+        } else {
+            // Same path, file size and project rate. The audio now plays A3.
+            write_test_tone(&path, 4_800, 48_000, 220.0);
+        }
+        studio.sampler_ui.zone_picker_output = Some(path.to_str().unwrap().as_bytes().to_vec());
+        studio.choose_sampler_zones(track);
+        let cached = &studio.native_samples.ready(&sample).unwrap().frames;
+        if case == "unreferenced" {
+            let zone = &studio.project.tracks.iter().find(|t| t.id == track).unwrap()
+                .instrument.as_ref().unwrap().sampler.as_ref().unwrap().zones[0];
+            assert_eq!(zone.root_note, 57, "a warm entry must not decide the new root");
+            assert_eq!(detected_note(cached, 48_000), Some(57));
+        } else {
+            assert!(sampler_zones(&studio, track).is_empty(), "{case}: {}", studio.status);
+            assert_eq!(studio.project, before);
+            assert!(Arc::ptr_eq(&old, cached), "keep the base buffer alive");
+            if case == "shared" {
+                assert!(studio.status.contains("different name"), "{}", studio.status);
+            }
+        }
+    }
+
+    #[test]
+    fn astra3_zone_batch_shares_an_unchanged_base_and_skips_a_changed_zone() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-live-zone-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let base = dir.join("base.wav");
+        let other = dir.join("zone.wav");
+        let (mut studio, track) = sampler_drop_studio();
+        studio.native_samples.set_rate(48_000);
+        for path in [&base, &other] {
+            write_test_wav(path, 4_800, 48_000);
+        }
+        studio.set_sampler_file(track, base.clone());
+        let sample = SampleRef::File { path: base.clone() };
+        let live = studio.native_samples.frames(&sample, true).unwrap();
+        studio.add_sampler_zones(track, std::slice::from_ref(&other));
+        let zone = SampleRef::File { path: other.clone() };
+        let original = studio.native_samples.frames(&zone, true).unwrap();
+        write_test_tone(&other, 4_800, 48_000, 220.0);
+        studio.add_sampler_zones(track, &[other, base]);
+        assert_eq!(sampler_zones(&studio, track), vec![zone.clone(), sample.clone()]);
+        assert!(Arc::ptr_eq(&original, &studio.native_samples.ready(&zone).unwrap().frames));
+        assert!(Arc::ptr_eq(&live, &studio.native_samples.ready(&sample).unwrap().frames));
+        assert!(studio.status.contains("different name"));
+    }
+
+    #[test]
+    fn astra3_delayed_drop_preserves_new_group_with_same_primary() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-group-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("take.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let (mut studio, target) = audio_drop_studio(View::Arrangement, true);
+        let track = target.unwrap();
+        studio.import_audio_cell(track, None, wav.clone());
+        let a = studio.selected_clip.unwrap();
+        studio.import_audio_cell(track, None, wav.clone());
+        let b = studio.selected_clip.unwrap();
+        studio.select_arrangement_clip(track, b, false, false);
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.select_arrangement_clip(track, a, false, false);
+        studio.select_arrangement_clip(track, b, true, false);
+        assert_eq!(studio.arrangement_selection, vec![a, b]);
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        assert_eq!(track_clip_sources(&studio, track).len(), 3);
+        assert_eq!(studio.selected_clip, Some(b), "new clip must not steal primary focus");
+        assert_eq!(studio.selected_arrangement_clips().map(|(_, c)| c.id).collect::<Vec<_>>(), vec![a, b]);
+    }
+
+    #[test]
+    fn astra3_delayed_drop_preserves_new_track_group_with_same_primary() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-tracks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("take.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let (mut studio, first) = audio_drop_studio(View::Arrangement, true);
+        let a = first.unwrap();
+        studio.add_audio_track();
+        let b = studio.selected_track.unwrap();
+        studio.click_track_header(b, false);
+        let before = studio.selected_clip;
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.click_track_header(a, false);
+        studio.click_track_header(b, true);
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        assert_eq!(track_clip_sources(&studio, b), vec![wav]);
+        assert_eq!(studio.selected_tracks, vec![a, b]);
+        assert_eq!(studio.selected_clip, before);
+    }
+
+    #[test]
+    fn astra3_two_queued_imports_match_sequential_focus_without_navigation() {
+        for view in [View::Arrangement, View::Session] {
+            for new_track in [false, true] {
+                queued_import_focus(view, new_track, false);
+            }
+        }
+    }
+
+    #[test]
+    fn astra3_queued_midi_then_wav_matches_sequential_editor_in_real_frames() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-frame-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("later.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let midi = dir.join("first.mid");
+        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        let run = |blocked: bool, selected_note: bool| {
+            let ctx = eg_test_context();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut studio = midi_drop_studio("fifo");
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            if selected_note {
+                studio.import_midi_file(&midi, None);
+                let roll = studio.piano_roll(studio.selected_clip_pair().unwrap().1);
+                studio.sync_piano_selection(&roll);
+                let note = *roll.notes.keys().next().unwrap();
+                studio.piano_selected = Some(note);
+                studio.piano_selection.insert(note);
+            }
+            let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![midi.clone()], None);
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
+            if blocked {
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+            }
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while studio.library.pad_load.drop_classify.outstanding > usize::from(blocked) {
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                assert!(Instant::now() < deadline);
+            }
+            assert!(studio.project.tracks.iter().any(|t| t.kind == TrackKind::Midi));
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            if !blocked {
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+            }
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+            release.send(()).unwrap();
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            let (track, clip) = studio.selected_clip_pair().expect("second import selected");
+            assert!(matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == wav));
+            (track.id, clip.id, studio.detail)
+        };
+        for selected_note in [false, true] {
+            assert_eq!(run(true, selected_note), run(false, selected_note));
+        }
+    }
+
+    #[test]
+    fn astra3_navigation_between_queued_results_still_wins() {
+        queued_import_focus(View::Arrangement, true, true);
+    }
+
+    fn queued_import_focus(view: View, new_track: bool, navigate: bool) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-{navigate}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let a = dir.join("first.wav");
+        let b = dir.join("second.wav");
+        for file in [&a, &b] {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let ctx = eg_test_context();
+        let (mut studio, target) = audio_drop_studio(view, !new_track);
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![a.clone()], None);
+        studio.handle_os_drop_at(&ctx, vec![b.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        release.send(()).unwrap();
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        let first = studio.selected_clip.unwrap();
+        if navigate {
+            studio.selected_track = target;
+            studio.selected_clip = None;
+            studio.detail = Detail::Mixer;
+        }
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        let (track, clip) = studio.project.tracks.iter().find_map(|track| {
+            track.all_clips().find(|clip| matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == b))
+                .map(|clip| (track.id, clip.id))
+        }).expect("second import arrived");
+        assert_ne!(first, clip);
+        if navigate {
+            assert_eq!((studio.selected_track, studio.selected_clip, studio.detail), (target, None, Detail::Mixer));
+        } else {
+            assert_eq!((studio.selected_track, studio.selected_clip), (Some(track), Some(clip)),
+                "only user navigation may prevent selecting the second import");
+        }
     }
 
     #[test]

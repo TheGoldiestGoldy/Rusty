@@ -354,7 +354,6 @@ impl Studio {
             return;
         }
         self.native_samples.set_rate(self.sample_rate);
-        self.native_samples.retry_failed();
         let rate = self.sample_rate;
         let existing = self
             .project
@@ -365,17 +364,49 @@ impl Studio {
             .and_then(|instrument| instrument.sampler.as_ref())
             .map(|sampler| sampler.zones.clone())
             .unwrap_or_default();
-        let zones = {
-            let cache = &mut self.native_samples;
-            zones_from_files(paths, |sample| cache.frames(sample, true), rate, &existing)
-        };
-        if zones.is_empty() {
-            self.status = "sampler: no playable samples with a detectable pitch or note name".into();
-            return;
-        }
+        // A path and rate are not a file version. Stage fresh decodes in a
+        // separate cache so bad audio never evicts a working base, pad or
+        // zone. Only publish the buffers that produced accepted zones.
+        let mut staged = NativeSampleCache::default();
+        staged.set_rate(rate);
+        let referenced: HashSet<_> = project_native_samples(&self.project).into_iter().collect();
+        let cache = &mut self.native_samples;
+        let mut conflict = false;
+        let zones = zones_from_files(paths, |sample| {
+            let decoded = staged.frames(sample, true)?;
+            if decoded.is_empty() {
+                return None;
+            }
+            // One project key cannot play two versions. Keep the original
+            // buffer when another voice is already using this path.
+            if referenced.contains(sample) && cache.slots.contains_key(sample)
+                && let Some(live) = cache.frames(sample, true)
+            {
+                if live != decoded {
+                    conflict = true;
+                    return None;
+                }
+                return Some(live);
+            }
+            Some(decoded)
+        }, rate, &existing);
         let added = zones.len();
-        self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
-        self.status = if added < paths.len() {
+        if added > 0 {
+            for zone in &zones {
+                if referenced.contains(&zone.sample) && cache.ready(&zone.sample).is_some() {
+                    continue;
+                }
+                if let Some(slot) = staged.slots.remove(&zone.sample) {
+                    cache.slots.insert(zone.sample.clone(), slot);
+                }
+            }
+            self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
+        }
+        self.status = if conflict {
+            format!("sampler: {added} added · file changed while in use. save it under a different name")
+        } else if added == 0 {
+            "sampler: no playable samples with a detectable pitch or note name".into()
+        } else if added < paths.len() {
             format!("sampler: {added} zones added · {} files skipped", paths.len() - added)
         } else {
             format!("sampler: {added} zone(s) added")
