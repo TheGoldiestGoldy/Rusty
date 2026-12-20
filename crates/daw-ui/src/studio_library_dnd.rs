@@ -638,6 +638,32 @@ mod library_dnd_tests {
     }
 
     #[test]
+    #[ignore = "blocked on reserved studio.rs install_project_at hook (420): clear self.library.hot_swap = None; remove ignore when the hook lands"]
+    fn hot_swap_does_not_survive_project_replacement_with_reused_track_ids() {
+        let (mut studio, track, dir) = drum_rack_studio("swap-project");
+        let path = dir.join("same-id-reopen.rusty");
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let replacement = studio.project.clone();
+        studio.install_project_at(Some(path), replacement, HashMap::new(), Vec::new());
+        assert!(
+            studio.library.hot_swap.is_none(),
+            "replacing the project, including same-ID reopen/new project, must disarm hot-swap"
+        );
+        let before = studio.project.clone();
+        let new_sample = dir.join("after-reopen.wav");
+        assert!(
+            !studio.apply_hot_swap_item(&LibraryItem::Sample(new_sample)),
+            "a stale target must not replace a same-ID pad in the new project"
+        );
+        assert_eq!(studio.project, before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn hot_swap_on_a_midi_track_replaces_its_instrument_in_one_undo_step() {
         let (mut studio, track, dir) = drum_rack_studio("instrument-swap");
         let before = studio.project.clone();

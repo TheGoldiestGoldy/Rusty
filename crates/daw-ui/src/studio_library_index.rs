@@ -968,9 +968,10 @@ impl Studio {
         let id = format!("sample:{}", path.display());
         // User samples carry no metadata tempo: while the transport plays
         // the decode thread decides a loop from duration and detected tempo.
-        let tempo_match = self.preview_tempo_request_for(PreviewSoundHint::default());
+        let hint = PreviewSoundHint::default();
+        let tempo_match = self.preview_tempo_request_for(hint);
         self.factory.previewer.set_volume(self.factory.volume);
-        self.factory.previewer.play_track(path, id, name, tempo_match);
+        self.factory.previewer.play_track(path, id, name, tempo_match, hint);
     }
 
     /// Toggle the cue for the selected Library sample/factory row while the
