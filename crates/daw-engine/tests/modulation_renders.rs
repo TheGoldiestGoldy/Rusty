@@ -648,11 +648,7 @@ fn graph_builder_surfaces_timeline_construction_errors() {
     let mut builder = GraphBuilder::new(0);
     builder.add_node(NodeSpec::master(9));
     assert!(matches!(
-        builder.project_timeline(
-            &TempoMap::default(),
-            TimeSignature::default(),
-            &[],
-        ),
+        builder.project_timeline(&TempoMap::default(), TimeSignature::default(), &[],),
         Err(daw_core::TimeError::InvalidSampleRate)
     ));
     assert!(matches!(
