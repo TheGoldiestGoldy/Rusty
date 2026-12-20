@@ -467,10 +467,18 @@ impl PluginInternal for IsolatedPluginImpl {
             .unwrap_or(self.block_size);
 
         // Audio-thread path: never auto-recover inline (a respawn would stall the callback).
-        let response = self.send_command_once(HostCommand::Process {
+        let response = match self.send_command_once(HostCommand::Process {
             inputs: buffers.inputs.clone(),
             frames: frames as u32,
-        })?;
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                // A failed helper cannot retry its deferred MIDI panic. Do not keep holding
+                // younger controls on a snapshot that died with the helper.
+                self.pending_panic_flush = false;
+                return Err(error);
+            }
+        };
 
         match response {
             HostResponse::AudioOutput {
@@ -540,11 +548,19 @@ impl PluginInternal for IsolatedPluginImpl {
                 active: bus.active,
             })
             .collect();
-        let response = self.send_command_once(HostCommand::ProcessBuses {
+        let response = match self.send_command_once(HostCommand::ProcessBuses {
             inputs: buffers.inputs.clone(),
             outputs,
             frames: frames as u32,
-        })?;
+        }) {
+            Ok(response) => response,
+            Err(error) => {
+                // The helper's pending releases die with it, so let the next callback drain
+                // queued controls instead of waiting for an impossible retry.
+                self.pending_panic_flush = false;
+                return Err(error);
+            }
+        };
         match response {
             HostResponse::BusAudioOutput {
                 outputs,
@@ -1401,6 +1417,56 @@ mod tests {
             requests[1].contains("FlushPendingMidiPanic"),
             "unexpected second request: {requests:?}"
         );
+    }
+
+    #[test]
+    fn process_fault_clears_pending_panic_for_callback_controls() {
+        let fake = FakeHelper::with_cases("process_panic_fault", "    *Process*) exit 17 ;;\n");
+        let mut plugin = isolated(&fake);
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending { .. })
+        ));
+        assert!(plugin.pending_panic_flush);
+
+        let mut buffers = AudioBuffers::new(0, 2, 64, 44_100.0);
+        assert!(matches!(
+            plugin.process(&mut buffers),
+            Err(Error::PluginCrashed)
+        ));
+        assert!(!plugin.pending_panic_flush);
+        plugin
+            .flush_pending_midi_panic_for_callback()
+            .expect("callback should resume draining controls after helper death");
+    }
+
+    #[test]
+    fn process_buses_fault_clears_pending_panic_for_callback_controls() {
+        let fake =
+            FakeHelper::with_cases("process_buses_panic_fault", "    *ProcessBuses*) exit 17 ;;\n");
+        let mut plugin = isolated(&fake);
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending { .. })
+        ));
+        assert!(plugin.pending_panic_flush);
+
+        let layout = AudioBusLayout {
+            inputs: Vec::new(),
+            outputs: vec![AudioBusConfig {
+                channel_count: 2,
+                active: true,
+            }],
+        };
+        let mut buffers = BusAudioBuffers::new(&layout, 64, 44_100.0);
+        assert!(matches!(
+            plugin.process_buses(&mut buffers),
+            Err(Error::PluginCrashed)
+        ));
+        assert!(!plugin.pending_panic_flush);
+        plugin
+            .flush_pending_midi_panic_for_callback()
+            .expect("callback should resume draining controls after helper death");
     }
 
     #[test]
