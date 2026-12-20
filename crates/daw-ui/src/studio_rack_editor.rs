@@ -663,7 +663,7 @@ fn rack_child_editor(
                             });
                         }
                     } else {
-                        let mut structural_value = info.denormalize(value);
+                        let mut structural_value = value;
                         let label = info.name.to_lowercase();
                         let readout = automation_device_value_text(info, value);
                         let response = eg_param_knob(
