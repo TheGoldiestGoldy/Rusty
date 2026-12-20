@@ -10569,6 +10569,14 @@ mod library_dnd_tests {
         }
     }
 
+    struct ScratchDir(PathBuf);
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn full_frame_raw(events: Vec<egui::Event>) -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(
@@ -10580,6 +10588,54 @@ mod library_dnd_tests {
         }
     }
 
+    fn locate_master_fader_slot(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+    ) -> Rect {
+        for _ in 0..3 {
+            studio.midi_last_scan = Some(Instant::now());
+            let output = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+                eframe::App::update(studio, ctx, frame)
+            });
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text)
+                    if text.galley.text().contains("LEVEL · PEAK") =>
+                {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            });
+            let Some(label) = label else { continue };
+            let mut candidates: Vec<Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Rect(rect)
+                        if rect.rect.width() >= 3.0
+                            && rect.rect.width() <= 5.0
+                            && rect.rect.height() >= 60.0
+                            && rect.rect.top() > label.y
+                            && rect.rect.center().x < label.x =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                (label.x - a.center().x)
+                    .abs()
+                    .partial_cmp(&(label.x - b.center().x).abs())
+                    .unwrap()
+            });
+            if let Some(slot) = candidates.into_iter().next() {
+                return slot;
+            }
+        }
+        panic!("master level fader slot");
+    }
+
     fn run_pad_recipe_frame_case(pad_ready_before_press: bool, early_midi: bool) {
         let ctx = eg_test_context();
         let tag = format!(
@@ -10588,6 +10644,8 @@ mod library_dnd_tests {
             if early_midi { "midi" } else { "plain" }
         );
         let (mut studio, track, dir) = drum_rack_studio(&tag);
+        let _scratch = ScratchDir(dir.clone());
+        studio.midi_last_scan = Some(Instant::now());
         let old_kick = dir.join("old-kick.wav");
         let new_path = dir.join("frame-new.wav");
         write_test_wav(&old_kick, 2_400, 48_000);
@@ -10731,6 +10789,10 @@ mod library_dnd_tests {
             }),
             "pad state after press frame"
         );
+        assert_eq!(
+            studio.project.master.effects, before_master.effects,
+            "recipe chain must remain unchanged after press frame"
+        );
         if early_midi {
             assert_eq!(
                 studio.project.master.volume,
@@ -10754,12 +10816,16 @@ mod library_dnd_tests {
             }]),
             |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
         );
-        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
-        });
+        // Verify exact pad + recipe state immediately after the release frame
+        // and before any idle/History-finalize frame.
         assert!(
             studio.mastering.pending.is_none(),
             "release frame should confirm recipe"
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(new_ref.clone()),
+            "pad sample immediately after release frame"
         );
         assert_eq!(
             studio
@@ -10770,18 +10836,29 @@ mod library_dnd_tests {
                 .map(|effect| effect.kind)
                 .collect::<Vec<_>>(),
             expected_kinds,
-            "exact recipe append order"
+            "exact recipe append order immediately after release"
         );
         assert_eq!(
             studio.project.master.effects[..before_master.effects.len()],
             before_master.effects[..],
             "existing master effect preserved at prefix"
         );
-        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
         if early_midi {
             assert_eq!(studio.project.master.volume, 4.0);
         }
         let after_master = studio.project.master.clone();
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(new_ref.clone()),
+            "idle frame must not alter committed pad"
+        );
+        assert_eq!(
+            studio.project.master, after_master,
+            "idle frame must not alter committed recipe state"
+        );
         if early_midi {
             assert_eq!(
                 studio.history.undo_len(),
@@ -10831,8 +10908,14 @@ mod library_dnd_tests {
             assert_eq!(studio.project.master, after_master);
             assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
         }
+        assert!(
+            studio.midi_connections.is_empty(),
+            "suppressed MIDI discovery must not open physical connections"
+        );
+        if early_midi {
+            assert_eq!(studio.midi_receivers.len(), 1, "injected receiver retained");
+        }
         drop(midi_tx);
-        let _ = fs::remove_dir_all(dir);
     }
 
     fn run_active_master_drag_case(return_to_origin: bool) {
@@ -10843,6 +10926,8 @@ mod library_dnd_tests {
             "frame-drag-changed"
         };
         let (mut studio, track, dir) = drum_rack_studio(tag);
+        let _scratch = ScratchDir(dir.clone());
+        studio.midi_last_scan = Some(Instant::now());
         let old_kick = dir.join("old-kick.wav");
         let new_path = dir.join("frame-drag-new.wav");
         write_test_wav(&old_kick, 2_400, 48_000);
@@ -10871,48 +10956,7 @@ mod library_dnd_tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("armed pad decoder entered");
         let mut frame = eframe::Frame::_new_kittest();
-        let mut fader_slot = None;
-        for _ in 0..3 {
-            let output = ctx.run(full_frame_raw(Vec::new()), |ctx| {
-                eframe::App::update(&mut studio, ctx, &mut frame)
-            });
-            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text)
-                    if text.galley.text().contains("LEVEL · PEAK") =>
-                {
-                    Some(text.pos + text.galley.size() / 2.0)
-                }
-                _ => None,
-            });
-            let Some(label) = label else { continue };
-            let mut candidates: Vec<Rect> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::epaint::Shape::Rect(rect)
-                        if rect.rect.width() >= 3.0
-                            && rect.rect.width() <= 5.0
-                            && rect.rect.height() >= 60.0
-                            && rect.rect.top() > label.y
-                            && rect.rect.center().x < label.x =>
-                    {
-                        Some(rect.rect)
-                    }
-                    _ => None,
-                })
-                .collect();
-            candidates.sort_by(|a, b| {
-                (label.x - a.center().x)
-                    .abs()
-                    .partial_cmp(&(label.x - b.center().x).abs())
-                    .unwrap()
-            });
-            if let Some(slot) = candidates.into_iter().next() {
-                fader_slot = Some(slot);
-                break;
-            }
-        }
-        let slot = fader_slot.expect("master level fader slot");
+        let slot = locate_master_fader_slot(&ctx, &mut studio, &mut frame);
         let center = slot.center();
         let press_frame = ctx.run(
             full_frame_raw(vec![
@@ -10950,7 +10994,19 @@ mod library_dnd_tests {
         let _ = ctx.run(full_frame_raw(frame_c_events), |ctx| {
             eframe::App::update(&mut studio, ctx, &mut frame)
         });
-        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        // While the pointer-held project-edit gesture is active, the decoded
+        // pad result must remain staged with the old pad live and no published
+        // pad/fader History entry until release.
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "active gesture stages decoded pad result and keeps old pad live"
+        );
+        assert_eq!(
+            studio.history.undo_len(),
+            0,
+            "no History entry publishes while the gesture remains active"
+        );
         if return_to_origin {
             assert_eq!(studio.project.master.volume, 1.5);
         } else {
@@ -10970,10 +11026,13 @@ mod library_dnd_tests {
             }]),
             |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
         );
-        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
-            eframe::App::update(&mut studio, ctx, &mut frame)
-        });
-        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref.clone()));
+        // Staged result applies on the release frame with independent History
+        // entries, before any idle frame.
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(new_ref.clone()),
+            "staged pad applies on release frame"
+        );
         if return_to_origin {
             assert_eq!(studio.project.master.volume, 1.5);
             assert_eq!(
@@ -10981,6 +11040,25 @@ mod library_dnd_tests {
                 1,
                 "net-zero drag must not swallow or duplicate the pad entry"
             );
+        } else {
+            assert_eq!(studio.project.master.volume, dragged_volume);
+            assert_eq!(
+                studio.history.undo_len(),
+                2,
+                "active fader drag and pad commit must be independent undo entries"
+            );
+        }
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(new_ref.clone()),
+            "idle frame must not alter applied staged pad"
+        );
+        if return_to_origin {
+            assert_eq!(studio.project.master.volume, 1.5);
+            assert_eq!(studio.history.undo_len(), 1);
             studio.history_step(false);
             assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
             assert_eq!(studio.project.master.volume, 1.5);
@@ -10989,11 +11067,7 @@ mod library_dnd_tests {
             assert_eq!(studio.project.master.volume, 1.5);
         } else {
             assert_eq!(studio.project.master.volume, dragged_volume);
-            assert_eq!(
-                studio.history.undo_len(),
-                2,
-                "active fader drag and pad commit must be independent undo entries"
-            );
+            assert_eq!(studio.history.undo_len(), 2);
             studio.history_step(false);
             assert_eq!(
                 pad_sample(&studio, track, 3),
@@ -11015,7 +11089,588 @@ mod library_dnd_tests {
             assert_eq!(studio.project.master.volume, dragged_volume);
         }
         drop(pad_release_tx);
-        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn run_held_drag_midi_case(same_target: bool) {
+        let ctx = eg_test_context();
+        let tag = if same_target {
+            "held-drag-midi-same"
+        } else {
+            "held-drag-midi-disjoint"
+        };
+        let (mut studio, track, dir) = drum_rack_studio(tag);
+        let _scratch = ScratchDir(dir.clone());
+        studio.midi_last_scan = Some(Instant::now());
+        write_test_wav(&dir.join("old-kick.wav"), 2_400, 48_000);
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Mixer;
+        studio.project.master.volume = 1.5;
+        studio.project.track_mut(track).unwrap().volume = 0.75;
+        studio.midi_ports.insert(
+            "Virtual".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
+        let midi_target = if same_target {
+            AutomationTarget::MasterVolume
+        } else {
+            AutomationTarget::Volume
+        };
+        studio.project.midi_mappings.push(MidiMapping {
+            port: "Virtual".into(),
+            channel: None,
+            control: MidiControl::Cc(7),
+            mode: MidiLearnMode::Absolute,
+            min: 0.0,
+            max: 1.0,
+            takeover: MidiTakeover::Jump,
+            target: MidiTarget::Param(midi_target),
+        });
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel::<RoutedMidi>();
+        studio.midi_receivers.push(("Virtual".into(), midi_rx));
+        studio.history = ProjectHistory::new(&studio.project);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let mut frame = eframe::Frame::_new_kittest();
+        let slot = locate_master_fader_slot(&ctx, &mut studio, &mut frame);
+        let center = slot.center();
+        let _ = ctx.run(
+            full_frame_raw(vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        assert_eq!(studio.project.master.volume, 1.5);
+        let drag_pos = Pos2::new(center.x, center.y + 30.0);
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerMoved(drag_pos)]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let dragged_volume = studio.project.master.volume;
+        assert!(
+            dragged_volume < 1.5 && dragged_volume > 0.5,
+            "live master drag changed level: {dragged_volume}"
+        );
+        midi_tx
+            .send(RoutedMidi {
+                port: std::sync::Arc::from("Virtual"),
+                event: MidiInputEvent::ControlChange {
+                    channel: 0,
+                    controller: 7,
+                    value: 127,
+                },
+                time_ns: 0,
+                node: None,
+                delivered: false,
+            })
+            .unwrap();
+        studio.midi_last_scan = Some(Instant::now());
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        if same_target {
+            assert_eq!(
+                studio.project.master.volume, 4.0,
+                "MIDI same-target write is live while drag held"
+            );
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
+        } else {
+            assert_eq!(
+                studio.project.master.volume, dragged_volume,
+                "disjoint MIDI write must not disturb held fader"
+            );
+            assert_eq!(
+                studio.project.track_mut(track).unwrap().volume, 2.0,
+                "disjoint MIDI track-volume write is live"
+            );
+        }
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        if same_target {
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
+            assert_eq!(
+                studio.history.undo_len(),
+                1,
+                "same-write-target MIDI belongs to the active gesture transaction"
+            );
+            studio.history_step(false);
+            assert_eq!(studio.project.master.volume, 1.5);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
+            studio.history_step(true);
+            assert_eq!(studio.project.master.volume, 4.0);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
+        } else {
+            assert_eq!(studio.project.master.volume, dragged_volume);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 2.0);
+            assert_eq!(
+                studio.history.undo_len(),
+                2,
+                "disjoint MIDI edit and active gesture require edit-specific entries"
+            );
+            studio.history_step(false);
+            assert_eq!(
+                studio.project.master.volume, 1.5,
+                "newest gesture Undo restores only master fader"
+            );
+            assert_eq!(
+                studio.project.track_mut(track).unwrap().volume, 2.0,
+                "gesture Undo must not revert disjoint MIDI edit"
+            );
+            studio.history_step(false);
+            assert_eq!(studio.project.master.volume, 1.5);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 0.75);
+            studio.history_step(true);
+            assert_eq!(studio.project.master.volume, 1.5);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 2.0);
+            studio.history_step(true);
+            assert_eq!(studio.project.master.volume, dragged_volume);
+            assert_eq!(studio.project.track_mut(track).unwrap().volume, 2.0);
+        }
+        assert!(
+            studio.midi_connections.is_empty(),
+            "held-drag MIDI test must not open physical MIDI connections"
+        );
+        assert_eq!(studio.midi_receivers.len(), 1, "injected receiver retained");
+        drop(midi_tx);
+    }
+
+    struct StagedDragHarness {
+        studio: Studio,
+        track: u64,
+        frame: eframe::Frame,
+        _scratch: ScratchDir,
+        drag_pos: Pos2,
+        dragged_volume: f32,
+        old_ref: SampleRef,
+        new_ref: SampleRef,
+        pad_entered_rx: std::sync::mpsc::Receiver<()>,
+        pad_release_tx: std::sync::mpsc::Sender<()>,
+        pad_done_rx: std::sync::mpsc::Receiver<()>,
+    }
+
+    fn setup_active_drag_with_staged_library_x(
+        ctx: &egui::Context,
+        tag: &str,
+    ) -> StagedDragHarness {
+        let (mut studio, track, dir) = drum_rack_studio(tag);
+        let scratch = ScratchDir(dir.clone());
+        studio.midi_last_scan = Some(Instant::now());
+        let old_kick = dir.join("old-kick.wav");
+        let new_path = dir.join("frame-drag-new.wav");
+        write_test_wav(&old_kick, 2_400, 48_000);
+        write_test_wav(&new_path, 2_400, 48_000);
+        let old_ref = SampleRef::File {
+            path: old_kick,
+        };
+        let new_ref = SampleRef::File {
+            path: new_path.clone(),
+        };
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Mixer;
+        studio.project.master.volume = 1.5;
+        studio.history = ProjectHistory::new(&studio.project);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_path)));
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("armed pad decoder entered");
+        let mut frame = eframe::Frame::_new_kittest();
+        let slot = locate_master_fader_slot(ctx, &mut studio, &mut frame);
+        let center = slot.center();
+        let _ = ctx.run(
+            full_frame_raw(vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let drag_pos = Pos2::new(center.x, center.y + 30.0);
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerMoved(drag_pos)]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let dragged_volume = studio.project.master.volume;
+        assert!(dragged_volume < 1.5 && dragged_volume > 0.5);
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("X decode result delivered during active drag");
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert!(
+            studio.midi_connections.is_empty(),
+            "staged frame setup must not open physical MIDI connections"
+        );
+        StagedDragHarness {
+            studio,
+            track,
+            frame,
+            _scratch: scratch,
+            drag_pos,
+            dragged_volume,
+            old_ref,
+            new_ref,
+            pad_entered_rx,
+            pad_release_tx,
+            pad_done_rx,
+        }
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs same-write-target policy for held fader drag + MIDI CC"]
+    fn held_master_drag_midi_same_parameter_follows_same_target_policy() {
+        run_held_drag_midi_case(true);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs edit-specific isolation for held fader drag + disjoint MIDI CC"]
+    fn held_master_drag_midi_disjoint_parameter_stays_independent() {
+        run_held_drag_midi_case(false);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs staged pad lifecycle: supersession by newer OS Y"]
+    fn staged_pad_x_superseded_by_newer_os_y_leaves_pad_and_history_untouched() {
+        let ctx = eg_test_context();
+        let StagedDragHarness {
+            mut studio,
+            track,
+            mut frame,
+            _scratch,
+            drag_pos,
+            dragged_volume,
+            old_ref,
+            new_ref,
+            pad_entered_rx,
+            pad_release_tx,
+            pad_done_rx,
+        } = setup_active_drag_with_staged_library_x(&ctx, "staged-x-y");
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "decoded X must be staged with the old pad live during active gesture"
+        );
+        assert_eq!(studio.history.undo_len(), 0);
+        let staged = studio
+            .library
+            .pad_load
+            .pending
+            .as_ref()
+            .expect("staged X remains in Pending lifecycle");
+        assert_eq!(staged.sample, new_ref);
+        assert!(
+            staged.pin_token.is_some(),
+            "staged result keeps its pending pin token"
+        );
+        let staged_key = PadLineageKey::from_state(
+            studio.factory.previewer.clear_generation,
+            &staged.target,
+        );
+        assert!(
+            studio
+                .library
+                .pad_load
+                .lineage
+                .pads
+                .get(&staged_key)
+                .is_some_and(|entry| entry.pins > 0),
+            "staged result keeps its target pinned so epoch cannot prune"
+        );
+        let dir = match &new_ref {
+            SampleRef::File { path } => path.parent().unwrap().to_path_buf(),
+            _ => unreachable!(),
+        };
+        let y_path = dir.join("staged-y.wav");
+        write_test_wav(&y_path, 2_400, 48_000);
+        let y_ref = SampleRef::File {
+            path: y_path.clone(),
+        };
+        studio.detail = Detail::Channel;
+        studio.view = View::Arrangement;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] =
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let drop_ctx = eg_test_context();
+        send_drop_at(&mut studio, &drop_ctx, Pos2::new(30.0, 20.0), y_path.clone());
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            y_path
+        );
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("newer Y decoder entered while pointer-held gesture active");
+        assert_eq!(
+            studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+            Some(y_ref.clone()),
+            "newer Y owns the pending lifecycle"
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "accepted Y must cancel staged X without touching the pad"
+        );
+        assert_eq!(studio.history.undo_len(), 0);
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "release must not apply superseded staged X while newer Y is held"
+        );
+        assert_eq!(
+            studio.history.undo_len(),
+            1,
+            "only the fader gesture commits; no staged-X pad History entry"
+        );
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Y decode result delivered");
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(y_ref.clone()));
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        studio.history_step(false);
+        assert_eq!(studio.project.master.volume, 1.5);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        studio.history_step(true);
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        studio.history_step(true);
+        assert_eq!(pad_sample(&studio, track, 3), Some(y_ref));
+        assert_eq!(studio.project.master.volume, dragged_volume);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs staged revalidation after target edit/restore and History jump"]
+    fn staged_pad_rejects_target_edit_restore_and_history_jump() {
+        let ctx = eg_test_context();
+        let StagedDragHarness {
+            mut studio,
+            track,
+            mut frame,
+            _scratch,
+            drag_pos,
+            dragged_volume,
+            old_ref,
+            new_ref,
+            pad_release_tx,
+            pad_done_rx,
+            ..
+        } = setup_active_drag_with_staged_library_x(&ctx, "staged-target-edit");
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "decoded X staged with old pad live"
+        );
+        assert_eq!(studio.history.undo_len(), 0);
+        let dir = match &new_ref {
+            SampleRef::File { path } => path.parent().unwrap().to_path_buf(),
+            _ => unreachable!(),
+        };
+        let temp_ref = SampleRef::File {
+            path: dir.join("staged-temp.wav"),
+        };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(temp_ref.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        studio.poll_factory(&ctx);
+        assert_eq!(pad_sample(&studio, track, 3), Some(temp_ref));
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(old_ref.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        studio.poll_factory(&ctx);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "stale staged X must reject after target edit→restore even with equal state"
+        );
+        assert_eq!(
+            studio.history.undo_len(),
+            1,
+            "only fader gesture entry exists; no stale pad entry"
+        );
+        studio.history_step(false);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        assert_eq!(studio.project.master.volume, 1.5);
+        studio.history_step(true);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref.clone()));
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        drop(pad_release_tx);
+        drop(pad_done_rx);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio_history.rs staged pad revalidation must preserve newer navigation"]
+    fn staged_os_pad_preserves_newer_navigation_on_release() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("staged-route-nav");
+        let _scratch = ScratchDir(dir.clone());
+        studio.midi_last_scan = Some(Instant::now());
+        let old_path = dir.join("old-kick.wav");
+        let new_path = dir.join("staged-os-x.wav");
+        write_test_wav(&old_path, 2_400, 48_000);
+        write_test_wav(&new_path, 2_400, 48_000);
+        let old_ref = SampleRef::File {
+            path: old_path,
+        };
+        let new_ref = SampleRef::File {
+            path: new_path.clone(),
+        };
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Mixer;
+        studio.project.master.volume = 1.5;
+        studio.history = ProjectHistory::new(&studio.project);
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let mut frame = eframe::Frame::_new_kittest();
+        let slot = locate_master_fader_slot(&ctx, &mut studio, &mut frame);
+        let center = slot.center();
+        let _ = ctx.run(
+            full_frame_raw(vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::PointerButton {
+                    pos: center,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let drag_pos = Pos2::new(center.x, center.y + 30.0);
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerMoved(drag_pos)]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        let dragged_volume = studio.project.master.volume;
+        assert!(dragged_volume < 1.5 && dragged_volume > 0.5);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] =
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.selected_pad = 3;
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        let drop_ctx = eg_test_context();
+        send_drop_at(&mut studio, &drop_ctx, Pos2::new(30.0, 20.0), new_path.clone());
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            new_path
+        );
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("OS X decoder entered");
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("OS X decode result delivered while gesture held");
+        let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+            eframe::App::update(&mut studio, ctx, &mut frame)
+        });
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "OS X result staged with old pad live while gesture active"
+        );
+        assert_eq!(studio.history.undo_len(), 0);
+        studio.drum_ui.selected_pad = 4;
+        studio.note_pad_selection_navigation();
+        let _ = ctx.run(
+            full_frame_raw(vec![egui::Event::PointerButton {
+                pos: drag_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            |ctx| eframe::App::update(&mut studio, ctx, &mut frame),
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(new_ref.clone()),
+            "staged OS X applies sample on release"
+        );
+        assert_eq!(
+            studio.drum_ui.selected_pad, 4,
+            "staged OS selection must not override newer A4 navigation"
+        );
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        assert_eq!(pad_sample(&studio, track, 3), Some(old_ref));
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        studio.history_step(false);
+        assert_eq!(studio.project.master.volume, 1.5);
+        studio.history_step(true);
+        assert_eq!(studio.project.master.volume, dragged_volume);
+        studio.history_step(true);
+        assert_eq!(pad_sample(&studio, track, 3), Some(new_ref));
+        assert_eq!(studio.drum_ui.selected_pad, 4);
     }
 
     #[test]
