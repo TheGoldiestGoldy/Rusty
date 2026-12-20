@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 /// Earlier messages were unversioned: the host sent commands immediately and a mismatched peer
 /// could flatten typed queue errors, misparse new responses, or wait until the response deadline.
 /// This version requires a [`HostCommand::Hello`] / [`HostResponse::Hello`] negotiation before any
-/// plugin command, and both peers reject unknown peers deterministically.
-pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 2;
+/// plugin command, and both peers reject unknown peers deterministically. Version 3 added the
+/// typed permanent-batch and voice-limit responses so a version-2 peer cannot accept a newer
+/// helper and then fail to decode one of those error replies.
+pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 3;
 
 /// Helper supports typed `MidiPanicPending` / `InputQueueRejected` replies.
 pub const PROCESS_ISOLATION_CAP_TYPED_QUEUE_ERRORS: u32 = 1 << 0;
@@ -918,6 +920,8 @@ pub enum HostResponse {
     InputQueueRejected,
     /// A mapped MIDI controller batch is permanently larger than bounded staging capacity.
     MappingBatchTooLarge,
+    /// A note admission exceeds the bounded panic-release voice capacity.
+    MidiVoiceLimitExceeded,
     /// Plugin crashed
     Crashed {
         /// Crash detail.
@@ -2994,7 +2998,7 @@ mod wire_tests {
                 "#!/bin/sh\n\
                  while IFS= read -r line; do\n\
                  \x20 case \"$line\" in\n\
-                 \x20   *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n\
+                 \x20   *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n\
                  \x20   *LoadPlugin*)\n\
                  \x20     n=$(cat '{attempts}' 2>/dev/null || echo 0)\n\
                  \x20     n=$((n+1))\n\
@@ -3195,8 +3199,13 @@ mod wire_tests {
                 "version",
             ),
             (
+                "version_v2",
+                r#"{"Hello":{"protocol_version":2,"capabilities":3}}"#,
+                "version",
+            ),
+            (
                 "capabilities",
-                r#"{"Hello":{"protocol_version":2,"capabilities":1}}"#,
+                r#"{"Hello":{"protocol_version":3,"capabilities":1}}"#,
                 "capabilities",
             ),
         ] {
@@ -3218,7 +3227,7 @@ mod wire_tests {
     fn matched_helper_handshake_succeeds_before_commands() {
         let (dir, script, log) = write_handshake_script(
             "matched",
-            r#"{"Hello":{"protocol_version":2,"capabilities":3}}"#,
+            r#"{"Hello":{"protocol_version":3,"capabilities":3}}"#,
         );
         let mut process = PluginHostProcess::new(Some(script), Duration::from_secs(5))
             .expect("matched helper must negotiate");
@@ -3299,6 +3308,7 @@ mod wire_tests {
             },
             HostResponse::InputQueueRejected,
             HostResponse::MappingBatchTooLarge,
+            HostResponse::MidiVoiceLimitExceeded,
         ] {
             let json = serde_json::to_string(&response).expect("serialize typed response");
             match serde_json::from_str::<HostResponse>(&json).expect("deserialize typed response") {
@@ -3308,6 +3318,7 @@ mod wire_tests {
                 } => assert_eq!((required, available), (2050, 1096)),
                 HostResponse::InputQueueRejected => {}
                 HostResponse::MappingBatchTooLarge => {}
+                HostResponse::MidiVoiceLimitExceeded => {}
                 other => panic!("typed queue response changed variant: {other:?}"),
             }
         }

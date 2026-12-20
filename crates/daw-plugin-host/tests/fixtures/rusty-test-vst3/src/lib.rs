@@ -52,6 +52,101 @@ unsafe fn fixture_midi_mapping(
     kResultOk
 }
 
+fn fixture_midi2_full() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_MIDI2_FULL").is_some()
+}
+
+const MIDI2_FULL_COUNT: usize = 4097;
+const MIDI2_FULL_LATE: usize = 4096;
+
+fn fixture_midi_mapping2_count(direction: BusDirections) -> u32 {
+    if fixture_midi2_full() {
+        MIDI2_FULL_COUNT as u32
+    } else if direction == BusDirections_::kInput as BusDirections && fixture_observe_enabled() {
+        32
+    } else {
+        0
+    }
+}
+
+/// IMidiMapping2 test mapping. Full mode exposes 4097 entries in each direction so the host must
+/// retain entries beyond the old 4096 truncation point; the late input entry is a panic CC123
+/// reset targeting gain parameter 0 (audible DSP result), and the late output entry is a
+/// distinct mapping discoverable through the output API. Default mode returns the same CC1/CC64
+/// assignments as the legacy IMidiMapping fixture when observation is enabled.
+unsafe fn fixture_midi_mapping2(
+    direction: BusDirections,
+    list: *const Midi1ControllerParamIDAssignmentList,
+) -> tresult {
+    if list.is_null() {
+        return kInvalidArgument;
+    }
+    let list = unsafe { &*list };
+    let expected = fixture_midi_mapping2_count(direction) as usize;
+    if list.count as usize != expected || (expected > 0 && list.map.is_null()) {
+        return kInvalidArgument;
+    }
+    if expected == 0 {
+        return kResultOk;
+    }
+    let out = unsafe { slice::from_raw_parts_mut(list.map, expected) };
+    if fixture_midi2_full() {
+        if direction == BusDirections_::kInput as BusDirections {
+            for (index, entry) in out.iter_mut().enumerate() {
+                *entry = if index == MIDI2_FULL_LATE {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 0,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 123,
+                    }
+                } else {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 10_000 + index as u32,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 7,
+                    }
+                };
+            }
+        } else {
+            for (index, entry) in out.iter_mut().enumerate() {
+                *entry = if index == MIDI2_FULL_LATE {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 7001,
+                        busIndex: 0,
+                        channel: 15,
+                        controller: 64,
+                    }
+                } else {
+                    Midi1ControllerParamIDAssignment {
+                        pId: 20_000 + index as u32,
+                        busIndex: 0,
+                        channel: 0,
+                        controller: 1,
+                    }
+                };
+            }
+        }
+        return kResultOk;
+    }
+    for channel in 0..16u8 {
+        out[channel as usize * 2] = Midi1ControllerParamIDAssignment {
+            pId: 1,
+            busIndex: 0,
+            channel,
+            controller: 1,
+        };
+        out[channel as usize * 2 + 1] = Midi1ControllerParamIDAssignment {
+            pId: 2,
+            busIndex: 0,
+            channel,
+            controller: 64,
+        };
+    }
+    kResultOk
+}
+
 #[derive(Clone, Copy, Default)]
 struct ObservedEvent {
     block: u32,
@@ -242,6 +337,7 @@ impl Class for GainProcessor {
         IProcessContextRequirements,
         IEditController,
         IMidiMapping,
+        IMidiMapping2,
     );
 }
 
@@ -376,9 +472,10 @@ impl IComponentTrait for GainProcessor {
                 BusDirections_::kOutput => 1,
                 _ => 0,
             },
-            MediaTypes_::kEvent => {
-                i32::from(self.instrument && dir == BusDirections_::kInput as BusDirection)
-            }
+            MediaTypes_::kEvent => i32::from(
+                (self.instrument || fixture_midi2_full())
+                    && dir == BusDirections_::kInput as BusDirection,
+            ),
             _ => 0,
         }
     }
@@ -438,7 +535,7 @@ impl IComponentTrait for GainProcessor {
                 _ => kInvalidArgument,
             },
             MediaTypes_::kEvent
-                if self.instrument
+                if (self.instrument || fixture_midi2_full())
                     && dir == BusDirections_::kInput as BusDirection
                     && index == 0 =>
             {
@@ -699,7 +796,13 @@ impl IAudioProcessorTrait for GainProcessor {
         if self.transport_echo {
             let context = &*process_data.processContext;
             use ProcessContext_::StatesAndFlags_ as F;
-            let flag = |bit| if context.state & bit as u32 != 0 { 1.0 } else { 0.0 };
+            let flag = |bit| {
+                if context.state & bit as u32 != 0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            };
             let values = [
                 context.projectTimeSamples as f32 / 48_000.0,
                 context.projectTimeMusic as f32 / 16.0,
@@ -790,7 +893,7 @@ struct GainController {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IMidiMapping);
+    type Interfaces = (IEditController, IMidiMapping, IMidiMapping2);
 }
 
 impl IMidiMappingTrait for GainController {
@@ -805,6 +908,32 @@ impl IMidiMappingTrait for GainController {
     }
 }
 
+impl IMidiMapping2Trait for GainController {
+    unsafe fn getNumMidi2ControllerAssignments(&self, _direction: BusDirections) -> uint32 {
+        0
+    }
+
+    unsafe fn getMidi2ControllerAssignments(
+        &self,
+        _direction: BusDirections,
+        _list: *const Midi2ControllerParamIDAssignmentList,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
+        fixture_midi_mapping2_count(direction)
+    }
+
+    unsafe fn getMidi1ControllerAssignments(
+        &self,
+        direction: BusDirections,
+        list: *const Midi1ControllerParamIDAssignmentList,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping2(direction, list) }
+    }
+}
+
 #[cfg(feature = "single-component")]
 impl IMidiMappingTrait for GainProcessor {
     unsafe fn getMidiControllerAssignment(
@@ -815,6 +944,33 @@ impl IMidiMappingTrait for GainProcessor {
         id: *mut ParamID,
     ) -> tresult {
         unsafe { fixture_midi_mapping(bus_index, channel, midi_controller_number, id) }
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiMapping2Trait for GainProcessor {
+    unsafe fn getNumMidi2ControllerAssignments(&self, _direction: BusDirections) -> uint32 {
+        0
+    }
+
+    unsafe fn getMidi2ControllerAssignments(
+        &self,
+        _direction: BusDirections,
+        _list: *const Midi2ControllerParamIDAssignmentList,
+    ) -> tresult {
+        kResultOk
+    }
+
+    unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
+        fixture_midi_mapping2_count(direction)
+    }
+
+    unsafe fn getMidi1ControllerAssignments(
+        &self,
+        direction: BusDirections,
+        list: *const Midi1ControllerParamIDAssignmentList,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping2(direction, list) }
     }
 }
 
@@ -848,7 +1004,10 @@ impl GainController {
 
     fn create_view(&self) -> *mut IPlugView {
         let feedback = if std::env::var_os("RUSTY_VST3_TEST_FEEDBACK").is_some() {
-            Some((Rc::clone(&self.gain), self.handler.borrow().clone().expect("component handler")))
+            Some((
+                Rc::clone(&self.gain),
+                self.handler.borrow().clone().expect("component handler"),
+            ))
         } else {
             None
         };
@@ -1160,12 +1319,17 @@ impl IPlugViewTrait for SlowView {
         }
         if let Some((gain, handler)) = &self.feedback {
             assert_eq!(handler.beginEdit(0), kResultOk);
-            let state_handler = handler.cast::<IComponentHandler2>().expect("dirty-state interface");
+            let state_handler = handler
+                .cast::<IComponentHandler2>()
+                .expect("dirty-state interface");
             assert_eq!(state_handler.setDirty(1), kResultOk);
             // A preset changes a controller value without performEdit. The
             // host can discover it only by honoring kParamValuesChanged.
             gain.set(0.625);
-            assert_eq!(handler.restartComponent(RestartFlags_::kParamValuesChanged), kResultOk);
+            assert_eq!(
+                handler.restartComponent(RestartFlags_::kParamValuesChanged),
+                kResultOk
+            );
         }
         kResultOk
     }

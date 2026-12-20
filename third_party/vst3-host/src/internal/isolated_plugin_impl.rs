@@ -253,6 +253,7 @@ impl IsolatedPluginImpl {
             }),
             HostResponse::InputQueueRejected => Err(Error::InputQueueRejected),
             HostResponse::MappingBatchTooLarge => Err(Error::MappingBatchTooLarge),
+            HostResponse::MidiVoiceLimitExceeded => Err(Error::MidiVoiceLimitExceeded),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
     }
@@ -809,6 +810,7 @@ impl PluginInternal for IsolatedPluginImpl {
                     available,
                 })
             }
+            HostResponse::MidiVoiceLimitExceeded => Err(Error::MidiVoiceLimitExceeded),
             HostResponse::Error { message } => Err(Error::Other(format!("NoteOn: {message}"))),
             _ => Err(Error::Other("NoteOn: unexpected response".to_string())),
         }
@@ -1404,7 +1406,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
-                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                     "{cases}",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",

@@ -191,6 +191,7 @@ fn err(prefix: &str, error: Error) -> HostResponse {
         },
         Error::InputQueueRejected => HostResponse::InputQueueRejected,
         Error::MappingBatchTooLarge => HostResponse::MappingBatchTooLarge,
+        Error::MidiVoiceLimitExceeded => HostResponse::MidiVoiceLimitExceeded,
         error => HostResponse::Error {
             message: format!("{prefix}: {error}"),
         },
@@ -1117,6 +1118,10 @@ mod tests {
         assert!(matches!(
             err("SendMidiControllerAt", Error::MappingBatchTooLarge),
             HostResponse::MappingBatchTooLarge
+        ));
+        assert!(matches!(
+            err("NoteOn", Error::MidiVoiceLimitExceeded),
+            HostResponse::MidiVoiceLimitExceeded
         ));
         match err("MidiPanic", Error::Other("legacy detail".into())) {
             HostResponse::Error { message } => {

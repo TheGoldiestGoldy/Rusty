@@ -6,7 +6,7 @@ use vst3::{
     Steinberg::{kResultOk, tresult, Vst::*},
 };
 
-const MAX_ASSIGNMENTS: usize = 16_384;
+pub(crate) const MAX_ASSIGNMENTS: usize = 16_384;
 
 // The released SDK packs the registered bit into bank's MSB. vst3 0.3 generated
 // a prerelease four-byte struct with the SAME interface ID. Never pass that struct.
@@ -54,13 +54,14 @@ impl Controller {
     }
 }
 
-/// Called only on the controller thread. None means the optional interface is absent
-/// or returned an invalid/failed assignment list; the caller can use the legacy map.
+/// Query one direction of an already-cast IMidiMapping2 interface on the controller thread.
+/// `None` means the interface overflowed the SDK bound, reported an invalid count, or failed
+/// the list call; the caller must reject the whole cache consistently instead of exposing a
+/// silently truncated mapping table.
 pub(super) fn assignments(
-    controller: &ComPtr<IEditController>,
+    mapping: &ComPtr<IMidiMapping2>,
     direction: BusDirections,
 ) -> Option<Vec<MidiControllerAssignment>> {
-    let mapping = controller.cast::<IMidiMapping2>()?;
     // SAFETY: valid COM pointer; buffers are initialized, bounded, and alive for the call.
     // The list ABI is identical (count, pointer). Only its pointed-to element differs;
     // the cast compensates for the dependency's stale element declaration.

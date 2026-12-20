@@ -87,6 +87,12 @@ pub enum Error {
     #[error("VST3 mapped MIDI controller batch exceeds the bounded staging capacity")]
     MappingBatchTooLarge,
 
+    /// A note admission would exceed the bounded set of voices that can be released by one
+    /// deferred panic snapshot. The command is permanently unadmittable at this point; callbacks
+    /// drop it and continue the ring instead of deferring forever.
+    #[error("VST3 note voice limit exceeds the bounded panic release capacity")]
+    MidiVoiceLimitExceeded,
+
     /// Other errors
     #[error("{0}")]
     Other(String),

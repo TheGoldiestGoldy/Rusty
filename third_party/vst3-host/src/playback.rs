@@ -1246,6 +1246,7 @@ mod tests {
         crash_midi_sends_remaining: u64,
         timeout_midi_sends_remaining: u64,
         reject_midi_sends_remaining: u64,
+        voice_limit_midi_sends_remaining: u64,
         generation: u64,
     }
 
@@ -1277,6 +1278,7 @@ mod tests {
                 crash_midi_sends_remaining: 0,
                 timeout_midi_sends_remaining: 0,
                 reject_midi_sends_remaining: 0,
+                voice_limit_midi_sends_remaining: 0,
                 generation: 0,
             }
         }
@@ -1378,6 +1380,10 @@ mod tests {
             if state.reject_midi_sends_remaining > 0 {
                 state.reject_midi_sends_remaining -= 1;
                 return Err(Error::InputQueueRejected);
+            }
+            if state.voice_limit_midi_sends_remaining > 0 {
+                state.voice_limit_midi_sends_remaining -= 1;
+                return Err(Error::MidiVoiceLimitExceeded);
             }
             let (data, count_update) = match event {
                 MidiEvent::NoteOn {
@@ -2337,7 +2343,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
-                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n",
                     "{cases}",
                     "    *StartProcessing*) printf '%s\\n' '{{\"Success\":{{\"message\":\"started\"}}}}' ;;\n",
                     "    *TakeParameterChanges*) printf '%s\\n' '{{\"ParameterChanges\":{{\"changes\":[]}}}}' ;;\n",
@@ -2433,7 +2439,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
-                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n",
                     "    *Shutdown*) exit 0 ;;\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":2,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                     "    *StartProcessing*) printf '%s\\n' '{{\"Success\":{{\"message\":\"started\"}}}}' ;;\n",
@@ -3592,6 +3598,416 @@ mod tests {
     }
 
     #[test]
+    fn real_playback_ring_panic_between_mapped_cc_writes_orders_resets() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let (mut plugin, observation) = callback_test_plugin(vec![
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 1,
+            },
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(1),
+                parameter_id: 1,
+            },
+        ]);
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::ControlChange {
+                    channel: MidiChannel::Ch1,
+                    controller: 1,
+                    value: 127,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                side.apply_control(&mut plugin).expect("drain ring");
+                plugin.process_audio(&mut buffers).expect("process resets");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(observation.param_points(), 3);
+        assert_eq!(
+            observation.recorded_param1(),
+            vec![(0, 0.0), (0, 1.0), (0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn real_playback_ring_saturated_panic_b_retries_next_block_without_alloc_or_blocking() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        use crate::internal::plugin_impl::MAX_PENDING_PARAM_CHANGES;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let mut mappings: Vec<MidiControllerAssignment> = Vec::with_capacity(49);
+        mappings.push(MidiControllerAssignment {
+            bus: 0,
+            channel: MidiChannel::Ch1,
+            controller: MidiController::Midi1(123),
+            parameter_id: 1,
+        });
+        for index in 1..49u32 {
+            mappings.push(MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 500 + index,
+            });
+        }
+        let (mut plugin, observation) = callback_test_plugin(mappings);
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Param { id: 1, value: 1.0 }
+        ));
+        for index in 0..(MAX_PENDING_PARAM_CHANGES - 49 - 1) {
+            assert!(queue_command(
+                &ui.control_tx,
+                HybridCommand::Param {
+                    id: 2000 + index as u32,
+                    value: 0.25,
+                }
+            ));
+        }
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Param {
+                id: 9999,
+                value: 0.75
+            }
+        ));
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+
+        let ((), block1_logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                assert!(matches!(
+                    side.apply_control(&mut plugin),
+                    Err(Error::InputQueueRejected)
+                ));
+                plugin.process_audio(&mut buffers).expect("saturated block");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(block1_logs, 0);
+        assert!(plugin.has_pending_midi_panic());
+        assert!(side.deferred_command.is_none());
+        assert_eq!(observation.recorded_param1(), vec![(0, 0.0), (0, 1.0)]);
+        observation.reset_recorded_param1();
+
+        let ((), block2_logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                plugin
+                    .flush_pending_midi_panic_for_callback()
+                    .expect("empty staging admits pending reset batch");
+                assert!(!plugin.has_pending_midi_panic());
+                side.apply_control(&mut plugin)
+                    .expect("younger ring command drains after reset retry");
+                plugin.process_audio(&mut buffers).expect("retry block");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(block2_logs, 0);
+        assert_eq!(observation.param_points(), 50);
+        assert_eq!(observation.recorded_param1(), vec![(0, 0.0)]);
+    }
+
+    #[test]
+    fn real_playback_ring_4096_panics_empty_and_populated_are_bounded_and_alloc_free() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        // Empty panic index over a full non-panic mapping table: 4096 ring panics are O(1)
+        // mapping work each and allocation/log-free.
+        let non_panic: Vec<MidiControllerAssignment> = (0..4096u32)
+            .map(|index| MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(1),
+                parameter_id: 10_000 + index,
+            })
+            .collect();
+        let (mut plugin, observation) = callback_test_plugin(non_panic);
+        let (mut side, ui) = make_side_channels(2);
+        for _ in 0..4096 {
+            assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        }
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let (elapsed, block_logs) = test_log::capture(|| {
+            let (elapsed, counts) = test_alloc::measure(|| {
+                let started = Instant::now();
+                side.apply_control(&mut plugin)
+                    .expect("drain 4096 empty panics");
+                let elapsed = started.elapsed();
+                plugin
+                    .process_audio(&mut buffers)
+                    .expect("process empty block");
+                elapsed
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+            elapsed
+        });
+        assert_eq!(block_logs, 0);
+        assert_eq!(observation.param_points(), 0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "4096 empty panics over 4096 non-panic mappings took {elapsed:?}"
+        );
+
+        // Populated panic mapping: 4096 ring panics coalesce into one bounded staged batch and
+        // deliver exactly once with no callback allocation or log output.
+        let mut populated: Vec<MidiControllerAssignment> = Vec::new();
+        for channel_index in 0..16u8 {
+            let channel = MidiChannel::from_index(channel_index).expect("channel");
+            for (slot, controller) in [123u16, 120, 121].into_iter().enumerate() {
+                populated.push(MidiControllerAssignment {
+                    bus: 0,
+                    channel,
+                    controller: MidiController::Midi1(controller),
+                    parameter_id: 100 + channel_index as u32 * 3 + slot as u32,
+                });
+            }
+        }
+        let (mut plugin, observation) = callback_test_plugin(populated);
+        let (mut side, ui) = make_side_channels(2);
+        for _ in 0..4096 {
+            assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        }
+        let (elapsed, block_logs) = test_log::capture(|| {
+            let (elapsed, counts) = test_alloc::measure(|| {
+                let started = Instant::now();
+                side.apply_control(&mut plugin)
+                    .expect("drain populated panics");
+                let elapsed = started.elapsed();
+                plugin
+                    .process_audio(&mut buffers)
+                    .expect("process populated block");
+                elapsed
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+            elapsed
+        });
+        assert_eq!(block_logs, 0);
+        assert_eq!(
+            observation.param_points(),
+            48,
+            "repeated same-block panics coalesce into one 48-point batch"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "4096 populated panics took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn playback_ring_drops_permanent_voice_limit_without_blocking_younger_commands() {
+        let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
+        let (mut plugin, state) = callback_plugin();
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 62,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                state.lock().unwrap().voice_limit_midi_sends_remaining = 1;
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::MidiVoiceLimitExceeded));
+                assert!(side.deferred_command.is_none());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 2);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
+                }
+                side.apply_control(&mut plugin).unwrap();
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 2, "voice-limit drop is not retried");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let guard = state.lock().unwrap();
+        let events = guard.input_events.events.lock().unwrap();
+        let pitches: Vec<i16> = events
+            .iter()
+            .map(|event| match &event.data {
+                PluginEventData::NoteOn { pitch, .. } => *pitch,
+                other => panic!("expected queued note-on, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pitches, vec![62]);
+    }
+
+    #[test]
+    fn real_realtime_runner_panic_between_mapped_cc_writes_orders_resets() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let (plugin, observation) = callback_test_plugin(vec![
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 1,
+            },
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(1),
+                parameter_id: 1,
+            },
+        ]);
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 4096);
+        assert!(runner.start().is_ok());
+        assert!(control.midi_panic());
+        assert!(control.send_midi(MidiEvent::ControlChange {
+            channel: MidiChannel::Ch1,
+            controller: 1,
+            value: 127,
+        }));
+        assert!(control.midi_panic());
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                runner
+                    .process(&mut buffers)
+                    .expect("process ordered resets");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(observation.param_points(), 3);
+        assert_eq!(
+            observation.recorded_param1(),
+            vec![(0, 0.0), (0, 1.0), (0, 0.0)]
+        );
+    }
+
+    #[test]
+    fn real_realtime_runner_saturated_panic_b_retries_next_block_without_alloc() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        use crate::internal::plugin_impl::MAX_PENDING_PARAM_CHANGES;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let mut mappings: Vec<MidiControllerAssignment> = Vec::with_capacity(49);
+        mappings.push(MidiControllerAssignment {
+            bus: 0,
+            channel: MidiChannel::Ch1,
+            controller: MidiController::Midi1(123),
+            parameter_id: 1,
+        });
+        for index in 1..49u32 {
+            mappings.push(MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 500 + index,
+            });
+        }
+        let (plugin, observation) = callback_test_plugin(mappings);
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 4096);
+        assert!(runner.start().is_ok());
+        assert!(control.midi_panic());
+        assert!(control.set_parameter(1, 1.0));
+        for index in 0..(MAX_PENDING_PARAM_CHANGES - 49 - 1) {
+            assert!(control.set_parameter(2000 + index as u32, 0.25));
+        }
+        assert!(control.midi_panic());
+        assert!(control.set_parameter(9999, 0.75));
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+
+        let ((), block1_logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                runner.process(&mut buffers).expect("saturated block");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(block1_logs, 0);
+        assert!(runner.plugin().has_pending_midi_panic());
+        assert_eq!(observation.recorded_param1(), vec![(0, 0.0), (0, 1.0)]);
+        observation.reset_recorded_param1();
+
+        let ((), block2_logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                runner
+                    .process(&mut buffers)
+                    .expect("pending reset retries ahead of younger parameter");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(block2_logs, 0);
+        assert!(!runner.plugin().has_pending_midi_panic());
+        assert_eq!(observation.param_points(), 50);
+        assert_eq!(observation.recorded_param1(), vec![(0, 0.0)]);
+    }
+
+    #[test]
+    fn realtime_runner_drops_permanent_voice_limit_without_blocking_younger_commands() {
+        let (plugin, state) = callback_plugin();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 4096);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        state.lock().unwrap().voice_limit_midi_sends_remaining = 1;
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                runner
+                    .process(&mut buffers)
+                    .expect("ring continues after permanent voice-limit error");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        {
+            let guard = state.lock().unwrap();
+            assert_eq!(guard.midi_send_calls, 2);
+            assert!(guard
+                .observed
+                .iter()
+                .any(|event| event.kind == 0 && event.pitch == 62));
+            assert!(!guard
+                .observed
+                .iter()
+                .any(|event| event.kind == 0 && event.pitch == 60));
+        }
+    }
+
+    #[test]
     #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
     fn actual_helper_integration_preserves_typed_errors_and_both_callbacks() {
         let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
@@ -4050,6 +4466,291 @@ mod tests {
                 None => std::thread::sleep(Duration::from_millis(10)),
             }
         }
+    }
+
+    #[test]
+    fn real_playback_ring_drops_actual_voice_limit_before_mutation_and_drains_younger() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        let (mut plugin, observation) = callback_test_plugin(Vec::new());
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        for channel_index in 0..16u8 {
+            let channel = MidiChannel::from_index(channel_index).expect("channel");
+            for pitch in 0..128u8 {
+                if channel_index == 0 && pitch == 127 {
+                    continue;
+                }
+                plugin
+                    .send_midi_event_at(
+                        MidiEvent::NoteOn {
+                            channel,
+                            note: pitch,
+                            velocity: 100,
+                        },
+                        0,
+                    )
+                    .expect("ordinary pitch prefill");
+            }
+        }
+        plugin
+            .process_audio(&mut buffers)
+            .expect("drain ordinary prefill block");
+        for index in 0..2049usize {
+            plugin
+                .note_on(MidiChannel::Ch1, (index % 128) as u8, 100)
+                .expect("exact voice prefill");
+        }
+        plugin
+            .process_audio(&mut buffers)
+            .expect("drain exact prefill block");
+
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 127,
+                    velocity: 100,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOff {
+                    channel: MidiChannel::Ch1,
+                    note: 0,
+                    velocity: 0,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                let error = side
+                    .apply_control(&mut plugin)
+                    .expect_err("4097th admitted voice is permanently rejected");
+                assert!(matches!(error, Error::MidiVoiceLimitExceeded));
+                assert!(side.deferred_command.is_none());
+                plugin
+                    .process_audio(&mut buffers)
+                    .expect("younger note-off still processes");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(
+            observation.event_count(),
+            1,
+            "only the younger note-off was queued; rejected note-on was not mutated in"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
+    fn actual_fixture_imidi_mapping2_full_cache_discovery_and_dsp() {
+        use crate::audio::BusDirection;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let bundle = std::env::var_os("VST3_HOST_TEST_PLUGIN_BUNDLE")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_TEST_PLUGIN_BUNDLE");
+        // Scope the full-cache fixture environment to the helper child only; no process-global
+        // environment mutation in the test harness.
+        let wrapper_dir =
+            std::env::temp_dir().join(format!("vst3_full_fixture_helper_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wrapper_dir);
+        std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+        let wrapper = wrapper_dir.join("helper");
+        let script = format!(
+            "#!/bin/sh\nexport RUSTY_VST3_TEST_MIDI2_FULL=1\nexport RUSTY_VST3_TEST_INSTRUMENT=1\nexec '{}' \"$@\"\n",
+            helper.display()
+        );
+        std::fs::write(&wrapper, script).expect("write wrapper");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod wrapper");
+
+        let mut host = crate::Vst3Host::builder()
+            .sample_rate(48_000.0)
+            .block_size(64)
+            .input_channels(0)
+            .output_channels(2)
+            .with_process_isolation(true)
+            .helper_path(wrapper)
+            .response_timeout(Duration::from_secs(10))
+            .build()
+            .expect("build full-mapping fixture host");
+        let mut plugin = host
+            .load_plugin(&bundle)
+            .expect("load fixture with full IMidiMapping2 cache");
+        let input = plugin
+            .midi_controller_assignments(BusDirection::Input)
+            .expect("input discovery");
+        let output = plugin
+            .midi_controller_assignments(BusDirection::Output)
+            .expect("output discovery");
+        assert_eq!(
+            input.len(),
+            4097,
+            "input IMidiMapping2 cache must not truncate at 4096"
+        );
+        assert_eq!(
+            input.last().copied(),
+            Some(MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 0,
+            }),
+            "late panic assignment must be discoverable"
+        );
+        assert_eq!(
+            output.len(),
+            4097,
+            "output IMidiMapping2 cache must not truncate at 4096"
+        );
+        assert_eq!(
+            output.last().copied(),
+            Some(MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch16,
+                controller: MidiController::Midi1(64),
+                parameter_id: 7001,
+            }),
+            "late output assignment must be preserved"
+        );
+        assert_eq!(
+            plugin.midi_cc_to_parameter(0, 0, 123),
+            Some(0),
+            "scalar lookup sees the late panic assignment"
+        );
+        plugin
+            .start_processing()
+            .expect("start full-mapping fixture");
+
+        // The fixture is an instrument here: an untracked owned NoteOn holds a note for output
+        // 0.125 * gain, and a panic snapshot does not implicitly release it.
+        plugin
+            .send_plugin_event(PluginEvent::from(MidiEvent::NoteOn {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 100,
+            }))
+            .expect("queue untracked instrument note-on");
+        let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+        plugin
+            .process_audio(&mut buffers)
+            .expect("initial fixture block");
+        assert!(
+            buffers
+                .outputs
+                .iter()
+                .all(|channel| channel.iter().all(|value| (*value - 0.125).abs() < 1e-6)),
+            "initial gain should output 0.125, got {:?}",
+            buffers.outputs
+        );
+
+        plugin
+            .midi_panic()
+            .expect("late assignment 4097 panic reset stages");
+        plugin
+            .process_audio(&mut buffers)
+            .expect("process late panic reset in actual DSP");
+        assert!(
+            buffers
+                .outputs
+                .iter()
+                .all(|channel| channel.iter().all(|value| *value == 0.0)),
+            "late panic assignment must reset gain parameter 0 to silence"
+        );
+        plugin.stop_processing().expect("stop full-mapping fixture");
+        drop(plugin);
+        drop(host);
+        let _ = std::fs::remove_dir_all(&wrapper_dir);
+    }
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper via VST3_HOST_HELPER_TEST_BIN"]
+    fn actual_helper_rejects_old_v2_host_handshake_deterministically() {
+        use std::io::{BufRead, BufReader, Write};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let mut child = std::process::Command::new(&helper)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        let mut stdin = child.stdin.take().expect("helper stdin");
+        let old_v2_hello = crate::process_isolation::HostCommand::Hello {
+            protocol_version: 2,
+            required_capabilities: 3,
+        };
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::to_string(&old_v2_hello).expect("old-v2 Hello JSON")
+        )
+        .expect("write old-v2 Hello");
+        stdin.flush().expect("flush old-v2 Hello");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("helper stdout"))
+            .read_line(&mut line)
+            .expect("read deterministic rejection");
+        let value: serde_json::Value =
+            serde_json::from_str(&line).expect("old-v2 host can parse Error JSON");
+        let message = value
+            .get("Error")
+            .and_then(|error| error.get("message"))
+            .and_then(|message| message.as_str())
+            .expect("old-v2 host parses Error envelope");
+        assert!(
+            message.contains("protocol mismatch")
+                && message.contains("version 2")
+                && message.contains(&format!(
+                    "version {}",
+                    crate::process_isolation::PROCESS_ISOLATION_PROTOCOL_VERSION
+                )),
+            "new helper must reject the version-2 host handshake deterministically, got: {line}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait().expect("helper status") {
+                Some(_) => break,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    panic!("helper did not exit after rejecting old-v2 handshake");
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires old version-2 helper via VST3_HOST_OLD_V2_HELPER_TEST_BIN"]
+    fn actual_old_v2_helper_is_rejected_by_new_host_deterministically() {
+        let old_v2_helper = std::env::var_os("VST3_HOST_OLD_V2_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_OLD_V2_HELPER_TEST_BIN");
+        let started = Instant::now();
+        let error = match PluginHostProcess::new(Some(old_v2_helper), Duration::from_secs(5)) {
+            Ok(_) => panic!("old version-2 helper must be rejected during negotiation"),
+            Err(error) => error,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "new host waited for timeout instead of deterministic old-v2 rejection: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("protocol mismatch") && !error.to_lowercase().contains("timed out"),
+            "new host must reject old version-2 helper deterministically, got: {error}"
+        );
     }
 
     #[test]
