@@ -1157,6 +1157,9 @@ struct OsDropContext {
     selection_nav: u64,
     view: View,
     over_library: bool,
+    /// The pointer is over a rendered pointer-bound target (pad or sampler)
+    /// covered by a higher egui layer; reject covered non-MIDI paths only.
+    pointer_covered_target: bool,
     pad: Option<PadDropIntent>,
     sampler: Option<SamplerDropTarget>,
     audio: AudioDropIntent,
@@ -2135,6 +2138,7 @@ impl Studio {
                     pending.selection_nav = selection_nav;
                     pending.latest_from_drop = from_drop;
                     pending.library_hot_swap = hot_swap;
+                    pending.view = intent_view;
                 }
                 self.library
                     .pad_load
@@ -2563,6 +2567,20 @@ impl Studio {
                         }))
                     && top != Some(geometry.layer_id)
             })
+    }
+
+    /// Folder drops are pointer-bound too: require the rendered Library
+    /// rectangle and the background layer as the topmost layer at the point,
+    /// so a floating History window cannot add a place on the hidden panel.
+    fn os_drop_pointer_over_library(
+        &self,
+        ctx: &egui::Context,
+        pointer: Pos2,
+    ) -> bool {
+        let panel = self.library.panel.intersect(ctx.content_rect());
+        panel.is_positive()
+            && panel.contains(pointer)
+            && ctx.layer_id_at(pointer) == Some(egui::LayerId::background())
     }
 
     fn os_drop_pad_at(
@@ -3133,12 +3151,25 @@ impl Studio {
         (content.contains(pos) && pos.x >= 0.0 && pos.y >= 0.0).then_some(pos)
     }
 
+    #[cfg(any(test, target_os = "linux"))]
+    fn pointer_moved_this_frame(ctx: &egui::Context) -> bool {
+        ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::PointerMoved(_)))
+        })
+    }
+
     fn frame_drop_pointer(
         ctx: &egui::Context,
         frame: &eframe::Frame,
     ) -> FrameDropPointer {
         #[cfg(test)]
         if let Some(pointer) = TEST_FRAME_DROP_POINTER.with(|cell| cell.get()) {
+            if Self::pointer_moved_this_frame(ctx) {
+                return FrameDropPointer::Queried(None);
+            }
             return FrameDropPointer::Queried(
                 pointer.and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y)),
             );
@@ -3157,8 +3188,18 @@ impl Studio {
                     let Some(display) = display.display else {
                         return FrameDropPointer::Queried(None);
                     };
-                    let queried = Self::query_x11_pointer(display.as_ptr(), window.window)
-                        .and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y));
+                    // A same-frame pointer move with the drop cannot be
+                    // ordered against the XDND release (winit discards
+                    // XdndPosition coordinates). A post-release move may
+                    // already be at the next target before redraw, so bind
+                    // only stationary queries and otherwise use the safe
+                    // unbound fallback instead of targeting that new point.
+                    let queried = if Self::pointer_moved_this_frame(ctx) {
+                        None
+                    } else {
+                        Self::query_x11_pointer(display.as_ptr(), window.window)
+                            .and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y))
+                    };
                     FrameDropPointer::Queried(queried)
                 }
                 _ => FrameDropPointer::Unsupported,
@@ -3203,17 +3244,16 @@ impl Studio {
             FrameDropPointer::Queried(pointer) => pointer,
             FrameDropPointer::Unsupported => Self::fresh_os_drop_pointer(ctx),
         };
-        if pointer.is_some_and(|at| self.os_drop_pointer_over_covered_target(ctx, at)) {
-            self.status = "drop ignored: close the floating window covering the target".into();
-            ctx.request_repaint();
-            return;
-        }
+        let pointer_covered_target = pointer
+            .is_some_and(|at| self.os_drop_pointer_over_covered_target(ctx, at));
+        let over_library = pointer
+            .is_some_and(|at| self.os_drop_pointer_over_library(ctx, at));
         let selection_nav = self.sync_pad_selection_navigation();
         let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
         // MIDI paths route before pad samples, so a MIDI-only drop must not
         // capture or block the pad beneath the pointer. Non-MIDI drops still
         // capture pad geometry so unsupported files are refused in place.
-        let pad_geometry = if has_non_midi {
+        let pad_geometry = if has_non_midi && !pointer_covered_target {
             self.os_drop_pad_at(ctx, pointer)
         } else {
             None
@@ -3237,12 +3277,12 @@ impl Studio {
                 None => PadDropIntent::Unavailable(self.pad_swap_unavailable_status(track)),
             }
         });
-        let sampler = if has_non_midi {
+        let sampler = if has_non_midi && !pointer_covered_target {
             self.os_drop_sampler_target(ctx, pointer)
         } else {
             None
         };
-        let audio = if has_non_midi {
+        let audio = if has_non_midi && !pointer_covered_target {
             self.os_drop_audio_intent()
         } else {
             AudioDropIntent::NewTrack
@@ -3267,7 +3307,8 @@ impl Studio {
             drop_seq,
             selection_nav,
             view: self.view,
-            over_library: pointer.is_some_and(|at| self.library.panel.contains(at)),
+            over_library,
+            pointer_covered_target,
             pad,
             sampler,
             audio,
@@ -3511,6 +3552,14 @@ impl Studio {
                         }
                     }
                 }
+                continue;
+            }
+            if result.context.pointer_covered_target {
+                // MIDI elements above remain position-independent; every
+                // pointer-bound non-MIDI element behind the overlay is
+                // rejected instead of falling through to unbound import.
+                self.status =
+                    "drop ignored: close the floating window covering the target".into();
                 continue;
             }
             let audio_intent = if midi_import_changed_ui {
@@ -14843,11 +14892,373 @@ mod library_dnd_tests {
         );
         drop(failed_query);
         pump_full_frame_idle(&ctx, &mut studio, &mut frame);
-        assert_eq!(
+         assert_eq!(
             pad_sample(&studio, track, 3),
             old_pad,
             "a failed native query must not fall back to stale egui pointer state; status {}",
             studio.status
         );
+    }
+
+    #[test]
+    fn sol9b_move_after_release_uses_safe_unbound_fallback() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-9b-move-after-release-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("move-after-release.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) =
+            geometry_drum_rack_studio("9b-move-after-release");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let visible: Vec<(usize, Pos2)> = (0..DRUM_PADS)
+            .filter_map(|pad| {
+                let rect = studio.drum_ui.pad_rects[pad];
+                let center = rect.center();
+                (rect.is_positive() && studio.detail_rect.contains(center))
+                    .then_some((pad, center))
+            })
+            .collect();
+        assert!(
+            visible.len() >= 2,
+            "full-frame rack fixture must expose at least two pads: {visible:?}"
+        );
+        let (pad_a, pos_a) = visible[0];
+        let (pad_b, pos_b) = visible[1];
+        let old_a = pad_sample(&studio, track, pad_a);
+        let old_b = pad_sample(&studio, track, pad_b);
+        // Pointer is over pad A in the last rendered frame.
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(pos_a)],
+            Vec::new(),
+            Some(1.1),
+        );
+        // Release over A, then move to B before the redraw that consumes the
+        // desktop drop. XDND has no coordinates for the release itself.
+        let ppp = ctx.pixels_per_point();
+        let physical = (
+            (pos_b.x * ppp).round() as i32,
+            (pos_b.y * ppp).round() as i32,
+        );
+        let native_pointer = set_test_frame_drop_pointer(Some(physical));
+        let before_tracks = studio.project.tracks.len();
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(pos_b)],
+            vec![wav.clone()],
+            Some(2.0),
+        );
+        drop(native_pointer);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            pad_sample(&studio, track, pad_a),
+            old_a,
+            "move-after-release must not rewrite pad A; status {}",
+            studio.status
+        );
+        assert_eq!(
+            pad_sample(&studio, track, pad_b),
+            old_b,
+            "move-after-release must not write pad B from a post-release pointer sample; status {}",
+            studio.status
+        );
+        assert!(
+            studio.project.tracks.len() > before_tracks,
+            "ambiguous native pointer must take the safe unbound import fallback; status {}",
+            studio.status
+        );
+    }
+
+    #[test]
+    fn sol9b_queued_pad_coalescing_uses_newest_view_for_freeze() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-9b-view-coalesce-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        for (tag, first_view, second_view, allowed) in [
+            ("queued-arr-to-session", View::Arrangement, View::Session, true),
+            ("queued-session-to-arr", View::Session, View::Arrangement, false),
+        ] {
+            let (mut studio, track, studio_dir) = drum_rack_studio(tag);
+            let _studio_scratch = ScratchDir(studio_dir.clone());
+            let a = dir.join(format!("{tag}-a.wav"));
+            let dummy = dir.join(format!("{tag}-dummy.wav"));
+            write_test_wav(&a, 2_400, 48_000);
+            write_test_wav(&dummy, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            let old_pad = pad_sample(&studio, track, 3);
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            // Occupy the single worker so both A requests below queue and
+            // coalesce through the not-started pending path.
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    5,
+                    SampleRef::File { path: dummy.clone() },
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("dummy decoder entered");
+            let a_ref = SampleRef::File { path: a.clone() };
+            let seq = studio.library.pad_load.next_intent_seq();
+            assert!(matches!(
+                studio.request_pad_sample_swap_with_intent(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    a_ref.clone(),
+                    false,
+                    false,
+                    0,
+                    None,
+                    None,
+                    seq,
+                    Some(first_view),
+                ),
+                PadSwapOutcome::Pending
+            ));
+            let pending = studio
+                .library
+                .pad_load
+                .pending
+                .as_ref()
+                .expect("first queued A pending");
+            assert!(!pending.started.load(Ordering::Acquire));
+            assert!(pending.view == first_view, "{tag}: first queued view stored");
+            let seq = studio.library.pad_load.next_intent_seq();
+            assert!(matches!(
+                studio.request_pad_sample_swap_with_intent(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    a_ref.clone(),
+                    false,
+                    false,
+                    0,
+                    None,
+                    None,
+                    seq,
+                    Some(second_view),
+                ),
+                PadSwapOutcome::Pending
+            ));
+            let pending = studio
+                .library
+                .pad_load
+                .pending
+                .as_ref()
+                .expect("coalesced queued A pending");
+            assert!(
+                pending.view == second_view,
+                "{tag}: queued coalescing must carry the newest gesture view"
+            );
+            studio.project.track_mut(track).unwrap().frozen = Some(daw_core::FrozenRender {
+                path: dir.join(format!("{tag}-freeze.wav")),
+                frames: 48_000,
+            });
+            studio.view = View::Session;
+            pad_release_tx.send(()).unwrap();
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("{tag}: queued A decoder did not enter"));
+            pad_release_tx.send(()).unwrap();
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                studio.library.pad_load.pending.is_none()
+            });
+            let expected = if allowed { Some(a_ref) } else { old_pad };
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                expected,
+                "{tag}: newest view must govern freeze eligibility; status {}",
+                studio.status
+            );
+        }
+    }
+
+    #[test]
+    fn sol9b_covered_overlay_keeps_midi_order_and_rejects_covered_wav() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-9b-covered-midi-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("covered-mixed.wav");
+        let midi = dir.join("covered-mixed.mid");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        let has_midi_clip = |studio: &Studio| {
+            studio.project.tracks.iter().any(|track| {
+                track.kind == TrackKind::Midi
+                    && track
+                        .clips
+                        .iter()
+                        .any(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+            })
+        };
+        let midi_track_count = |studio: &Studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Midi)
+                .count()
+        };
+        for (tag, order) in [
+            ("midi-only", vec![midi.clone()]),
+            ("midi-wav", vec![midi.clone(), wav.clone()]),
+            ("wav-midi", vec![wav.clone(), midi.clone()]),
+        ] {
+            let ctx = eg_test_context();
+            let (mut studio, track, drum_dir) = geometry_drum_rack_studio(&format!("9b-{tag}"));
+            let _drum_scratch = ScratchDir(drum_dir);
+            let old_pad = pad_sample(&studio, track, 3);
+            let before_midi_tracks = midi_track_count(&studio);
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+            let center = studio.drum_ui.pad_rects[3].center();
+            drag_history_window_over(&ctx, &mut studio, &mut frame, center);
+            let _ = full_frame_step(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                vec![egui::Event::PointerMoved(center)],
+                order,
+                Some(4.0),
+            );
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                old_pad,
+                "{tag}: covered pad stays unchanged; status {}",
+                studio.status
+            );
+            assert!(
+                midi_track_count(&studio) > before_midi_tracks,
+                "{tag}: position-independent MIDI must still import through overlay; status {}",
+                studio.status
+            );
+            assert!(
+                has_midi_clip(&studio),
+                "{tag}: MIDI clip must be present; status {}",
+                studio.status
+            );
+            assert!(
+                studio.project.tracks.iter().all(|track| track.kind != TrackKind::Audio),
+                "{tag}: covered WAV must not fall through to unbound audio import"
+            );
+        }
+    }
+
+    #[test]
+    fn sol9b_history_overlay_blocks_library_folder_until_uncovered() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-9b-library-overlay-{}",
+            std::process::id()
+        ));
+        let config = std::env::temp_dir().join(format!(
+            "rusty-460-files-9b-library-config-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let _config_scratch = ScratchDir(config.clone());
+        let folder = dir.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings = AppSettings::load(Some(config));
+        studio.library.panel = Rect::NOTHING;
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let library_pos = studio.library.panel.center();
+        assert!(
+            studio.library.panel.is_positive() && studio.library.panel.contains(library_pos),
+            "full-frame Library panel fixture: {:?}",
+            studio.library.panel
+        );
+        drag_history_window_over(&ctx, &mut studio, &mut frame, library_pos);
+        assert!(
+            history_window_rect(&ctx).is_some_and(|rect| rect.contains(library_pos)),
+            "History window covers the Library hit point"
+        );
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(library_pos)],
+            vec![folder.clone()],
+            Some(4.0),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            studio.pump_library_index();
+            if os_drop_idle(&studio) && studio.library.pending_saves == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "covered Library drop did not settle: {}", studio.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            studio.settings.library_places.is_empty(),
+            "History overlay must prevent adding a hidden Library place; status {}",
+            studio.status
+        );
+
+        studio.history_panel_open = false;
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(library_pos)],
+            vec![folder.clone()],
+            Some(6.0),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            studio.pump_library_index();
+            if os_drop_idle(&studio)
+                && studio.library.pending_saves == 0
+                && studio.settings.library_places.contains(&folder)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "uncovered Library folder drop did not add place; status {}",
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(studio.settings.library_places, vec![folder]);
     }
 }
