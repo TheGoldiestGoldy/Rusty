@@ -792,6 +792,26 @@ mod rack_structural_editor_tests {
         })
     }
 
+    fn knob_center_above_label(output: &egui::FullOutput, label: &str) -> Pos2 {
+        let label_pos = text_center(output, label);
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Circle(circle)
+                    if (circle.center.x - label_pos.x).abs() < 2.0
+                        && circle.center.y < label_pos.y =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                (label_pos.y - a.y).total_cmp(&(label_pos.y - b.y))
+            })
+            .unwrap_or_else(|| panic!("missing knob above rack label {label:?}"))
+    }
+
     #[test]
     fn rack_gate_child_exposes_a_structural_lookahead_control() {
         let ctx = eg_test_context();
@@ -812,6 +832,48 @@ mod rack_structural_editor_tests {
         let effect = rack.chains[0].devices[0].builtin().unwrap();
         let mut edit = None;
         let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        let header_output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let header_pos = text_center(&header_output, "gate");
+        let header_button = |pressed| egui::Event::PointerButton {
+            pos: header_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header_pos), header_button(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header_pos), header_button(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -866,8 +928,23 @@ mod rack_structural_editor_tests {
             },
         );
         assert!(has_text(&output, "lookahead"));
-        let label_pos = text_center(&output, "lookahead");
-        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
+        // The painted knob centre is also the centre of its allocated response
+        // rectangle. Use that geometry instead of estimating from font metrics.
+        let knob_pos = knob_center_above_label(&output, "lookahead");
+        assert!(screen_rect.contains(knob_pos));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(knob_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        edit = None;
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -875,7 +952,7 @@ mod rack_structural_editor_tests {
                     egui::Event::PointerMoved(knob_pos),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
-                        delta: Vec2::new(0.0, 1.0),
+                        delta: Vec2::new(0.0, 3.0),
                         modifiers: egui::Modifiers::NONE,
                     },
                 ],
