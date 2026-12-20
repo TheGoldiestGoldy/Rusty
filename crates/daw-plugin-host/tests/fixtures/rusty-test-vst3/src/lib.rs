@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::slice;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use vst3::{uid, Class, ComPtr, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*};
 
@@ -20,6 +20,94 @@ static OWNER: OnceLock<std::thread::ThreadId> = OnceLock::new();
 // A worker loads exactly one fixture instance. For its dual-component
 // class this stands in for the component/controller message connection.
 static REQUESTED_LATENCY: AtomicU32 = AtomicU32::new(0);
+
+fn fixture_observe_enabled() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_OBSERVE").is_some()
+}
+
+fn fixture_quantize(value: f32) -> u16 {
+    (value.clamp(0.0, 1.0) * 127.0).round() as u16
+}
+
+/// Test-only MIDI mapping: when observation mode is enabled, CC1 and CC64
+/// route to observation-only parameters 1 and 2. Other controllers remain
+/// unmapped, matching VST3's parameter-queue route for unmapped controllers.
+unsafe fn fixture_midi_mapping(
+    bus_index: int32,
+    channel: int16,
+    midi_controller_number: CtrlNumber,
+    id: *mut ParamID,
+) -> tresult {
+    if !fixture_observe_enabled() || bus_index != 0 || !(0..16).contains(&channel) {
+        return kResultFalse;
+    }
+    let mapped = match midi_controller_number as u32 {
+        1 => 1u32,
+        64 => 2u32,
+        _ => return kResultFalse,
+    };
+    if !id.is_null() {
+        unsafe { *id = mapped };
+    }
+    kResultOk
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedEvent {
+    block: u32,
+    offset: i32,
+    kind: u8,
+    channel: u8,
+    pitch: u8,
+    value: u16,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ObservedParam {
+    block: u32,
+    id: u32,
+    offset: i32,
+    value: f32,
+}
+
+struct Observation {
+    next_block: u32,
+    events: Vec<ObservedEvent>,
+    params: Vec<ObservedParam>,
+}
+
+impl Observation {
+    fn new() -> Self {
+        Self {
+            next_block: 0,
+            events: Vec::with_capacity(16 * 1024),
+            params: Vec::with_capacity(4 * 1024),
+        }
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(12 + self.events.len() * 16 + self.params.len() * 16);
+        bytes.extend_from_slice(b"OBS1");
+        bytes.extend_from_slice(&(self.events.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&(self.params.len() as u32).to_le_bytes());
+        for event in &self.events {
+            bytes.extend_from_slice(&event.block.to_le_bytes());
+            bytes.extend_from_slice(&event.offset.to_le_bytes());
+            bytes.push(event.kind);
+            bytes.push(event.channel);
+            bytes.push(event.pitch);
+            bytes.extend_from_slice(&event.value.to_le_bytes());
+            bytes.extend_from_slice(&[0_u8; 3]);
+        }
+        for param in &self.params {
+            bytes.extend_from_slice(&param.block.to_le_bytes());
+            bytes.extend_from_slice(&param.id.to_le_bytes());
+            bytes.extend_from_slice(&param.offset.to_le_bytes());
+            bytes.extend_from_slice(&param.value.to_bits().to_le_bytes());
+        }
+        bytes
+    }
+}
 
 struct Lookahead {
     frames: [[f32; 2]; 256],
@@ -59,17 +147,28 @@ fn gate(name: &str) -> bool {
     false
 }
 
-unsafe fn write_gain(state: *mut IBStream, gain: f64) -> tresult {
-    let mut bytes = gain.to_le_bytes();
-    let mut count = 0;
-    let result = ComRef::from_raw(state)
-        .unwrap()
-        .write(bytes.as_mut_ptr().cast(), 8, &mut count);
-    if result == kResultOk && count == 8 {
-        kResultOk
-    } else {
-        kResultFalse
+unsafe fn write_bytes(state: *mut IBStream, bytes: &[u8]) -> tresult {
+    let Some(stream) = ComRef::from_raw(state) else {
+        return kResultFalse;
+    };
+    let mut sent = 0usize;
+    while sent < bytes.len() {
+        let mut count = 0;
+        let result = stream.write(
+            bytes[sent..].as_ptr() as *mut c_void,
+            (bytes.len() - sent) as i32,
+            &mut count,
+        );
+        if result != kResultOk || count <= 0 {
+            return kResultFalse;
+        }
+        sent += count as usize;
     }
+    kResultOk
+}
+
+unsafe fn write_gain(state: *mut IBStream, gain: f64) -> tresult {
+    unsafe { write_bytes(state, &gain.to_le_bytes()) }
 }
 
 unsafe fn read_gain(state: *mut IBStream) -> Option<f64> {
@@ -127,6 +226,8 @@ struct GainProcessor {
     latency: AtomicU32,
     lookahead: Option<RefCell<Lookahead>>,
     transport_echo: bool,
+    observe: bool,
+    observation: Mutex<Observation>,
     #[cfg(feature = "single-component")]
     controller: GainController,
 }
@@ -140,6 +241,7 @@ impl Class for GainProcessor {
         IAudioProcessor,
         IProcessContextRequirements,
         IEditController,
+        IMidiMapping,
     );
 }
 
@@ -159,8 +261,83 @@ impl GainProcessor {
                     cursor: 0,
                 })
             }),
+            observe: fixture_observe_enabled(),
+            observation: Mutex::new(Observation::new()),
             #[cfg(feature = "single-component")]
             controller: GainController::new(),
+        }
+    }
+
+    fn observe_process(&self, data: &ProcessData) {
+        let mut observed = self
+            .observation
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let block = observed.next_block;
+        observed.next_block = observed.next_block.wrapping_add(1);
+        unsafe {
+            if let Some(param_changes) = ComRef::from_raw(data.inputParameterChanges) {
+                let param_count = param_changes.getParameterCount();
+                for param_index in 0..param_count {
+                    if let Some(param_queue) =
+                        ComRef::from_raw(param_changes.getParameterData(param_index))
+                    {
+                        let id = param_queue.getParameterId();
+                        let point_count = param_queue.getPointCount();
+                        for point_index in 0..point_count {
+                            let mut offset = 0;
+                            let mut value = 0.0;
+                            if param_queue.getPoint(point_index, &mut offset, &mut value)
+                                == kResultTrue
+                            {
+                                observed.params.push(ObservedParam {
+                                    block,
+                                    id,
+                                    offset,
+                                    value: value as f32,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(events) = ComRef::from_raw(data.inputEvents) {
+                for index in 0..events.getEventCount() {
+                    let mut event = std::mem::MaybeUninit::<Event>::uninit();
+                    if events.getEvent(index, event.as_mut_ptr()) == kResultOk {
+                        let event = event.assume_init();
+                        let (kind, channel, pitch, value) = match event.r#type as u32 {
+                            Event_::EventTypes_::kNoteOnEvent => (
+                                0,
+                                event.__field0.noteOn.channel.clamp(0, 15) as u8,
+                                event.__field0.noteOn.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.noteOn.velocity),
+                            ),
+                            Event_::EventTypes_::kNoteOffEvent => (
+                                1,
+                                event.__field0.noteOff.channel.clamp(0, 15) as u8,
+                                event.__field0.noteOff.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.noteOff.velocity),
+                            ),
+                            Event_::EventTypes_::kPolyPressureEvent => (
+                                2,
+                                event.__field0.polyPressure.channel.clamp(0, 15) as u8,
+                                event.__field0.polyPressure.pitch.clamp(0, 127) as u8,
+                                fixture_quantize(event.__field0.polyPressure.pressure),
+                            ),
+                            other => (3, 0, 0, other as u16),
+                        };
+                        observed.events.push(ObservedEvent {
+                            block,
+                            offset: event.sampleOffset,
+                            kind,
+                            channel,
+                            pitch,
+                            value,
+                        });
+                    }
+                }
+            }
         }
     }
 }
@@ -322,7 +499,20 @@ impl IComponentTrait for GainProcessor {
         if !gate("state") {
             return kResultFalse;
         }
-        write_gain(state, f64::from_bits(self.gain.load(Ordering::Relaxed)))
+        if unsafe { write_gain(state, f64::from_bits(self.gain.load(Ordering::Relaxed))) }
+            != kResultOk
+        {
+            return kResultFalse;
+        }
+        if self.observe {
+            let observed = self
+                .observation
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let bytes = observed.encode();
+            return unsafe { write_bytes(state, &bytes) };
+        }
+        kResultOk
     }
 }
 
@@ -399,6 +589,9 @@ impl IAudioProcessorTrait for GainProcessor {
 
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
         let process_data = &*data;
+        if self.observe {
+            self.observe_process(process_data);
+        }
 
         if let Some(param_changes) = ComRef::from_raw(process_data.inputParameterChanges) {
             let param_count = param_changes.getParameterCount();
@@ -597,7 +790,32 @@ struct GainController {
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController,);
+    type Interfaces = (IEditController, IMidiMapping);
+}
+
+impl IMidiMappingTrait for GainController {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_controller_number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping(bus_index, channel, midi_controller_number, id) }
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiMappingTrait for GainProcessor {
+    unsafe fn getMidiControllerAssignment(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_controller_number: CtrlNumber,
+        id: *mut ParamID,
+    ) -> tresult {
+        unsafe { fixture_midi_mapping(bus_index, channel, midi_controller_number, id) }
+    }
 }
 
 impl GainController {

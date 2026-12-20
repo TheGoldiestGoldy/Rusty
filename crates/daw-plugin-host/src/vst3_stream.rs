@@ -841,9 +841,10 @@ fn required_midi_events(
                     if event.message() == LiveMidiMessage::ChannelPanic && target != channel {
                         continue;
                     }
-                    if std::mem::take(&mut sustained[target]) {
-                        add(1)?;
-                    }
+                    // Sustain/controller releases route through IMidiMapping's
+                    // parameter queue, not the IEventList. Keep the state
+                    // transition for delivery, but charge no event slot.
+                    sustained[target] = false;
                     for count in notes.iter_mut() {
                         let taken = usize::try_from(std::mem::take(count))
                             .map_err(|_| "VST3 held-note count overflow".to_string())?;
@@ -851,13 +852,19 @@ fn required_midi_events(
                     }
                 }
             }
-            LiveMidiMessage::NoteOn(note, _) => {
+            LiveMidiMessage::NoteOn(note, velocity) => {
                 add(1)?;
                 if usize::from(note) >= 128 {
                     return Err("Invalid VST3 MIDI note".into());
                 }
                 let count = &mut held[channel][usize::from(note)];
-                *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
+                if velocity == 0 {
+                    // A zero-velocity note-on is the MIDI note-off alias and
+                    // the VST3 host delivers it as kNoteOffEvent.
+                    *count = count.saturating_sub(1);
+                } else {
+                    *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
+                }
             }
             LiveMidiMessage::NoteOff(note) => {
                 add(1)?;
@@ -868,18 +875,17 @@ fn required_midi_events(
                 *count = count.saturating_sub(1);
             }
             LiveMidiMessage::Sustain(value) => {
-                add(1)?;
+                // Controller messages route through the parameter queue and
+                // consume no IEventList slot.
                 sustained[channel] = value >= 64;
             }
             LiveMidiMessage::ControlChange(controller, value) => {
-                add(1)?;
                 if controller == 64 {
                     sustained[channel] = value >= 64;
                 }
             }
-            LiveMidiMessage::PitchBend(_)
-            | LiveMidiMessage::ChannelPressure(_)
-            | LiveMidiMessage::PolyPressure(_, _) => add(1)?,
+            LiveMidiMessage::PitchBend(_) | LiveMidiMessage::ChannelPressure(_) => {}
+            LiveMidiMessage::PolyPressure(_, _) => add(1)?,
         }
     }
     Ok(required)
@@ -894,7 +900,7 @@ fn check_midi_event_budget(
     let required = required_midi_events(events, held, sustained)?;
     if required > capacity {
         return Err(format!(
-            "VST3 instrument MIDI block expands to {required} events; input queue has {capacity} slots"
+            "VST3 MIDI capacity exceeded: block expands to {required} events; input queue has {capacity} slots"
         ));
     }
     Ok(())
@@ -912,11 +918,22 @@ fn deliver_midi(
     let message = match event.message() {
         LiveMidiMessage::NoteOn(note, velocity) => {
             let count = &mut held[index][usize::from(note)];
-            *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
-            MidiEvent::NoteOn {
-                channel,
-                note,
-                velocity,
+            if velocity == 0 {
+                // Normalize the MIDI zero-velocity note-on alias to an explicit
+                // note-off consistently with the VST3 host's own conversion.
+                *count = count.saturating_sub(1);
+                MidiEvent::NoteOff {
+                    channel,
+                    note,
+                    velocity: 0,
+                }
+            } else {
+                *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
+                MidiEvent::NoteOn {
+                    channel,
+                    note,
+                    velocity,
+                }
             }
         }
         LiveMidiMessage::NoteOff(note) => {
@@ -1304,7 +1321,20 @@ mod tests {
             )
             .unwrap();
         }
-        assert_eq!(delivered.len(), required);
+        assert_eq!(required, 6);
+        let input_event_calls = delivered
+            .iter()
+            .filter(|(message, _)| {
+                matches!(
+                    message,
+                    MidiEvent::NoteOn { .. }
+                        | MidiEvent::NoteOff { .. }
+                        | MidiEvent::PolyAftertouch { .. }
+                )
+            })
+            .count();
+        assert_eq!(input_event_calls, required);
+        assert_eq!(delivered.len(), 8);
         let ch1 = MidiChannel::from_index(1).unwrap();
         let ch2 = MidiChannel::from_index(2).unwrap();
         let ch3 = MidiChannel::from_index(3).unwrap();
@@ -1397,6 +1427,245 @@ mod tests {
                 },
                 20
             )
+        );
+    }
+
+    #[test]
+    fn controller_and_sustain_traffic_consumes_no_event_list_budget() {
+        let mut held = [[0_u32; 128]; 16];
+        let mut slots = 0;
+        'fill: for notes in held.iter_mut() {
+            for count in notes.iter_mut() {
+                if slots == 249 {
+                    break 'fill;
+                }
+                *count = 16;
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, 249);
+        let mut sustained = [false; 16];
+        sustained[0] = true;
+
+        let panic = LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        let mapped_cc = |index: usize| LiveMidiEvent {
+            offset: 10,
+            note: 1,
+            velocity: 100,
+            channel: (index % 16) as u8,
+            kind: 6,
+        };
+        let unmapped_cc = LiveMidiEvent {
+            offset: 20,
+            note: 2,
+            velocity: 64,
+            channel: 0,
+            kind: 6,
+        };
+        let tail = LiveMidiEvent {
+            offset: 64,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+        let mut events = vec![panic];
+        events.extend((0..112).map(mapped_cc));
+        events.extend(std::iter::repeat_n(unmapped_cc, 8));
+        events.push(tail);
+
+        assert_eq!(
+            required_midi_events(&events, &held, &sustained).unwrap(),
+            3984 + 1,
+            "IEventList needs only panic releases and the trailing note"
+        );
+        assert!(check_midi_event_budget(&events, &held, &sustained, 4096).is_ok());
+
+        let mut live_held = held;
+        let mut live_sustained = sustained;
+        let mut delivered = Vec::new();
+        for event in events {
+            deliver_midi(
+                event,
+                &mut live_held,
+                &mut live_sustained,
+                |message, offset| {
+                    delivered.push((message, offset));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|(message, _)| matches!(
+                    message,
+                    MidiEvent::NoteOn { .. }
+                        | MidiEvent::NoteOff { .. }
+                        | MidiEvent::PolyAftertouch { .. }
+                ))
+                .count(),
+            3985
+        );
+        assert_eq!(
+            delivered[0],
+            (
+                MidiEvent::ControlChange {
+                    channel: MidiChannel::from_index(0).unwrap(),
+                    controller: 64,
+                    value: 0,
+                },
+                0
+            ),
+            "panic-generated sustain release remains ordered first"
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|(message, _)| matches!(
+                    message,
+                    MidiEvent::ControlChange { controller: 1, .. }
+                ))
+                .count(),
+            112
+        );
+        assert_eq!(
+            delivered
+                .iter()
+                .filter(|(message, _)| matches!(
+                    message,
+                    MidiEvent::ControlChange { controller: 2, .. }
+                ))
+                .count(),
+            8,
+            "unmapped controller traffic is still delivered to the host"
+        );
+        assert_eq!(
+            delivered.last().copied(),
+            Some((
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::from_index(0).unwrap(),
+                    note: 60,
+                    velocity: 100,
+                },
+                64
+            ))
+        );
+        assert_eq!(live_held.iter().flatten().copied().sum::<u32>(), 1);
+    }
+
+    #[test]
+    fn zero_velocity_note_on_normalizes_and_releases_held_note() {
+        let zero_velocity = LiveMidiEvent {
+            offset: 5,
+            note: 60,
+            velocity: 0,
+            channel: 0,
+            kind: 1,
+        };
+        let mut held = [[0_u32; 128]; 16];
+        let mut sustained = [false; 16];
+        // A zero-velocity note-on with no held voice consumes one input slot,
+        // but creates no outstanding voice and later panic emits nothing.
+        assert_eq!(
+            required_midi_events(&[zero_velocity], &held, &sustained).unwrap(),
+            1
+        );
+        let mut delivered = Vec::new();
+        deliver_midi(
+            zero_velocity,
+            &mut held,
+            &mut sustained,
+            |message, offset| {
+                delivered.push((message, offset));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            delivered,
+            [(
+                MidiEvent::NoteOff {
+                    channel: MidiChannel::from_index(0).unwrap(),
+                    note: 60,
+                    velocity: 0,
+                },
+                5
+            )]
+        );
+        assert_eq!(held[0][60], 0);
+        let panic = LiveMidiEvent {
+            offset: 9,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        assert_eq!(
+            required_midi_events(&[panic], &held, &sustained).unwrap(),
+            0,
+            "no fictitious panic releases remain"
+        );
+        let mut panic_delivered = Vec::new();
+        deliver_midi(panic, &mut held, &mut sustained, |message, offset| {
+            panic_delivered.push((message, offset));
+            Ok(())
+        })
+        .unwrap();
+        assert!(panic_delivered.is_empty());
+
+        // A zero-velocity note-on releases a real held note and matches the
+        // simulation's outstanding-count state.
+        let note_on = LiveMidiEvent {
+            offset: 1,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+        assert_eq!(
+            required_midi_events(&[note_on, zero_velocity], &[[0; 128]; 16], &sustained).unwrap(),
+            2
+        );
+        let mut live_held = [[0_u32; 128]; 16];
+        let mut live_sustained = [false; 16];
+        let mut events = Vec::new();
+        for event in [note_on, zero_velocity] {
+            deliver_midi(
+                event,
+                &mut live_held,
+                &mut live_sustained,
+                |message, offset| {
+                    events.push((message, offset));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].0, MidiEvent::NoteOn { .. }));
+        assert_eq!(
+            events[1],
+            (
+                MidiEvent::NoteOff {
+                    channel: MidiChannel::from_index(0).unwrap(),
+                    note: 60,
+                    velocity: 0,
+                },
+                5
+            )
+        );
+        assert_eq!(live_held[0][60], 0);
+        assert_eq!(
+            required_midi_events(&[panic], &live_held, &live_sustained).unwrap(),
+            0
         );
     }
 

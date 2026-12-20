@@ -407,6 +407,8 @@ fn main() -> ExitCode {
                 "LV2 instantiate failed"
             } else if err.starts_with("Unknown LV2 plug-in") {
                 "Unknown LV2 plug-in"
+            } else if err.starts_with("VST3 MIDI capacity exceeded") {
+                "VST3 MIDI capacity exceeded"
             } else {
                 "the plug-in could not be processed (details withheld)"
             };

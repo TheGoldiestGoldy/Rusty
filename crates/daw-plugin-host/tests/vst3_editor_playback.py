@@ -214,6 +214,14 @@ class Worker:
         assert 3 not in notices, "worker refused the editor"
         return pcm, state, report, command_notices + notices
 
+    def snapshot(self):
+        deadline = time.monotonic() + 2
+        reply = self.exchange(opcode=STATE)
+        while reply[1] is None:
+            assert time.monotonic() < deadline, "state snapshot did not arrive"
+            reply = self.exchange()
+        return reply[1]
+
     def send_block_no_wait(self, level, *, midi_events=None, gain=None, transport=TRANSPORT):
         """Send one block without waiting, so a fatal worker error is visible."""
         midi = self.midi_packet(False, midi_events)
@@ -241,7 +249,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False):
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
     args = [executable, mode, bundle, str(RATE)]
@@ -254,6 +262,9 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_TRANSPORT"] = "1"
     if edit_feedback:
         env["RUSTY_VST3_TEST_FEEDBACK"] = "1"
+    if observe:
+        env["RUSTY_VST3_TEST_OBSERVE"] = "1"
+        env["RUSTY_DEBUG_WORKER"] = "1"
     if instrument:
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
@@ -302,20 +313,164 @@ def establish_3984_held(worker):
         assert set(pcm) == {0.125}, set(pcm)
 
 
+VST3HOST_STATE_MAGIC = b"VST3HOST_STATE\0\0"
+
+
+def decode_observation(state):
+    assert state[:16] == VST3HOST_STATE_MAGIC, state[:16]
+    version, component_len, _controller_len = struct.unpack_from("<III", state, 16)
+    assert version == 1, version
+    component = state[28:28 + component_len]
+    assert len(component) >= 20 and component[8:12] == b"OBS1", component[8:20]
+    gain = struct.unpack_from("<d", component, 0)[0]
+    event_count, param_count = struct.unpack_from("<II", component, 12)
+    pos = 20
+    events = [
+        struct.unpack_from("<IiBBBH3x", component, pos + index * 16)
+        for index in range(event_count)
+    ]
+    pos += event_count * 16
+    params = [
+        struct.unpack_from("<IIif", component, pos + index * 16)
+        for index in range(param_count)
+    ]
+    assert pos + param_count * 16 == len(component), (len(component), pos, param_count)
+    return gain, events, params
+
+
+def expected_held_observation(start_block=0):
+    expected = []
+    for block in range(start_block, start_block + 16):
+        for offset, note, velocity, channel, kind in capacity_held_events():
+            assert (offset, kind) == (0, 1)
+            expected.append((block, offset, 0, channel, note, velocity))
+    return expected
+
+
+def expected_panic_release_observation(block, offset=0):
+    counts = {}
+    for _, note, _, channel, _ in capacity_held_events():
+        counts[(channel, note)] = counts.get((channel, note), 0) + 16
+    expected = []
+    for channel in range(16):
+        for note in range(128):
+            for _ in range(counts.get((channel, note), 0)):
+                expected.append((block, offset, 1, channel, note, 0))
+    return expected
+
+
+def expected_pressure_observation(block, pressure_count):
+    return [
+        (block, 1 + (index % 120), 2, index % 16, 60, 100)
+        for index in range(pressure_count)
+    ]
+
+
+def controller_capacity_block():
+    panic = (0, 0, 0, 0, 2)
+    mapped_cc1 = [(10, 1, 100, index % 16, 6) for index in range(112)]
+    unmapped_cc2 = [(20, 2, 64, 0, 6) for _ in range(8)]
+    tail = (64, 60, 100, 0, 1)
+    return [panic] + mapped_cc1 + unmapped_cc2 + [tail]
+
+
 def check_midi_capacity(executable, bundle, directory):
     directory.mkdir()
-    # 3984 releases + 111 pressure + note = exactly the 4096-event queue cap.
-    with start_worker(executable, bundle, directory / "fits", True) as worker:
+    tail_after_panic = (16, 64, 0, 0, 60, 100)
+
+    # Real plugin observations: 3984 releases + 111 poly-pressure + tail note.
+    with start_worker(executable, bundle, directory / "fits", True, observe=True) as worker:
         establish_3984_held(worker)
         pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111))
         assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(0)
+            + expected_panic_release_observation(16)
+            + expected_pressure_observation(16, 111)
+            + [tail_after_panic]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
     # Pressure before the panic keeps the same releases and trailing note.
-    with start_worker(executable, bundle, directory / "ordered", True) as worker:
+    with start_worker(executable, bundle, directory / "ordered", True, observe=True) as worker:
         establish_3984_held(worker)
         pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111, pressures_before=True))
         assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(0)
+            + expected_pressure_observation(16, 111)
+            + expected_panic_release_observation(16)
+            + [tail_after_panic]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+    # Mapped CC1 and sustain CC64 update the parameter queue; unmapped CC2
+    # adds nothing, and only panic releases + tail note use IEventList slots.
+    with start_worker(executable, bundle, directory / "controllers", True, observe=True) as worker:
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(5, 0, 127, 0, 3)])
+        assert set(pcm) == {0.0}, set(pcm)
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=controller_capacity_block())
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            expected_held_observation(1)
+            + expected_panic_release_observation(17)
+            + [(17, 64, 0, 0, 60, 100)]
+        )
+        assert events == expected, (len(events), len(expected))
+        expected_params = (
+            [(0, 2, 5, 1.0)]
+            + [(17, 2, 0, 0.0)]
+            + [(17, 1, 10, 100 / 127)] * 112
+        )
+        assert len(params) == len(expected_params), (len(params), len(expected_params))
+        for actual, wanted in zip(params, expected_params):
+            assert actual[:3] == wanted[:3], (actual, wanted)
+            assert abs(actual[3] - wanted[3]) < 1e-6, (actual, wanted)
+    # Zero-velocity note-on releases a held note and leaves no outstanding
+    # voice: the following panic emits nothing before the trailing note.
+    with start_worker(executable, bundle, directory / "zero-release", True, observe=True) as worker:
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 100, 0, 1)])
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 0, 0, 1)])
+        assert set(pcm) == {0.0}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 0, 0, 0, 2), (20, 64, 77, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        assert params == [], params
+        assert events == [
+            (0, 0, 0, 0, 60, 100),
+            (1, 0, 1, 0, 60, 0),
+            (2, 20, 0, 0, 64, 77),
+        ], events
+    # 17 blocks of 255 zero-velocity note-ons are note-offs, not 4,335 held
+    # voices; panic remains accepted and observes no spurious releases.
+    with start_worker(executable, bundle, directory / "zero-burst", True, observe=True) as worker:
+        zero_block = [(0, 60, 0, 0, 1)] * 255
+        for _ in range(17):
+            pcm, _, _, _ = worker.exchange(0.0, midi_events=zero_block)
+            assert set(pcm) == {0.0}, set(pcm)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = []
+        for block in range(17):
+            expected.extend((block, 0, 1, 0, 60, 0) for _ in range(255))
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
     # 3984 releases + 112 pressure + note = 4097: must fail explicitly, not succeed.
-    with start_worker(executable, bundle, directory / "overflow", True, capture_stderr=True) as worker:
+    with start_worker(executable, bundle, directory / "overflow", True, capture_stderr=True, observe=True) as worker:
         establish_3984_held(worker)
         worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
         try:
@@ -328,10 +483,11 @@ def check_midi_capacity(executable, bundle, directory):
             )
         assert rc != 0, "VST3 worker exited successfully after overflowing the 4096-event queue"
         text = worker.stderr.read().decode(errors="replace") if worker.stderr else ""
-        assert "Plugin worker error" in text or "could not be processed" in text, text
+        assert "VST3 MIDI capacity exceeded" in text, text
     print(
-        f"{bundle.stem} instrument: 3984 held notes fit at 4096 events, preserve "
-        "pressure/panic order, and reject 4097 explicitly",
+        f"{bundle.stem} instrument: plugin-observed 3984 held note releases, pressure "
+        "and note ordering, mapped/unmapped controllers + sustain release, "
+        "zero-velocity note normalization, and explicit 4097 capacity rejection passed",
         flush=True,
     )
 
