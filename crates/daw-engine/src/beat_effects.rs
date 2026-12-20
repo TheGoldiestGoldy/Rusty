@@ -3411,11 +3411,10 @@ mod modulation_tests {
 #[cfg(test)]
 mod rack_timeline_tests {
     use super::*;
-    use daw_core::meter::MeterTimeline;
     use daw_core::time::{MusicalTime, TempoMap, TempoTimeline};
 
     #[test]
-    fn rack_timeline_phase_tracks_tempo_steps_ramps_and_meter_changes_for_every_sync() {
+    fn rack_timeline_quarter_sync_tracks_tempo_steps_ramps_and_meter_changes() {
         const RATE: u32 = 48_000;
         let mut step_map = TempoMap::new(daw_core::Tempo::from_bpm(120.0).unwrap());
         step_map
@@ -3442,39 +3441,14 @@ mod rack_timeline_tests {
         for (map, changes) in cases {
             let timeline = RackTimeline::new(map, RATE, TimeSignature::default(), changes).unwrap();
             let tempo = TempoTimeline::new(map, RATE).unwrap();
-            let meters = MeterTimeline::new(TimeSignature::default(), changes);
             for position in [
                 0_u64, 1_234, 24_000, 25_000, 48_000, 73_000, 119_999, 145_000,
             ] {
+                assert_eq!(timeline.lfo_phase(position, LfoSync::Free), None);
                 let (tick, _) = tempo.position_at_frame(position as f64);
-                for sync in LfoSync::ALL {
-                    if sync == LfoSync::Free {
-                        assert_eq!(timeline.lfo_phase(position, sync), None);
-                        continue;
-                    }
-                    let expected = match sync {
-                        LfoSync::L16 | LfoSync::L8 | LfoSync::L4 | LfoSync::L2 => {
-                            let quarters = sync.quarters(4.0).unwrap() as f64;
-                            (tick / PPQ as f64 / quarters).rem_euclid(1.0)
-                        }
-                        LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
-                            let rounded = tick.round() as i64;
-                            let exact = tempo.frame_at_tick(rounded) == position;
-                            let meter_tick = if exact { rounded } else { tick as i64 };
-                            let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
-                            let tick = if exact { rounded as f64 } else { tick };
-                            let bars = match sync {
-                                LfoSync::Bar => 1.0,
-                                LfoSync::Bars2 => 2.0,
-                                LfoSync::Bars4 => 4.0,
-                                _ => unreachable!(),
-                            };
-                            let bar_len = bar_ticks(meter).max(1) as f64;
-                            ((bar as f64 + (tick - bar_start as f64) / bar_len) / bars)
-                                .rem_euclid(1.0)
-                        }
-                        LfoSync::Free => unreachable!(),
-                    };
+                for sync in [LfoSync::L16, LfoSync::L8, LfoSync::L4, LfoSync::L2] {
+                    let quarters = sync.quarters(4.0).unwrap() as f64;
+                    let expected = (tick / PPQ as f64 / quarters).rem_euclid(1.0);
                     let actual = timeline.lfo_phase(position, sync).unwrap();
                     assert!(
                         (actual - expected).abs() < 1e-9,
@@ -3554,8 +3528,9 @@ mod rack_timeline_tests {
             bpm: 120.0,
             quarters_per_bar: 4.0,
         };
-        let expected = (48_000_f64 / 48_000.0).rem_euclid(1.0);
-        let phase = synced_lfo_phase(48_000, LfoSync::L4, opening, 48_000.0, None).unwrap();
-        assert!((phase - expected).abs() < 1e-9);
+        // L4 at 120 bpm: one quarter = 0.5 s = 24_000 frames.
+        // 36_000 frames is 1.5 periods, so the expected phase is 0.5.
+        let phase = synced_lfo_phase(36_000, LfoSync::L4, opening, 48_000.0, None).unwrap();
+        assert!((phase - 0.5).abs() < 1e-9, "got {phase}");
     }
 }

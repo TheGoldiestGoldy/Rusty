@@ -390,7 +390,6 @@ fn modulation_instance_cost() {
         );
     }
 }
-use daw_core::meter::{MeterTimeline, bar_ticks};
 use daw_core::time::{MusicalTime, PPQ, Tempo, TempoMap, TempoTimeline, TimeSignature};
 use daw_engine::beat_effects::RackTimeline;
 use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, create_engine};
@@ -407,7 +406,7 @@ fn timeline_render_tone(
 ) -> Vec<f32> {
     let mut builder = GraphBuilder::new(TIMELINE_TEST_RATE);
     if let Some((map, meters)) = builder_timeline {
-        let _ = builder.project_timeline(map, TimeSignature::default(), meters);
+        let _click_source = builder.project_timeline(map, TimeSignature::default(), meters);
     }
     let mut node = NodeSpec::audio(
         1,
@@ -426,7 +425,9 @@ fn timeline_render_tone(
         .add_node(node)
         .add_node(NodeSpec::master(9))
         .route(1, 9, 1.0);
-    let graph = builder.build().unwrap();
+    let graph = builder
+        .build()
+        .expect("project timeline must attach to the graph builder");
     let (mut controller, mut engine) = create_engine(graph);
     controller.immediate(EngineCommand::Play).unwrap();
     let mut out = Vec::with_capacity(frames);
@@ -541,9 +542,7 @@ fn timeline_synced_auto_pan_follows_tempo_steps_ramps_and_meter_changes() {
 
     // Meter change: 4/4 for bar 0, then 3/4 from bar 1 with a bar-synced LFO.
     let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
-    let meter_timeline = TempoTimeline::new(&meter_map, TIMELINE_TEST_RATE).unwrap();
     let meter_changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
-    let meters = MeterTimeline::new(TimeSignature::default(), &meter_changes);
     let meter_rack_timeline = RackTimeline::new(
         &meter_map,
         TIMELINE_TEST_RATE,
@@ -555,14 +554,11 @@ fn timeline_synced_auto_pan_follows_tempo_steps_ramps_and_meter_changes() {
     let meter_samples =
         timeline_render_tone(&effect, opening, Some(&meter_rack_timeline), None, 180_000);
     let meter = check_timeline_tremolo(&meter_samples, "meter change", |frame| {
-        let (tick, _) = meter_timeline.position_at_frame(frame as f64);
-        let rounded = tick.round() as i64;
-        let exact = meter_timeline.frame_at_tick(rounded) == frame as u64;
-        let meter_tick = if exact { rounded } else { tick as i64 };
-        let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
-        let tick = if exact { rounded as f64 } else { tick };
-        let bar_len = bar_ticks(meter) as f64;
-        bar as f64 + (tick - bar_start as f64) / bar_len
+        if frame < 96_000 {
+            frame as f64 / 96_000.0
+        } else {
+            (1.0 + (frame - 96_000) as f64 / 72_000.0).rem_euclid(1.0)
+        }
     });
     if !meter.is_empty() {
         failures.push(meter);
@@ -624,4 +620,40 @@ fn graph_builder_project_timeline_reaches_synced_effect_racks() {
         (tick / PPQ as f64) / 2.0
     });
     assert!(issue.is_empty(), "{issue}");
+
+    let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    let meter_changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+    effect.beat.auto_pan.sync = LfoSync::Bar;
+    let meter_samples = timeline_render_tone(
+        &effect,
+        opening,
+        None,
+        Some((&meter_map, &meter_changes)),
+        180_000,
+    );
+    let issue = check_timeline_tremolo(&meter_samples, "meter change", |frame| {
+        if frame < 96_000 {
+            frame as f64 / 96_000.0
+        } else {
+            (1.0 + (frame - 96_000) as f64 / 72_000.0).rem_euclid(1.0)
+        }
+    });
+    assert!(issue.is_empty(), "{issue}");
+}
+
+#[test]
+fn graph_builder_surfaces_timeline_construction_errors() {
+    let mut builder = GraphBuilder::new(0);
+    builder.add_node(NodeSpec::master(9));
+    let _click = builder.project_timeline(
+        &TempoMap::default(),
+        TimeSignature::default(),
+        &[],
+    );
+    assert!(matches!(
+        builder.build(),
+        Err(daw_engine::GraphError::InvalidTimeline(
+            daw_core::TimeError::InvalidSampleRate
+        ))
+    ));
 }

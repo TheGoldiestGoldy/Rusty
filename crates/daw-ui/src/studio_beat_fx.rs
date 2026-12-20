@@ -2808,7 +2808,6 @@ mod beat_fx_panel_tests {
 
     #[test]
     fn studio_live_and_export_follow_tempo_steps_ramps_and_meter_changes() {
-        use daw_core::meter::{MeterTimeline, bar_ticks};
         use daw_core::time::{Tempo, TempoTimeline};
         use daw_core::{LfoSync, MusicalTime, TempoMap, TimeSignature};
 
@@ -2871,18 +2870,13 @@ mod beat_fx_panel_tests {
 
         // Meter: 4/4 for bar 0, then 3/4 from bar 1 with a bar-synced LFO.
         let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
-        let meter_timeline = TempoTimeline::new(&meter_map, 48_000).unwrap();
         let changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
-        let meters = MeterTimeline::new(TimeSignature::default(), &changes);
         check("meter change", &meter_map, &changes, LfoSync::Bar, 180_000, &|frame| {
-            let (tick, _) = meter_timeline.position_at_frame(frame as f64);
-            let rounded = tick.round() as i64;
-            let exact = meter_timeline.frame_at_tick(rounded) == frame as u64;
-            let meter_tick = if exact { rounded } else { tick as i64 };
-            let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
-            let tick = if exact { rounded as f64 } else { tick };
-            let bar_len = bar_ticks(meter) as f64;
-            bar as f64 + (tick - bar_start as f64) / bar_len
+            if frame < 96_000 {
+                frame as f64 / 96_000.0
+            } else {
+                (1.0 + (frame - 96_000) as f64 / 72_000.0).rem_euclid(1.0)
+            }
         });
     }
 
