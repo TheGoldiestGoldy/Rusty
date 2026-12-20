@@ -603,7 +603,8 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
             )
             assert set(pcm) == {0.125}, set(pcm)
         # At the 4096-voice limit, skip only the first NoteOn and preserve the
-        # following NoteOff in this packet.
+        # following NoteOff in this packet. The fixture tracks same-pitch
+        # voices independently, so releasing one leaves 4095 active.
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 100, 0, 1), (64, 60, 0, 0, 0)]
         )
