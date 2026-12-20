@@ -514,11 +514,12 @@ load.
 
 ## Monitoring-only master comparison and correlation (UX18-05, 19 Dec 2026)
 
-`AudioGraph` also delays a pre-master-effects, post-master-fader tap by the
-master chain's intrinsic latency (`EffectRack::latency_samples`, currently
-LIMITER lookahead, SATURATOR halfband and GATE lookahead). The block and frame
-paths fill the same aligned dry block, so `Before` and `After` line up sample
-for sample even with a transparent lookahead limiter present. The normal master
+`AudioGraph` also delays a pre-master-effects tap by the master chain's
+intrinsic latency (`EffectRack::latency_samples`, currently LIMITER lookahead,
+SATURATOR halfband and GATE lookahead), then applies the master fader and pan
+for the output frame, as the wet path does. The block and frame paths fill the
+same aligned dry block, so `Before` and `After` line up sample for sample, with
+master automation, even with a transparent lookahead limiter present. The normal master
 output and export graphs are unchanged; the dry tap costs one delay line and
 one block buffer allocated at graph build.
 

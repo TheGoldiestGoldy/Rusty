@@ -4892,6 +4892,74 @@ mod tests {
     }
 
     #[test]
+    fn master_dry_tap_follows_the_master_fader_at_the_output_frame() {
+        const STEP: usize = 600;
+        const LEN: usize = 768;
+        let mut observed = Vec::new();
+        for blocked in [false, true] {
+            let mut builder = GraphBuilder::new(48_000);
+            let source = Source::Samples {
+                frames: std::sync::Arc::from(vec![
+                    StereoFrame {
+                        left: 0.1,
+                        right: 0.1,
+                    };
+                    LEN
+                ]),
+                start_frame: 0,
+            };
+            let mut master = NodeSpec::master(10);
+            master.effects = crate::effects::EffectRack::prepare(
+                &[daw_core::BuiltinEffect::new(
+                    daw_core::BuiltinEffectKind::Limiter,
+                )],
+                48_000,
+            );
+            assert!(master.effects.latency_samples() > 0);
+            assert!(master.effects.latency_samples() < STEP);
+            builder
+                .add_node(NodeSpec::audio(1, source))
+                .add_node(master);
+            builder.route(1, 10, 1.0);
+            let mut graph = builder.build().unwrap();
+            let mut dry = Vec::new();
+            if blocked {
+                for start in (0..LEN).step_by(MAX_BLOCK) {
+                    let len = MAX_BLOCK.min(LEN - start);
+                    let mut frame = start;
+                    assert!(graph.fill_ramp_curve(10, false, len, || {
+                        let gain = if frame < STEP { 1.0 } else { 0.5 };
+                        frame += 1;
+                        gain
+                    }));
+                    let mut out = [StereoFrame::ZERO; MAX_BLOCK];
+                    graph.render_block(start as u64, &mut out[..len]);
+                    dry.extend_from_slice(graph.master_dry_block(len));
+                    graph.clear_ramp_curves();
+                }
+            } else {
+                for frame in 0..LEN {
+                    if frame == STEP {
+                        graph.set_gain(10, 0.5);
+                    }
+                    graph.render_frame(frame as u64);
+                    dry.push(graph.master_dry_frame());
+                }
+            }
+            observed.push((blocked, dry[STEP - 1], dry[STEP]));
+        }
+        assert!(
+            observed.iter().all(|(_, before, after)| {
+                (before.left - 0.1).abs() < 1e-6
+                    && (before.right - 0.1).abs() < 1e-6
+                    && (after.left - 0.05).abs() < 1e-6
+                    && (after.right - 0.05).abs() < 1e-6
+            }),
+            "(blocked, before step, at step): {observed:?}"
+        );
+    }
+
+    #[test]
     fn block_rendering_is_bit_identical_to_frame_rendering() {
         let mut per_frame = mixed_graph();
         let mut blocked = mixed_graph();
