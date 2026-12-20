@@ -2237,7 +2237,9 @@ impl PluginImpl {
             if let (Some(mapped), Some(output)) = (mapped, output) {
                 for item in &mapped {
                     if let crate::midi::MidiController::Midi1(cc) = item.controller {
-                        if let Some(index) = cache.index(item.bus, item.channel.as_index() as i16, cc) {
+                        if let Some(index) =
+                            cache.index(item.bus, item.channel.as_index() as i16, cc)
+                        {
                             if let Some(slot) = cache.assignments.get_mut(index) {
                                 *slot = Some(item.parameter_id);
                             }
