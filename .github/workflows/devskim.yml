@@ -28,7 +28,12 @@ jobs:
       - name: Run DevSkim scanner
         uses: microsoft/DevSkim-Action@v1
 
+      - name: Verify and apply reviewed DevSkim exceptions
+        run: |
+          python3 -m unittest discover -s scripts/tests -p test_filter_devskim_sarif.py
+          python3 scripts/filter-devskim-sarif.py devskim-results.sarif devskim-filtered.sarif
+
       - name: Upload DevSkim scan results to GitHub Security tab
         uses: github/codeql-action/upload-sarif@v3
         with:
-          sarif_file: devskim-results.sarif
+          sarif_file: devskim-filtered.sarif
