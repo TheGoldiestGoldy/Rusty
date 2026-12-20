@@ -1084,6 +1084,10 @@ enum EgGlyph {
     Grid,
     /// Saved settings: two stacked cards.
     Stack,
+    /// Mixing: three fader lanes.
+    Sliders,
+    /// Mastering: a ceiling with a peak under it.
+    Ceiling,
 }
 
 /// Draw one glyph centred in `rect` with 1 px strokes.
@@ -1159,6 +1163,23 @@ fn eg_glyph_icon(painter: &egui::Painter, rect: Rect, glyph: EgGlyph, ink: Color
             for (x, y) in [(0.0, 0.0), (0.56, 0.0), (0.0, 0.56), (0.56, 0.56)] {
                 painter.rect_stroke(Rect::from_min_size(at(x, y), Vec2::splat(side * 0.44)), 1.0, stroke, egui::StrokeKind::Inside);
             }
+        }
+        EgGlyph::Sliders => {
+            for (row, knob) in [(0.22, 0.34), (0.5, 0.68), (0.78, 0.44)] {
+                painter.line_segment([at(0.0, row), at(1.0, row)], stroke);
+                painter.rect_filled(
+                    Rect::from_center_size(at(knob, row), Vec2::splat(side * 0.16)),
+                    0.0,
+                    ink,
+                );
+            }
+        }
+        EgGlyph::Ceiling => {
+            painter.line_segment([at(0.0, 0.12), at(1.0, 0.12)], stroke);
+            painter.add(egui::Shape::line(
+                vec![at(0.0, 0.86), at(0.22, 0.68), at(0.36, 0.82), at(0.62, 0.12), at(0.78, 0.56), at(1.0, 0.78)],
+                stroke,
+            ));
         }
     }
 }

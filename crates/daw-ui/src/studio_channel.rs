@@ -164,6 +164,7 @@ impl Studio {
             }
             return;
         }
+        self.mastering_recipe_panel(ui, RecipeTarget::Track(track_id));
         let can_group = self.project.tracks.iter().find(|track| track.id == track_id)
             .is_some_and(track_accepts_native_rack_groups)
             && !RackCardSelection::read(ui.ctx(), track_id).devices.is_empty()

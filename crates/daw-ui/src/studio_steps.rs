@@ -751,8 +751,15 @@ impl Studio {
         let editing = self.step_ui.paint.is_some() || self.step_ui.vel_drag.is_some()
             || self.step_ui.audition.is_some();
         let mut bank = self.drum_ui.bank;
-        ui.add_enabled_ui(!editing, |ui| drum_bank_picker(ui, ("step-bank", track_id), &mut bank));
+        let bank_picked = ui
+            .add_enabled_ui(!editing, |ui| {
+                drum_bank_picker(ui, ("step-bank", track_id), &mut bank)
+            })
+            .inner;
         self.drum_ui.bank = bank;
+        if bank_picked {
+            self.note_pad_selection_navigation();
+        }
         let bank_pads = editable_bank(&rack, bank);
         let pads: Vec<(u8, String, bool)> = bank_pads.iter().enumerate()
             .map(|(index, pad)| (pad.note, pad_display_name(pad, index), pad.muted)).collect();
@@ -1257,6 +1264,195 @@ mod step_sequencer_tests {
 
     fn observe(studio: &mut Studio) {
         studio.history.observe(&mut studio.project, EditorSelection::default(), false);
+    }
+
+    #[test]
+    fn batched_step_bank_click_counts_once_for_change_and_same_value() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+
+        fn text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+            let mut found = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.pos + text.galley.size() / 2.0);
+                    }
+                    egui::epaint::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+
+        let (mut studio, ctx, _, _) = drum_studio();
+        let draw = |studio: &mut Studio, events: Vec<Event>| -> egui::FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (track_id, clip) = studio
+                            .selected_clip_pair()
+                            .map(|(track, clip)| (track.id, clip.clone()))
+                            .unwrap();
+                        studio.step_editor(ui, track_id, &clip);
+                    });
+                },
+            )
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click_split = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(studio, vec![Event::PointerMoved(pos)]);
+            let _ = draw(studio, vec![button(pos, true)]);
+            let _ = draw(studio, vec![button(pos, false)]);
+        };
+        let click_batched = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(
+                studio,
+                vec![
+                    Event::PointerMoved(pos),
+                    button(pos, true),
+                    button(pos, false),
+                ],
+            );
+        };
+
+        let output = draw(&mut studio, vec![]);
+        let bank_a = text_centers(&output, "bank A")[0];
+        click_split(&mut studio, bank_a);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let bank_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let nav_before = studio.library.pad_load.selection_nav;
+        click_batched(&mut studio, bank_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(
+            studio.library.pad_load.selection_nav,
+            nav_before + 1,
+            "one-frame batched bank selection counts once"
+        );
+
+        let output = draw(&mut studio, vec![]);
+        let bank_d_button = text_centers(&output, "bank D")[0];
+        click_split(&mut studio, bank_d_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let current_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let nav_before = studio.library.pad_load.selection_nav;
+        click_batched(&mut studio, current_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(
+            studio.library.pad_load.selection_nav,
+            nav_before + 1,
+            "batched same-value bank click counts once"
+        );
+    }
+
+    #[test]
+    fn explicit_step_grid_bank_click_advances_shared_pad_navigation() {
+        use egui::{Event, PointerButton, Pos2, RawInput};
+
+        fn text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+            let mut found = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.pos + text.galley.size() / 2.0);
+                    }
+                    egui::epaint::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+
+        let (mut studio, ctx, _, _) = drum_studio();
+        let draw = |studio: &mut Studio, events: Vec<Event>| -> egui::FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (track_id, clip) = studio
+                            .selected_clip_pair()
+                            .map(|(track, clip)| (track.id, clip.clone()))
+                            .unwrap();
+                        studio.step_editor(ui, track_id, &clip);
+                    });
+                },
+            )
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(studio, vec![Event::PointerMoved(pos)]);
+            let _ = draw(studio, vec![button(pos, true)]);
+            let _ = draw(studio, vec![button(pos, false)]);
+        };
+
+        let _ = draw(&mut studio, vec![]);
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(studio.library.pad_load.selection_nav, 0);
+        let output = draw(&mut studio, vec![]);
+        let bank_button = text_centers(&output, "bank A")[0];
+        click(&mut studio, bank_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        assert!(!d_items.is_empty(), "step bank picker popup is visible");
+        let bank_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click(&mut studio, bank_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(studio.library.pad_load.selection_nav, 1);
+        let output = draw(&mut studio, vec![]);
+        assert_eq!(
+            studio.library.pad_load.selection_nav, 1,
+            "shared bank assignment on stable step frames is not navigation"
+        );
+
+        // Same-value bank click still counts as explicit navigation.
+        let bank_button = text_centers(&output, "bank D")[0];
+        click(&mut studio, bank_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let current_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click(&mut studio, current_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(studio.library.pad_load.selection_nav, 2);
+
+        // Ordinary step-cell edits are not pad/bank selection navigation.
+        let geometry = studio.step_ui.geometry;
+        let cell = geometry.cell_center(0, 0);
+        let nav = studio.library.pad_load.selection_nav;
+        let _ = draw(&mut studio, vec![Event::PointerMoved(cell)]);
+        let _ = draw(&mut studio, vec![button(cell, true)]);
+        let _ = draw(&mut studio, vec![button(cell, false)]);
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(studio.library.pad_load.selection_nav, nav);
     }
 
     #[test]

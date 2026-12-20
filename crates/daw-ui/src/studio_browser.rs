@@ -2,10 +2,12 @@
 // Original Slate Studio asset browser. No third-party plugin code is loaded here.
 // Search vendor subdirectories but treat a bundle as a single entry. Never descend
 // into symlinked directories. An explicitly linked bundle can still be selected.
-const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 9] = [
+const BROWSER_SECTIONS: [(BrowserSection, &str, &str); 11] = [
     (BrowserSection::Factory, "factory", "show the factory sound library in the list below."),
     (BrowserSection::Instruments, "synths", "show instruments in the list below."),
     (BrowserSection::Effects, "fx", "show effects in the list below."),
+    (BrowserSection::Mixing, "mixing", "show mixing tools, bus chains and role-labelled effects: what measures, what processes and where it belongs."),
+    (BrowserSection::Mastering, "mastering", "show one-drop master chains, withheld recipes and role-labelled master tools."),
     (BrowserSection::MidiFx, "midi fx", "show midi effects in the list below."),
     (BrowserSection::Plugins, "plug-ins", "show plugins in the list below."),
     (BrowserSection::Presets, "presets", "show factory and user device presets."),
@@ -20,6 +22,8 @@ fn browser_section_glyph(section: BrowserSection) -> EgGlyph {
         BrowserSection::Factory => EgGlyph::Crate,
         BrowserSection::Instruments => EgGlyph::Keys,
         BrowserSection::Effects => EgGlyph::Circle,
+        BrowserSection::Mixing => EgGlyph::Sliders,
+        BrowserSection::Mastering => EgGlyph::Ceiling,
         BrowserSection::MidiFx => EgGlyph::Dots,
         BrowserSection::Plugins => EgGlyph::Plug,
         BrowserSection::Presets => EgGlyph::Stack,
@@ -74,8 +78,105 @@ impl Studio {
         self.status = "library row selected · drag it onto a target to insert".into();
     }
 
+    /// Keyboard navigation while the Library list owns focus: arrows move
+    /// the highlighted row, Enter loads it, Space previews, Escape stops a
+    /// preview or releases focus. Consuming the keys here keeps the global
+    /// arrangement clip-nudge / seek keys from firing at the same time.
+    fn library_keyboard(&mut self, ctx: &egui::Context) {
+        if !ctx.memory(|memory| memory.has_focus(library_keyboard_id())) {
+            return;
+        }
+        let down = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+        });
+        let up = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)
+                || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)
+        });
+        let enter = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+        });
+        let space = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+        let escape = ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        });
+        if escape {
+            if self.factory.previewer.is_active() {
+                self.factory.previewer.stop();
+                self.status = "preview stopped".into();
+            } else {
+                ctx.memory_mut(|memory| memory.surrender_focus(library_keyboard_id()));
+                self.status = "library keyboard released".into();
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if matches!(self.browser_section, BrowserSection::Factory) {
+            self.factory_keyboard(ctx, down, up, enter, space);
+            return;
+        }
+        if down || up {
+            let rows = self.library.visible.clone();
+            if rows.is_empty() {
+                return;
+            }
+            let current = self
+                .library_selected
+                .as_deref()
+                .and_then(|selected| rows.iter().position(|(id, _)| id == selected));
+            let index = match (current, down) {
+                (Some(index), true) => (index + 1).min(rows.len() - 1),
+                (Some(index), false) => index.saturating_sub(1),
+                (None, true) => 0,
+                (None, false) => rows.len() - 1,
+            };
+            let (id, item) = rows[index].clone();
+            self.library_selected = Some(id);
+            self.library.scroll_to_selected = true;
+            self.status = format!("{} selected · enter loads · space previews", item.label());
+            ctx.request_repaint();
+            return;
+        }
+        if enter {
+            if let Some((id, item)) = self
+                .library
+                .visible
+                .iter()
+                .find(|(id, _)| Some(id.as_str()) == self.library_selected.as_deref())
+                .cloned()
+            {
+                self.library_selected = Some(id);
+                match item {
+                    LibraryItem::MasteringRecipe(recipe) if self.recipe_visible_in_library(recipe) => {
+                        self.request_recipe(recipe, None);
+                    }
+                    LibraryItem::Effect(kind) if self.effect_visible_in_library(kind) => {
+                        self.insert_effect_from_library_keyboard(kind);
+                    }
+                    // A filter or category can change before the list redraws.
+                    // Never activate a row that was visible only in the prior frame.
+                    LibraryItem::MasteringRecipe(_) | LibraryItem::Effect(_) => {}
+                    item => self.activate_library_item(item),
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if space && !self.toggle_library_selected_preview(ctx) {
+            if self.playing {
+                self.stop_playback();
+            } else {
+                self.start_playback();
+            }
+        }
+    }
+
     fn studio_browser(&mut self, ctx: &egui::Context) {
         if !self.browser_ready { self.refresh_library(); }
+        self.library.visible.clear();
         self.ensure_presets_loaded();
         if let Some(workers) = &self.library.workers {
             workers.wake.get_or_init(|| ctx.clone());
@@ -92,6 +193,8 @@ impl Studio {
         let mut open_in_sampler: Option<PathBuf> = None;
         let mut slice_sample: Option<PathBuf> = None;
         let mut audition_sample: Option<PathBuf> = None;
+        let mut clicked_item: Option<LibraryItem> = None;
+        let mut visible_rows: Vec<(String, LibraryItem)> = Vec::new();
         // A single click only selects a Library row. `selected_row` is the
         // row id to highlight; nothing here changes the project.
         let mut selected_row: Option<String> = None;
@@ -117,6 +220,16 @@ impl Studio {
             .exact_width(self.browser_width).resizable(false)
             .show(ctx, |ui| {
                 help_region(ui, ui.max_rect(), "LIBRARY");
+                let library_focused = ctx.memory(|memory| memory.has_focus(library_keyboard_id()));
+                let _ = ui.interact(ui.max_rect(), library_keyboard_id(), Sense::focusable_noninteractive());
+                if library_focused {
+                    ui.painter().rect_stroke(
+                        ui.max_rect().shrink(2.0),
+                        3.0,
+                        Stroke::new(1.0_f32, EG_COBALT),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 ui.horizontal(|ui| {
                     let (label, _) = ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
                     eg_label(ui.painter(), label.left_center(), egui::Align2::LEFT_CENTER, "library", EG_ASH);
@@ -146,12 +259,39 @@ impl Studio {
                     .hint_text(egui::RichText::new("search  ·  ctrl+f").color(EG_ASH))
                     .id(egui::Id::new("source_search"))
                     .desired_width(f32::INFINITY)).help("SEARCH", "filter this category. pick all to search everything.");
-                ui.add_space(12.0);
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if eg_key(ui, "library-auto", Vec2::new(44.0, 20.0), "auto", self.library.auto_preview, EgKeyStyle::Toggle)
+                        .help("AUTO-PREVIEW", "preview a library row when you click it. off: clicks only select; space previews.")
+                        .clicked()
+                    {
+                        self.library.auto_preview = !self.library.auto_preview;
+                        self.library.focus_requested = true;
+                    }
+                    if eg_key(ui, "library-swap", Vec2::new(44.0, 20.0), "swap", self.library.hot_swap.is_some(), EgKeyStyle::Toggle)
+                        .help("HOT-SWAP", "arm in-place replacement for the selected drum pad or midi track instrument. clicking a library sound then swaps it with one undo step; click swap again to stop.")
+                        .clicked()
+                    {
+                        self.toggle_hot_swap_target();
+                        self.library.focus_requested = true;
+                    }
+                    if let Some(target) = self.library.hot_swap {
+                        let label = match target {
+                            HotSwapTarget::Pad { pad, .. } => format!("pad {:02}", pad + 1),
+                            HotSwapTarget::Instrument { .. } => "instrument".into(),
+                        };
+                        ui.label(egui::RichText::new(label).font(eg_mono(9.0)).color(EG_AMBER));
+                    }
+                });
+                ui.add_space(6.0);
 
                 let counts = [
                     self.factory.library.as_ref().map(|l| l.asset_count()),
                     None,
                     Some(BUILTIN_EFFECTS.len()),
+                    Some(BUILTIN_EFFECTS.len() + MasteringRecipe::BUS.len()),
+                    Some(MasteringRecipe::MASTER.len() + 8),
                     Some(MIDI_FX_DEVICES.len()),
                     Some(self.visible_plugin_paths().count()),
                     Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
@@ -159,7 +299,7 @@ impl Studio {
                     Some(self.library_roots().len()),
                     None,
                 ];
-                // Nine category keys on a 3 x 3 grid: glyph, name, real count.
+                // Category keys on a 3-column grid: glyph, name, real count.
                 // The selected key is lit like a hardware key; nothing else is.
                 let gap = 4.0;
                 let tile_w = ((ui.available_width() - 2.0 * gap) / 3.0).floor();
@@ -210,7 +350,7 @@ impl Studio {
                         let width = (rect.width() - 8.0).max(120.0);
                         egui::Area::new(egui::Id::new("factory_preview_overlay"))
                             .order(egui::Order::Foreground)
-                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                            .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 82.0))
                             .show(ui.ctx(), |ui| {
                                 ui.set_width(width);
                                 self.factory_preview_player(ui);
@@ -221,6 +361,8 @@ impl Studio {
                 let marks_only = self.library.filter.marks_only();
                 let show_instruments = matches!(section,
                     BrowserSection::All | BrowserSection::Instruments);
+                let show_mixing = matches!(section, BrowserSection::Mixing);
+                let show_mastering = matches!(section, BrowserSection::Mastering);
                 let show_fx = matches!(section, BrowserSection::All | BrowserSection::Effects);
                 let show_midi_fx = matches!(section, BrowserSection::All | BrowserSection::MidiFx);
                 let show_plugins = matches!(section, BrowserSection::All | BrowserSection::Plugins);
@@ -243,7 +385,7 @@ impl Studio {
                             // Rusty built-in instruments: always available, no files needed.
                             eg_group_row(ui, "built-in instruments", (!marks_only).then_some(daw_engine::NativeKind::ALL.len()));
                             let selected = self.library_selected.as_deref();
-                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark);
+                            self.native_instrument_browser(ui, &query, selected, &mut selected_row, &mut preview_builtin, &mut mark, &mut visible_rows);
                             ui.add_space(10.0);
                             eg_group_row(ui, "instruments", None);
                             // Native devices first: they need no SoundFont.
@@ -267,8 +409,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Native(device.bank));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Native(device.bank)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Native(device.bank));
                                 }
                             }
                             let selected = self.library_selected.as_deref();
@@ -279,7 +426,19 @@ impl Studio {
                                 &mut selected_row,
                                 &mut rescan_soundfonts,
                                 &mut mark,
+                                &mut visible_rows,
                             );
+                            ui.add_space(10.0);
+                        }
+                        if section == BrowserSection::All {
+                            self.all_recipe_browser(ui, &query, &mut visible_rows);
+                        }
+                        if show_mixing {
+                            self.mixing_browser(ui, &query, &mut visible_rows);
+                            ui.add_space(10.0);
+                        }
+                        if show_mastering {
+                            self.mastering_browser(ui, &query, &mut visible_rows);
                             ui.add_space(10.0);
                         }
                         if show_fx {
@@ -297,8 +456,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Effect(kind)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Effect(kind));
                                 }
                             }
                             ui.add_space(10.0);
@@ -318,8 +482,13 @@ impl Studio {
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                 row.dnd_set_drag_payload(LibraryItem::MidiEffect(kind));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::MidiEffect(kind)));
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::MidiEffect(kind));
                                 }
                             }
                             ui.add_space(10.0);
@@ -346,8 +515,17 @@ impl Studio {
                                 if usable {
                                     row.dnd_set_drag_payload(LibraryItem::Plugin(path.clone()));
                                 }
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if usable {
+                                    visible_rows.push((id.clone(), LibraryItem::Plugin(path.clone())));
+                                }
                                 if row.clicked() {
                                     selected_row = Some(id.clone());
+                                    if usable {
+                                        clicked_item = Some(LibraryItem::Plugin(path.clone()));
+                                    }
                                 }
                             }
                             if matches.next().is_some() {
@@ -393,9 +571,16 @@ impl Studio {
                                     .help("SAMPLE", format!("{}. click to audition it; drag it onto an audio track or a drum pad to place it. space previews it again. right-click: favourite, tag or open in sampler.", path.display()));
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.dnd_set_drag_payload(LibraryItem::Sample(path.clone()));
+                                if is_selected && self.library.scroll_to_selected {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                visible_rows.push((id.clone(), LibraryItem::Sample(path.clone())));
                                 if row.clicked() {
-                                    audition_sample = Some(path.clone());
+                                    if self.library.auto_preview {
+                                        audition_sample = Some(path.clone());
+                                    }
                                     selected_row = Some(id.clone());
+                                    clicked_item = Some(LibraryItem::Sample(path.clone()));
                                 }
                                 row.context_menu(|ui| { eg_menu_body(ui);
                                     mark_menu(ui, &self.library.marks, &id, true, &mut mark);
@@ -462,7 +647,14 @@ impl Studio {
                                     paint_row_marks(ui, &row, &self.library.marks, &id);
                                     row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
                                     row.dnd_set_drag_payload(LibraryItem::Midi(path.clone()));
-                                    if row.clicked() { selected_row = Some(id); }
+                                    if is_selected && self.library.scroll_to_selected {
+                                        row.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    visible_rows.push((id.clone(), LibraryItem::Midi(path.clone())));
+                                    if row.clicked() {
+                                        selected_row = Some(id.clone());
+                                        clicked_item = Some(LibraryItem::Midi(path.clone()));
+                                    }
                                     });
                                 }
                                 if total > self.midi_paths.len() {
@@ -516,14 +708,16 @@ impl Studio {
                 let width = (rect.width() - 8.0).max(120.0);
                 egui::Area::new(egui::Id::new("factory_preview_overlay"))
                     .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 48.0))
+                    .fixed_pos(Pos2::new(rect.left() + 4.0, rect.bottom() - 82.0))
                     .show(ui.ctx(), |ui| {
                         ui.set_width(width);
                         self.factory_preview_player(ui);
                     });
             }
             });
+        self.library.visible = visible_rows;
         self.library.panel = shown.response.rect;
+        self.library.scroll_to_selected = false;
         self.library_tag_editor(ctx);
         if let Some(action) = mark {
             self.apply_mark(action);
@@ -549,28 +743,54 @@ impl Studio {
         self.finish_library_close(ctx);
         if refresh { self.refresh_library(); self.refresh_presets(); }
         if rescan_soundfonts { self.rescan_soundfonts(); }
-        let auditioning = audition_sample.is_some();
-        if let Some(path) = audition_sample {
-            self.audition_library_sample(path);
-        }
         if let Some(id) = selected_row {
             self.select_library_row(id);
-            if auditioning {
-                if let Some(error) = &self.factory.previewer.error {
-                    self.status = format!("sample selected · preview unavailable: {error}");
-                } else {
-                    self.status = "loading sample preview · drag it onto an audio track or pad to place it".into();
-                }
-            }
+            self.library.focus_requested = true;
+        }
+        // A click with hot-swap armed replaces the target in place and
+        // consumes the click instead of merely auditioning it.
+        let mut consumed_click = false;
+        if let Some(item) = clicked_item
+            && self.library.hot_swap.is_some()
+            && self.apply_hot_swap_item(&item)
+        {
+            consumed_click = true;
         }
         if let Some((kind, preset)) = preview_builtin {
-            self.start_native_preview(kind, preset);
+            let mut builtin_swapped = false;
+            if self.library.hot_swap.is_some()
+                && self.apply_hot_swap_item(&LibraryItem::Device(kind, preset))
+            {
+                builtin_swapped = true;
+                consumed_click = true;
+            }
+            if !builtin_swapped && self.library.auto_preview {
+                self.start_native_preview(kind, preset);
+            }
+        }
+        if !consumed_click
+            && let Some(path) = audition_sample
+        {
+            self.audition_library_sample(path);
+            if let Some(error) = &self.factory.previewer.error {
+                self.status = format!("sample selected · preview unavailable: {error}");
+            } else {
+                self.status = "loading sample preview · drag it onto an audio track or pad to place it".into();
+            }
         }
         if let Some(path) = open_in_sampler { self.open_in_sampler(path); }
         if let Some(path) = slice_sample {
             self.slice_dialog = Some(SliceDialog::new(SliceTarget::Sample(path)));
         }
         if let Some(path) = import { self.import_audio(path); }
+        if std::mem::take(&mut self.library.focus_requested) {
+            ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
+        }
+        // Use the rows and filters drawn in this frame, before Session handles
+        // keys, so a same-frame search or category change cannot activate a
+        // stale selection.
+        self.library_keyboard(ctx);
+        self.library_mastering_keyboard(ctx);
     }
 }
 
@@ -589,6 +809,76 @@ mod browser_geometry_tests {
         discover_plugin_bundles(&folder, "vst3", &mut paths);
         fs::remove_dir_all(folder).unwrap();
         assert_eq!(paths, vec![bundle]);
+    }
+
+    #[test]
+    fn ctrl_f_focuses_the_library_search_field() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let modifiers = egui::Modifiers { command: true, ctrl: true, ..Default::default() };
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            modifiers,
+            events: vec![Event::Key {
+                key: egui::Key::F,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.editor_shortcuts(ctx);
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("source_search"))));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+            assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("source_search"))),
+                "the browser draws and keeps the focused search field");
+        });
+    }
+
+    #[test]
+    fn browser_focus_enables_arrow_navigation_in_the_library() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.browser_section = BrowserSection::Samples;
+        studio.library.auto_preview = false;
+        studio.sample_paths = vec![PathBuf::from("/tmp/kick.wav")];
+        studio.library.focus_requested = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
+        assert_eq!(studio.library.visible.len(), 1, "the sample row is navigable: {:?}", studio.library.visible);
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::Key {
+                key: egui::Key::ArrowDown,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.studio_browser(ctx);
+            assert!(!ctx.input(|input| input.key_pressed(egui::Key::ArrowDown)),
+                "the focused Library consumes the arrow");
+        });
+        assert_eq!(studio.library_selected.as_deref(), Some("sample:/tmp/kick.wav"));
+        // The widget is drawn each frame, so focus survives the next frame.
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
     }
 
     /// Regression from the 2026-11-18 screencast: the LIBRARY boundary moved
@@ -683,16 +973,15 @@ mod browser_geometry_tests {
 
     #[test]
     fn library_exposes_the_midi_fx_category_and_all_seven_devices() {
-        assert_eq!(BROWSER_SECTIONS.len(), 9, "nine Library category tiles");
-        assert!(
-            matches!(BROWSER_SECTIONS[3].0, BrowserSection::MidiFx),
-            "MIDI effects sit beside the other device categories"
-        );
-        assert_eq!(BROWSER_SECTIONS[3].1, "midi fx");
-        assert!(
-            matches!(BROWSER_SECTIONS[5].0, BrowserSection::Presets),
-            "device presets have their own Library category"
-        );
+        assert_eq!(BROWSER_SECTIONS.len(), 11, "eleven Library category tiles");
+        let index = |section: BrowserSection| BROWSER_SECTIONS.iter()
+            .position(|(candidate, _, _)| *candidate == section).expect("category tile");
+        assert!(index(BrowserSection::Mixing) < index(BrowserSection::Mastering));
+        assert!(index(BrowserSection::Mastering) < index(BrowserSection::MidiFx));
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::MidiFx)].1, "midi fx");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Mixing)].1, "mixing");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Mastering)].1, "mastering");
+        assert_eq!(BROWSER_SECTIONS[index(BrowserSection::Presets)].1, "presets");
         assert_eq!(MIDI_FX_DEVICES.len(), 7);
 
         let ctx = eg_test_context();
@@ -719,5 +1008,91 @@ mod browser_geometry_tests {
                 kind.label()
             );
         }
+    }
+
+    #[test]
+    fn space_on_a_focused_built_in_preset_previews_while_playback_keeps_running() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-native-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("previews")).unwrap();
+        let preview_path = dir.join("previews/native-synth.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&preview_path, spec).unwrap();
+        for _ in 0..4_800 {
+            writer.write_sample(0.25_f32).unwrap();
+            writer.write_sample(0.25_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+        let kind = daw_engine::NativeKind::Poly;
+        let preset = 0;
+        let name = kind.presets()[preset].name;
+        let id = native_preset_id(kind.bank(), name);
+        let row_id = format!("native-preset:{}:{}", kind.bank(), name);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.playing = true;
+        studio.browser_section = BrowserSection::Instruments;
+        studio.library_selected = Some(row_id.clone());
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: dir.clone(),
+            packs: vec![],
+            errors: vec![],
+        }));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: id.clone(),
+                name: name.to_string(),
+                path: "previews/native-synth.wav".into(),
+                silent: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        studio.library.visible = vec![(row_id.clone(), LibraryItem::Device(kind, preset))];
+        studio.library.focus_requested = true;
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(studio.playing, "space on a focused built-in preset must not stop playback: {}", studio.status);
+        assert_eq!(
+            studio.factory.previewer.track().map(|track| track.id.clone()),
+            Some(id),
+            "the focused preset must be routed to the audition player: {}",
+            studio.status
+        );
+        drop(studio);
+        let _ = fs::remove_dir_all(dir);
     }
 }

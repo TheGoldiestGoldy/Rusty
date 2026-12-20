@@ -194,3 +194,177 @@ mod tests {
         assert_eq!(host.config().block_size, 1024);
     }
 }
+
+/// Test-only thread-guarded logger used to prove audio callback paths emit no log records while
+/// a capturing logger is enabled, without printing to stdout/stderr.
+#[cfg(test)]
+pub(crate) mod test_log {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static RECORDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CaptureLogger;
+
+    impl Log for CaptureLogger {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            CAPTURING.try_with(Cell::get).unwrap_or(false)
+        }
+
+        fn log(&self, _record: &Record<'_>) {
+            let _ = CAPTURING.try_with(|capturing| {
+                if capturing.get() {
+                    let _ = RECORDS.try_with(|records| records.set(records.get() + 1));
+                }
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER: CaptureLogger = CaptureLogger;
+    static INIT: Once = Once::new();
+
+    fn init() {
+        INIT.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Trace);
+        });
+    }
+
+    struct CaptureGuard;
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            let _ = CAPTURING.try_with(|capturing| capturing.set(false));
+        }
+    }
+
+    /// Run `run` with a capturing logger enabled on the current thread only and return its result
+    /// plus the number of log records emitted on that thread. Nothing is written to stdout or
+    /// stderr; other test threads are unaffected.
+    pub(crate) fn capture<R>(run: impl FnOnce() -> R) -> (R, usize) {
+        init();
+        let _ = CAPTURING.with(Cell::get);
+        let _ = RECORDS.with(Cell::get);
+        RECORDS.with(|records| records.set(0));
+        CAPTURING.with(|capturing| capturing.set(true));
+        let guard = CaptureGuard;
+        let result = run();
+        drop(guard);
+        let records = RECORDS.try_with(Cell::get).unwrap_or(0);
+        (result, records)
+    }
+}
+
+/// Test-only thread-guarded allocation counter used to prove audio callback paths perform no
+/// allocation, reallocation or free while armed on the test thread.
+#[cfg(test)]
+pub(crate) mod test_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    /// Allocation and free counts observed on the guarded test thread.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct AllocCounts {
+        /// Heap allocations, zeroed allocations and reallocations observed.
+        pub(crate) allocations: usize,
+        /// Heap frees observed.
+        pub(crate) frees: usize,
+    }
+
+    impl AllocCounts {
+        /// Zero allocation/free counts.
+        pub(crate) const ZERO: Self = Self {
+            allocations: 0,
+            frees: 0,
+        };
+    }
+
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static COUNTS: Cell<AllocCounts> = const { Cell::new(AllocCounts::ZERO) };
+    }
+
+    fn record_allocation() {
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() {
+                let _ = COUNTS.try_with(|counts| {
+                    let mut value = counts.get();
+                    value.allocations += 1;
+                    counts.set(value);
+                });
+            }
+        });
+    }
+
+    fn record_free() {
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() {
+                let _ = COUNTS.try_with(|counts| {
+                    let mut value = counts.get();
+                    value.frees += 1;
+                    counts.set(value);
+                });
+            }
+        });
+    }
+
+    struct GuardedAllocator;
+
+    unsafe impl GlobalAlloc for GuardedAllocator {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            record_allocation();
+            // SAFETY: delegated unchanged to the system allocator.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            record_free();
+            // SAFETY: delegated unchanged to the system allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            record_allocation();
+            // SAFETY: delegated unchanged to the system allocator.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            record_allocation();
+            // SAFETY: delegated unchanged to the system allocator.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: GuardedAllocator = GuardedAllocator;
+
+    struct ArmedGuard;
+
+    impl Drop for ArmedGuard {
+        fn drop(&mut self) {
+            let _ = ARMED.try_with(|armed| armed.set(false));
+        }
+    }
+
+    /// Run `run` with allocation/free counting armed on the current thread only and return its
+    /// result plus the observed counts.
+    pub(crate) fn measure<R>(run: impl FnOnce() -> R) -> (R, AllocCounts) {
+        // Warm both TLS slots while unarmed so first-touch cannot masquerade as an allocation.
+        let _ = ARMED.with(|armed| armed.get());
+        let _ = COUNTS.with(|counts| counts.get());
+        COUNTS.with(|counts| counts.set(AllocCounts::ZERO));
+        ARMED.with(|armed| armed.set(true));
+        let guard = ArmedGuard;
+        let result = run();
+        drop(guard);
+        let counts = COUNTS.with(|counts| counts.get());
+        (result, counts)
+    }
+}

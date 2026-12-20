@@ -10,7 +10,8 @@
 //! formats. No plug-in code runs in the UI or audio-callback process.
 use crate::lv2_host::{LV2_BLOCK, Lv2Instance, World};
 use daw_engine::live_plugin::{
-    LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, PluginTiming, PluginTransport,
+    LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, PluginTiming, PluginTransport,
+    encode_worker_ready,
 };
 use daw_engine::plugin_editor::{EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL};
 use daw_engine::plugin_params::{OPCODE_REFRESH, PluginParamValue, STATUS_PARAMS};
@@ -18,7 +19,6 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const AUDIO_BYTES: usize = LV2_BLOCK * 2 * 4;
-const READY_BYTES: usize = 9;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 
@@ -122,9 +122,7 @@ fn run_worker(
 
     // Activation succeeded: report readiness and the parameter model before
     // the first audio block. The parent waits for both.
-    let mut ready = [0_u8; READY_BYTES];
-    ready[0] = b'R';
-    ready[1..].copy_from_slice(&PluginTiming::default().encode());
+    let ready = encode_worker_ready(PluginTiming::default());
     output
         .write_all(&ready)
         .map_err(|e| format!("LV2 worker readiness: {e}"))?;
@@ -136,6 +134,7 @@ fn run_worker(
 
     let mut encoded_audio = [0_u8; AUDIO_BYTES];
     let mut midi_packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
+    let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
     let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
     let mut reply = Vec::with_capacity(1 + AUDIO_BYTES + 64);
 
@@ -152,18 +151,22 @@ fn run_worker(
                 break;
             }
             let (left, right) = decode_audio(&encoded_audio);
-            let mut midi = Vec::new();
-            if instrument {
+            let midi_count = if instrument {
                 if !read_exact_block(&mut input, &mut midi_packet, "MIDI packet")? {
                     break;
                 }
-                for event in LiveMidiEvent::decode_packet(&midi_packet)? {
-                    midi.push(event?);
-                }
-            }
+                LiveMidiEvent::decode_packet_into(&midi_packet, &mut midi_events)?
+            } else {
+                0
+            };
             crate::stream_params::read_events(opcode, &mut input, &mut param_events)?;
-            let (out_left, out_right) =
-                instance.process(&left, &right, transport, &midi, &param_events);
+            let (out_left, out_right) = instance.process(
+                &left,
+                &right,
+                transport,
+                &midi_events[..midi_count],
+                &param_events,
+            )?;
             encode_audio(&out_left, &out_right, &mut encoded_audio);
             let refresh = opcode & OPCODE_REFRESH != 0;
             let changed = instance.changed_params();

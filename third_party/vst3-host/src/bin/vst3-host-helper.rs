@@ -21,8 +21,11 @@ use std::sync::{Arc, Mutex};
 
 use vst3_host::{
     audio::AudioBuffers,
-    process_isolation::{HostCommand, HostResponse, ProtocolChannel},
-    Plugin, Vst3Host,
+    process_isolation::{
+        HostCommand, HostResponse, ProtocolChannel, PROCESS_ISOLATION_CAPABILITIES,
+        PROCESS_ISOLATION_PROTOCOL_VERSION,
+    },
+    Error, Plugin, Vst3Host,
 };
 
 /// Loaded plugin shared between the command worker and (on macOS) the UI main thread.
@@ -51,9 +54,15 @@ fn main() {
         let mut protocol = protocol;
         let stdin = io::stdin();
         let mut sample_rate = 44100.0;
+        let mut negotiated = false;
         for line in stdin.lock().lines() {
             let Some(command) = parse_line(line, &mut protocol) else {
                 continue;
+            };
+            let command = match gate_command(command, &mut negotiated, &mut protocol) {
+                GateAction::Proceed(command) => command,
+                GateAction::Handled => continue,
+                GateAction::Exit => break,
             };
             if matches!(command, HostCommand::Shutdown) {
                 eprintln!("Shutting down helper process");
@@ -62,6 +71,79 @@ fn main() {
             let response = handle(command, &plugin, &mut sample_rate);
             respond(&mut protocol, &response);
         }
+    }
+}
+
+/// Outcome of the mandatory protocol handshake gate before any plugin command.
+enum GateAction {
+    /// Negotiated protocol is active; dispatch this command.
+    Proceed(HostCommand),
+    /// A handshake reply was already written.
+    Handled,
+    /// Reject/exit without processing any plugin command.
+    Exit,
+}
+
+/// Validate a host handshake request against this helper's version and capabilities.
+fn validate_hello(
+    protocol_version: u32,
+    required_capabilities: u32,
+) -> Result<HostResponse, String> {
+    if protocol_version != PROCESS_ISOLATION_PROTOCOL_VERSION {
+        return Err(format!(
+            "VST3 helper protocol mismatch: host requested version {protocol_version}, helper speaks version {PROCESS_ISOLATION_PROTOCOL_VERSION}"
+        ));
+    }
+    let missing = required_capabilities & !PROCESS_ISOLATION_CAPABILITIES;
+    if missing != 0 {
+        return Err(format!(
+            "VST3 helper protocol mismatch: host requires unsupported capabilities {missing:#x}"
+        ));
+    }
+    Ok(HostResponse::Hello {
+        protocol_version: PROCESS_ISOLATION_PROTOCOL_VERSION,
+        capabilities: PROCESS_ISOLATION_CAPABILITIES,
+    })
+}
+
+/// Require a versioned handshake before dispatching any command.
+///
+/// A legacy host sends `LoadPlugin` (or another command) without a handshake. Reply with an
+/// ordinary `HostResponse::Error` that every old host can parse, then exit: deterministic
+/// rejection rather than trying to execute an unnegotiated command or timing out.
+fn gate_command(
+    command: HostCommand,
+    negotiated: &mut bool,
+    protocol: &mut ProtocolChannel,
+) -> GateAction {
+    match command {
+        HostCommand::Hello {
+            protocol_version,
+            required_capabilities,
+        } => match validate_hello(protocol_version, required_capabilities) {
+            Ok(response) => {
+                *negotiated = true;
+                respond(protocol, &response);
+                GateAction::Handled
+            }
+            Err(message) => {
+                respond(protocol, &HostResponse::Error { message });
+                GateAction::Exit
+            }
+        },
+        HostCommand::Shutdown if !*negotiated => GateAction::Exit,
+        _ if !*negotiated => {
+            respond(
+                protocol,
+                &HostResponse::Error {
+                    message: format!(
+                        "VST3 helper protocol mismatch: missing version {PROCESS_ISOLATION_PROTOCOL_VERSION} handshake from legacy or incompatible host"
+                    ),
+                },
+            );
+            GateAction::Exit
+        }
+        other => GateAction::Proceed(other),
     }
 }
 
@@ -98,9 +180,59 @@ fn respond(protocol: &mut ProtocolChannel, response: &HostResponse) {
     }
 }
 
-fn err<E: std::fmt::Display>(prefix: &str, e: E) -> HostResponse {
-    HostResponse::Error {
-        message: format!("{prefix}: {e}"),
+fn err(prefix: &str, error: Error) -> HostResponse {
+    match error {
+        Error::MidiPanicPending {
+            required,
+            available,
+        } => HostResponse::MidiPanicPending {
+            required,
+            available,
+        },
+        Error::InputQueueRejected => HostResponse::InputQueueRejected,
+        Error::MappingBatchTooLarge => HostResponse::MappingBatchTooLarge,
+        Error::MidiPanicBacklogFull => HostResponse::MidiPanicBacklogFull,
+        Error::MidiVoiceLimitExceeded => HostResponse::MidiVoiceLimitExceeded,
+        error => HostResponse::Error {
+            message: format!("{prefix}: {error}"),
+        },
+    }
+}
+
+/// Wrap a MIDI panic or flush failure with the helper's authoritative pending-panic latch.
+fn panic_error_response(
+    plugin: &Plugin,
+    prefix: &str,
+    error: Error,
+) -> HostResponse {
+    HostResponse::MidiPanicError {
+        response: Box::new(err(prefix, error)),
+        pending_midi_panic: plugin.has_pending_midi_panic(),
+    }
+}
+
+/// Build a live Process/ProcessBuses preflight error carrying the helper's authoritative
+/// pending-panic latch when a plugin is loaded. Without a live loaded plugin the status is
+/// unknown and a generic error is returned (the host preserves any existing latch).
+fn live_preflight_error(
+    plugin: &SharedPlugin,
+    message: String,
+    process_buses: bool,
+) -> HostResponse {
+    let pending = plugin
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|p| p.has_pending_midi_panic()));
+    match (process_buses, pending) {
+        (true, Some(pending_midi_panic)) => HostResponse::ProcessBusesError {
+            message,
+            pending_midi_panic,
+        },
+        (false, Some(pending_midi_panic)) => HostResponse::ProcessError {
+            message,
+            pending_midi_panic,
+        },
+        _ => HostResponse::Error { message },
     }
 }
 
@@ -132,6 +264,13 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
     }
 
     match command {
+        HostCommand::Hello {
+            protocol_version,
+            required_capabilities,
+        } => match validate_hello(protocol_version, required_capabilities) {
+            Ok(response) => response,
+            Err(message) => HostResponse::Error { message },
+        },
         HostCommand::MidiControllerAssignments { direction } => {
             with(plugin, |p| match p.midi_controller_assignments(direction) {
                 Ok(assignments) => HostResponse::MidiControllerAssignments { assignments },
@@ -356,8 +495,16 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             Ok(()) => HostResponse::Success {
                 message: "MIDI panic queued".to_string(),
             },
-            Err(e) => err("MidiPanic", e),
+            Err(e) => panic_error_response(p, "MidiPanic", e),
         }),
+        HostCommand::FlushPendingMidiPanic => {
+            with(plugin, |p| match p.flush_pending_midi_panic() {
+                Ok(()) => HostResponse::Success {
+                    message: "pending MIDI panic flushed".to_string(),
+                },
+                Err(e) => panic_error_response(p, "FlushPendingMidiPanic", e),
+            })
+        }
         HostCommand::SetBusActive {
             media_type,
             direction,
@@ -502,6 +649,13 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             })
         }
         HostCommand::Process { inputs, frames } => {
+            if inputs.len() > 256 || frames as usize > (1 << 20) {
+                return live_preflight_error(
+                    plugin,
+                    "Process: block shape exceeds wire limits".to_string(),
+                    false,
+                );
+            }
             let sr = *sample_rate;
             with(plugin, |p| {
                 // Live channel count (sums getBusInfo across output buses), so a negotiated
@@ -517,8 +671,12 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                     Ok(()) => HostResponse::AudioOutput {
                         outputs: buffers.outputs,
                         output_events: p.take_output_events(),
+                        pending_midi_panic: p.has_pending_midi_panic(),
                     },
-                    Err(e) => err("Process", e),
+                    Err(e) => HostResponse::ProcessError {
+                        message: format!("Process: {e}"),
+                        pending_midi_panic: p.has_pending_midi_panic(),
+                    },
                 }
             })
         }
@@ -532,9 +690,11 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                 || frames as usize > (1 << 20)
                 || outputs.iter().any(|bus| bus.channel_count > 256)
             {
-                return HostResponse::Error {
-                    message: "ProcessBuses: bus shape exceeds wire limits".to_string(),
-                };
+                return live_preflight_error(
+                    plugin,
+                    "ProcessBuses: bus shape exceeds wire limits".to_string(),
+                    true,
+                );
             }
             let sr = *sample_rate;
             with(plugin, |p| {
@@ -557,8 +717,12 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                     Ok(()) => HostResponse::BusAudioOutput {
                         outputs: buffers.outputs,
                         output_events: p.take_output_events(),
+                        pending_midi_panic: p.has_pending_midi_panic(),
                     },
-                    Err(e) => err("ProcessBuses", e),
+                    Err(e) => HostResponse::ProcessBusesError {
+                        message: format!("ProcessBuses: {e}"),
+                        pending_midi_panic: p.has_pending_midi_panic(),
+                    },
                 }
             })
         }
@@ -710,9 +874,18 @@ mod macos {
             std::thread::spawn(move || {
                 let stdin = io::stdin();
                 let mut sample_rate = 44100.0;
+                let mut negotiated = false;
                 for line in stdin.lock().lines() {
                     let Some(command) = parse_line(line, &mut protocol) else {
                         continue;
+                    };
+                    let command = match gate_command(command, &mut negotiated, &mut protocol) {
+                        GateAction::Proceed(command) => command,
+                        GateAction::Handled => continue,
+                        GateAction::Exit => {
+                            let _ = shutdown_tx.send(());
+                            break;
+                        }
                     };
                     if matches!(command, HostCommand::Shutdown) {
                         eprintln!("Shutting down helper process");
@@ -900,6 +1073,78 @@ mod macos {
         }
         if let Some(w) = window {
             w.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hello_validates_version_and_required_capabilities() {
+        match validate_hello(
+            PROCESS_ISOLATION_PROTOCOL_VERSION,
+            PROCESS_ISOLATION_CAPABILITIES,
+        )
+        .expect("matching hello")
+        {
+            HostResponse::Hello {
+                protocol_version,
+                capabilities,
+            } => {
+                assert_eq!(protocol_version, PROCESS_ISOLATION_PROTOCOL_VERSION);
+                assert_eq!(capabilities, PROCESS_ISOLATION_CAPABILITIES);
+            }
+            other => panic!("expected Hello reply, got {other:?}"),
+        }
+        let wrong_version = validate_hello(PROCESS_ISOLATION_PROTOCOL_VERSION + 1, 0)
+            .expect_err("version mismatch");
+        assert!(wrong_version.contains("protocol mismatch"));
+        let missing = validate_hello(
+            PROCESS_ISOLATION_PROTOCOL_VERSION,
+            PROCESS_ISOLATION_CAPABILITIES | (1 << 31),
+        )
+        .expect_err("capability mismatch");
+        assert!(missing.contains("capabilities"));
+    }
+
+    #[test]
+    fn typed_queue_errors_survive_helper_error_mapping() {
+        match err(
+            "MidiPanic",
+            Error::MidiPanicPending {
+                required: 2050,
+                available: 1096,
+            },
+        ) {
+            HostResponse::MidiPanicPending {
+                required,
+                available,
+            } => assert_eq!((required, available), (2050, 1096)),
+            other => panic!("typed panic error flattened: {other:?}"),
+        }
+        assert!(matches!(
+            err("FlushPendingMidiPanic", Error::InputQueueRejected),
+            HostResponse::InputQueueRejected
+        ));
+        assert!(matches!(
+            err("SendMidiControllerAt", Error::MappingBatchTooLarge),
+            HostResponse::MappingBatchTooLarge
+        ));
+        assert!(matches!(
+            err("NoteOn", Error::MidiVoiceLimitExceeded),
+            HostResponse::MidiVoiceLimitExceeded
+        ));
+        assert!(matches!(
+            err("MidiPanic", Error::MidiPanicBacklogFull),
+            HostResponse::MidiPanicBacklogFull
+        ));
+        match err("MidiPanic", Error::Other("legacy detail".into())) {
+            HostResponse::Error { message } => {
+                assert_eq!(message, "MidiPanic: legacy detail");
+            }
+            other => panic!("generic error changed shape: {other:?}"),
         }
     }
 }

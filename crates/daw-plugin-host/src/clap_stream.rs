@@ -3,11 +3,13 @@
 //!
 //! Wire protocol on stdin/stdout (little-endian):
 //!   parent -> child: `opcode:u8`, 128-frame interleaved stereo f32 audio,
-//!                    then for instruments `count:u8` + 64 x (offset,data1,data2,channel/kind)
+//!                    then for instruments `count:u8` + up to 255 x
+//!                    (offset,data1,data2,channel/kind)
 //!   child -> parent: `status:u8`, 128-frame interleaved stereo f32 audio,
 //!                    then if status bit 0 is set `len:u32` + native state bytes
-//!   startup: child writes b"R" + reported latency u32 + tail u32 before blocks,
-//!            then the parameter list (see `daw_engine::plugin_params`).
+//!   startup: child writes the versioned worker handshake (magic, protocol
+//!            version, reported latency u32, tail u32) before blocks, then the
+//!            parameter list (see `daw_engine::plugin_params`).
 //!   opcode bit 1: a parameter event packet follows; bit 2: report moved values.
 //!   status bit 2: a parameter value report follows the audio (and state).
 //!   Editor commands, control packets and notices: `daw_engine::plugin_editor`.
@@ -44,14 +46,15 @@ use clap_sys::{
     plugin::clap_plugin,
 };
 use daw_engine::live_plugin::{
-    LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming,
+    LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming,
+    encode_worker_ready,
 };
 use daw_engine::plugin_editor::{
     EditorCommand, OPCODE_COMMAND, OPCODE_CONTROL, OPCODE_SIDECHAIN, STATUS_CONTROL,
     STATUS_NOTICES, encode_notices,
 };
 use daw_engine::plugin_params::{
-    OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
+    LIVE_PARAM_CAPACITY, OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
 };
 use std::os::fd::AsFd;
 use std::{
@@ -67,7 +70,12 @@ use std::{
 pub const STREAM_BLOCK: usize = 128;
 const CHANNELS: usize = 2;
 const BYTES: usize = STREAM_BLOCK * CHANNELS * 4;
-const READY_BYTES: usize = 9;
+/// One raw-MIDI panic expands to 16 channels x 3 controllers (64, 123, 120).
+const CLAP_RAW_PANIC_EVENTS: usize = 16 * 3;
+/// Preallocate the worst-case input event list for a full MIDI/parameter
+/// packet so the audio thread never grows it while processing a block.
+const CLAP_INPUT_EVENT_CAPACITY: usize =
+    LIVE_MIDI_CAPACITY * CLAP_RAW_PANIC_EVENTS + LIVE_PARAM_CAPACITY;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 
@@ -666,9 +674,7 @@ fn run_mode(
                 {
                     let stdout = io::stdout();
                     let mut output = stdout.lock();
-                    let mut ready = [0_u8; READY_BYTES];
-                    ready[0] = b'R';
-                    ready[1..].copy_from_slice(&timing.encode());
+                    let ready = encode_worker_ready(timing);
                     output
                         .write_all(&ready)
                         .map_err(|e| format!("CLAP worker readiness: {e}"))?;
@@ -969,7 +975,11 @@ fn audio_loop(
     let mut input_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
     let mut sidechain_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
     let mut output_buf = [[0.0_f32; STREAM_BLOCK]; CHANNELS];
-    let mut in_events = EventBuffer::with_capacity(256);
+    let mut in_events = EventBuffer::with_capacity(if instrument {
+        CLAP_INPUT_EVENT_CAPACITY
+    } else {
+        LIVE_PARAM_CAPACITY
+    });
     let mut out_events = EventBuffer::new();
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -978,7 +988,8 @@ fn audio_loop(
     let mut encoded = [0_u8; BYTES];
     let mut key_encoded = [0_u8; BYTES];
     let mut midi_bytes = [0_u8; LIVE_MIDI_PACKET_BYTES];
-    let mut param_events = Vec::with_capacity(daw_engine::plugin_params::LIVE_PARAM_CAPACITY);
+    let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+    let mut param_events = Vec::with_capacity(LIVE_PARAM_CAPACITY);
     let mut touched = Vec::new();
     let mut gestures = Vec::new();
     let mut reply = Vec::with_capacity(BYTES + 64);
@@ -1165,8 +1176,10 @@ fn audio_loop(
             out_events.clear();
             touched.clear();
             if instrument {
-                for event in LiveMidiEvent::decode_packet(&job.midi_packet())? {
-                    deliver_midi(&mut in_events, event?, raw_midi);
+                let count =
+                    LiveMidiEvent::decode_packet_into(&job.midi_packet(), &mut midi_events)?;
+                for event in &midi_events[..count] {
+                    deliver_midi(&mut in_events, *event, raw_midi);
                 }
             }
             let packet = job.param_packet();
@@ -1423,8 +1436,9 @@ fn audio_loop(
                 input
                     .read_exact(&mut midi_bytes)
                     .map_err(|e| format!("Read live instrument note packet: {e}"))?;
-                for event in LiveMidiEvent::decode_packet(&midi_bytes)? {
-                    deliver_midi(&mut in_events, event?, raw_midi);
+                let count = LiveMidiEvent::decode_packet_into(&midi_bytes, &mut midi_events)?;
+                for event in &midi_events[..count] {
+                    deliver_midi(&mut in_events, *event, raw_midi);
                 }
             }
             crate::stream_params::read_events(opcode, &mut input, &mut param_events)?;
@@ -1760,7 +1774,21 @@ mod tests {
         assert_eq!(STREAM_BLOCK, 128);
         assert_eq!(BYTES, 1024);
         assert!(STREAM_BLOCK.is_power_of_two());
-        assert_eq!(READY_BYTES, 9);
+        let ready = encode_worker_ready(PluginTiming {
+            latency: 5,
+            tail: 6,
+        });
+        assert_eq!(
+            daw_engine::live_plugin::decode_worker_ready(&ready),
+            Ok(PluginTiming {
+                latency: 5,
+                tail: 6
+            })
+        );
+        assert_eq!(
+            CLAP_INPUT_EVENT_CAPACITY,
+            LIVE_MIDI_CAPACITY * 48 + LIVE_PARAM_CAPACITY
+        );
         assert_eq!(STATE_SAVED & STATE_FAILED, 0);
     }
 }

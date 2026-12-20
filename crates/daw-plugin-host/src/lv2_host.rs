@@ -7,7 +7,7 @@
 //! the supervised child, so a crashing bundle can only fail its own worker.
 use crate::lv2_state::{self, PathFeatures, StateDir, StateEntry};
 use crate::lv2_sys as sys;
-use daw_engine::live_plugin::{LIVE_BLOCK, LiveMidiEvent, PluginTransport};
+use daw_engine::live_plugin::{LIVE_BLOCK, LIVE_MIDI_CAPACITY, LiveMidiEvent, PluginTransport};
 use daw_engine::plugin_params::{PluginParamInfo, flags as param_flags};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -17,9 +17,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const LV2_BLOCK: usize = LIVE_BLOCK;
-/// One atom port's storage. Large enough for 64 MIDI events plus a transport
-/// object, and bounded so a plug-in cannot make the host allocate per block.
-pub const ATOM_BYTES: usize = 64 * 1024;
+/// One global panic becomes a channel-mode message on each of 16 channels.
+const PANIC_MIDI_EVENTS: usize = 16;
+/// LV2 atom bodies are padded to 8 bytes; every MIDI message fits in 3.
+const ATOM_BODY_PAD: usize = 8;
+/// `LV2_Atom_Event` header plus the padded 3-byte MIDI body.
+const ATOM_MIDI_EVENT_BYTES: usize = std::mem::size_of::<sys::LV2_Atom_Event>() + ATOM_BODY_PAD;
+/// Transport object body: blank id + position type (8 bytes), then four
+/// key/context/size/type/value properties with 8-byte padded values.
+const ATOM_TRANSPORT_PROPERTIES: usize = 4;
+const ATOM_TRANSPORT_OBJECT_BYTES: usize = 8 + ATOM_TRANSPORT_PROPERTIES * (16 + ATOM_BODY_PAD);
+const ATOM_TRANSPORT_EVENT_BYTES: usize =
+    std::mem::size_of::<sys::LV2_Atom_Event>() + ATOM_TRANSPORT_OBJECT_BYTES;
+/// A full protocol packet can expand every event to 16 raw MIDI messages.
+const ATOM_MAX_EXPANDED_EVENTS: usize = LIVE_MIDI_CAPACITY * PANIC_MIDI_EVENTS;
+const ATOM_MAX_INPUT_BYTES: usize = std::mem::size_of::<sys::LV2_Atom_Sequence>()
+    + ATOM_TRANSPORT_EVENT_BYTES
+    + ATOM_MAX_EXPANDED_EVENTS * ATOM_MIDI_EVENT_BYTES;
+/// One atom port's storage: enough for the worst-case expansion of a full
+/// 255-event protocol packet plus the transport object, and bounded so a
+/// plug-in cannot make the host allocate per block.
+pub const ATOM_BYTES: usize = 128 * 1024;
+const _: () = assert!(
+    ATOM_BYTES >= ATOM_MAX_INPUT_BYTES,
+    "LV2 atom storage must hold the maximum protocol packet expansion"
+);
 const WORK_QUEUE: usize = 64;
 const WORK_MESSAGE_BYTES: usize = 8 * 1024;
 
@@ -1406,61 +1428,84 @@ impl Lv2Instance {
         changed
     }
 
-    fn build_atom_sequence(&mut self, transport: PluginTransport, midi: &[LiveMidiEvent]) {
+    fn build_atom_sequence(
+        &mut self,
+        transport: PluginTransport,
+        midi: &[LiveMidiEvent],
+    ) -> Result<(), String> {
         let uris = self.uris;
         let Some(atom) = self.atom_inputs.first_mut() else {
-            return;
+            return Ok(());
         };
         atom.clear(uris.sequence);
-        let mut body = Vec::with_capacity(120);
+        // Fixed stack storage: no allocation on the processing path.
+        let mut body = [0_u8; ATOM_TRANSPORT_OBJECT_BYTES];
         // LV2_Atom_Object_Body: id (0 = blank) and the object type.
-        body.extend_from_slice(&0u32.to_le_bytes());
-        body.extend_from_slice(&uris.position.to_le_bytes());
-        let mut property = |key: u32, type_: u32, value: &[u8]| {
-            body.extend_from_slice(&key.to_le_bytes());
-            body.extend_from_slice(&0u32.to_le_bytes());
-            body.extend_from_slice(&(value.len() as u32).to_le_bytes());
-            body.extend_from_slice(&type_.to_le_bytes());
-            body.extend_from_slice(value);
-            let pad = (8 - value.len() % 8) % 8;
-            body.extend(std::iter::repeat_n(0_u8, pad));
+        body[0..4].copy_from_slice(&0u32.to_le_bytes());
+        body[4..8].copy_from_slice(&uris.position.to_le_bytes());
+        let mut at = 8usize;
+        let mut property = |key: u32, type_: u32, value: &[u8]| -> Result<(), String> {
+            let padded = (value.len() + 7) & !7;
+            let end = at
+                .checked_add(16 + padded)
+                .ok_or_else(|| "LV2 transport atom size overflow".to_string())?;
+            if end > body.len() {
+                return Err("LV2 transport atom exceeds its fixed capacity".into());
+            }
+            body[at..at + 4].copy_from_slice(&key.to_le_bytes());
+            body[at + 4..at + 8].copy_from_slice(&0u32.to_le_bytes());
+            body[at + 8..at + 12].copy_from_slice(&(value.len() as u32).to_le_bytes());
+            body[at + 12..at + 16].copy_from_slice(&type_.to_le_bytes());
+            body[at + 16..at + 16 + value.len()].copy_from_slice(value);
+            at = end;
+            Ok(())
         };
         property(
             uris.bpm,
             uris.float,
             &(transport.tempo as f32).to_le_bytes(),
-        );
+        )?;
         property(
             uris.bar,
             uris.long,
             &i64::from(transport.bar_number).to_le_bytes(),
-        );
+        )?;
         property(
             uris.beat,
             uris.float,
             &((transport.song_pos_beats - transport.bar_start_beats).max(0.0) as f32).to_le_bytes(),
-        );
+        )?;
         property(
             uris.speed,
             uris.float,
             &(if transport.playing() { 1.0_f32 } else { 0.0 }).to_le_bytes(),
-        );
-        let _ = atom.push_event(0, uris.object, &body);
+        )?;
+        if at != ATOM_TRANSPORT_OBJECT_BYTES {
+            return Err("LV2 transport atom size drifted from its capacity constants".into());
+        }
+        if !atom.push_event(0, uris.object, &body) {
+            return Err("LV2 input atom sequence capacity exceeded".into());
+        }
         for message in midi {
             if message.kind == 2 {
                 // Global panic: silence every channel.
                 for channel in 0..16 {
                     let bytes = [0xB0 | channel, 123, 0];
-                    let _ = atom.push_event(i64::from(message.offset), uris.midi, &bytes);
+                    if !atom.push_event(i64::from(message.offset), uris.midi, &bytes) {
+                        return Err("LV2 input MIDI atom sequence capacity exceeded".into());
+                    }
                 }
                 continue;
             }
-            let bytes = midi_bytes(*message);
-            if bytes.is_empty() {
+            let (bytes, len) = midi_bytes(*message);
+            if len == 0 {
                 continue;
             }
-            let _ = atom.push_event(i64::from(message.offset), uris.midi, &bytes);
+            if !atom.push_event(i64::from(message.offset), uris.midi, &bytes[..len]) {
+                return Err("LV2 input MIDI atom sequence capacity exceeded".into());
+            }
         }
+        Ok(())
     }
 
     pub fn process(
@@ -1470,7 +1515,7 @@ impl Lv2Instance {
         transport: PluginTransport,
         midi: &[LiveMidiEvent],
         param_events: &[daw_engine::plugin_params::LiveParamEvent],
-    ) -> ([f32; LV2_BLOCK], [f32; LV2_BLOCK]) {
+    ) -> Result<([f32; LV2_BLOCK], [f32; LV2_BLOCK]), String> {
         for event in param_events {
             self.set_param(event.id, event.value);
         }
@@ -1495,7 +1540,7 @@ impl Lv2Instance {
         for buffer in &mut self.audio_outputs {
             buffer.fill(0.0);
         }
-        self.build_atom_sequence(transport, midi);
+        self.build_atom_sequence(transport, midi)?;
         for port in &mut self.atom_outputs {
             port.offer_capacity(self.uris.chunk);
         }
@@ -1550,7 +1595,7 @@ impl Lv2Instance {
                 );
             }
         }
-        (out_l, out_r)
+        Ok((out_l, out_r))
     }
 
     pub fn save_state(&self) -> Result<Vec<u8>, String> {
@@ -1603,18 +1648,27 @@ impl Drop for Lv2Instance {
     }
 }
 
-fn midi_bytes(message: LiveMidiEvent) -> Vec<u8> {
+fn midi_bytes(message: LiveMidiEvent) -> ([u8; 3], usize) {
     let channel = message.channel & 0x0F;
     match message.kind {
-        0 => vec![0x80 | channel, message.note & 0x7F, 0],
-        1 => vec![0x90 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        3 => vec![0xB0 | channel, 64, message.velocity & 0x7F],
-        4 => vec![0xE0 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        6 => vec![0xB0 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        7 => vec![0xD0 | channel, message.velocity & 0x7F],
+        0 => ([0x80 | channel, message.note & 0x7F, 0], 3),
+        1 => (
+            [0x90 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        3 => ([0xB0 | channel, 64, message.velocity & 0x7F], 3),
+        4 => (
+            [0xE0 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        6 => (
+            [0xB0 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        7 => ([0xD0 | channel, message.velocity & 0x7F, 0], 2),
         // Channel panic: all notes off. Global panic is expanded by the caller.
-        2 | 5 => vec![0xB0 | channel, 123, 0],
-        _ => Vec::new(),
+        2 | 5 => ([0xB0 | channel, 123, 0], 3),
+        _ => ([0; 3], 0),
     }
 }
 
@@ -1688,4 +1742,33 @@ unsafe extern "C" fn state_retrieve(
         unsafe { *flags = entry.flags };
     }
     entry.value.as_ptr().cast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atom_storage_holds_the_maximum_protocol_packet_expansion() {
+        assert_eq!(ATOM_MIDI_EVENT_BYTES, 24);
+        assert_eq!(ATOM_TRANSPORT_OBJECT_BYTES, 104);
+        assert_eq!(ATOM_MAX_EXPANDED_EVENTS, LIVE_MIDI_CAPACITY * 16);
+        let mut atom = AtomPort::new();
+        atom.clear(0);
+        let body = [0_u8; ATOM_TRANSPORT_OBJECT_BYTES];
+        assert!(atom.push_event(0, 1, &body));
+        for index in 0..ATOM_MAX_EXPANDED_EVENTS {
+            assert!(
+                atom.push_event(0, 2, &[0xB0, 123, 0]),
+                "maximum expansion overflowed at event {index}"
+            );
+        }
+        let mut extra = 0usize;
+        while atom.push_event(0, 2, &[0xB0, 123, 0]) {
+            extra += 1;
+            assert!(extra < ATOM_BYTES, "push_event never enforced capacity");
+        }
+        assert!(extra > 0, "fixed storage unexpectedly had no spare bytes");
+        assert!(!atom.push_event(0, 2, &[0xB0, 123, 0]));
+    }
 }

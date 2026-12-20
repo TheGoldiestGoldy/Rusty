@@ -42,8 +42,8 @@ fn write_live_block(input: &mut std::process::ChildStdin, bytes: &[u8], timeout:
 /// Read an entire audio block with one absolute deadline. A plugin might
 /// write only some bytes and freeze: poll+read_exact would wait forever.
 /// The stdout pipe must be nonblocking before calling this function.
-fn read_live_block(
-    output: &mut std::process::ChildStdout,
+fn read_live_block<R: Read + AsRawFd>(
+    output: &mut R,
     bytes: &mut [u8],
     timeout: Duration,
 ) -> bool {
@@ -83,7 +83,7 @@ use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
     LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
-    live_plugin_pair,
+    live_plugin_pair, validate_worker_ready_magic, validate_worker_ready_version,
 };
 use daw_engine::plugin_editor::{
     EditorFailure, EditorState, MAX_TITLE_BYTES, OPCODE_COMMAND, OPCODE_CONTROL,
@@ -94,6 +94,31 @@ use daw_engine::plugin_params::{
     LIVE_PARAM_PACKET_BYTES, MAX_PARAM_LIST_BYTES, MAX_PARAM_REPORT_BYTES, OPCODE_PARAMS,
     OPCODE_REFRESH, STATUS_PARAMS, decode_param_list, decode_param_report, encode_param_events,
 };
+
+/// Read the worker's versioned startup handshake in stages: marker, protocol
+/// version, then timing. A legacy or mismatched worker is rejected before
+/// its timing or any later payload is interpreted and before the app writes
+/// a single audio or control byte.
+fn read_live_worker_ready<R: Read + AsRawFd>(
+    output: &mut R,
+    timeout: Duration,
+) -> Result<PluginTiming, String> {
+    let mut magic = [0_u8; 4];
+    if !read_live_block(output, &mut magic, timeout) {
+        return Err("worker closed before its protocol handshake".into());
+    }
+    validate_worker_ready_magic(&magic)?;
+    let mut version = [0_u8; 4];
+    if !read_live_block(output, &mut version, timeout) {
+        return Err("worker handshake is missing its protocol version".into());
+    }
+    validate_worker_ready_version(&version)?;
+    let mut timing = [0_u8; 8];
+    if !read_live_block(output, &mut timing, timeout) {
+        return Err("worker handshake is missing its timing header".into());
+    }
+    Ok(PluginTiming::decode(timing))
+}
 
 /// A timing trailer belongs to the audio block immediately before it.
 fn read_plugin_timing(
@@ -716,19 +741,19 @@ fn prepare_live_plugin_with_transport(
                 + MAX_TITLE_BYTES];
             // Every mode now waits for readiness. It proves the plugin loaded,
             // and carries plugin-reported latency into the parent's PDC sum.
-            let mut ready = [0_u8; 9];
-            if !read_live_block(&mut output, &mut ready, Duration::from_millis(2_500))
-                || ready[0] != b'R'
+            let mut timing = match read_live_worker_ready(&mut output, Duration::from_millis(2_500))
             {
-                eprintln!("Live CLAP/VST3 worker did not report successful activation");
-                if let Some(reason) = signal_exit_during_activation(&mut child) {
-                    let _ = bridge_failure.set(reason);
+                Ok(timing) => timing,
+                Err(error) => {
+                    eprintln!("Live CLAP/VST3/LV2 worker rejected during activation: {error}");
+                    if let Some(reason) = signal_exit_during_activation(&mut child) {
+                        let _ = bridge_failure.set(reason);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return;
                 }
-                let _ = child.kill();
-                let _ = child.wait();
-                return;
-            }
-            let mut timing = PluginTiming::decode(ready[1..].try_into().unwrap());
+            };
             worker.control().set_reported_latency(timing.latency, timing.tail);
             let resolved_class = if is_vst3 {
                 let mut uid = [0_u8; 32];
@@ -1344,6 +1369,62 @@ mod live_clap_tests {
                     sidechain: None,
 };
         assert!(prepare_live_clap(&config, 44_100).is_err());
+    }
+
+    #[test]
+    fn worker_handshake_rejects_legacy_and_mismatched_versions_before_writing() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let timeout = Duration::from_secs(1);
+
+        // Legacy unversioned readiness: b"R" + latency + tail (9 bytes).
+        let (mut parent, mut worker) = UnixStream::pair().unwrap();
+        let mut legacy = [0_u8; 9];
+        legacy[0] = b'R';
+        legacy[1..].copy_from_slice(
+            &PluginTiming {
+                latency: 10,
+                tail: 20,
+            }
+            .encode(),
+        );
+        worker.write_all(&legacy).unwrap();
+        let error = read_live_worker_ready(&mut parent, timeout).unwrap_err();
+        assert!(error.contains("protocol marker mismatch"), "{error}");
+        assert!(error.contains("legacy or incompatible worker"), "{error}");
+        worker.set_nonblocking(true).unwrap();
+        let mut probe = [0_u8; 1];
+        assert!(
+            matches!(std::io::Read::read(&mut worker, &mut probe), Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock),
+            "app wrote to a rejected legacy worker"
+        );
+
+        // Same magic with an incompatible protocol version.
+        let (mut parent, mut worker) = UnixStream::pair().unwrap();
+        let mut wrong = daw_engine::live_plugin::encode_worker_ready(PluginTiming::default());
+        wrong[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        worker.write_all(&wrong[..8]).unwrap();
+        let error = read_live_worker_ready(&mut parent, timeout).unwrap_err();
+        assert!(error.contains("version 3"), "{error}");
+        assert!(error.contains("required version 4"), "{error}");
+        worker.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(std::io::Read::read(&mut worker, &mut probe), Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock),
+            "app wrote to a version-mismatched worker"
+        );
+
+        // Matching version: the staged reader decodes the timing.
+        let (mut parent, mut worker) = UnixStream::pair().unwrap();
+        let timing = PluginTiming {
+            latency: 17,
+            tail: 4096,
+        };
+        worker
+            .write_all(&daw_engine::live_plugin::encode_worker_ready(timing))
+            .unwrap();
+        assert_eq!(read_live_worker_ready(&mut parent, timeout), Ok(timing));
     }
 
     /// Compile the in-tree LV2 fixture bundle with the system compiler. `None`

@@ -444,10 +444,15 @@ impl Studio {
 
     fn mixer_editor(&mut self, ui: &mut egui::Ui) {
         let sections_open = self.mixer_sections_open;
+        let mut open_master_inserts = false;
         ui.horizontal(|ui| {
             eg_heading(ui, "MIXER", eg_display(14.0), EG_PHOSPHOR);
-            ui.label(egui::RichText::new("M · STRIPS / ROUTING").font(eg_mono(9.0)).color(EG_ASH));
-            ui.add_space(10.0);
+            ui.label(egui::RichText::new("MIX → MASTER → CHANNEL").font(eg_mono(9.0)).color(EG_ASH))
+                .help("MIXER PATH", "select the MASTER strip to show its effect chain in CHANNEL. drag mastering chains onto the master strip or use the MASTER INSERTS key.");
+            if ui.small_button(eg_legend("MASTER INSERTS")).help("MASTER INSERTS",
+                "select the MASTER strip and show its insert chain in CHANNEL; drop mastering chains or effects on the master strip.").clicked() {
+                open_master_inserts = true;
+            }
             if ui.small_button(eg_legend("+ RETURN")).help("ADD RETURN",
                 "add a return track with a reverb. each channel's send knob feeds it.").clicked() {
                 self.add_return_track();
@@ -460,6 +465,10 @@ impl Studio {
                 self.mixer_sections_open = !sections_open;
             }
         });
+        if open_master_inserts {
+            self.select_master();
+            self.status = "master inserts · channel".into();
+        }
         ui.add_space(4.0);
 
         let mut changed = false;
@@ -512,6 +521,7 @@ impl Studio {
         let mut master_volume = self.project.master.volume;
         let mut master_changed = false;
         let mut master_click = false;
+        let mut open_master_chain = false;
         let mut master_drop: Option<LibraryItem> = None;
         let master_fx = self.project.master.effects.iter()
             .map(|effect| effect.kind.label().to_uppercase()).collect::<Vec<_>>();
@@ -757,6 +767,14 @@ impl Studio {
                                 if name.clicked() { master_click = true; }
                                 ui.label(egui::RichText::new("STEREO OUT")
                                     .font(eg_mono(8.5)).color(EG_ASH));
+                                if eg_key(ui, "master-strip-chain", Vec2::new(104.0, 20.0),
+                                    if master_fx.is_empty() { "+ MASTER CHAIN" } else { "MASTER CHAIN" },
+                                    master_selected, EgKeyStyle::Toggle)
+                                    .help("MASTER INSERTS", "the master effect chain before the master fader. click to show it in CHANNEL; drop a mastering chain or effect here. empty: add Clean Finish, Punch or Acoustic from library → mastering.")
+                                    .clicked()
+                                {
+                                    open_master_chain = true;
+                                }
                                 if (output_pairs > 1 || self.hardware_outputs.master.is_some())
                                     && let Some(pair) = hardware_output_picker(ui, "master-output",
                                         self.hardware_outputs.master, output_pairs, "out 1+2", output_editable)
@@ -802,12 +820,12 @@ impl Studio {
                                     .help("LOUDNESS",
                                         "live ebu r128 loudness: momentary (400 ms), short-term (3 s) and integrated since play from stop.");
                                 ui.label(egui::RichText::new(format!(
-                                    "TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
+                                    "MIX TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
                                     .font(eg_mono(8.0)).color(EG_ASH))
-                                    .help("TRUE PEAK", "4x oversampled master peak. above 0 dbtp latches clip.");
+                                    .help("MIX TRUE PEAK", "4x estimate before audition and count-in. the clip light also checks the monitored output.");
                                 if eg_key(ui, "master-clip", Vec2::new(58.0, 12.0),
                                     "CLIP", master_clip, EgKeyStyle::Toggle)
-                                    .help("CLIP", "lit when the master reached 0 dBFS or 0 dbtp. click to clear all clip leds.")
+                                    .help("CLIP", "lit when the mix or monitored output reaches 0 dBFS or an estimated 0 dBTP. click to clear all clip leds.")
                                     .clicked()
                                 {
                                     master_clip_reset = true;
@@ -825,7 +843,7 @@ impl Studio {
                     master_drop = library_drop_on(ui, master_strip, Some(TrackKind::Master));
                 });
             });
-        if master_click { self.select_master(); }
+        if master_click || open_master_chain { self.select_master(); }
         if master_changed {
             self.project.master.volume = master_volume;
             self.dirty = true;

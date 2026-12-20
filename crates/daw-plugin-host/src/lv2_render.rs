@@ -114,9 +114,9 @@ pub fn render_effect(
             left[index] = frame.map_or(0.0, |f| f.left);
             right[index] = frame.map_or(0.0, |f| f.right);
         }
-        let (out_l, out_r) = rig
-            .0
-            .process(&left, &right, transport(cursor as u64, bpm), &[], &[]);
+        let (out_l, out_r) =
+            rig.0
+                .process(&left, &right, transport(cursor as u64, bpm), &[], &[])?;
         let n = LV2_BLOCK.min(total - cursor);
         sink.write(&out_l[..n], &out_r[..n])?;
         cursor += n;
@@ -180,7 +180,7 @@ pub fn render_midi(bundle: &Path, request: &Path, out: &Path, uri: &str) -> Resu
             transport(frame, request.bpm),
             &midi,
             &[],
-        );
+        )?;
         let n = (total - frame).min(LV2_BLOCK as u64) as usize;
         sink.write(&out_l[..n], &out_r[..n])?;
         frame += n as u64;

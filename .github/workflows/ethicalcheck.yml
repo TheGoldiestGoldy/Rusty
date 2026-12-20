@@ -1,0 +1,15 @@
+name: API security scan (disabled until this repository has an OpenAPI spec)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  api_security_scan:
+    if: ${{ false }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Explain why API scanning is disabled
+        run: echo "Enable this workflow after this repository has a reachable OpenAPI specification and a configured scanner."

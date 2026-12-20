@@ -19,7 +19,9 @@ use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 
 use crate::analysis::{AnalysisReader, AnalysisTap, analysis_tap};
 use crate::arrangement_schedule::AutomationSpan;
-use crate::beat_effects::{Bitcrusher, Chorus, Delay, Filter, Limiter, RackTempo, Saturator};
+use crate::beat_effects::{
+    AutoPan, Bitcrusher, Chorus, Delay, Filter, Flanger, Limiter, Phaser, RackTempo, Saturator,
+};
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
 use crate::params::{AutomatedGain, AutomatedLinear, EffectParams};
@@ -35,10 +37,7 @@ pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
 pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
-    param != P::GateLookahead as u16
-        && daw_core::params::effect_params(kind)
-            .iter()
-            .any(|entry| entry.0 == param)
+    daw_core::params::effect_param_supports_automation(kind, param)
 }
 
 /// Glide time of a knob change (seconds).
@@ -207,6 +206,21 @@ impl EffectRack {
                     BuiltinEffectKind::Bitcrusher => {
                         EffectUnit::Bitcrusher(Bitcrusher::new(&params.load(), sample_rate))
                     }
+                    BuiltinEffectKind::Flanger => EffectUnit::Flanger(Box::new(Flanger::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
+                    BuiltinEffectKind::Phaser => EffectUnit::Phaser(Box::new(Phaser::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
+                    BuiltinEffectKind::AutoPan => EffectUnit::AutoPan(Box::new(AutoPan::new(
+                        &params.load(),
+                        sample_rate,
+                        tempo,
+                    ))),
                     BuiltinEffectKind::Utility => {
                         EffectUnit::Utility(Box::new(Utility::new(spec, sample_rate)))
                     }
@@ -517,6 +531,9 @@ impl EffectRack {
             && let Some(unit) = self.units.iter_mut().find(|unit| unit.uid == device)
         {
             let Some(kind) = unit.unit.kind() else { return };
+            if !supports_native_effect_automation(kind, param) {
+                return;
+            }
             let Some(info) = daw_core::params::effect_param_info(kind, param) else {
                 return;
             };
@@ -537,6 +554,9 @@ impl EffectRack {
             return;
         };
         let Some(kind) = unit.unit.kind() else { return };
+        if !supports_native_effect_automation(kind, param) {
+            return;
+        }
         let Some(info) = daw_core::params::effect_param_info(kind, param) else {
             return;
         };
@@ -800,6 +820,9 @@ enum EffectUnit {
     Limiter(Box<Limiter>),
     Bitcrusher(Bitcrusher),
     Chorus(Box<Chorus>),
+    Flanger(Box<Flanger>),
+    Phaser(Box<Phaser>),
+    AutoPan(Box<AutoPan>),
     Utility(Box<Utility>),
     Spatial(SpatialUnit, u32),
     Live(Box<LivePluginEffect>),
@@ -823,6 +846,9 @@ impl EffectUnit {
             Self::Filter(filter) => filter.clear_automation(),
             Self::Bitcrusher(crusher) => crusher.clear_automation(),
             Self::Chorus(chorus) => chorus.clear_automation(),
+            Self::Flanger(unit) => unit.clear_automation(),
+            Self::Phaser(unit) => unit.clear_automation(),
+            Self::AutoPan(unit) => unit.clear_automation(),
             Self::Reverb(reverb) => reverb.clear_automation(),
             Self::Spatial(device, _) => device.clear_automation(),
             Self::Dynamics(d) => d.clear(),
@@ -853,6 +879,9 @@ impl EffectUnit {
             Self::Filter(filter) => filter.automate(param, normalized, value, frames),
             Self::Bitcrusher(crusher) => crusher.automate(param, value, frames),
             Self::Chorus(chorus) => chorus.automate(param, value, frames),
+            Self::Flanger(unit) => unit.automate(param, value, frames),
+            Self::Phaser(unit) => unit.automate(param, value, frames),
+            Self::AutoPan(unit) => unit.automate(param, value, frames),
             Self::Utility(utility) => utility.automate(param, value, frames),
             Self::Spatial(device, _) => device.set_control(param, value, frames, true),
             Self::Reverb(reverb) if param == P::Wet as u16 => reverb.automate_wet(value, frames),
@@ -883,6 +912,9 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.process(frame),
             Self::Bitcrusher(crusher) => crusher.process(frame),
             Self::Chorus(chorus) => chorus.process(frame, position),
+            Self::Flanger(unit) => unit.process(frame, position),
+            Self::Phaser(unit) => unit.process(frame, position),
+            Self::AutoPan(unit) => unit.process(frame, position),
             Self::Utility(utility) => utility.process(frame),
             Self::Spatial(device, _) => device.process(frame),
             Self::Live(plugin) => plugin.process(frame),
@@ -901,6 +933,9 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.reset(),
             Self::Bitcrusher(crusher) => crusher.reset(),
             Self::Chorus(chorus) => chorus.reset(),
+            Self::Flanger(unit) => unit.reset(),
+            Self::Phaser(unit) => unit.reset(),
+            Self::AutoPan(unit) => unit.reset(),
             Self::Utility(utility) => utility.reset(),
             Self::Spatial(device, _) => device.reset(),
             Self::Live(plugin) => plugin.reset(),
@@ -919,6 +954,9 @@ impl EffectUnit {
             Self::Limiter(limiter) => limiter.retarget(values),
             Self::Bitcrusher(crusher) => crusher.retarget(values),
             Self::Chorus(chorus) => chorus.retarget(values),
+            Self::Flanger(unit) => unit.retarget(values),
+            Self::Phaser(unit) => unit.retarget(values),
+            Self::AutoPan(unit) => unit.retarget(values),
             Self::Utility(utility) => utility.retarget(values),
             Self::Spatial(device, rate) => device.retarget(values, *rate),
             Self::Live(_) => {}
@@ -930,6 +968,7 @@ impl EffectUnit {
             Self::Saturator(_) => crate::beat_effects::SATURATOR_LATENCY,
             Self::Limiter(limiter) => limiter.latency(),
             Self::Dynamics(d) => d.latency(),
+            Self::Flanger(flanger) => flanger.latency(),
             _ => 0,
         }
     }
@@ -947,6 +986,9 @@ impl EffectUnit {
             Self::Limiter(_) => BuiltinEffectKind::Limiter,
             Self::Bitcrusher(_) => BuiltinEffectKind::Bitcrusher,
             Self::Chorus(_) => BuiltinEffectKind::Chorus,
+            Self::Flanger(_) => BuiltinEffectKind::Flanger,
+            Self::Phaser(_) => BuiltinEffectKind::Phaser,
+            Self::AutoPan(_) => BuiltinEffectKind::AutoPan,
             Self::Utility(_) => BuiltinEffectKind::Utility,
             Self::Spatial(device, _) => device.kind(),
             Self::Live(_) => return None,
@@ -966,6 +1008,9 @@ impl EffectUnit {
             Self::Limiter(_) => Some(9),
             Self::Bitcrusher(_) => Some(10),
             Self::Chorus(_) => Some(11),
+            Self::Flanger(_) => Some(22),
+            Self::Phaser(_) => Some(23),
+            Self::AutoPan(_) => Some(24),
             Self::Utility(_) => Some(12),
             Self::Spatial(device, _) => Some(device.kind_tag()),
             Self::Live(_) => None,
@@ -999,6 +1044,9 @@ impl EffectUnit {
             }
             (Self::Limiter(a), Self::Limiter(b)) => a.copy_state_from(b),
             (Self::Chorus(a), Self::Chorus(b)) => a.copy_state_from(b),
+            (Self::Flanger(a), Self::Flanger(b)) => a.copy_state_from(b),
+            (Self::Phaser(a), Self::Phaser(b)) => a.copy_state_from(b),
+            (Self::AutoPan(a), Self::AutoPan(b)) => a.copy_state_from(b),
             (Self::Bitcrusher(a), Self::Bitcrusher(b)) => {
                 a.copy_state_from(b);
                 true
@@ -2775,6 +2823,9 @@ mod tests {
             EffectUnit::Limiter(unit) => unit.automation_value(param),
             EffectUnit::Bitcrusher(unit) => unit.automation_value(param),
             EffectUnit::Chorus(unit) => unit.automation_value(param),
+            EffectUnit::Flanger(unit) => unit.automation_value(param),
+            EffectUnit::Phaser(unit) => unit.automation_value(param),
+            EffectUnit::AutoPan(unit) => unit.automation_value(param),
             EffectUnit::Utility(unit) => match usize::from(param) {
                 i if i == P::UtilityGain.index() => {
                     let amp = unit.gain.current();
@@ -2815,6 +2866,9 @@ mod tests {
             Limiter,
             Bitcrusher,
             Chorus,
+            Flanger,
+            Phaser,
+            AutoPan,
             Utility,
             Gate,
             Transient,
@@ -2849,7 +2903,7 @@ mod tests {
             };
             for info in daw_core::params::effect_param_infos(kind) {
                 let param = info.index;
-                if param == P::GateLookahead as u16 {
+                if param == P::GateLookahead as u16 || param == P::FlangerThroughZero as u16 {
                     assert!(!supports_native_effect_automation(kind, param));
                     continue;
                 }
@@ -2889,7 +2943,8 @@ mod tests {
                 );
             }
         }
-        assert_eq!(count, 69 + 10 + 2 + 8 + 23 + 4);
+        // Flanger 6 (through-zero is structural), phaser 8, auto pan 6.
+        assert_eq!(count, 69 + 10 + 2 + 8 + 23 + 4 + 6 + 8 + 6);
     }
 
     /// Rack reset during a MULTIBAND solo fade, through the registered
@@ -3235,5 +3290,49 @@ mod tests {
             unreachable!()
         };
         assert_eq!(reverb.decay.next(), 8.0);
+    }
+    #[test]
+    fn structural_native_effect_automation_is_ignored_at_runtime() {
+        let gate = BuiltinEffect::new(daw_core::BuiltinEffectKind::Gate);
+        let uid = gate.uid;
+        let info = daw_core::params::effect_param_info(
+            daw_core::BuiltinEffectKind::Gate,
+            P::GateLookahead as u16,
+        )
+        .unwrap();
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&gate), 48_000);
+        let before = automation_value(&rack, P::GateLookahead as u16);
+        let target = if (before - info.min).abs() < f32::EPSILON {
+            1.0
+        } else {
+            0.0
+        };
+        rack.automate_native_effect(uid, P::GateLookahead as u16, target, 8);
+        for _ in 0..8 {
+            rack.process(StereoFrame::default());
+        }
+        assert_eq!(
+            automation_value(&rack, P::GateLookahead as u16),
+            before,
+            "structural gate lookahead automation must be inert"
+        );
+
+        let flanger = BuiltinEffect::new(daw_core::BuiltinEffectKind::Flanger);
+        let mut rack = EffectRack::prepare(std::slice::from_ref(&flanger), 48_000);
+        rack.automate_native_effect(flanger.uid, P::FlangerThroughZero as u16, 1.0, 0);
+        rack.curve_native_parameter(
+            flanger.uid,
+            P::FlangerThroughZero as u16,
+            AutomationSpan::new(1.0, 1.0, daw_core::AutomationSegment::Linear, 1, 0),
+        );
+        assert!(rack.units[0].curves.is_empty());
+        assert!(
+            rack.process(StereoFrame {
+                left: 0.1,
+                right: -0.1
+            })
+            .left
+            .is_finite()
+        );
     }
 }

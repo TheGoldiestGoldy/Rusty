@@ -122,6 +122,7 @@ impl Studio {
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
                     Ok(()) => {
+                        self.seed_master_monitor_for_driver(&mut driver)?;
                         self.spatial_ui.activate(spatial, true);
                         return Ok(driver);
                     },
@@ -129,7 +130,8 @@ impl Studio {
                 }
             }
         }
-        let driver = self.open_playback_route(graph, config)?;
+        let mut driver = self.open_playback_route(graph, config)?;
+        self.seed_master_monitor_for_driver(&mut driver)?;
         self.spatial_ui.activate(spatial, false);
         Ok(driver)
     }
@@ -149,6 +151,9 @@ impl Studio {
         if config.backend_preference == Backend::Jack {
             self.audio_health.pinned_output = None;
         }
+        // The new engine has not received the previous engine's monitor
+        // command, even when the controls themselves have not changed.
+        self.mastering.sent_monitor = None;
         Ok(driver)
     }
 

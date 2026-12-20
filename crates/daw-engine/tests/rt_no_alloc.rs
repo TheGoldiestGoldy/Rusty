@@ -1407,6 +1407,83 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
 }
 
 #[test]
+fn modulation_effects_sweep_and_automate_without_allocations() {
+    use daw_core::EffectParam as P;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::EffectParams;
+    use daw_engine::beat_effects::RackTempo;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let mut chain = [
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Phaser,
+        BuiltinEffectKind::AutoPan,
+        BuiltinEffectKind::Chorus,
+    ]
+    .map(BuiltinEffect::new);
+    chain[1].beat.flanger.through_zero = true;
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared_with_tempo(
+        &chain,
+        48_000,
+        RackTempo {
+            bpm: 128.0,
+            quarters_per_bar: 4.0,
+        },
+        |slot, _| Arc::clone(&params[slot]),
+    );
+    assert_eq!(
+        audio.effects.latency_samples(),
+        daw_engine::beat_effects::flanger_reference_frames(48_000)
+    );
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..600 {
+            // Every live knob of every modulation device moves while the
+            // song plays, including the discrete ones.
+            let t = block as f32 / 600.0;
+            let step = |count: usize| (block % count) as f32;
+            for bank in &params {
+                bank.set(P::Wet.index(), t);
+                bank.set(P::LfoSync.index(), step(8));
+                bank.set(P::LfoHz.index(), 0.05 + 19.95 * t);
+                bank.set(P::LfoDepth.index(), t);
+                bank.set(P::FlangerDelay.index(), 0.1 + 9.9 * t);
+                bank.set(P::FlangerFeedback.index(), 1.9 * t - 0.95);
+                bank.set(P::PhaserStages.index(), 2.0 + step(11));
+                bank.set(P::PhaserCentre.index(), 100.0 + 7_900.0 * t);
+                bank.set(P::PhaserFeedback.index(), 0.95 - 1.9 * t);
+                bank.set(P::PhaserStereo.index(), 180.0 * t);
+                bank.set(P::ModShape.index(), step(4));
+                bank.set(P::ModPhase.index(), 360.0 * t);
+                bank.set(P::AutoPanMode.index(), step(2));
+                bank.set(P::ChorusDelay.index(), 2.0 + 28.0 * t);
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
@@ -2044,14 +2121,22 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
 
 #[test]
 fn saturated_live_plugin_midi_bridge_is_allocation_free() {
-    use daw_engine::live_plugin::{LIVE_BLOCK, LiveMidiMessage, live_plugin_pair};
+    use daw_engine::live_plugin::{
+        LIVE_BLOCK, LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair,
+    };
 
     let (mut bridge, _worker) = live_plugin_pair();
     assert_no_alloc(|| {
         for _ in 0..128 {
             bridge.midi(7, LiveMidiMessage::PolyPressure(60, 93));
-            for note in 0..80 {
-                bridge.midi(7, LiveMidiMessage::NoteOn(note, 100));
+            let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+            for channel in 0..16u8 {
+                for (controller, value) in setup {
+                    bridge.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                }
+            }
+            for step in 0..LIVE_MIDI_CAPACITY + 16 {
+                bridge.midi(7, LiveMidiMessage::NoteOn((step % 128) as u8, 100));
             }
             bridge.midi(7, LiveMidiMessage::Sustain(0));
             bridge.midi(7, LiveMidiMessage::PitchBend(8192));
@@ -2624,7 +2709,14 @@ fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
     let parsed = daw_core::sfz::parse_sfz(
         "<control> set_cc1=64\n\
          <region> sample=a.wav lokey=0 hikey=127 locc1=32 hicc1=96 amplitude_oncc1=100 pan_oncc10=-100\n\
-         <region> sample=a.wav lokey=0 hikey=127 locc74=0 hicc74=127 amplitude_oncc74=50",
+         <region> sample=a.wav lokey=0 hikey=127 locc74=0 hicc74=127 amplitude_oncc74=50\n\
+         <region> sample=a.wav lokey=0 hikey=127 \
+         amplitude_oncc2=3.4028235e38 amplitude_oncc3=3.4028235e38 \
+         amplitude_oncc4=3.4028235e38 amplitude_oncc5=3.4028235e38 \
+         amplitude_oncc6=3.4028235e38 amplitude_oncc7=3.4028235e38 \
+         amplitude_oncc8=3.4028235e38 amplitude_oncc9=3.4028235e38 \
+         amplitude_oncc10=3.4028235e38 amplitude_oncc11=3.4028235e38 \
+         amplitude_oncc12=3.4028235e38 amplitude_oncc13=3.4028235e38",
         &mut |_| None,
     )
     .unwrap();
@@ -2647,6 +2739,9 @@ fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
     let mut l = vec![0.0; 512];
     let mut r = vec![0.0; 512];
     assert_no_alloc(|| {
+        for controller in 2..=13 {
+            inst.control_change(controller, 127);
+        }
         for round in 0..3 {
             inst.control_change(1, [0, 64, 127][round]);
             inst.control_change(10, [127, 64, 0][round]);
@@ -2661,8 +2756,10 @@ fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
             inst.render(&mut l, &mut r);
         }
         inst.all_notes_off();
+        inst.reset_performance();
         inst.reset();
     });
+    assert!(l.iter().chain(&r).all(|sample| sample.is_finite()));
 }
 
 #[test]
@@ -5401,4 +5498,171 @@ fn native_dynamics_sweeps_render_without_allocations() {
             assert!(output.iter().all(|v| v.is_finite()));
         }
     });
+}
+
+#[test]
+fn master_live_worker_adoption_after_latency_change_never_allocates() {
+    use daw_engine::live_plugin::{LIVE_DELAY, LivePluginEffect, PluginTiming, live_plugin_pair};
+    for rate in [48_000, 96_000] {
+        let graph = |mut effect: LivePluginEffect| {
+            effect.set_runtime_key(77);
+            let mut master = NodeSpec::master(2);
+            master.effects.add_live(effect);
+            master.latency_samples = LIVE_DELAY;
+            let mut builder = GraphBuilder::new(rate);
+            builder.add_node(NodeSpec::audio(
+                1,
+                Source::Tone {
+                    frequency_hz: 220.0,
+                    phase: 0.0,
+                },
+            ));
+            builder.add_node(master).route(1, 2, 1.0);
+            builder.build().unwrap()
+        };
+        let (effect, mut worker) = live_plugin_pair();
+        let (mut control, mut engine) = create_engine(graph(effect));
+        let (placeholder, _unused_worker) = live_plugin_pair();
+        let mut next = Some(graph(placeholder));
+        control.immediate(EngineCommand::Play).unwrap();
+        control
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let mut pcm = [0.0_f32; 128];
+        let mut processed = 0;
+        for callback in 0..100 {
+            if callback == 50 {
+                assert!(control.replace_graph_live(next.take().unwrap(), 1).is_ok());
+            }
+            assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+            while let Some(mut block) = worker.recv() {
+                block.timing = Some(PluginTiming {
+                    latency: 256,
+                    tail: 0,
+                });
+                processed += block.frames.len();
+                assert!(worker.send(block));
+            }
+        }
+        assert!(processed >= 2048);
+        assert_eq!(worker.missed_blocks(), 0);
+    }
+}
+
+#[test]
+fn master_live_insert_latency_transition_never_allocates() {
+    use daw_engine::live_plugin::{LIVE_DELAY, PluginTiming, live_plugin_pair};
+    for rate in [44_100, 48_000, 96_000] {
+        let (effect, mut worker) = live_plugin_pair();
+        let mut master = NodeSpec::master(2);
+        master.effects.add_live(effect);
+        master.latency_samples = LIVE_DELAY;
+        let mut builder = GraphBuilder::new(rate);
+        builder.add_node(NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        ));
+        builder.add_node(master).route(1, 2, 1.0);
+        let (mut control, mut engine) = create_engine(builder.build().unwrap());
+        control.immediate(EngineCommand::Play).unwrap();
+        control
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let mut pcm = [0.0_f32; 128];
+        let mut frames = 0;
+        for _ in 0..100 {
+            assert_no_alloc(|| engine.process_interleaved(&mut pcm, 2));
+            while let Some(mut block) = worker.recv() {
+                block.timing = Some(PluginTiming {
+                    latency: if frames >= 2048 { 256 } else { 0 },
+                    tail: 0,
+                });
+                frames += block.frames.len();
+                assert!(worker.send(block));
+            }
+        }
+        assert!(frames >= 2048);
+        assert_eq!(worker.missed_blocks(), 0);
+    }
+}
+
+#[test]
+fn master_monitor_before_after_match_mono_and_dry_meters_never_allocate() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+    eq.gains_db[0] = 4.0;
+    let limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.4,
+        },
+    ));
+    let mut master = NodeSpec::master(2);
+    master.effects = daw_engine::effects::EffectRack::prepare(&[eq, limiter], 48_000);
+    builder.add_node(master);
+    builder.route(1, 2, 1.0);
+    let (mut control, mut engine) = create_engine(builder.build().unwrap());
+    control.immediate(EngineCommand::Play).unwrap();
+    control
+        .immediate(EngineCommand::SetMasterMonitor {
+            before: true,
+            gain_db: -6.0,
+            mono: true,
+        })
+        .unwrap();
+    let mut small = [0.0_f32; 2];
+    let mut block = [0.0_f32; 257 * 2];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut small, 2);
+            engine.process_interleaved(&mut block, 2);
+        }
+    });
+    assert!(block.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn monitored_output_true_peak_never_allocates() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 12_000.0,
+            phase: 0.125,
+        },
+    ));
+    builder.add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .immediate(EngineCommand::SetMasterMonitor {
+            before: true,
+            gain_db: -6.0,
+            mono: false,
+        })
+        .unwrap();
+    let mut stereo = [0.0_f32; 128 * 2];
+    let mut mono = [0.0_f32; 128];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut stereo, 2);
+            engine.process_interleaved(&mut mono, 1);
+        }
+    });
+    assert!(stereo.iter().any(|sample| sample.abs() > 0.001));
 }

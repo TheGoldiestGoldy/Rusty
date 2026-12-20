@@ -375,11 +375,12 @@ impl Studio {
                 self.select_master();
                 self.add_builtin_effect(kind);
             }
+            LibraryItem::MasteringRecipe(recipe) => self.request_recipe(recipe, Some(RecipeTarget::Master)),
             LibraryItem::Plugin(_) => {
                 self.status =
                     "the master takes built-in effects. put plug-ins on a return or group.".into();
             }
-            _ => self.status = "drop effects onto the master".into(),
+            _ => self.status = "drop effects or a mastering chain onto the master".into(),
         }
     }
 
@@ -394,7 +395,7 @@ impl Studio {
             ui.horizontal(|ui| {
                 eg_heading(ui, "MASTER", eg_display(13.0), EG_PHOSPHOR);
                 ui.label(
-                    egui::RichText::new("STEREO OUT · EFFECTS BEFORE THE OUTPUT CLAMP")
+                    egui::RichText::new("MIX → MASTER → CHANNEL · STEREO OUT · EFFECTS BEFORE THE MASTER FADER")
                         .font(eg_mono(9.0))
                         .color(EG_ASH),
                 );
@@ -419,10 +420,13 @@ impl Studio {
                     );
                 }
             });
+            self.mastering_master_tools(ui);
         });
+        self.mastering_recipe_panel(ui, RecipeTarget::Master);
         if self.project.master.effects.is_empty() {
             ui.add_space(6.0);
-            ui.weak("drop an effect from the library, for example LIMITER");
+            ui.weak("master inserts are empty. library → mastering: drag Clean Finish here, or select it and press Enter. effects run before the master fader.");
+            ui.weak("measure the bounced file after export; live meters estimate loudness and true peak.");
         } else {
             ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));
             self.draw_effect_chain(ui);

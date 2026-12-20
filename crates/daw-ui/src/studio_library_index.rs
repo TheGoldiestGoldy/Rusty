@@ -407,6 +407,22 @@ enum MarkAction {
     EditTags(String),
 }
 
+/// Where a Library click or Enter should swap in place while hot-swap arms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotSwapTarget {
+    /// Replace one DRUM RACK pad's sample.
+    Pad { track: u64, bank: daw_core::drum_rack::DrumBank, pad: usize },
+    /// Replace the instrument on one MIDI track.
+    Instrument { track: u64 },
+}
+
+/// Focusable keyboard context for the Library list. It is not a text field;
+/// while it owns keyboard focus the browser consumes arrows, Enter, Space and
+/// Escape itself instead of the global arrangement shortcut map.
+fn library_keyboard_id() -> egui::Id {
+    egui::Id::new("library_keyboard")
+}
+
 struct LibraryState {
     workers: Option<LibraryWorkers>,
     index: Arc<Index>,
@@ -437,6 +453,20 @@ struct LibraryState {
     tag_edit: Option<(String, String)>,
     /// Where the panel was last drawn, so Space can preview under the pointer.
     panel: Rect,
+    /// Rows drawn in the last browser frame, in display order, for keyboard
+    /// navigation and Enter. UI only; never saved.
+    visible: Vec<(String, LibraryItem)>,
+    /// A row click asks the Library keyboard context for focus.
+    focus_requested: bool,
+    /// An arrow key moved the selection; the next draw scrolls it into view.
+    scroll_to_selected: bool,
+    /// Hot-swap armed from the Library toolbar (clicking rows replaces the
+    /// target in place, one undo step each). Session only.
+    hot_swap: Option<HotSwapTarget>,
+    /// Single bounded worker for hot-swap pad sample validation/decoding.
+    pad_load: PadLoadManager,
+    /// Clicking a row previews it. Off: click selects only; Space previews.
+    auto_preview: bool,
 }
 
 impl Default for LibraryState {
@@ -466,6 +496,12 @@ impl Default for LibraryState {
             answered: 0,
             tag_edit: None,
             panel: Rect::NOTHING,
+            visible: Vec::new(),
+            focus_requested: false,
+            scroll_to_selected: false,
+            hot_swap: None,
+            pad_load: PadLoadManager::default(),
+            auto_preview: true,
         }
     }
 }
@@ -933,8 +969,77 @@ impl Studio {
     fn audition_library_sample(&mut self, path: PathBuf) {
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let id = format!("sample:{}", path.display());
+        // User samples carry no metadata tempo: while the transport plays
+        // the decode thread decides a loop from duration and detected tempo.
+        let hint = PreviewSoundHint::default();
+        let tempo_match = self.preview_tempo_request_for(hint);
         self.factory.previewer.set_volume(self.factory.volume);
-        self.factory.previewer.play_track(path, id, name);
+        self.factory.previewer.play_track(path, id, name, tempo_match, hint);
+    }
+
+    /// Toggle the cue for the selected Library sample, factory row or
+    /// built-in instrument preset while the Library owns keyboard focus
+    /// (Space does not reach transport then). The cue is separate from the
+    /// transport, so auditioning never stops running playback.
+    fn toggle_library_selected_preview(&mut self, ctx: &egui::Context) -> bool {
+        if matches!(self.browser_section, BrowserSection::Factory) {
+            if let Some(row) = self.factory.selected {
+                return self.toggle_factory_row_preview(row);
+            }
+            return false;
+        }
+        let Some(selected) = self.library_selected.clone() else {
+            return false;
+        };
+        if let Some(path) = selected.strip_prefix("sample:").map(PathBuf::from) {
+            let id = format!("sample:{}", path.display());
+            if self.factory.previewer.is_active()
+                && self.factory.previewer.track().is_some_and(|track| track.id == id)
+            {
+                self.factory.previewer.stop();
+                self.status = "preview stopped".into();
+            } else {
+                self.audition_library_sample(path);
+            }
+            ctx.request_repaint();
+            return true;
+        }
+        let item = self
+            .library
+            .visible
+            .iter()
+            .find(|(id, _)| id == &selected)
+            .map(|(_, item)| item.clone());
+        if let Some(LibraryItem::Device(kind, preset)) = item {
+            let toggled = self.toggle_native_preview(kind, preset);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        // Fall back to the visible row id formats when the last frame's row
+        // list is not present (for example right after a focus change).
+        if let Some(rest) = selected.strip_prefix("native-preset:")
+            && let Some((bank, name)) = rest.split_once(':')
+            && let Some(kind) = daw_engine::NativeKind::from_bank(bank)
+            && let Some(index) = kind.presets().iter().position(|preset| preset.name == name)
+        {
+            let toggled = self.toggle_native_preview(kind, index);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        if let Some(bank) = selected.strip_prefix("native-device:")
+            && let Some(kind) = daw_engine::NativeKind::from_bank(bank)
+        {
+            let toggled = self.toggle_native_preview(kind, 0);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        false
     }
 
     /// Wait for the workers to answer the newest scan and search.

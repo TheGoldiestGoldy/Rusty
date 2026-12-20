@@ -130,6 +130,7 @@ impl Studio {
 
     /// Library rows for the native devices. Clicking a row or preset auditions
     /// its generated preview; dragging carries the device onto a track.
+    #[allow(clippy::too_many_arguments)]
     fn native_instrument_browser(
         &self,
         ui: &mut egui::Ui,
@@ -138,6 +139,7 @@ impl Studio {
         select: &mut Option<String>,
         preview: &mut Option<(BuiltinKind, usize)>,
         mark: &mut Option<MarkAction>,
+        visible: &mut Vec<(String, LibraryItem)>,
     ) {
         let query = query.to_lowercase();
         let idle = self.recorder.is_none() && self.midi_take.is_none();
@@ -181,6 +183,10 @@ impl Studio {
             row.dnd_set_drag_payload(LibraryItem::Device(kind, 0));
             paint_row_marks(ui, &row, &self.library.marks, &device_id);
             row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &device_id, true, mark); });
+            if selected == Some(device_id.as_str()) && self.library.scroll_to_selected {
+                row.scroll_to_me(Some(egui::Align::Center));
+            }
+            visible.push((device_id.clone(), LibraryItem::Device(kind, 0)));
             if row.clicked() {
                 *select = Some(device_id);
                 *preview = Some((kind, 0));
@@ -204,6 +210,10 @@ impl Studio {
                     preset.dnd_set_drag_payload(LibraryItem::Device(kind, index));
                     paint_row_marks(ui, &preset, &self.library.marks, &preset_id);
                     preset.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
+                    if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {
+                        preset.scroll_to_me(Some(egui::Align::Center));
+                    }
+                    visible.push((preset_id.clone(), LibraryItem::Device(kind, index)));
                     if preset.clicked() {
                         *select = Some(preset_id);
                         *preview = Some((kind, index));

@@ -131,6 +131,8 @@ enum BrowserSection {
     All,
     Instruments,
     Effects,
+    Mixing,
+    Mastering,
     MidiFx,
     Plugins,
     Presets,
@@ -683,6 +685,9 @@ pub struct Studio {
     /// Device presets, A/B comparison and the preset save dialog
     /// (studio_presets.rs). The comparison slots are session state.
     presets: PresetUi,
+    /// Mastering recipe control surface, preview dialog and master chain
+    /// variations (studio_mastering.rs). Never saved with the project.
+    mastering: MasteringUi,
     dirty: bool,
 }
 
@@ -1546,6 +1551,7 @@ impl Studio {
             last_plugin_touch: HashMap::new(),
             tap: TapTempo::default(),
             presets: PresetUi::default(),
+            mastering: MasteringUi::default(),
             dirty: false,
         };
         if studio.view == View::Session {
@@ -4694,6 +4700,12 @@ impl Studio {
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();
         self.factory.previewer.clear();
+        // Publish the replacement generation synchronously so an already-active
+        // bounded multi-path classifier aborts stale tails before its next path
+        // call, even before the next frame poll. Also disarm a stale hot-swap
+        // target because same track/pad IDs may exist in the new project.
+        self.publish_os_drop_generation();
+        self.library.hot_swap = None;
         self.history = ProjectHistory::new(&project);
         if let Some(job) = &mut self.autosave_job {
             // Let the old write finish without applying it to the new history.
@@ -4704,6 +4716,7 @@ impl Studio {
         self.last_autosave = Instant::now();
         self.project = project;
         self.presets.reset_session_state();
+        self.mastering = MasteringUi::default();
         self.midi_fx_editor.reset();
         self.plugin_windows.picker = false;
         self.plugin_windows.picker_rack = None;
@@ -4746,6 +4759,9 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = path;
+        // Pad and sampler drop hit geometry may be from the previous project.
+        self.drum_ui = DrumRackUi::default();
+        self.sampler_ui.clear_drop_geometry();
         // stop_playback reset live notes. Discard old strokes without
         // committing them or restarting playback on the new project.
         self.step_ui = StepUi {
@@ -5368,6 +5384,15 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit 0.30 reports DroppedFile(path) without a release point.
+        // Neither same-frame motion nor a later XQueryPointer sample is
+        // ordered with that drop, even if the pointer appears stationary.
+        self.update_with_drop_release(ctx, None);
+    }
+}
+
+impl Studio {
+    fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
         self.midi_fx_editor.preview_visible = false;
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5382,6 +5407,7 @@ impl eframe::App for Studio {
         if self.meters_need_repaint {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
+        self.push_master_monitor();
         // Apply queued hardware Record commands before any New/Discard guard.
         self.poll_midi_events();
         self.editor_shortcuts(ctx);
@@ -5395,14 +5421,13 @@ impl eframe::App for Studio {
                 .filter_map(|file| file.path.clone())
                 .collect::<Vec<_>>()
         });
-        for path in dropped {
-            if is_midi_path(&path) {
-                self.import_midi_file(&path, None);
-            } else if !self.take_sampler_file_drop(ctx, &path) {
-                self.import_audio(path);
-            }
+        if !dropped.is_empty() {
+            // Route the whole desktop batch through the bounded classifier so
+            // stalled mount metadata never blocks the UI frame, while keeping
+            // MIDI, audio, sampler/pad and folder/library destination rules.
+            self.handle_os_drop_at(ctx, dropped, release);
         }
-        self.sampler_ui.drop_rect = None;
+        self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);
         self.poll_factory(ctx);
         self.factory_credits_window(ctx);
@@ -5419,6 +5444,7 @@ impl eframe::App for Studio {
         self.template_window(ctx);
         self.new_project_window(ctx);
         self.history_panel(ctx);
+        self.mastering_windows(ctx);
         self.missing_media_window(ctx);
         self.computer_keyboard_input(ctx);
         self.midi_mappings_window(ctx);
@@ -5741,6 +5767,8 @@ impl eframe::App for Studio {
         } else {
             self.poll_save(ctx);
         }
+        // Clear cached pad drop geometry when no drum rack rendered this pass.
+        self.finish_drum_rack_frame(ctx);
     }
 }
 
@@ -5889,6 +5917,7 @@ include!("studio_tap_tempo.rs");
 include!("studio_beats.rs");
 include!("studio_steps.rs");
 include!("studio_sends.rs");
+include!("studio_mastering.rs");
 include!("studio_take_lanes.rs");
 
 #[cfg(test)]
