@@ -1,5 +1,7 @@
 # Current project status — 8 December 2026
 
+For the numbered launch estimates and how they are maintained, see the [Rusty bar chart](launch-progress/README.md) and [current scores](launch-progress/SCORES.md).
+
 **Development preview. Beta 1 remains NO-GO.**
 
 ## Development update — 8 December 2026
