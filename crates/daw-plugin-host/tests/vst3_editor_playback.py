@@ -249,7 +249,8 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False, observe=False, full_stderr=False):
+    assert not (capture_stderr and full_stderr)
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
     args = [executable, mode, bundle, str(RATE)]
@@ -269,21 +270,54 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
         env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
-    stderr = subprocess.PIPE if capture_stderr else None
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+    stderr_read_fd = None
+    stderr_write_fd = None
+    filled_stderr_bytes = 0
+    if full_stderr:
+        # Fill a private pipe to capacity before the worker inherits its write end. The read
+        # end stays open and intentionally undrained, forcing any synchronous stderr writer to
+        # block exactly like a stalled log consumer while the worker must still reply and exit.
+        stderr_read_fd, stderr_write_fd = os.pipe()
+        flags = fcntl.fcntl(stderr_write_fd, fcntl.F_GETFL)
+        fcntl.fcntl(stderr_write_fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
         try:
-            worker = Worker(process, instrument, ring)
-            worker.stderr = process.stderr
-            yield worker
-            if process.poll() is None:
-                process.stdin.close()
-                assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
+            while True:
+                try:
+                    filled_stderr_bytes += os.write(stderr_write_fd, b"x" * 4096)
+                except BlockingIOError:
+                    break
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(timeout=4)
-            if ring:
-                ring.close()
+            fcntl.fcntl(stderr_write_fd, fcntl.F_SETFL, flags)
+        if hasattr(fcntl, "F_GETPIPE_SZ"):
+            capacity = fcntl.fcntl(stderr_write_fd, fcntl.F_GETPIPE_SZ)
+            assert filled_stderr_bytes == capacity, (filled_stderr_bytes, capacity)
+        stderr = stderr_write_fd
+    else:
+        stderr = subprocess.PIPE if capture_stderr else None
+    try:
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+            if stderr_write_fd is not None:
+                os.close(stderr_write_fd)
+                stderr_write_fd = None
+            try:
+                worker = Worker(process, instrument, ring)
+                worker.stderr = process.stderr
+                worker.full_stderr_bytes = filled_stderr_bytes
+                yield worker
+                if process.poll() is None:
+                    process.stdin.close()
+                    assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=4)
+                if ring:
+                    ring.close()
+    finally:
+        if stderr_write_fd is not None:
+            os.close(stderr_write_fd)
+        if stderr_read_fd is not None:
+            os.close(stderr_read_fd)
 
 
 def capacity_held_events():
@@ -738,6 +772,41 @@ def check_overflow_diagnostics_do_not_block_stream(executable, bundle, directory
     )
 
 
+def check_full_stderr_does_not_block_panic_and_clean_exit(
+    executable, bundle, directory
+):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(
+        executable, bundle, directory, True, full_stderr=True, observe=False
+    ) as worker:
+        filled_stderr_bytes = worker.full_stderr_bytes
+        assert filled_stderr_bytes >= 4096, filled_stderr_bytes
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # Drop-only packet triggers a diagnostic while the inherited stderr pipe is full and
+        # undrained; the reporter must not block the realtime/audio thread.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 64, 100, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        # Panic reply must still complete promptly with stderr still deliberately full.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        assert worker.substitutions == 0
+    # Context exit closed stdin and waited: clean worker exit must not join a blocked stderr
+    # reporter while the pipe remains full and unread.
+    print(
+        f"{bundle.stem} instrument: full-stderr ({filled_stderr_bytes} bytes) panic reply "
+        "and clean worker exit passed",
+        flush=True,
+    )
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -940,6 +1009,9 @@ def main():
             )
             check_overflow_diagnostics_do_not_block_stream(
                 options.worker.resolve(), bundle, root / f"{name}-drop-diagnostics"
+            )
+            check_full_stderr_does_not_block_panic_and_clean_exit(
+                options.worker.resolve(), bundle, root / f"{name}-full-stderr"
             )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")

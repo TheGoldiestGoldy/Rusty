@@ -395,10 +395,15 @@ fn run_stream(
             std::thread::scope(|scope| {
                 let (diagnostic_tx, diagnostic_rx) =
                     mpsc::sync_channel(MIDI_DIAGNOSTIC_QUEUE_CAPACITY);
+                // Detached reporter: stderr writes stay off the audio thread, and a deliberately
+                // full/stalled stderr pipe can only block this best-effort reporter. Dropping the
+                // handle detaches it, so worker shutdown never joins a blocked writer; process
+                // exit terminates the reporter without delaying the clean exit code.
                 let reporter = std::thread::Builder::new()
                     .name("rusty-vst3-diagnostics".into())
-                    .spawn_scoped(scope, move || report_midi_diagnostics(diagnostic_rx))
+                    .spawn(move || report_midi_diagnostics(diagnostic_rx))
                     .map_err(|e| format!("Start VST3 diagnostic reporter: {e}"))?;
+                drop(reporter);
                 let (waker, wake_reader) = crate::worker_link::wake_pipe()?;
                 let (requests, restart_rx) = mpsc::channel::<SuspendedLiveProcessor<'_>>();
                 let (reactivated_tx, answers) = mpsc::channel();
@@ -420,9 +425,13 @@ fn run_stream(
                                 io::stdout().lock(),
                                 &mut restart,
                                 &mut link,
-                                params,
-                                (rate, instrument, sidechain_inputs),
-                                diagnostic_tx,
+                                AudioLoopConfig {
+                                    params,
+                                    rate,
+                                    instrument,
+                                    sidechain_inputs,
+                                    diagnostic_tx,
+                                },
                                 shm,
                             )
                         }));
@@ -444,14 +453,9 @@ fn run_stream(
                         }
                     },
                 );
-                let audio_result = audio
+                audio
                     .join()
-                    .map_err(|_| "VST3 audio thread panicked".to_string())?;
-                let reporter_result = reporter
-                    .join()
-                    .map_err(|_| "VST3 diagnostic reporter panicked".to_string());
-                audio_result?;
-                reporter_result
+                    .map_err(|_| "VST3 audio thread panicked".to_string())?
             })
         })
         .map_err(|e| format!("Split live VST3: {e}"))?;
@@ -512,17 +516,29 @@ impl RestartAudio<'_> {
     }
 }
 
+struct AudioLoopConfig {
+    params: Vst3Params,
+    rate: u32,
+    instrument: bool,
+    sidechain_inputs: bool,
+    diagnostic_tx: mpsc::SyncSender<MidiDiagnosticNotice>,
+}
+
 fn audio_loop(
     mut input: impl Read + AsFd,
     mut output: impl Write,
     restart: &mut RestartAudio<'_>,
     link: &mut AudioLink,
-    mut params: Vst3Params,
-    format: (u32, bool, bool),
-    diagnostic_tx: mpsc::SyncSender<MidiDiagnosticNotice>,
+    config: AudioLoopConfig,
     mut shm: Option<ChildShm>,
 ) -> Result<(), String> {
-    let (rate, instrument, sidechain_inputs) = format;
+    let AudioLoopConfig {
+        mut params,
+        rate,
+        instrument,
+        sidechain_inputs,
+        diagnostic_tx,
+    } = config;
     let _ = daw_engine::realtime::request_realtime_for_tid(
         daw_engine::realtime::current_kernel_tid(),
         daw_engine::realtime::DEFAULT_RT_PRIORITY,
@@ -2241,8 +2257,14 @@ mod tests {
             .finish_block()
             .expect("aggregate report after cooldown");
         assert_eq!(second.note_ons, 1025);
-        assert_eq!(second.suppressed_blocks, u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS));
-        assert_eq!(second.total_note_ons, 255 + u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS) + 1);
+        assert_eq!(
+            second.suppressed_blocks,
+            u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS)
+        );
+        assert_eq!(
+            second.total_note_ons,
+            255 + u64::from(MIDI_DROP_REPORT_INTERVAL_BLOCKS) + 1
+        );
 
         for _ in 0..MIDI_DROP_REPORT_INTERVAL_BLOCKS {
             assert!(diagnostics.finish_block().is_none());
@@ -2299,7 +2321,7 @@ mod tests {
             |message, offset| {
                 if let Some(remaining) = fail_after.as_mut() {
                     if *remaining == 0 {
-                        return Err("injected queue rejection".into());
+                        return Err("injected queue rejection");
                     }
                     *remaining -= 1;
                 }
@@ -2346,7 +2368,7 @@ mod tests {
                 },
                 &mut held,
                 &mut sustained,
-                |_, _| Err("reject".into()),
+                |_, _| Err("reject"),
             )
             .is_err()
         );

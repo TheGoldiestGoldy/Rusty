@@ -51,6 +51,11 @@ const MAX_TRACKED_NOTES: usize = MAX_QUEUED_EVENTS;
 /// panic command is transiently refused (`MidiPanicBacklogFull`) rather than dropping older
 /// obligations or growing storage without bound.
 const MAX_PENDING_PANIC_BATCHES: usize = 4;
+/// One extra preallocated batch buffer is reserved for restoring unattempted panic-reserved
+/// parameter points after a recoverable split-block failure even while the four normal pending
+/// generation slots are occupied. New panic snapshots still refuse once the normal pending
+/// backlog holds [`MAX_PENDING_PANIC_BATCHES`].
+const MAX_PANIC_BATCH_BUFFERS: usize = MAX_PENDING_PANIC_BATCHES + 1;
 
 /// Cap on parameter changes queued for the next block (see `PluginImpl::pending_param_changes`).
 /// The queue's only drain is `process()`, which returns early while the plugin isn't processing —
@@ -113,8 +118,8 @@ impl PendingPanicBatch {
 }
 
 fn pending_panic_batch_pool() -> Vec<PendingPanicBatch> {
-    let mut pool = Vec::with_capacity(MAX_PENDING_PANIC_BATCHES);
-    for _ in 0..MAX_PENDING_PANIC_BATCHES {
+    let mut pool = Vec::with_capacity(MAX_PANIC_BATCH_BUFFERS);
+    for _ in 0..MAX_PANIC_BATCH_BUFFERS {
         pool.push(PendingPanicBatch::new());
     }
     pool
@@ -1915,6 +1920,12 @@ pub(crate) fn flush_pending_panic_releases(
 /// warning with `report_dropped_on_control_thread`.
 pub(crate) struct PendingParameterChanges {
     changes: Vec<ParameterChange>,
+    /// Parallel flags: true for panic-reserved controller reset points (`push_reserved`), false
+    /// for ordinary parameter/mapped-control points.
+    reserved: Vec<bool>,
+    /// Parallel flags: true once a chunk has enqueued that point to the processor-facing queue
+    /// (even if processing then failed); false for unattempted points.
+    attempted: Vec<bool>,
     /// Ordinary points among `changes`; capped below the total so the mapped-panic reserve is
     /// available whether the panic arrives before or after younger ordinary controls.
     normal_count: usize,
@@ -1928,6 +1939,8 @@ impl PendingParameterChanges {
     pub(crate) fn new() -> Self {
         Self {
             changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            reserved: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            attempted: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
             normal_count: 0,
             dropped: 0,
             warning_id: 0,
@@ -1938,6 +1951,8 @@ impl PendingParameterChanges {
     /// Forget queued changes for the next block while retaining the backing allocation.
     pub(crate) fn clear(&mut self) {
         self.changes.clear();
+        self.reserved.clear();
+        self.attempted.clear();
         self.normal_count = 0;
     }
 
@@ -1969,6 +1984,8 @@ impl PendingParameterChanges {
             value,
             sample_offset,
         });
+        self.reserved.push(false);
+        self.attempted.push(false);
         self.normal_count += 1;
         true
     }
@@ -1986,7 +2003,38 @@ impl PendingParameterChanges {
             value,
             sample_offset,
         });
+        self.reserved.push(true);
+        self.attempted.push(false);
         true
+    }
+
+    /// Mark one queued point as included in an attempted chunk's processor input queue.
+    fn mark_attempted(&mut self, index: usize) {
+        if let Some(attempted) = self.attempted.get_mut(index) {
+            *attempted = true;
+        }
+    }
+
+    /// Whether any panic-reserved point remains in a chunk that was never attempted.
+    fn has_unattempted_reserved(&self) -> bool {
+        self.reserved
+            .iter()
+            .zip(&self.attempted)
+            .any(|(reserved, attempted)| *reserved && !*attempted)
+    }
+
+    /// Copy ids of unattempted panic-reserved points in original insertion order into `out`.
+    fn extend_unattempted_reserved_ids(&self, out: &mut Vec<u32>) {
+        for ((change, reserved), attempted) in self
+            .changes
+            .iter()
+            .zip(&self.reserved)
+            .zip(&self.attempted)
+        {
+            if *reserved && !*attempted {
+                out.push(change.id);
+            }
+        }
     }
 
     /// Record a batch refused before any of its points/mirrors were applied.
@@ -2191,6 +2239,32 @@ impl PluginImpl {
         }
     }
 
+    /// Reclaim panic-reserved parameter reset points that remained in never-attempted chunks
+    /// after a recoverable processor failure. Ordinary parameter points (attempted or not) are
+    /// dropped with the failed block, and points already enqueued into an attempted chunk are not
+    /// replayed. Restored panic ids are prepended as a pending FIFO batch so the next block stages
+    /// them ahead of younger controls; the reserved extra buffer keeps recovery allocation-free
+    /// even when all four normal pending-batch slots are occupied.
+    fn recover_unattempted_panic_controllers(&mut self) {
+        if !self.pending_param_changes.has_unattempted_reserved() {
+            return;
+        }
+        let Some(mut batch) = self.pending_panic_spare_batches.pop() else {
+            debug_assert!(false, "reserved panic recovery buffer unavailable");
+            return;
+        };
+        batch.parameters.clear();
+        self.pending_param_changes
+            .extend_unattempted_reserved_ids(&mut batch.parameters);
+        if batch.parameters.is_empty() {
+            self.pending_panic_spare_batches.push(batch);
+            return;
+        }
+        batch.generation = self.staged_panic_generation;
+        self.pending_panic_batches.insert(0, batch);
+        self.panic_controllers_pending = true;
+    }
+
     /// Snapshot the bounded mapped panic controller obligation from the precomputed ordered
     /// index into the bounded FIFO backlog. Repeated panic requests coalesce only while the
     /// trailing pending batch or current staged points already represent this panic generation;
@@ -2220,6 +2294,9 @@ impl PluginImpl {
         }
         if count == 0 {
             return Ok(());
+        }
+        if self.pending_panic_batches.len() >= MAX_PENDING_PANIC_BATCHES {
+            return Err(Error::MidiPanicBacklogFull);
         }
         let Some(mut batch) = self.pending_panic_spare_batches.pop() else {
             return Err(Error::MidiPanicBacklogFull);
@@ -2982,7 +3059,7 @@ impl PluginImpl {
                 panic_controllers_pending: false,
                 panic_controllers_staged: false,
                 staged_panic_generation: 0,
-                pending_panic_batches: Vec::with_capacity(MAX_PENDING_PANIC_BATCHES),
+                pending_panic_batches: Vec::with_capacity(MAX_PANIC_BATCH_BUFFERS),
                 pending_panic_spare_batches: pending_panic_batch_pool(),
                 staged_panic_parameter_ids: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
                 pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
@@ -3617,10 +3694,14 @@ impl PluginImpl {
                 // processor's input queue, rebased to the chunk — the same routing the events
                 // got in `stage_chunk_events`, so automation and MIDI stay aligned across a
                 // split block.
-                for pc in self.pending_param_changes.as_slice() {
-                    if let Some(off) = chunk_offset(pc.sample_offset, frame_offset, frames, is_last)
-                    {
-                        data.input_param_changes.enqueue(pc.id, off, pc.value);
+                for index in 0..self.pending_param_changes.as_slice().len() {
+                    let (id, value, sample_offset) = {
+                        let pc = &self.pending_param_changes.as_slice()[index];
+                        (pc.id, pc.value, pc.sample_offset)
+                    };
+                    if let Some(off) = chunk_offset(sample_offset, frame_offset, frames, is_last) {
+                        data.input_param_changes.enqueue(id, off, value);
+                        self.pending_param_changes.mark_attempted(index);
                     }
                 }
 
@@ -3894,6 +3975,7 @@ impl PluginImpl {
 
         if result.is_err() {
             self.recover_unattempted_panic_releases();
+            self.recover_unattempted_panic_controllers();
         }
         return_unstaged_events(&mut self.chunk_events, &self.input_events);
         self.pending_param_changes.clear();
@@ -8335,7 +8417,7 @@ pub(crate) mod real_processor_tests {
             panic_controllers_pending: false,
             panic_controllers_staged: false,
             staged_panic_generation: 0,
-            pending_panic_batches: Vec::with_capacity(MAX_PENDING_PANIC_BATCHES),
+            pending_panic_batches: Vec::with_capacity(MAX_PANIC_BATCH_BUFFERS),
             pending_panic_spare_batches: pending_panic_batch_pool(),
             staged_panic_parameter_ids: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
             pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
@@ -10559,6 +10641,227 @@ pub(crate) mod real_processor_tests {
         );
         assert_eq!((events[0].1, events[0].3, events[0].4, events[0].5), (1, 62, exact.raw(), 0));
         assert_eq!((events[1].1, events[1].3, events[1].4, events[1].5), (1, 60, -1, 0));
+    }
+
+    #[test]
+    fn recoverable_chunk_failure_preserves_unattempted_panic_controller_reset_noalloc() {
+        let (mut plugin, observation, _param_changes) =
+            test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.replace_mapped(vec![
+            crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(121),
+                parameter_id: 1,
+            },
+        ]);
+        plugin.block_size = 64;
+        let mut buffers = AudioBuffers::new(16, 0, 128, 48_000.0);
+        plugin
+            .send_midi_event_at(
+                MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 100,
+                },
+                0,
+            )
+            .expect("ordinary sounding note");
+        plugin
+            .process(&mut buffers)
+            .expect("initial sounding block");
+        assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 1);
+        observation.reset_recorded_events();
+        observation.reset_recorded_params();
+        observation.reset_recorded_param1();
+
+        // Ordinary parameter at frame 96 plus an unrelated event at frame 96 put both
+        // the panic note release and the mapped CC121 reset into unattempted chunk 1.
+        plugin
+            .queue_processor_parameter_at(500, 0.25, 96)
+            .expect("ordinary frame 96 parameter");
+        plugin
+            .send_midi_event_at(
+                MidiEvent::PolyAftertouch {
+                    channel: MidiChannel::Ch1,
+                    note: 64,
+                    pressure: 64,
+                },
+                96,
+            )
+            .expect("frame 96 unrelated event");
+        plugin
+            .midi_panic()
+            .expect("panic stages mapped CC121 reset at frame 96");
+        assert!(!plugin.panic_pending);
+        assert!(!plugin.panic_controllers_pending);
+        assert!(plugin.panic_controllers_staged);
+        assert!(plugin.pending_panic_batches.is_empty());
+        let pending = plugin.pending_param_changes.as_slice();
+        assert_eq!(pending.len(), 2);
+        assert_eq!(
+            (pending[0].id, pending[0].value, pending[0].sample_offset),
+            (500, 0.25, 96)
+        );
+        assert_eq!(
+            (pending[1].id, pending[1].value, pending[1].sample_offset),
+            (1, 0.0, 96)
+        );
+
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                observation.fail_next_process_calls(1);
+                let error = plugin
+                    .process(&mut buffers)
+                    .expect_err("chunk 0 recoverable failure");
+                assert!(matches!(error, Error::ProcessFailed(_)), "{error:?}");
+                assert!(plugin.panic_pending);
+                assert_eq!(plugin.pending_release_counts[60], 1);
+                assert!(
+                    plugin.panic_controllers_pending,
+                    "unattempted mapped panic reset must remain pending"
+                );
+                assert_eq!(plugin.pending_panic_batches.len(), 1);
+                assert_eq!(
+                    plugin.pending_panic_batches[0].parameters.as_slice(),
+                    &[1]
+                );
+                assert!(plugin.pending_param_changes.as_slice().is_empty());
+                assert!(!plugin.panic_controllers_staged);
+                assert!(plugin.input_events.events.lock().unwrap().is_empty());
+
+                // A younger control queued after the failed block must be staged after
+                // the restored panic reset, not ahead of it.
+                plugin
+                    .queue_processor_parameter_at(999, 0.75, 0)
+                    .expect("younger parameter");
+                assert!(!plugin.panic_controllers_pending);
+                assert!(plugin.panic_controllers_staged);
+                let pending = plugin.pending_param_changes.as_slice();
+                assert_eq!(pending.len(), 2);
+                assert_eq!(
+                    (pending[0].id, pending[0].value, pending[0].sample_offset),
+                    (1, 0.0, 0)
+                );
+                assert_eq!(
+                    (pending[1].id, pending[1].value, pending[1].sample_offset),
+                    (999, 0.75, 0)
+                );
+
+                plugin
+                    .process(&mut buffers)
+                    .expect("next block retries note release and mapped reset ahead of younger");
+                assert!(!plugin.panic_pending);
+                assert!(!plugin.panic_controllers_pending);
+                assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 0);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let events = observation.recorded_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "only unattempted panic note release replays: {events:?}"
+        );
+        assert_eq!(
+            (events[0].1, events[0].3, events[0].4, events[0].5),
+            (1, 60, -1, 0)
+        );
+        let params = observation.recorded_params();
+        assert_eq!(
+            params,
+            vec![(1, 0, 0.0), (999, 0, 0.75)],
+            "ordinary frame 96 parameter stays dropped; restored mapped reset precedes younger control"
+        );
+        assert_eq!(observation.recorded_param1(), vec![(0, 0.0)]);
+    }
+
+    #[test]
+    fn recoverable_chunk_failure_replays_only_unattempted_panic_controller_reset_noalloc() {
+        let (mut plugin, observation, _param_changes) =
+            test_plugin_impl(TestMapping::None, false);
+        plugin.midi_mapping_cache.replace_mapped(vec![
+            crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(121),
+                parameter_id: 1,
+            },
+        ]);
+        plugin.block_size = 64;
+        let mut buffers = AudioBuffers::new(16, 0, 128, 48_000.0);
+        observation.reset_recorded_params();
+        observation.reset_recorded_param1();
+
+        // First panic stages a parameter-1 reset at frame 0 (attempted by failing chunk 0).
+        plugin
+            .queue_processor_parameter_at(500, 0.25, 0)
+            .expect("chunk 0 ordinary parameter");
+        plugin
+            .midi_panic()
+            .expect("first panic stages mapped reset at frame 0");
+        assert!(plugin.panic_controllers_staged);
+        // Remap the panic controller to parameter 2 and queue a frame-96 ordinary point so
+        // the refreshed panic reset lands in unattempted chunk 1 with offset 96.
+        plugin
+            .queue_processor_parameter_at(600, 0.5, 96)
+            .expect("frame 96 ordinary parameter");
+        plugin.midi_mapping_cache.replace_mapped(vec![
+            crate::midi::MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: crate::midi::MidiController::Midi1(121),
+                parameter_id: 2,
+            },
+        ]);
+        plugin
+            .midi_panic()
+            .expect("refreshed panic stages reset at frame 96");
+        let pending = plugin.pending_param_changes.as_slice();
+        assert_eq!(pending.len(), 4);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|change| (change.id, change.value, change.sample_offset))
+                .collect::<Vec<_>>(),
+            vec![(500, 0.25, 0), (1, 0.0, 0), (600, 0.5, 96), (2, 0.0, 96)]
+        );
+
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                observation.fail_next_process_calls(1);
+                let error = plugin
+                    .process(&mut buffers)
+                    .expect_err("chunk 0 recoverable failure");
+                assert!(matches!(error, Error::ProcessFailed(_)), "{error:?}");
+                assert!(
+                    plugin.panic_controllers_pending,
+                    "unattempted refreshed reset must stay pending"
+                );
+                assert_eq!(plugin.pending_panic_batches.len(), 1);
+                assert_eq!(
+                    plugin.pending_panic_batches[0].parameters.as_slice(),
+                    &[2],
+                    "attempted parameter-1 reset and ordinary points are not replayed"
+                );
+                assert!(!plugin.panic_controllers_staged);
+                assert!(plugin.pending_param_changes.as_slice().is_empty());
+
+                plugin
+                    .process(&mut buffers)
+                    .expect("next block delivers only unattempted mapped reset");
+                assert!(!plugin.panic_controllers_pending);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(
+            observation.recorded_params(),
+            vec![(2, 0, 0.0)],
+            "only the unattempted parameter-2 panic reset is delivered on retry"
+        );
+        assert!(observation.recorded_param1().is_empty());
     }
 
     #[test]
