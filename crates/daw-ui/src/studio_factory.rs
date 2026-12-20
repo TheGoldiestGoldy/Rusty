@@ -259,6 +259,9 @@ struct PreviewWorkerStats {
     cancelled: PreviewAtomicU64,
     active: PreviewAtomicU64,
     max_active: PreviewAtomicU64,
+    /// Worker threads that have left the queue loop (including after a
+    /// nonblocking teardown detached them).
+    exited: PreviewAtomicU64,
 }
 
 struct PreviewWorker {
@@ -294,9 +297,15 @@ impl PreviewWorker {
 
 impl Drop for PreviewWorker {
     fn drop(&mut self) {
+        // Cancel queued/running work and wake an idle worker. Never join:
+        // the thread may be blocked in a file open/read on a stalled local,
+        // removable or network volume, and UI teardown must stay nonblocking.
+        // The worker owns only Arc/owned state (queue, stats, job) and never
+        // borrows the previewer, so detaching it is safe; it checks shutdown
+        // and cancellation and exits once any blocking syscall returns.
         self.queue.shutdown();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            drop(handle);
         }
     }
 }
@@ -324,13 +333,28 @@ fn preview_worker_loop(
         }
         queue.finish_current(&job.cancel);
     }
+    stats.exited.fetch_add(1, Ordering::AcqRel);
 }
 
 fn execute_preview_job(job: &PreviewJob) {
+    execute_preview_job_with(job, decode_preview_job);
+}
+
+/// Job pipeline around a decode/read step. Tests inject a deliberately
+/// blocked read here to exercise teardown while a filesystem call is stalled.
+fn execute_preview_job_with(
+    job: &PreviewJob,
+    decode: impl FnOnce(
+        &Path,
+        u32,
+        Option<&TempoMatchRequest>,
+        &PreviewAtomicBool,
+    ) -> Result<PreviewDecoded, PreviewFailure>,
+) {
     if preview_cancelled(&job.cancel) {
         return;
     }
-    match decode_preview_job(&job.path, job.rate, job.tempo_match.as_ref(), &job.cancel) {
+    match decode(&job.path, job.rate, job.tempo_match.as_ref(), &job.cancel) {
         Ok(decoded) => {
             if !preview_cancelled(&job.cancel) {
                 let _ = job.result.send(Ok(decoded));
@@ -437,8 +461,9 @@ impl Drop for SamplePreviewer {
         if let Some(worker) = &self.worker {
             worker.queue.shutdown();
         }
-        // Dropping the worker joins its thread; cancellation is checked at
-        // bounded chunk boundaries, so shutdown cannot wait on a full source.
+        // Dropping the worker cancels queued work and detaches its one thread
+        // without joining: closing Rusty must not wait on a blocking file
+        // open/read in the audition thread.
         self.worker = None;
     }
 }
@@ -3512,6 +3537,122 @@ mod factory_tests {
             stats.cancelled.load(Ordering::Acquire)
         );
         drop(worker);
+    }
+
+    #[test]
+    fn previewer_teardown_does_not_wait_for_a_blocked_file_read() {
+        let (read_started_tx, read_started_rx) = mpsc::channel::<()>();
+        let (release_read_tx, release_read_rx) = mpsc::channel::<()>();
+        // Inject a read that blocks inside the real job pipeline until this
+        // test releases it, like File::open/read on a stalled removable or
+        // network library mount.
+        let (worker, stats) = PreviewWorker::spawn_with(move |job| {
+            execute_preview_job_with(job, |_path, _rate, _tempo_match, _cancel| {
+                let _ = read_started_tx.send(());
+                let _ = release_read_rx.recv();
+                Err(PreviewFailure::Message("blocked read returned".into()))
+            });
+        })
+        .unwrap();
+        let (current_job, current_rx) = preview_job_for_test(
+            Path::new("stalled-removable.wav"),
+            Arc::new(PreviewAtomicBool::new(false)),
+        );
+        let current_cancel = Arc::clone(&current_job.cancel);
+        let (pending_job, pending_rx) = preview_job_for_test(
+            Path::new("queued-after-stall.wav"),
+            Arc::new(PreviewAtomicBool::new(false)),
+        );
+        let pending_cancel = Arc::clone(&pending_job.cancel);
+        worker.queue.submit(current_job);
+        read_started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the injected blocked read entered");
+        worker.queue.submit(pending_job);
+
+        let mut previewer = SamplePreviewer::default();
+        previewer.loading = Some((PathBuf::from("stalled-removable.wav"), current_rx));
+        previewer.current_cancel = Some(Arc::clone(&current_cancel));
+        previewer.worker = Some(worker);
+
+        let (teardown_tx, teardown_rx) = mpsc::channel::<Duration>();
+        let teardown = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            drop(previewer);
+            let _ = teardown_tx.send(started.elapsed());
+        });
+        let elapsed = match teardown_rx.recv_timeout(Duration::from_millis(1_000)) {
+            Ok(elapsed) => elapsed,
+            Err(_) => {
+                // Release the stalled read so a joining implementation fails
+                // cleanly instead of hanging the test or leaking its thread.
+                let _ = release_read_tx.send(());
+                let _ = teardown.join();
+                panic!("SamplePreviewer teardown waited for the blocked file read");
+            }
+        };
+        teardown.join().unwrap();
+        println!("460 blocked-read teardown latency: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "UI teardown must not wait for blocked I/O: {elapsed:?}"
+        );
+        assert!(current_cancel.load(Ordering::Acquire), "running read cancelled");
+        assert!(pending_cancel.load(Ordering::Acquire), "queued preview cancelled");
+        assert_eq!(stats.started.load(Ordering::Acquire), 1);
+        assert_eq!(stats.active.load(Ordering::Acquire), 1, "worker is still blocked in the read");
+        assert_eq!(stats.exited.load(Ordering::Acquire), 0, "teardown must not join the blocked worker");
+        assert!(
+            matches!(pending_rx.try_recv(), Err(TryRecvError::Disconnected)),
+            "the queued preview's sender is dropped on shutdown"
+        );
+
+        // Let the stalled syscall return: the single detached worker must
+        // observe shutdown/cancellation, exit once, and never start the
+        // queued job.
+        release_read_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stats.exited.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stats.exited.load(Ordering::Acquire), 1, "worker exits after the blocked read returns");
+        assert_eq!(stats.started.load(Ordering::Acquire), 1, "queued job never starts after teardown");
+        assert_eq!(stats.finished.load(Ordering::Acquire), 0, "no finished result after teardown");
+        assert_eq!(stats.cancelled.load(Ordering::Acquire), 1, "blocked job observed cancellation");
+        assert!(matches!(pending_rx.try_recv(), Err(TryRecvError::Disconnected)));
+    }
+
+    #[test]
+    fn repeated_previewer_teardown_exits_each_worker_without_accumulating_threads() {
+        for index in 0..16 {
+            let (worker, stats) = PreviewWorker::spawn_with(execute_preview_job).unwrap();
+            let (job, _receiver) = preview_job_for_test(
+                Path::new(&format!("missing-teardown-{index}.wav")),
+                Arc::new(PreviewAtomicBool::new(false)),
+            );
+            worker.queue.submit(job);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while stats.finished.load(Ordering::Acquire) == 0
+                && stats.cancelled.load(Ordering::Acquire) == 0
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut previewer = SamplePreviewer::default();
+            previewer.worker = Some(worker);
+            let started = std::time::Instant::now();
+            drop(previewer);
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "teardown {index} stalled: {:?}",
+                started.elapsed()
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while stats.exited.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(stats.exited.load(Ordering::Acquire), 1, "worker {index} exited");
+        }
     }
 
     #[test]
