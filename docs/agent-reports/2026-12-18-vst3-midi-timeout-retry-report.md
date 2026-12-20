@@ -1,4 +1,4 @@
-# Rustie Agent Report: 2026-12-18 / VST3 MIDI timeout retry
+# Rustie Agent Report: 2026-12-18 / VST3 MIDI timeout handling
 
 > **Status:** Partial — implementation and regression tests were added; execution and commit were blocked because the shell tool was unavailable.
 > **Workspace:** `~/Projects/rust-daw`
@@ -8,13 +8,13 @@
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
-| Playback command handling | `third_party/vst3-host/src/playback.rs` | Keep a timed-out command in the existing single deferred slot, stop draining younger commands, and retry it first on later blocks. A repeated timeout retains the slot. Confirmed crashes remain dropped. | Implemented; not compiled or tested |
-| Realtime runner | `third_party/vst3-host/src/realtime.rs` | Apply the same bounded timeout retry policy to deferred commands and newly drained ring commands; keep crash dropping behavior. | Implemented; not compiled or tested |
-| Regression coverage | `third_party/vst3-host/src/playback.rs` | Replaced the timeout-drop assertion with retry/order assertions and added realtime-runner coverage. Both exercise a timed-out NoteOff ahead of a younger NoteOn, including a repeated timeout, and retain zero-allocation/no-log assertions. | Added; not executed |
+| Playback command handling | `third_party/vst3-host/src/playback.rs` | Defer only `InputQueueRejected`, tagged with the current plugin generation. Timed-out and crashed commands are dropped and never retried; the generation advances so they cannot replay into a fresh helper. | Implemented; regression coverage present, execution unverified |
+| Realtime runner | `third_party/vst3-host/src/realtime.rs` | Defer only `InputQueueRejected`, tagged with the current plugin generation. Timed-out and crashed commands are dropped rather than retried across helper generations. | Implemented; regression coverage present, execution unverified |
+| Regression coverage | `third_party/vst3-host/src/playback.rs` | Tests assert that a timed-out NoteOff is dropped while the younger NoteOn drains, and is not replayed after a generation change; zero-allocation/no-log assertions are retained. | Added; not executed |
 
 ## 2. Current state and real screenshots
 
-This is non-UI work; no screenshot applies. The new tests are intended to verify that the NoteOff is retried before its younger command, but execution was unavailable, so there is no behavioral test evidence yet.
+This is non-UI work; no screenshot applies. The tests cover dropping a timed-out NoteOff ahead of a younger NoteOn and preventing replay after a generation change. Execution was unavailable, so there is no behavioral test evidence yet.
 
 ## 3. Verification
 
@@ -29,12 +29,12 @@ This is non-UI work; no screenshot applies. The new tests are intended to verify
 ## 4. Known issues and limitations
 
 - Rust syntax, formatting, compilation, and test behavior remain unverified.
-- The added regression tests check NoteOff retry and ordering in both handling paths. Panic-timeout behavior is covered by the common deferred-command branches in code but has no dedicated new regression test.
+- Regression tests cover dropped timed-out NoteOff commands and younger-command draining in both handling paths; the tests were not executed. Panic-timeout behavior has no dedicated new regression test.
 - The workspace's pre-existing dirty state could not be checked.
 
 ## 5. What remains: next priorities
 
-- **P0:** Run the focused `vst3-host` library tests and formatting check; fix any failures.
+- **P0:** Run the focused `vst3-host` library tests and formatting check; confirm the timeout-drop and generation-isolation assertions, and fix any failures.
 - **P1:** Run the repository's required workspace validation gates, including tests, strict Clippy, and release UI build.
 - **P1:** Inspect Git status/diff to distinguish inherited changes, then commit only when the intended staged set is safe.
 
@@ -49,4 +49,4 @@ This is non-UI work; no screenshot applies. The new tests are intended to verify
 
 ## 7. Next-agent handoff
 
-Retry the focused crate test and formatting commands, then run the repository validation gates. Confirm that a timed-out NoteOff is retried before younger MIDI commands in both `AudioSideChannels::apply_control` and `RealtimePluginRunner::process`. Check the tree before staging because inherited changes are unknown. No project-wide milestone or audio/UI status changed; update the verified-state handoff only if subsequent validation changes that status.
+Run the focused crate test and formatting commands, then run the repository validation gates. Confirm that only `InputQueueRejected` commands are deferred in both `AudioSideChannels::apply_control` and `RealtimePluginRunner::process`; timed-out and crashed commands must be dropped and never replayed into a fresh helper generation. Check the tree before staging because inherited changes are unknown. No project-wide milestone or audio/UI status changed; update the verified-state handoff only if subsequent validation changes that status.
