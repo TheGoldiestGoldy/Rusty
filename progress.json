@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "1973a6537a2944e4b171b959c61fbf4f8178f9a12f6f8e291a29fe796dda57cd",
-  "as_of": "2026-12-19T22:15:17+00:00",
-  "main": "9a7cc8c760b40a25baa7b150eb32fd056a03cb05",
+  "snapshot_sha256": "13ed0b2a8ae076860fe803b8a58effca2bd04ab2067f1cf322c49fc2b6cf5591",
+  "as_of": "2026-12-20T00:03:36+00:00",
+  "main": "7434bcf6cc2bb6e4260ff76221c597485504545e",
   "legend": [
     [
       "Earlier progress",
@@ -362,6 +362,10 @@
     ],
     [
       "Dec 19 22:15",
+      "#D1626F"
+    ],
+    [
+      "Dec 20 00:03",
       "#FF9B54"
     ]
   ],
@@ -708,7 +712,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "29": 25,
@@ -891,7 +895,7 @@
       "title": "Qualify clock sync, Link and MPE",
       "now": 50,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "partial",
       "segments": {
         "56": 25,
@@ -938,7 +942,7 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {}
     },
