@@ -4,6 +4,8 @@ When a request mentions the Rusty bar chart or launch progress, use the [chart s
 
 # Publication snapshot — 22 November 2026
 
+**2026-12-20 DevSkim cleanup candidate.** The local CI workflow filters 748 reviewed false positives and retains 54 of 802 DevSkim results. The [cleanup report](docs/agent-reports/2026-12-20-devskim-alert-cleanup-report.md) records the local scan and the remaining GitHub verification.
+
 **2026-12-18 UX18-02 first song.** With no chosen template, startup opens an empty Arrangement. File → New Project always starts empty. New, demo and template actions protect pending edits and active takes. Double-click empty space on an editable MIDI lane for a one-bar clip in Piano Roll. See the [first-song report](docs/agent-reports/2026-12-18-launch-ux18-02-first-song.md) for scoped checks. Physical listening and desktop cursor timing remain open.
 
 **2026-12-18 H02.** [AIR PulseAudio checks](docs/agent-reports/2026-12-18-h02-air-pulse.md) cover the 44.1 kHz output period and the limits of stream monitoring. Physical listening remains open.
