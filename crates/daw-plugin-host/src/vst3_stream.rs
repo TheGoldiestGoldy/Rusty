@@ -38,6 +38,7 @@ use vst3_host::{
 
 const BLOCK: usize = 128;
 const BYTES: usize = BLOCK * 2 * 4;
+const MAX_HELD_PER_NOTE: u32 = 255;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
@@ -856,7 +857,7 @@ fn required_midi_events(
                     return Err("Invalid VST3 MIDI note".into());
                 }
                 let count = &mut held[channel][usize::from(note)];
-                *count = count.saturating_add(1);
+                *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
             }
             LiveMidiMessage::NoteOff(note) => {
                 add(1)?;
@@ -911,7 +912,7 @@ fn deliver_midi(
     let message = match event.message() {
         LiveMidiMessage::NoteOn(note, velocity) => {
             let count = &mut held[index][usize::from(note)];
-            *count = count.saturating_add(1);
+            *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
             MidiEvent::NoteOn {
                 channel,
                 note,
@@ -1114,6 +1115,54 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn caps_held_note_counts_before_preflight_and_panic_delivery() {
+        let note_on = LiveMidiEvent {
+            offset: 0,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+        let panic = LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        let mut events = Vec::new();
+        for _ in 0..=MAX_HELD_PER_NOTE {
+            events.push(note_on);
+        }
+        events.push(panic);
+
+        let held = [[0_u32; 128]; 16];
+        let sustained = [false; 16];
+        let expected = usize::try_from(MAX_HELD_PER_NOTE).unwrap() * 2 + 1;
+        assert_eq!(required_midi_events(&events, &held, &sustained).unwrap(), expected);
+        check_midi_event_budget(&events, &held, &sustained, expected).unwrap();
+
+        let mut live_held = held;
+        let mut live_sustained = sustained;
+        let mut delivered = Vec::new();
+        for event in &events[..events.len() - 1] {
+            deliver_midi(*event, &mut live_held, &mut live_sustained, |message, _| {
+                delivered.push(message);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(live_held[0][60], MAX_HELD_PER_NOTE);
+        deliver_midi(panic, &mut live_held, &mut live_sustained, |message, _| {
+            delivered.push(message);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(delivered.len(), expected);
+        assert_eq!(live_held[0][60], 0);
     }
 
     #[test]
