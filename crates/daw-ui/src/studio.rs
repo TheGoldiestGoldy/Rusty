@@ -4700,6 +4700,12 @@ impl Studio {
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();
         self.factory.previewer.clear();
+        // Publish the replacement generation synchronously so an already-active
+        // bounded multi-path classifier aborts stale tails before its next path
+        // call, even before the next frame poll. Also disarm a stale hot-swap
+        // target because same track/pad IDs may exist in the new project.
+        self.publish_os_drop_generation();
+        self.library.hot_swap = None;
         self.history = ProjectHistory::new(&project);
         if let Some(job) = &mut self.autosave_job {
             // Let the old write finish without applying it to the new history.
@@ -5403,12 +5409,11 @@ impl eframe::App for Studio {
                 .filter_map(|file| file.path.clone())
                 .collect::<Vec<_>>()
         });
-        for path in dropped {
-            if is_midi_path(&path) {
-                self.import_midi_file(&path, None);
-            } else if !self.take_sampler_file_drop(ctx, &path) {
-                self.import_audio(path);
-            }
+        if !dropped.is_empty() {
+            // Route the whole desktop batch through the bounded classifier so
+            // stalled mount metadata never blocks the UI frame, while keeping
+            // MIDI, audio, sampler/pad and folder/library destination rules.
+            self.handle_os_drop(ctx, dropped);
         }
         self.sampler_ui.drop_rect = None;
         self.poll_native_samples(ctx);

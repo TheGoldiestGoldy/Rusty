@@ -264,6 +264,11 @@ impl Studio {
         let restored = self.history.step(&mut self.project, selection, redo);
         let Some(restored) = restored else { return };
         self.restore_editor_selection(restored);
+        // Each successful restore observes delayed-drop targets immediately:
+        // a multi-step History jump can pass through a state and return to an
+        // equal one without a poll between steps, so the stale baseline epoch
+        // must advance before the next step restores.
+        self.sync_os_drop_lineage();
         self.session_active.retain(|track,clip|
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
         self.dirty = true;
@@ -300,6 +305,8 @@ impl Studio {
         let mut stalls = 0;
         while self.history.position() != target && guard < 10_000 && stalls < 2 {
             let before = self.history.position();
+            // history_step synchronizes OS-drop lineage after every successful
+            // restore, so each intermediate jump state advances target epochs.
             self.history_step(self.history.position() < target);
             guard += 1;
             stalls = if self.history.position() == before { stalls + 1 } else { 0 };

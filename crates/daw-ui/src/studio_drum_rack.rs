@@ -10,16 +10,24 @@
 
 use daw_core::drum_rack::{DRUM_LAYER_OFFSET_RATE, DrumBank, DrumLayer, DrumLayerMode, DrumLayers};
 
-fn drum_bank_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, bank: &mut DrumBank) {
-    egui::ComboBox::from_id_salt(id)
+fn drum_bank_picker(ui: &mut egui::Ui, id: impl std::hash::Hash, bank: &mut DrumBank) -> bool {
+    let mut picked = false;
+    let response = egui::ComboBox::from_id_salt(id)
         .selected_text(format!("bank {bank:?}"))
         .show_ui(ui, |ui| {
             for choice in DrumBank::ALL {
-                ui.selectable_value(bank, choice, format!("bank {choice:?}"));
+                if ui
+                    .selectable_value(bank, choice, format!("bank {choice:?}"))
+                    .clicked()
+                {
+                    picked = true;
+                }
             }
-        })
+        });
+    let _ = response
         .response
         .help("PAD BANK", "choose which group of sixteen pads to edit.");
+    picked
 }
 
 fn editable_bank(rack: &DrumRackState, bank: DrumBank) -> [DrumPad; DRUM_PADS] {
@@ -1116,7 +1124,7 @@ impl Studio {
             }
         }
         let mut bank = self.drum_ui.bank;
-        drum_bank_picker(ui, ("rack-bank", track_id), &mut bank);
+        let bank_picked = drum_bank_picker(ui, ("rack-bank", track_id), &mut bank);
         let offset = bank as usize * DRUM_PADS;
         if bank != self.drum_ui.bank {
             self.drum_ui.bank = bank;
@@ -1124,6 +1132,9 @@ impl Studio {
             self.drum_ui.seen_hits = self.instrument_key(track_id)
                 .and_then(|key| self.drum_rack_handles.get(&key))
                 .map_or([0; DRUM_PADS], |handle| std::array::from_fn(|pad| handle.hits(offset + pad)));
+        }
+        if bank_picked {
+            self.note_pad_selection_navigation();
         }
         let pads = editable_bank(&rack, bank);
         let now = ui.input(|input| input.time);
@@ -1146,6 +1157,8 @@ impl Studio {
         let mut new_sample: Option<(usize, Option<SampleRef>)> = None;
         let mut toggle_mute: Option<usize> = None;
         let mut select: Option<usize> = None;
+        let mut select_nav = false;
+        let mut press_nav = false;
         let mut kit_choice: Option<Option<&'static daw_engine::drum_synth::FactoryKit>> = None;
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
@@ -1258,6 +1271,11 @@ impl Studio {
                     if response.is_pointer_button_down_on() {
                         pad_down = true;
                         press = Some(pad);
+                        if ui.input(|input| {
+                            input.pointer.button_pressed(egui::PointerButton::Primary)
+                        }) {
+                            press_nav = true;
+                        }
                     }
                     if response.clicked() {
                         select = Some(pad);
@@ -1276,6 +1294,7 @@ impl Studio {
                     if let Some(sample) = library_sample_drop_on(ui, rect) {
                         new_sample = Some((pad, Some(sample)));
                         select = Some(pad);
+                        select_nav = true;
                     }
                     let painter = ui.painter_at(rect.expand(4.0));
                     let is_selected = pad == selected;
@@ -1364,6 +1383,7 @@ impl Studio {
                         self.stop_audition_note(held);
                     }
                     self.drum_ui.selected_pad = pad;
+                    self.note_pad_selection_navigation();
                     self.drum_ui.keyboard_audition = Some((key, pad));
                     self.drum_ui.pressed =
                         self.start_audition_note_velocity(pads[pad].note, 110);
@@ -1505,9 +1525,15 @@ impl Studio {
         // ---- apply edits.
         if let Some(pad) = select {
             self.drum_ui.selected_pad = pad;
+            if select_nav {
+                self.note_pad_selection_navigation();
+            }
         }
         if let Some(pad) = press {
             self.drum_ui.selected_pad = pad;
+            if press_nav {
+                self.note_pad_selection_navigation();
+            }
             if self.drum_ui.pressed.is_none() {
                 let note = pads[pad].note;
                 self.drum_ui.pressed = self.start_audition_note_velocity(note, 110);
@@ -1971,6 +1997,149 @@ mod drum_rack_ui_tests {
         assert_eq!(text, "s", "the text field receives the key");
         assert_eq!(studio.drum_ui.keyboard_audition, None);
         assert_eq!(studio.drum_ui.selected_pad, selected);
+    }
+
+    #[test]
+    fn explicit_pad_and_bank_selection_advances_navigation_only_on_user_intent() {
+        use egui::{Event, Key, PointerButton, Pos2, RawInput};
+
+        fn text_centers(output: &egui::FullOutput, label: &str) -> Vec<Pos2> {
+            let mut found = Vec::new();
+            let mut stack: Vec<&egui::epaint::Shape> =
+                output.shapes.iter().map(|clipped| &clipped.shape).collect();
+            while let Some(shape) = stack.pop() {
+                match shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        found.push(text.pos + text.galley.size() / 2.0);
+                    }
+                    egui::epaint::Shape::Vec(children) => stack.extend(children.iter()),
+                    _ => {}
+                }
+            }
+            found
+        }
+
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.load_native_device(None, DRUM_RACK_BANK);
+        let track = studio.selected_track.unwrap();
+        let draw = |studio: &mut Studio, events: Vec<Event>| -> egui::FullOutput {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.draw_drum_rack_device(ui, track);
+                    });
+                },
+            )
+        };
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let click = |studio: &mut Studio, pos: Pos2| {
+            let _ = draw(studio, vec![Event::PointerMoved(pos)]);
+            let _ = draw(studio, vec![button(pos, true)]);
+            let _ = draw(studio, vec![button(pos, false)]);
+        };
+
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(studio.library.pad_load.selection_nav, 0);
+        // Automatic track reset changes bank/pad without being user navigation.
+        studio.drum_ui.track = None;
+        studio.drum_ui.bank = DrumBank::D;
+        studio.drum_ui.selected_pad = 9;
+        let output = draw(&mut studio, vec![]);
+        assert_eq!(studio.drum_ui.bank, DrumBank::A);
+        assert_eq!(studio.drum_ui.selected_pad, 0);
+        assert_eq!(
+            studio.library.pad_load.selection_nav, 0,
+            "automatic reset must not count as explicit navigation"
+        );
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(studio.library.pad_load.selection_nav, 0);
+
+        // Open the shared bank picker and choose bank D.
+        let bank_button = text_centers(&output, "bank A")[0];
+        click(&mut studio, bank_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        assert!(!d_items.is_empty(), "bank picker popup is visible");
+        let bank_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click(&mut studio, bank_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(studio.library.pad_load.selection_nav, 1);
+        let output = draw(&mut studio, vec![]);
+        assert_eq!(
+            studio.library.pad_load.selection_nav, 1,
+            "stable frames do not repeat bank navigation"
+        );
+
+        // Choose the already-current bank D: an explicit same-value click.
+        let bank_button = text_centers(&output, "bank D")[0];
+        click(&mut studio, bank_button);
+        let popup = draw(&mut studio, vec![]);
+        let d_items = text_centers(&popup, "bank D");
+        let current_d = *d_items.iter().max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        click(&mut studio, current_d);
+        assert_eq!(studio.drum_ui.bank, DrumBank::D);
+        assert_eq!(studio.library.pad_load.selection_nav, 2);
+
+        // Same-pad pointer press is one navigation; holding the pointer does
+        // not emit repeated navigation and release does not double-count it.
+        let pad0 = studio.drum_ui.pad_rects[0].center();
+        let nav = studio.library.pad_load.selection_nav;
+        let _ = draw(&mut studio, vec![Event::PointerMoved(pad0)]);
+        let _ = draw(&mut studio, vec![button(pad0, true)]);
+        assert_eq!(studio.drum_ui.selected_pad, 0);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
+        let _ = draw(&mut studio, vec![]);
+        let _ = draw(&mut studio, vec![]);
+        assert_eq!(
+            studio.library.pad_load.selection_nav,
+            nav + 1,
+            "holding a pad must not count as repeated user navigation"
+        );
+        let _ = draw(&mut studio, vec![button(pad0, false)]);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
+
+        // Unpolled away/back: both explicit pad clicks advance navigation even
+        // though no poll_factory observes the intermediate state.
+        let pad5 = studio.drum_ui.pad_rects[5].center();
+        let nav = studio.library.pad_load.selection_nav;
+        click(&mut studio, pad5);
+        assert_eq!(studio.drum_ui.selected_pad, 5);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
+        click(&mut studio, pad0);
+        assert_eq!(studio.drum_ui.selected_pad, 0);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 2);
+
+        // Explicit keyboard audition selection is navigation too; release is not.
+        let grid = studio.drum_ui.grid_id.expect("pad grid id");
+        ctx.memory_mut(|memory| memory.request_focus(grid));
+        let _ = draw(&mut studio, vec![]);
+        let nav = studio.library.pad_load.selection_nav;
+        let key_event = |pressed| Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = draw(&mut studio, vec![key_event(true)]);
+        assert_eq!(studio.drum_ui.selected_pad, 4);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
+        let _ = draw(&mut studio, vec![key_event(false)]);
+        assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
     }
 
     #[test]

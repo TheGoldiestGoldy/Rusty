@@ -224,30 +224,6 @@ impl Studio {
         self.set_sampler_file(track_id, path);
     }
 
-    /// A desktop file dropped on the sampler panel loads into it, or joins the
-    /// zone map when it lands there. Returns true when the drop was used.
-    fn take_sampler_file_drop(&mut self, ctx: &egui::Context, path: &Path) -> bool {
-        let Some(rect) = self.sampler_ui.drop_rect else { return false };
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let Some(track_id) = self.selected_track else { return false };
-        if self.detail != Detail::Channel
-            || self.native_kind(track_id) != Some(NativeKind::Sampler)
-            || !pointer.is_some_and(|pos| rect.contains(pos))
-        {
-            return false;
-        }
-        let on_zone_map = self
-            .sampler_ui
-            .zone_rect
-            .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
-        if on_zone_map {
-            self.add_sampler_zones(track_id, &[path.to_path_buf()]);
-        } else {
-            self.set_sampler_file(track_id, path.to_path_buf());
-        }
-        true
-    }
-
     /// Add zones for dropped files in one project edit, so the gesture is one
     /// undo step. Decoding waits here on the UI thread, never on the callback.
     fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
