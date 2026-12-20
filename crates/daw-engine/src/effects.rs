@@ -272,6 +272,16 @@ impl EffectRack {
         self.modulation_timeline = Some(timeline);
     }
 
+    /// Replace the modulation timeline and return the previous one so the
+    /// caller can retire it on the control thread. Allocation-free and
+    /// deallocation-free on the render thread when the old Arc is retained.
+    pub fn replace_modulation_timeline(
+        &mut self,
+        timeline: Arc<RackTimeline>,
+    ) -> Option<Arc<RackTimeline>> {
+        self.modulation_timeline.replace(timeline)
+    }
+
     /// Frames of delay the rack's built-in units add (LIMITER lookahead,
     /// SATURATOR oversampling). Fixed per graph: PDC compensates it.
     pub fn latency_samples(&self) -> usize {

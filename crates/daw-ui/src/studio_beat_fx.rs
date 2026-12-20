@@ -2876,10 +2876,54 @@ mod beat_fx_panel_tests {
         let meters = MeterTimeline::new(TimeSignature::default(), &changes);
         check("meter change", &meter_map, &changes, LfoSync::Bar, 180_000, &|frame| {
             let (tick, _) = meter_timeline.position_at_frame(frame as f64);
-            let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+            let rounded = tick.round() as i64;
+            let exact = meter_timeline.frame_at_tick(rounded) == frame as u64;
+            let meter_tick = if exact { rounded } else { tick as i64 };
+            let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
+            let tick = if exact { rounded as f64 } else { tick };
             let bar_len = bar_ticks(meter) as f64;
-            bar as f64 + offset as f64 / bar_len
+            bar as f64 + (tick - bar_start as f64) / bar_len
         });
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved graph/session clock hook: update EffectRack modulation timeline on live meter changes"]
+    fn studio_live_meter_change_updates_modulation_timeline() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, TimeSignature};
+
+        let mut studio = tempo_synced_studio(
+            TempoMap::new(Tempo::from_bpm(120.0).unwrap()),
+            &[],
+            LfoSync::Bar,
+        );
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = Vec::with_capacity(44_000);
+        let mut buffer = [0.0_f32; 256];
+        while samples.len() < 36_000 {
+            let take = (36_000 - samples.len()).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        studio.project.time_signature = TimeSignature::new(3, 4).unwrap();
+        let update = studio.meter_clock_update().unwrap();
+        controller.schedule_session_scene(update).unwrap();
+        while samples.len() < 44_000 {
+            let take = (44_000 - samples.len()).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        let level = studio_timeline_rms(&samples, 42_000, 96);
+        assert!(
+            level < 0.01,
+            "live meter change frame 42000: expected muted at 3/4 phase .583, got rms {level:.4} (stale 4/4 phase .438 is audible)"
+        );
     }
 
     #[test]

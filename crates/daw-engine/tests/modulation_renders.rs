@@ -556,14 +556,54 @@ fn timeline_synced_auto_pan_follows_tempo_steps_ramps_and_meter_changes() {
         timeline_render_tone(&effect, opening, Some(&meter_rack_timeline), None, 180_000);
     let meter = check_timeline_tremolo(&meter_samples, "meter change", |frame| {
         let (tick, _) = meter_timeline.position_at_frame(frame as f64);
-        let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+        let rounded = tick.round() as i64;
+        let exact = meter_timeline.frame_at_tick(rounded) == frame as u64;
+        let meter_tick = if exact { rounded } else { tick as i64 };
+        let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
+        let tick = if exact { rounded as f64 } else { tick };
         let bar_len = bar_ticks(meter) as f64;
-        bar as f64 + offset as f64 / bar_len
+        bar as f64 + (tick - bar_start as f64) / bar_len
     });
     if !meter.is_empty() {
         failures.push(meter);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn bar_synced_square_tremolo_uses_real_bar_start_and_boundaries() {
+    let opening = opening_tempo();
+    let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    let changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+    let timeline = RackTimeline::new(
+        &meter_map,
+        TIMELINE_TEST_RATE,
+        TimeSignature::default(),
+        &changes,
+    )
+    .unwrap();
+    let mut effect = timeline_test_effect();
+    effect.beat.auto_pan.sync = LfoSync::Bar;
+    let samples = timeline_render_tone(&effect, opening, Some(&timeline), None, 151_000);
+    for (frame, phase, audible) in [
+        (24_000_usize, 0.25_f64, true),
+        (72_000, 0.75, false),
+        (114_000, 0.25, true),
+        (150_000, 0.75, false),
+    ] {
+        let level = timeline_rms(&samples, frame, 96);
+        if audible {
+            assert!(
+                level > 0.05,
+                "frame {frame} phase {phase}: expected audible, got rms {level:.4}"
+            );
+        } else {
+            assert!(
+                level < 0.02,
+                "frame {frame} phase {phase}: expected muted, got rms {level:.4}"
+            );
+        }
+    }
 }
 
 /// Project timeline from `GraphBuilder` must reach synced effect racks

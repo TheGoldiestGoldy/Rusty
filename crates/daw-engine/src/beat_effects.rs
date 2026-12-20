@@ -105,7 +105,11 @@ impl RackTimeline {
                 Some((tick / PPQ as f64 / quarters).rem_euclid(1.0))
             }
             LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
-                let (bar, offset, meter) = self.meters.bar_at_tick(tick.round() as i64);
+                let rounded = tick.round() as i64;
+                let exact_boundary = self.tempo.frame_at_tick(rounded) == position;
+                let meter_tick = if exact_boundary { rounded } else { tick as i64 };
+                let (bar, bar_start, meter) = self.meters.bar_at_tick(meter_tick);
+                let tick = if exact_boundary { rounded as f64 } else { tick };
                 let bar_len = bar_ticks(meter).max(1) as f64;
                 let bars = match sync {
                     LfoSync::Bar => 1.0,
@@ -113,7 +117,7 @@ impl RackTimeline {
                     LfoSync::Bars4 => 4.0,
                     _ => unreachable!(),
                 };
-                Some(((bar as f64 + offset as f64 / bar_len) / bars).rem_euclid(1.0))
+                Some(((bar as f64 + (tick - bar_start as f64) / bar_len) / bars).rem_euclid(1.0))
             }
         }
     }
@@ -3454,7 +3458,11 @@ mod rack_timeline_tests {
                             (tick / PPQ as f64 / quarters).rem_euclid(1.0)
                         }
                         LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
-                            let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+                            let rounded = tick.round() as i64;
+                            let exact = tempo.frame_at_tick(rounded) == position;
+                            let meter_tick = if exact { rounded } else { tick as i64 };
+                            let (bar, bar_start, meter) = meters.bar_at_tick(meter_tick);
+                            let tick = if exact { rounded as f64 } else { tick };
                             let bars = match sync {
                                 LfoSync::Bar => 1.0,
                                 LfoSync::Bars2 => 2.0,
@@ -3462,7 +3470,8 @@ mod rack_timeline_tests {
                                 _ => unreachable!(),
                             };
                             let bar_len = bar_ticks(meter).max(1) as f64;
-                            ((bar as f64 + offset as f64 / bar_len) / bars).rem_euclid(1.0)
+                            ((bar as f64 + (tick - bar_start as f64) / bar_len) / bars)
+                                .rem_euclid(1.0)
                         }
                         LfoSync::Free => unreachable!(),
                     };
@@ -3473,6 +3482,69 @@ mod rack_timeline_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rack_timeline_bar_divisions_use_actual_bar_start_and_boundaries() {
+        let map = TempoMap::new(daw_core::Tempo::from_bpm(120.0).unwrap());
+        let changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+        let changed = RackTimeline::new(&map, 48_000, TimeSignature::default(), &changes).unwrap();
+        for (frame, sync, expected) in [
+            (24_000, LfoSync::Bar, 0.25),
+            (24_000, LfoSync::Bars2, 0.125),
+            (24_000, LfoSync::Bars4, 0.0625),
+            (72_000, LfoSync::Bar, 0.75),
+            (72_000, LfoSync::Bars2, 0.375),
+            (72_000, LfoSync::Bars4, 0.1875),
+            (114_000, LfoSync::Bar, 0.25),
+            (114_000, LfoSync::Bars2, 0.625),
+            (114_000, LfoSync::Bars4, 0.3125),
+            (150_000, LfoSync::Bar, 0.75),
+            (150_000, LfoSync::Bars2, 0.875),
+            (150_000, LfoSync::Bars4, 0.4375),
+            (6_000, LfoSync::Bar, 0.0625),
+            (6_000, LfoSync::Bars2, 0.03125),
+            (6_000, LfoSync::Bars4, 0.015625),
+            (0, LfoSync::Bar, 0.0),
+            (0, LfoSync::Bars2, 0.0),
+            (0, LfoSync::Bars4, 0.0),
+            (96_000, LfoSync::Bar, 0.0),
+            (96_000, LfoSync::Bars2, 0.5),
+            (96_000, LfoSync::Bars4, 0.25),
+            (168_000, LfoSync::Bar, 0.0),
+            (168_000, LfoSync::Bars2, 0.0),
+            (168_000, LfoSync::Bars4, 0.5),
+            (95_999, LfoSync::Bar, 3_839.96 / 3_840.0),
+            (95_999, LfoSync::Bars2, 3_839.96 / 3_840.0 / 2.0),
+            (95_999, LfoSync::Bars4, 3_839.96 / 3_840.0 / 4.0),
+        ] {
+            let actual = changed.lfo_phase(frame, sync).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "changed meter frame {frame} {sync:?}: expected {expected}, got {actual}"
+            );
+        }
+        let fixed = RackTimeline::new(&map, 48_000, TimeSignature::default(), &[]).unwrap();
+        for (frame, sync, expected) in [
+            (24_000, LfoSync::Bar, 0.25),
+            (24_000, LfoSync::Bars2, 0.125),
+            (24_000, LfoSync::Bars4, 0.0625),
+            (72_000, LfoSync::Bar, 0.75),
+            (72_000, LfoSync::Bars2, 0.375),
+            (72_000, LfoSync::Bars4, 0.1875),
+            (96_000, LfoSync::Bar, 0.0),
+            (96_000, LfoSync::Bars2, 0.5),
+            (96_000, LfoSync::Bars4, 0.25),
+            (168_000, LfoSync::Bar, 0.75),
+            (168_000, LfoSync::Bars2, 0.875),
+            (168_000, LfoSync::Bars4, 0.4375),
+        ] {
+            let actual = fixed.lfo_phase(frame, sync).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-9,
+                "fixed meter frame {frame} {sync:?}: expected {expected}, got {actual}"
+            );
         }
     }
 
