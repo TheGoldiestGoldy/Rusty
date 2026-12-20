@@ -1599,22 +1599,8 @@ fn library_effect_drop_on(ui: &egui::Ui, rect: Rect) -> Option<Result<LibraryIte
     Some(if fits { Ok(item) } else { Err("drop an audio effect in the gap") })
 }
 
-fn drop_hover_panel_id() -> egui::Id {
-    egui::Id::new("drop_hover_panel")
-}
-
 /// Label that follows the pointer while a Library item is dragged.
 fn paint_library_drag_ghost(ctx: &egui::Context) {
-    // At this point all side panels have reserved their space. Record the
-    // extent of the upcoming central panel even when the song is narrower.
-    if ctx.data(|d| d.get_temp::<bool>(drop_hover_panel_id()).unwrap_or_default()) {
-        let panel = ctx.available_rect() - egui::Frame::central_panel(&ctx.style()).total_margin();
-        let pass = ctx.cumulative_pass_nr();
-        ctx.data_mut(|d| {
-            d.remove::<bool>(drop_hover_panel_id());
-            d.insert_temp(drop_hover_panel_id(), (pass, panel));
-        });
-    }
     let Some(item) = egui::DragAndDrop::payload::<LibraryItem>(ctx) else { return };
     let Some(pointer) = ctx.input(|input| input.pointer.latest_pos()) else { return };
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip,
@@ -2402,7 +2388,6 @@ impl Studio {
     /// load, discard stale results after project replacement, and prune old
     /// buffers. Decoding never runs on the UI or audio thread.
     fn poll_pad_swap(&mut self, ctx: &egui::Context) {
-        self.reconcile_drop_hover(ctx);
         self.sync_pad_selection_navigation();
         self.retire_invalid_os_pad_gestures();
         let had_pending = self.library.pad_load.pending.is_some();
@@ -3139,7 +3124,6 @@ impl Studio {
         let pointer_covered_target = has_non_midi && self.os_drop_target_covered(ctx, pointer);
         let over_library = pointer
             .is_some_and(|at| self.os_drop_pointer_over_library(ctx, at));
-        self.reconcile_drop_hover(ctx);
         let selection_nav = self.sync_pad_selection_navigation();
         // MIDI paths route before pad samples, so a MIDI-only drop must not
         // capture or block the pad beneath the pointer. Non-MIDI drops still
@@ -3213,7 +3197,6 @@ impl Studio {
     }
 
     fn poll_os_drop_route(&mut self, ctx: &egui::Context) {
-        self.reconcile_drop_hover(ctx);
         let generation = self.factory.previewer.clear_generation;
         self.publish_os_drop_generation();
         if self.library.pad_load.drop_classify.outstanding > 0 {
@@ -3264,9 +3247,6 @@ impl Studio {
         }
         if self.library.pad_load.drop_classify.outstanding > 0 {
             self.library.pad_load.hover_paint = self.drop_hover_paint(ctx);
-            if self.library.pad_load.hover_paint.as_ref().is_some_and(|paint| paint.stationary) {
-                ctx.data_mut(|d| d.insert_temp(drop_hover_panel_id(), true));
-            }
             ctx.request_repaint_after(Duration::from_millis(30));
         } else {
             self.library.pad_load.observed_editor = None;
@@ -3275,7 +3255,7 @@ impl Studio {
     }
 
     fn drop_hover_paint(&self, ctx: &egui::Context) -> Option<DropHoverPaint> {
-        if self.view != View::Arrangement || !hover_channel_selection_allowed(self, ctx) {
+        if self.view != View::Arrangement {
             return None;
         }
         let pass = ctx.cumulative_pass_nr();
@@ -3300,62 +3280,26 @@ impl Studio {
         })
     }
 
-    /// Arrangement's hover hit-test spans the whole panel width. Scrolling
-    /// can leave a track under the pinned ruler without any widgets. Use the
-    /// next visible row as a vertical anchor for those clipped tracks.
-    fn drop_hover_row_contains(&self, ctx: &egui::Context, id: u64, y: f32) -> bool {
-        let Some(index) = self.project.tracks.iter().position(|t| t.id == id) else { return false };
-        let row_height = arrangement_row_total_height(&self.project.tracks[index]);
-        let mut offset = 0.0;
-        for track in &self.project.tracks[index..] {
-            if self.project.group_ancestors(track).any(|g| self.folded_arrangement_groups.contains(&g.id)) {
-                if track.id == id {
-                    return false;
-                }
-                continue;
+    /// Only the actual Arrangement hover assignment can identify a track
+    /// change caused by repaint, including rows with no visible widgets.
+    /// Observe earlier edits first, then carry just this track change into
+    /// both snapshots. Pointer entry, movement and clicks remain navigation.
+    fn select_hovered_arrangement_track(&mut self, ctx: &egui::Context, track: u64) {
+        if self.library.pad_load.hover_paint.as_ref().is_some_and(|paint| {
+            paint.stationary && paint.pass == ctx.cumulative_pass_nr()
+                && paint.generation == self.factory.previewer.clear_generation
+        }) {
+            self.sync_pad_selection_navigation();
+            self.sync_drop_editor_navigation();
+            let manager = &mut self.library.pad_load;
+            if let Some(pad) = &mut manager.observed_selection {
+                pad.selected_track = Some(track);
             }
-            if let Some(lane) = ctx.read_response(egui::Id::new(("arrangement_track_lane", track.id))) {
-                let top = lane.rect.top() - offset;
-                return (top..top + row_height).contains(&y);
+            if let Some(editor) = &mut manager.observed_editor {
+                editor.selection.track = Some(track);
             }
-            offset += arrangement_row_total_height(track);
         }
-        false
-    }
-
-    /// Admission or either poll can observe the last paint first. Check the
-    /// row it actually laid out, including lanes created by that very import.
-    /// Only reconcile the hovered track in the two navigation snapshots.
-    /// All other changes still count, and hover never targets an import.
-    fn reconcile_drop_hover(&mut self, ctx: &egui::Context) {
-        let Some(paint) = self.library.pad_load.hover_paint.as_mut() else { return };
-        // Consume once, keeping the previous position for the next pass.
-        if !std::mem::take(&mut paint.stationary) {
-            return;
-        }
-        let Some(id) = self.selected_track else { return };
-        if paint.pass.checked_add(1) != Some(ctx.cumulative_pass_nr())
-            || paint.generation != self.factory.previewer.clear_generation
-            || self.view != View::Arrangement
-            || self.library.pad_load.observed_editor.as_ref().is_none_or(|focus| focus.selection.track == Some(id))
-        {
-            return;
-        }
-        let Some((pass, panel)) = ctx.data(|d| d.get_temp::<(u64, Rect)>(drop_hover_panel_id())) else { return };
-        let pos = paint.pos;
-        if pass != paint.pass || !panel.contains(pos)
-            || ctx.layer_id_at(pos).is_some_and(|layer| layer.order != egui::Order::Background)
-            || !self.drop_hover_row_contains(ctx, id, pos.y)
-        {
-            return;
-        }
-        let manager = &mut self.library.pad_load;
-        if let Some(pad) = &mut manager.observed_selection {
-            pad.selected_track = Some(id);
-        }
-        if let Some(editor) = &mut manager.observed_editor {
-            editor.selection.track = Some(id);
-        }
+        self.selected_track = Some(track);
     }
 
     fn drop_editor_focus(&self) -> DropEditorFocus {
@@ -6201,6 +6145,9 @@ mod library_dnd_tests {
         NewLane,
         Wide,
         Scrolled,
+        MasterScroll,
+        MasterScrollTab,
+        MasterHidden,
         NewLaneRepeat,
         NewLaneKey,
         NewLaneEnter,
@@ -6250,6 +6197,21 @@ mod library_dnd_tests {
             release.send(()).unwrap();
             pump_full_frame_idle(&ctx, &mut studio, &mut frame);
         }
+    }
+
+    #[test]
+    fn astra9_parked_over_fully_clipped_tracks_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterScroll);
+    }
+
+    #[test]
+    fn astra9_parked_over_fully_clipped_tracks_and_automation_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterHidden);
+    }
+
+    #[test]
+    fn astra9_tab_after_fully_clipped_hover_keeps_session_selection() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterScrollTab);
     }
 
     #[test]
@@ -6326,12 +6288,25 @@ mod library_dnd_tests {
         let wav = dir.join("later.wav");
         write_test_wav(&wav, 2_400, 48_000);
         let midi = dir.join("first.mid");
-        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        let master_hidden = matches!(initial, InitialDropSelection::MasterHidden);
+        let master_scroll = master_hidden || matches!(initial,
+            InitialDropSelection::MasterScroll | InitialDropSelection::MasterScrollTab);
+        let mut source = Studio::with_sample_rate(48_000);
+        if master_scroll {
+            source.project.tracks.retain(|track| track.kind == TrackKind::Midi && !track.clips.is_empty());
+            source.project.tracks.truncate(2);
+        }
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
         fs::write(&midi, bytes).unwrap();
         let run = |blocked: bool, reselect: bool| {
             let ctx = eg_test_context();
             let mut frame = eframe::Frame::_new_kittest();
             let mut studio = midi_drop_studio("fifo");
+            if master_scroll {
+                let height = if master_hidden { 600_f32 } else { 790_f32 };
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_frame_height"), height));
+                studio.project.master.automation = vec![AutomationLane::new(AutomationTarget::MasterVolume); 8];
+            }
             if matches!(initial, InitialDropSelection::Wide) {
                 studio.zoom = 8.0;
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_frame_width"), 2200_f32));
@@ -6342,7 +6317,7 @@ mod library_dnd_tests {
                 | InitialDropSelection::NewLaneRepeat | InitialDropSelection::NewLaneKey
                 | InitialDropSelection::NewLaneEnter | InitialDropSelection::NewLaneMove
                 | InitialDropSelection::NewLaneClick | InitialDropSelection::NewLaneTab);
-            let hover = new_lane || matches!(initial,
+            let hover = master_scroll || new_lane || matches!(initial,
                 InitialDropSelection::Hover | InitialDropSelection::Header | InitialDropSelection::Scrolled
                 | InitialDropSelection::Move | InitialDropSelection::Click);
             let lane_point = |track: u64| {
@@ -6376,20 +6351,26 @@ mod library_dnd_tests {
             } else if hover && !new_lane {
                 studio.import_midi_file(&midi, None);
                 let track = studio.selected_track.unwrap();
-                let scrolled = matches!(initial, InitialDropSelection::Scrolled);
-                if scrolled {
+                let scrolled = master_scroll || matches!(initial, InitialDropSelection::Scrolled);
+                if scrolled && !master_scroll {
                     for id in 100..120 {
                         studio.project.tracks.push(Track::new(id, "Empty", TrackKind::Midi));
                     }
                 }
                 let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
                 let pos = if scrolled {
-                    let mouse = Pos2::new(850.0, 300.0);
+                    let mouse = if master_hidden {
+                        let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap().rect;
+                        Pos2::new(850.0, ruler.center().y)
+                    } else { Pos2::new(850.0, 300.0) };
                     for _ in 0..3 {
                         let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![egui::Event::PointerMoved(mouse)], Vec::new(), None);
                     }
+                    let distance = if master_scroll {
+                        studio.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>() + 206.0
+                    } else { 205.0 };
                     let events = vec![egui::Event::PointerMoved(mouse), egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -205.0), modifiers: egui::Modifiers::NONE,
+                        unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -distance), modifiers: egui::Modifiers::NONE,
                     }];
                     let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
                     for _ in 0..40 {
@@ -6405,7 +6386,10 @@ mod library_dnd_tests {
                 let events = vec![egui::Event::PointerMoved(pos)];
                 let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
                 let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
-                if scrolled {
+                if master_scroll {
+                    assert!(studio.project.tracks.iter().all(|track| ctx.read_response(
+                        egui::Id::new(("arrangement_track_lane", track.id))).is_none()));
+                } else if scrolled {
                     let hidden = studio.selected_track.unwrap();
                     assert_eq!(hidden, studio.project.tracks[1].id);
                     assert!(ctx.read_response(egui::Id::new(("arrangement_track_lane", hidden))).is_none());
@@ -6465,14 +6449,28 @@ mod library_dnd_tests {
             assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
             assert!(studio.arrangement_selection.is_empty());
             assert!(!studio.master_selected());
-            if hover && blocked {
-                assert_eq!(navigation(&studio), admitted, "stationary hover changed a navigation counter");
-            }
+            let painted_nav = navigation(&studio);
             let first = studio.selected_clip_pair().unwrap().1.id;
             if new_lane {
                 assert_eq!(first, studio.project.tracks[0].clips[0].id);
                 let active = if parked.is_some() { 1 } else { 0 };
                 assert_eq!(studio.selected_track, Some(studio.project.tracks[active].id));
+            } else if master_scroll {
+                assert_ne!(Some(first), old.1);
+                assert_eq!(studio.project.tracks.len(), 4);
+                let lane = |index: usize| ctx.read_response(egui::Id::new(("automation-lane", MASTER_CHANNEL_KEY, index)));
+                if master_hidden {
+                    assert!((0..8).all(|index| lane(index).is_none()), "all master lanes must also be clipped");
+                } else {
+                    let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap();
+                    let last_bottom = lane(0).unwrap().rect.top() - TRACK_ROW_H;
+                    let clip_top = ruler.rect.bottom() + MARKER_STRIP_H;
+                    assert!((clip_top - last_bottom - 10.0).abs() < 1.0, "last {last_bottom}, clip {clip_top}");
+                }
+                assert_eq!(studio.selected_track, Some(studio.project.tracks.last().unwrap().id),
+                    "the last new MIDI track must lie beneath the pinned ruler");
+                assert!(studio.project.tracks.iter().all(|track| ctx.read_response(
+                    egui::Id::new(("arrangement_track_lane", track.id))).is_none()));
             } else if hover {
                 assert_ne!(Some(first), old.1);
                 assert_eq!(studio.selected_track, old.0, "stationary pointer reselects the old lane");
@@ -6483,7 +6481,7 @@ mod library_dnd_tests {
                         studio.select_arrangement_clip(old.0.unwrap(), old.1.unwrap(), false, false);
                     }
                     InitialDropSelection::Master => studio.select_master(),
-                    InitialDropSelection::NewLaneTab => {
+                    InitialDropSelection::NewLaneTab | InitialDropSelection::MasterScrollTab => {
                         let tab = egui::Event::Key {
                             key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false,
                             modifiers: egui::Modifiers::NONE,
@@ -6527,7 +6525,7 @@ mod library_dnd_tests {
             pump_full_frame_idle(&ctx, &mut studio, &mut frame);
             assert!(studio.project.tracks.iter().any(|t| clip_sources(t).contains(&wav)));
             let selected = (studio.selected_track, studio.selected_clip, studio.detail);
-            if matches!(initial, InitialDropSelection::NewLaneTab) {
+            if matches!(initial, InitialDropSelection::NewLaneTab | InitialDropSelection::MasterScrollTab) {
                 assert!(studio.view == View::Session);
                 assert_eq!(selected, (before.0, before.1, Detail::Mixer));
             } else if hover {
@@ -6553,11 +6551,15 @@ mod library_dnd_tests {
                 let (_, clip) = studio.selected_clip_pair().expect("second import selected");
                 assert!(matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == wav));
             }
+            if hover && blocked {
+                assert_eq!(painted_nav, admitted, "stationary hover changed a navigation counter");
+            }
             selected
         };
         let reselect = matches!(initial,
             InitialDropSelection::Move | InitialDropSelection::Click | InitialDropSelection::NewLaneMove
-            | InitialDropSelection::NewLaneClick | InitialDropSelection::NewLaneTab | InitialDropSelection::NewLaneEnter);
+            | InitialDropSelection::NewLaneClick | InitialDropSelection::NewLaneTab | InitialDropSelection::NewLaneEnter
+            | InitialDropSelection::MasterScrollTab);
         assert_eq!(run(false, reselect), run(true, reselect));
         if matches!(initial, InitialDropSelection::Arrangement | InitialDropSelection::Master) {
             // Moving back after the first delivery is genuine navigation.
@@ -14875,6 +14877,9 @@ mod library_dnd_tests {
         let mut raw = full_frame_raw(events);
         if let Some(width) = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("test_frame_width"))) {
             raw.screen_rect.as_mut().unwrap().set_width(width);
+        }
+        if let Some(height) = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("test_frame_height"))) {
+            raw.screen_rect.as_mut().unwrap().set_height(height);
         }
         raw.time = time;
         raw.dropped_files = dropped
