@@ -285,6 +285,7 @@ struct PadLoadPending {
     accepted_epoch: u64,
     from_drop: bool,
     latest_from_drop: bool,
+    library_hot_swap: bool,
     started: Arc<PadAtomicBool>,
     pin_token: Option<PadPinToken>,
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
@@ -1637,7 +1638,7 @@ impl Studio {
                 let Some(sample) = library_item_sample_ref(item) else { return false; };
                 let name = sample.label();
                 let factory = matches!(sample, SampleRef::Factory { .. });
-                match self.request_pad_sample_swap(track, bank, pad, sample, false) {
+                match self.request_hot_swap_pad_sample(track, bank, pad, sample, false) {
                     PadSwapOutcome::Applied => {
                         self.status = format!(
                             "hot-swapped pad {:02} · undo restores the previous sample",
@@ -1921,6 +1922,29 @@ impl Studio {
         sample: SampleRef,
         select_pad: bool,
     ) -> PadSwapOutcome {
+        self.request_pad_sample_swap_origin(track_id, bank, pad, sample, select_pad, false)
+    }
+
+    fn request_hot_swap_pad_sample(
+        &mut self,
+        track_id: u64,
+        bank: daw_core::drum_rack::DrumBank,
+        pad: usize,
+        sample: SampleRef,
+        select_pad: bool,
+    ) -> PadSwapOutcome {
+        self.request_pad_sample_swap_origin(track_id, bank, pad, sample, select_pad, true)
+    }
+
+    fn request_pad_sample_swap_origin(
+        &mut self,
+        track_id: u64,
+        bank: daw_core::drum_rack::DrumBank,
+        pad: usize,
+        sample: SampleRef,
+        select_pad: bool,
+        hot_swap: bool,
+    ) -> PadSwapOutcome {
         let selection_nav = self.sync_pad_selection_navigation();
         let intent_seq = self.library.pad_load.next_intent_seq();
         self.request_pad_sample_swap_with_intent(
@@ -1929,6 +1953,7 @@ impl Studio {
             pad,
             sample,
             select_pad,
+            hot_swap,
             selection_nav,
             None,
             None,
@@ -1944,6 +1969,7 @@ impl Studio {
         pad: usize,
         sample: SampleRef,
         select_pad: bool,
+        hot_swap: bool,
         selection_nav: u64,
         expected_target: Option<&PadSwapTargetState>,
         baseline_epoch: Option<u64>,
@@ -2013,6 +2039,7 @@ impl Studio {
         }
         let mut job_select_pad = select_pad;
         let mut job_selection_nav = selection_nav;
+        let mut job_library_hot_swap = hot_swap;
         let mut job_from_drop = from_drop;
         let mut job_intent_seq = intent_seq;
         let job_latest_from_drop = from_drop;
@@ -2037,6 +2064,7 @@ impl Studio {
                     pending.select_pad = merged_select;
                     pending.selection_nav = selection_nav;
                     pending.latest_from_drop = from_drop;
+                    pending.library_hot_swap = hot_swap;
                 }
                 self.library
                     .pad_load
@@ -2049,6 +2077,7 @@ impl Studio {
             // effects (selection/provenance/intent) transfer.
             job_select_pad = merged_select;
             job_selection_nav = selection_nav;
+            job_library_hot_swap = hot_swap;
             job_from_drop = merged_from_drop;
             job_intent_seq = merged_intent;
         }
@@ -2103,6 +2132,7 @@ impl Studio {
             accepted_epoch,
             from_drop: job_from_drop,
             latest_from_drop: job_latest_from_drop,
+            library_hot_swap: job_library_hot_swap,
             started,
             pin_token: None,
             receiver,
@@ -2191,8 +2221,12 @@ impl Studio {
                 pending.target.pad + 1,
                 pending.sample.label()
             ),
-            PadMutation::Changed => format!(
+            PadMutation::Changed if pending.library_hot_swap => format!(
                 "hot-swapped pad {:02} · undo restores the previous sample",
+                pending.target.pad + 1
+            ),
+            PadMutation::Changed => format!(
+                "loaded into pad {:02} · undo restores the previous sample",
                 pending.target.pad + 1
             ),
             PadMutation::Unchanged if refreshed => format!(
@@ -3005,6 +3039,7 @@ impl Studio {
                             target.pad,
                             SampleRef::File { path: path.clone() },
                             true,
+                            false,
                             result.context.selection_nav,
                             Some(&target),
                             Some(baseline_epoch),
@@ -10093,6 +10128,47 @@ mod library_dnd_tests {
                 "{}",
                 studio.status
             );
+            assert!(!studio.status.contains("now plays"), "{}", studio.status);
+            assert!(!studio.status.contains(&label), "{}", studio.status);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Unarmed Library activation async completion matches the immediate
+        // `loaded into pad` copy instead of claiming a hot-swap.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("copy-library-unarmed");
+            let file = dir.join("copy-library-unarmed.wav");
+            write_test_wav(&file, 2_400, 48_000);
+            let sample = SampleRef::File { path: file.clone() };
+            let label = sample.label();
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.selected_pad = 3;
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            studio.activate_library_item(LibraryItem::Sample(file));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("unarmed Library decoder entered");
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("unarmed Library decode result delivered");
+            studio.poll_factory(&ctx);
+            assert_eq!(studio.drum_ui.selected_pad, 3);
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(sample)
+            );
+            assert!(
+                studio
+                    .status
+                    .contains("loaded into pad 04 · undo restores the previous sample"),
+                "{}",
+                studio.status
+            );
+            assert!(!studio.status.contains("hot-swapped"), "{}", studio.status);
             assert!(!studio.status.contains("now plays"), "{}", studio.status);
             assert!(!studio.status.contains(&label), "{}", studio.status);
             drop(pad_release_tx);
