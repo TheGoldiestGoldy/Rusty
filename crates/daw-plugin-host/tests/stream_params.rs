@@ -90,7 +90,14 @@ fn spawn_raw_midi(
     mode: &str,
     shared: Option<&HostShm>,
 ) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
-    spawn_transport_configured(mode, None, shared, None, false, true)
+    spawn_transport_flags(mode, None, shared, None, false, true, false)
+}
+
+fn spawn_note_dialect(
+    mode: &str,
+    shared: Option<&HostShm>,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport_flags(mode, None, shared, None, false, false, true)
 }
 
 fn spawn_transport_configured(
@@ -100,6 +107,26 @@ fn spawn_transport_configured(
     gate: Option<&Path>,
     transport_fixture: bool,
     raw_midi: bool,
+) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
+    spawn_transport_flags(
+        mode,
+        state,
+        shared,
+        gate,
+        transport_fixture,
+        raw_midi,
+        false,
+    )
+}
+
+fn spawn_transport_flags(
+    mode: &str,
+    state: Option<&Path>,
+    shared: Option<&HostShm>,
+    gate: Option<&Path>,
+    transport_fixture: bool,
+    raw_midi: bool,
+    note_events: bool,
 ) -> (Worker, Vec<(u32, PluginParamValue, u32)>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
     command
@@ -113,12 +140,15 @@ fn spawn_transport_configured(
     if raw_midi {
         command.env("RUSTY_TEST_CLAP_RAW_MIDI", "1");
     }
+    if note_events {
+        command.env("RUSTY_TEST_CLAP_NOTE_EVENTS", "1");
+    }
     if let Some(state) = state {
         command.arg(state);
     }
     if let Some(shared) = shared {
         shared.configure_child(&mut command).unwrap();
-        if !raw_midi {
+        if !raw_midi && !note_events {
             command.env("RUSTY_TEST_CLAP_LARGE_STATE", "1");
         }
     }
@@ -1096,4 +1126,455 @@ fn pipe_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
         "worker must not process a malformed packet: {read:?}"
     );
     assert!(!worker.child.wait().unwrap().success());
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NoteLogRecord {
+    time: u32,
+    kind: u32,
+    note_id: i32,
+    port_index: i16,
+    channel: i16,
+    key: i16,
+    expression_id: i32,
+    value: f64,
+}
+
+fn decode_note_state(state: &[u8]) -> Vec<NoteLogRecord> {
+    assert!(state.len() >= 28, "short note-event state: {}", state.len());
+    let count = u32::from_le_bytes(state[24..28].try_into().unwrap()) as usize;
+    assert_eq!(
+        state.len(),
+        28 + count * 32,
+        "note-event state length does not match its event count"
+    );
+    state[28..]
+        .chunks_exact(32)
+        .map(|chunk| {
+            let record = NoteLogRecord {
+                time: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
+                kind: u32::from_le_bytes(chunk[4..8].try_into().unwrap()),
+                note_id: i32::from_le_bytes(chunk[8..12].try_into().unwrap()),
+                port_index: i16::from_le_bytes(chunk[12..14].try_into().unwrap()),
+                channel: i16::from_le_bytes(chunk[14..16].try_into().unwrap()),
+                key: i16::from_le_bytes(chunk[16..18].try_into().unwrap()),
+                expression_id: i32::from_le_bytes(chunk[20..24].try_into().unwrap()),
+                value: f64::from_le_bytes(chunk[24..32].try_into().unwrap()),
+            };
+            assert_eq!(&chunk[18..20], &[0, 0]);
+            record
+        })
+        .collect()
+}
+
+fn note_dialect_receipt(
+    shared: bool,
+    events: &[LiveMidiEvent],
+    params: &[LiveParamEvent],
+) -> (Vec<f32>, Vec<NoteLogRecord>) {
+    if !shared {
+        let (mut worker, _) = spawn_note_dialect("stream-clap-instrument", None);
+        let reply = raw_midi_block_pipe(&mut worker, events, params);
+        let state_reply = block(&mut worker, 1, &[], true);
+        let state_reply =
+            wait_for_control_reply(&mut worker, state_reply, |reply| reply.state.is_some());
+        let state = state_reply.state.expect("state reply with note-event log");
+        return (reply.left, decode_note_state(&state));
+    }
+    let (mut ring, _) = HostShm::create(48_000).unwrap();
+    let (mut worker, _) = spawn_note_dialect("stream-clap-shm-instrument", Some(&ring));
+    let mut audio = LiveAudioBlock::new(0);
+    for (index, event) in events.iter().enumerate() {
+        audio.midi[index] = *event;
+    }
+    audio.midi_count = events.len() as u8;
+    for (index, param) in params.iter().enumerate() {
+        audio.params[index] = *param;
+    }
+    audio.param_count = params.len() as u8;
+    let sequence = ring.publish(&audio, FLAG_WANT_STATE).unwrap();
+    let output = ring
+        .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+        .expect("shared note-dialect worker answered");
+    let left = output.frames.iter().map(|frame| frame.left).collect();
+    let flags = ring.output_flags(sequence);
+    let mut reply = Reply::default();
+    if flags & FLAG_PARAMS_REPORT != 0 {
+        reply.report = decode_param_report(&read_sized(&mut worker.output)).unwrap();
+    }
+    if flags & FLAG_STATE_REPLY != 0 {
+        let mut marker = [0_u8; 1];
+        worker.output.read_exact(&mut marker).unwrap();
+        assert_eq!(marker, [STATE_SAVED_MARKER]);
+        reply.state = Some(read_sized(&mut worker.output));
+    }
+    let reply = wait_for_control_reply(&mut worker, reply, |reply| reply.state.is_some());
+    let state = reply.state.expect("shared state reply with note-event log");
+    (left, decode_note_state(&state))
+}
+
+const NOTE_ON: u32 = 0;
+const NOTE_OFF: u32 = 1;
+const NOTE_CHOKE: u32 = 2;
+const NOTE_EXPRESSION: u32 = 4;
+const EXPR_TUNING: i32 = 2;
+const EXPR_BRIGHTNESS: i32 = 5;
+const EXPR_PRESSURE: i32 = 6;
+const HALF_UP_TUNING_RANGE_12: f64 = 4096.0 / 8191.0 * 12.0;
+
+fn note_record(
+    time: u32,
+    kind: u32,
+    note_id: i32,
+    channel: i16,
+    key: i16,
+    expression_id: i32,
+    value: f64,
+) -> NoteLogRecord {
+    NoteLogRecord {
+        time,
+        kind,
+        note_id,
+        port_index: 0,
+        channel,
+        key,
+        expression_id,
+        value,
+    }
+}
+
+fn assert_note_records(actual: &[NoteLogRecord], expected: &[NoteLogRecord]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "note-event count mismatch\nactual: {actual:#?}\nexpected: {expected:#?}"
+    );
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        assert_eq!(actual.time, expected.time, "event {index} time");
+        assert_eq!(actual.kind, expected.kind, "event {index} kind");
+        assert_eq!(actual.note_id, expected.note_id, "event {index} note id");
+        assert_eq!(actual.port_index, expected.port_index, "event {index} port");
+        assert_eq!(actual.channel, expected.channel, "event {index} channel");
+        assert_eq!(actual.key, expected.key, "event {index} key");
+        assert_eq!(
+            actual.expression_id, expected.expression_id,
+            "event {index} expression id"
+        );
+        assert!(
+            (actual.value - expected.value).abs() < 1e-9,
+            "event {index} value: actual {} expected {}",
+            actual.value,
+            expected.value
+        );
+    }
+}
+
+fn live_event(offset: u8, channel: u8, kind: u8, note: u8, velocity: u8) -> LiveMidiEvent {
+    LiveMidiEvent {
+        offset,
+        channel,
+        kind,
+        note,
+        velocity,
+    }
+}
+
+#[test]
+fn member_channel_pitch_pressure_and_cc74_reach_note_dialect_clap_fixture_on_both_transports() {
+    let mut events = Vec::new();
+    for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+        events.push(live_event(0, 1, 6, controller, value));
+    }
+    events.push(live_event(10, 1, 4, 0, 96)); // 12288 with range 12 = +6 semitones
+    events.push(live_event(11, 1, 6, 74, 100));
+    events.push(live_event(12, 1, 7, 0, 65));
+    events.push(live_event(20, 2, 4, 0, 32)); // 4096 with default range 2 = -1 semitone
+    events.push(live_event(21, 2, 6, 74, 30));
+    events.push(live_event(22, 2, 7, 0, 20));
+    // Master channel 0 stays legacy: channel-wide expression is ignored.
+    events.push(live_event(30, 0, 4, 0, 96));
+    events.push(live_event(31, 0, 6, 74, 100));
+    events.push(live_event(32, 0, 7, 0, 65));
+    events.push(live_event(35, 0, 1, 61, 80));
+    events.push(live_event(40, 1, 1, 60, 100));
+    events.push(live_event(50, 2, 1, 60, 90));
+    events.push(live_event(60, 1, 8, 60, 70)); // poly pressure targets key 60 on channel 1
+    events.push(live_event(70, 1, 0, 60, 0));
+    events.push(live_event(80, 2, 0, 60, 0));
+
+    let param = LiveParamEvent {
+        offset: 45,
+        id: 7,
+        value: 0.75,
+    };
+    let expected = vec![
+        note_record(
+            10,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            11,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(12, NOTE_EXPRESSION, -1, 1, -1, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(20, NOTE_EXPRESSION, -1, 2, -1, EXPR_TUNING, -1.0),
+        note_record(
+            21,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_BRIGHTNESS,
+            30.0 / 127.0,
+        ),
+        note_record(22, NOTE_EXPRESSION, -1, 2, -1, EXPR_PRESSURE, 20.0 / 127.0),
+        note_record(35, NOTE_ON, 0, 0, 61, -1, 80.0 / 127.0),
+        note_record(40, NOTE_ON, 0, 1, 60, -1, 100.0 / 127.0),
+        note_record(
+            40,
+            NOTE_EXPRESSION,
+            0,
+            1,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            40,
+            NOTE_EXPRESSION,
+            0,
+            1,
+            60,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(40, NOTE_EXPRESSION, 0, 1, 60, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(50, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+        note_record(50, NOTE_EXPRESSION, 0, 2, 60, EXPR_TUNING, -1.0),
+        note_record(50, NOTE_EXPRESSION, 0, 2, 60, EXPR_BRIGHTNESS, 30.0 / 127.0),
+        note_record(50, NOTE_EXPRESSION, 0, 2, 60, EXPR_PRESSURE, 20.0 / 127.0),
+        note_record(60, NOTE_EXPRESSION, 0, 1, 60, EXPR_PRESSURE, 70.0 / 127.0),
+        note_record(70, NOTE_OFF, 0, 1, 60, -1, 0.0),
+        note_record(80, NOTE_OFF, 0, 2, 60, -1, 0.0),
+    ];
+
+    for shared in [false, true] {
+        let (left, actual) = note_dialect_receipt(shared, &events, &[param]);
+        assert_note_records(&actual, &expected);
+        assert!(
+            left[..45].iter().all(|sample| sample.abs() < 1e-6),
+            "shared={shared}: {:?}",
+            &left[..4]
+        );
+        assert!(
+            left[45..].iter().all(|sample| (*sample - 0.5).abs() < 1e-6),
+            "shared={shared}: {:?}",
+            &left[45..49]
+        );
+    }
+}
+
+#[test]
+fn note_dialect_clap_panic_channel_panic_and_cc121_isolate_member_state_on_both_transports() {
+    let mut events = Vec::new();
+    for channel in [1, 2] {
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            events.push(live_event(0, channel, 6, controller, value));
+        }
+    }
+    let set_state = |events: &mut Vec<LiveMidiEvent>, channel: u8, time: u8| {
+        events.push(live_event(time, channel, 4, 0, 96));
+        events.push(live_event(time + 1, channel, 6, 74, 100));
+        events.push(live_event(time + 2, channel, 7, 0, 65));
+    };
+    set_state(&mut events, 1, 1);
+    set_state(&mut events, 2, 4);
+    events.push(live_event(10, 1, 1, 60, 100));
+    events.push(live_event(11, 2, 1, 60, 90));
+    events.push(live_event(20, 1, 5, 0, 0)); // channel panic clears channel 1 only
+    events.push(live_event(30, 1, 1, 60, 100));
+    events.push(live_event(31, 2, 1, 60, 90));
+    events.push(live_event(40, 2, 6, 121, 0)); // reset all controllers clears channel 2
+    events.push(live_event(50, 2, 1, 60, 90));
+    for channel in [1, 2] {
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            events.push(live_event(59, channel, 6, controller, value));
+        }
+    }
+    set_state(&mut events, 1, 60);
+    set_state(&mut events, 2, 63);
+    events.push(live_event(70, 0, 2, 0, 0)); // global panic clears both
+    events.push(live_event(80, 1, 1, 60, 100));
+    events.push(live_event(81, 2, 1, 60, 90));
+
+    let expected = vec![
+        note_record(
+            1,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            2,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(3, NOTE_EXPRESSION, -1, 1, -1, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(
+            4,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            5,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(6, NOTE_EXPRESSION, -1, 2, -1, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(10, NOTE_ON, 0, 1, 60, -1, 100.0 / 127.0),
+        note_record(
+            10,
+            NOTE_EXPRESSION,
+            0,
+            1,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            10,
+            NOTE_EXPRESSION,
+            0,
+            1,
+            60,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(10, NOTE_EXPRESSION, 0, 1, 60, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(11, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+        note_record(
+            11,
+            NOTE_EXPRESSION,
+            0,
+            2,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            11,
+            NOTE_EXPRESSION,
+            0,
+            2,
+            60,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(11, NOTE_EXPRESSION, 0, 2, 60, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(20, NOTE_CHOKE, -1, 1, -1, -1, 0.0),
+        note_record(30, NOTE_ON, 0, 1, 60, -1, 100.0 / 127.0),
+        note_record(31, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+        note_record(
+            31,
+            NOTE_EXPRESSION,
+            0,
+            2,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            31,
+            NOTE_EXPRESSION,
+            0,
+            2,
+            60,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(31, NOTE_EXPRESSION, 0, 2, 60, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(40, NOTE_EXPRESSION, -1, 2, -1, EXPR_TUNING, 0.0),
+        note_record(
+            40,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_BRIGHTNESS,
+            64.0 / 127.0,
+        ),
+        note_record(40, NOTE_EXPRESSION, -1, 2, -1, EXPR_PRESSURE, 0.0),
+        note_record(50, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+        note_record(
+            60,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            61,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(62, NOTE_EXPRESSION, -1, 1, -1, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(
+            63,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(
+            64,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_BRIGHTNESS,
+            100.0 / 127.0,
+        ),
+        note_record(65, NOTE_EXPRESSION, -1, 2, -1, EXPR_PRESSURE, 65.0 / 127.0),
+        note_record(70, NOTE_CHOKE, -1, -1, -1, -1, 0.0),
+        note_record(80, NOTE_ON, 0, 1, 60, -1, 100.0 / 127.0),
+        note_record(81, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+    ];
+
+    for shared in [false, true] {
+        let (_left, actual) = note_dialect_receipt(shared, &events, &[]);
+        assert_note_records(&actual, &expected);
+    }
 }

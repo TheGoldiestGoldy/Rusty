@@ -19,8 +19,10 @@
 use clap_sys::{
     entry::clap_plugin_entry,
     events::{
-        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_PARAM_VALUE, clap_event_header,
-        clap_event_midi, clap_event_param_value, clap_input_events, clap_output_events,
+        CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_MIDI, CLAP_EVENT_NOTE_CHOKE,
+        CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
+        CLAP_EVENT_PARAM_VALUE, clap_event_header, clap_event_midi, clap_event_note,
+        clap_event_note_expression, clap_event_param_value, clap_input_events, clap_output_events,
     },
     ext::{
         audio_ports::{CLAP_EXT_AUDIO_PORTS, clap_audio_port_info, clap_plugin_audio_ports},
@@ -29,8 +31,8 @@ use clap_sys::{
         },
         latency::{CLAP_EXT_LATENCY, clap_host_latency, clap_plugin_latency},
         note_ports::{
-            CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_MIDI, clap_note_port_info,
-            clap_plugin_note_ports,
+            CLAP_EXT_NOTE_PORTS, CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI,
+            clap_note_port_info, clap_plugin_note_ports,
         },
         params::{
             CLAP_EXT_PARAMS, CLAP_PARAM_IS_AUTOMATABLE, CLAP_PARAM_IS_HIDDEN,
@@ -244,12 +246,26 @@ struct Plugin {
     delay: Option<DynamicDelay>,
     transport_and_callbacks: bool,
     raw_midi: bool,
+    note_events: bool,
     midi_log: Vec<(u32, u16, [u8; 3])>,
+    note_log: Vec<NoteLogRecord>,
     host: *const clap_host,
     flush_pending: bool,
     tail: u32,
     /// True for the sidechain test class: output is main + 2 x key.
     sidechain: bool,
+}
+
+#[derive(Clone, Copy)]
+struct NoteLogRecord {
+    time: u32,
+    kind: u32,
+    note_id: i32,
+    port_index: i16,
+    channel: i16,
+    key: i16,
+    expression_id: i32,
+    value: f64,
 }
 
 unsafe fn this<'a>(plugin: *const clap_plugin) -> &'a mut Plugin {
@@ -292,7 +308,7 @@ unsafe extern "C" fn note_ports_count(_: *const clap_plugin, is_input: bool) -> 
 }
 
 unsafe extern "C" fn note_ports_get(
-    _: *const clap_plugin,
+    plugin: *const clap_plugin,
     index: u32,
     is_input: bool,
     info: *mut clap_note_port_info,
@@ -300,11 +316,17 @@ unsafe extern "C" fn note_ports_get(
     if !is_input || index != 0 {
         return false;
     }
+    let note_events = unsafe { this(plugin) }.note_events;
     // SAFETY: the host passes a writable note port info record.
     let info = unsafe { &mut *info };
     info.id = 0;
-    info.supported_dialects = CLAP_NOTE_DIALECT_MIDI;
-    info.preferred_dialect = CLAP_NOTE_DIALECT_MIDI;
+    let dialect = if note_events {
+        CLAP_NOTE_DIALECT_CLAP
+    } else {
+        CLAP_NOTE_DIALECT_MIDI
+    };
+    info.supported_dialects = dialect;
+    info.preferred_dialect = dialect;
     info.name = [0; clap_sys::string_sizes::CLAP_NAME_SIZE];
     for (slot, byte) in b"MIDI In".iter().enumerate() {
         info.name[slot] = *byte as c_char;
@@ -328,6 +350,57 @@ unsafe fn raw_midi_events(list: *const clap_input_events, out: &mut Vec<(u32, u1
         if header.space_id == CLAP_CORE_EVENT_SPACE_ID && header.type_ == CLAP_EVENT_MIDI {
             let event = unsafe { &*(header as *const clap_event_header as *const clap_event_midi) };
             out.push((header.time, event.port_index, event.data));
+        }
+    }
+}
+
+/// Append every CLAP note/expression event in input order, including offsets and target.
+unsafe fn note_events(list: *const clap_input_events, out: &mut Vec<NoteLogRecord>) {
+    // SAFETY: the host gives a valid input list for the duration of process().
+    let list = unsafe { &*list };
+    let (Some(size), Some(get)) = (list.size, list.get) else {
+        return;
+    };
+    for index in 0..unsafe { size(list) } {
+        let header = unsafe { get(list, index) };
+        if header.is_null() {
+            continue;
+        }
+        let header = unsafe { &*header };
+        if header.space_id != CLAP_CORE_EVENT_SPACE_ID {
+            continue;
+        }
+        match header.type_ {
+            CLAP_EVENT_NOTE_ON | CLAP_EVENT_NOTE_OFF | CLAP_EVENT_NOTE_CHOKE => {
+                let event =
+                    unsafe { &*(header as *const clap_event_header as *const clap_event_note) };
+                out.push(NoteLogRecord {
+                    time: header.time,
+                    kind: u32::from(header.type_),
+                    note_id: event.note_id,
+                    port_index: event.port_index,
+                    channel: event.channel,
+                    key: event.key,
+                    expression_id: -1,
+                    value: event.velocity,
+                });
+            }
+            CLAP_EVENT_NOTE_EXPRESSION => {
+                let event = unsafe {
+                    &*(header as *const clap_event_header as *const clap_event_note_expression)
+                };
+                out.push(NoteLogRecord {
+                    time: header.time,
+                    kind: u32::from(header.type_),
+                    note_id: event.note_id,
+                    port_index: event.port_index,
+                    channel: event.channel,
+                    key: event.key,
+                    expression_id: event.expression_id,
+                    value: event.value,
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -494,6 +567,9 @@ unsafe extern "C" fn process(
     unsafe { param_events(process.in_events, |event| events.push(*event)) };
     if plugin.raw_midi {
         unsafe { raw_midi_events(process.in_events, &mut plugin.midi_log) };
+    }
+    if plugin.note_events {
+        unsafe { note_events(process.in_events, &mut plugin.note_log) };
     }
     let mut next = 0;
     let frames = process.frames_count as usize;
@@ -692,6 +768,20 @@ unsafe extern "C" fn state_save(plugin: *const clap_plugin, stream: *const clap_
             bytes.extend_from_slice(&port.to_le_bytes());
             bytes.extend_from_slice(data);
             bytes.extend_from_slice(&[0_u8; 3]);
+        }
+    }
+    if plugin.note_events {
+        bytes.extend_from_slice(&(plugin.note_log.len() as u32).to_le_bytes());
+        for record in &plugin.note_log {
+            bytes.extend_from_slice(&record.time.to_le_bytes());
+            bytes.extend_from_slice(&record.kind.to_le_bytes());
+            bytes.extend_from_slice(&record.note_id.to_le_bytes());
+            bytes.extend_from_slice(&record.port_index.to_le_bytes());
+            bytes.extend_from_slice(&record.channel.to_le_bytes());
+            bytes.extend_from_slice(&record.key.to_le_bytes());
+            bytes.extend_from_slice(&[0_u8; 2]);
+            bytes.extend_from_slice(&record.expression_id.to_le_bytes());
+            bytes.extend_from_slice(&record.value.to_le_bytes());
         }
     }
     if std::env::var_os("RUSTY_TEST_CLAP_LARGE_STATE").is_some() && !plugin.raw_midi {
@@ -935,7 +1025,12 @@ unsafe extern "C" fn get_extension(plugin: *const clap_plugin, id: *const c_char
         (&TAIL_EXT as *const clap_sys::ext::tail::clap_plugin_tail).cast()
     } else if id == CLAP_EXT_LATENCY && unsafe { (*plugin).desc } == &LATENCY_DESCRIPTOR.0 {
         &LATENCY_EXT as *const _ as *const c_void
-    } else if id == CLAP_EXT_NOTE_PORTS && unsafe { this(plugin).raw_midi } {
+    } else if id == CLAP_EXT_NOTE_PORTS
+        && unsafe {
+            let note = this(plugin);
+            note.raw_midi || note.note_events
+        }
+    {
         &NOTE_PORTS_EXT as *const _ as *const c_void
     } else if id == CLAP_EXT_AUDIO_PORTS && unsafe { (*plugin).desc } == &SIDECHAIN_DESCRIPTOR.0 {
         &AUDIO_PORTS_EXT as *const _ as *const c_void
@@ -1003,7 +1098,9 @@ unsafe extern "C" fn factory_create(
         delay,
         transport_and_callbacks: std::env::var_os("RUSTY_TEST_CLAP_TRANSPORT").is_some(),
         raw_midi: std::env::var_os("RUSTY_TEST_CLAP_RAW_MIDI").is_some(),
+        note_events: std::env::var_os("RUSTY_TEST_CLAP_NOTE_EVENTS").is_some(),
         midi_log: Vec::with_capacity(16 * 1024),
+        note_log: Vec::with_capacity(1024),
         host,
         flush_pending: false,
         tail: 0,
