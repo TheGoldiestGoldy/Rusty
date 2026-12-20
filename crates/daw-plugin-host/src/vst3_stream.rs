@@ -815,7 +815,9 @@ pub fn save_state_instrument(
 
 /// Count the exact events a block will queue, including panic releases from
 /// earlier held notes, without mutating the live accounting. A bounded queue
-/// must reject an oversized block before any release is dropped.
+/// must reject an oversized block before any release is dropped. Reject note-ons
+/// beyond the per-note cap instead of clamping: the host must never receive a
+/// note-on that the held-note accounting cannot represent.
 fn required_midi_events(
     events: &[LiveMidiEvent],
     held: &[[u32; 128]; 16],
@@ -863,7 +865,12 @@ fn required_midi_events(
                     // the VST3 host delivers it as kNoteOffEvent.
                     *count = count.saturating_sub(1);
                 } else {
-                    *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
+                    if *count >= MAX_HELD_PER_NOTE {
+                        return Err(format!(
+                            "VST3 MIDI capacity exceeded: note {note} on channel {channel} has more than {MAX_HELD_PER_NOTE} overlapping voices"
+                        ));
+                    }
+                    *count += 1;
                 }
             }
             LiveMidiMessage::NoteOff(note) => {
@@ -928,7 +935,13 @@ fn deliver_midi(
                     velocity: 0,
                 }
             } else {
-                *count = count.saturating_add(1).min(MAX_HELD_PER_NOTE);
+                if *count >= MAX_HELD_PER_NOTE {
+                    return Err(format!(
+                        "VST3 MIDI capacity exceeded: note {note} on channel {} has more than {MAX_HELD_PER_NOTE} overlapping voices",
+                        event.channel
+                    ));
+                }
+                *count += 1;
                 MidiEvent::NoteOn {
                     channel,
                     note,
@@ -1135,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_held_note_counts_before_preflight_and_panic_delivery() {
+    fn rejects_held_note_overflow_before_preflight_and_delivery() {
         let note_on = LiveMidiEvent {
             offset: 0,
             note: 60,
@@ -1158,17 +1171,21 @@ mod tests {
 
         let held = [[0_u32; 128]; 16];
         let sustained = [false; 16];
-        let expected = usize::try_from(MAX_HELD_PER_NOTE).unwrap() * 2 + 1;
+        let overflow = "VST3 MIDI capacity exceeded: note 60 on channel 0 has more than 255 overlapping voices";
         assert_eq!(
-            required_midi_events(&events, &held, &sustained).unwrap(),
-            expected
+            required_midi_events(&events, &held, &sustained).unwrap_err(),
+            overflow
         );
-        check_midi_event_budget(&events, &held, &sustained, expected).unwrap();
+        assert_eq!(
+            check_midi_event_budget(&events, &held, &sustained, usize::MAX).unwrap_err(),
+            overflow
+        );
 
         let mut live_held = held;
         let mut live_sustained = sustained;
         let mut delivered = Vec::new();
-        for event in &events[..events.len() - 1] {
+        let max_held = usize::try_from(MAX_HELD_PER_NOTE).unwrap();
+        for event in &events[..max_held] {
             deliver_midi(*event, &mut live_held, &mut live_sustained, |message, _| {
                 delivered.push(message);
                 Ok(())
@@ -1176,12 +1193,28 @@ mod tests {
             .unwrap();
         }
         assert_eq!(live_held[0][60], MAX_HELD_PER_NOTE);
+        assert_eq!(
+            deliver_midi(
+                note_on,
+                &mut live_held,
+                &mut live_sustained,
+                |message, _| {
+                    delivered.push(message);
+                    Ok(())
+                }
+            )
+            .unwrap_err(),
+            overflow
+        );
+        assert_eq!(live_held[0][60], MAX_HELD_PER_NOTE);
+        assert_eq!(delivered.len(), max_held);
+
         deliver_midi(panic, &mut live_held, &mut live_sustained, |message, _| {
             delivered.push(message);
             Ok(())
         })
         .unwrap();
-        assert_eq!(delivered.len(), expected);
+        assert_eq!(delivered.len(), max_held * 2);
         assert_eq!(live_held[0][60], 0);
     }
 
