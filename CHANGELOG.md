@@ -12,6 +12,7 @@
 ## 19 December 2026 · CC-driven SFZ conditions and modulation
 
 - The SFZ sampler now reads MIDI CC conditions (`loccN`/`hiccN`) for every controller, `set_ccN` starting values, and `amplitude_onccN`/`pan_onccN` modulation. A region with a controller condition plays only while that controller is in range, and its amplitude and pan follow the controllers as they move.
+- Transport Stop and Seek restore the `set_ccN` controller defaults, while arrangement controller lanes still chase and override a controller they move. Repeated or inherited `amplitude_onccN`/`pan_onccN` declarations replace the earlier amount for the same controller, and extended amounts above 100 (such as 200) are played rather than clamped.
 - The catalogue is unchanged at 290 playable candidates. Three patches that were previously played with their controller conditions ignored now correctly render silent until those controllers are moved, so the accepted catalogue keeps them out.
 
 ## 19 December 2026 · COUNT beside AUTO and automatic streaming
