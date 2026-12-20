@@ -3413,6 +3413,35 @@ mod rack_timeline_tests {
     use super::*;
     use daw_core::time::{MusicalTime, TempoMap, TempoTimeline};
 
+    fn expected_bar_phase(tick: f64, changes: &[(u32, TimeSignature)], sync: LfoSync) -> f64 {
+        let mut bar = 0_u64;
+        let mut start_tick = 0.0;
+        let mut meter = TimeSignature::default();
+        for &(change_bar, change_meter) in changes {
+            let change_bar = u64::from(change_bar);
+            let change_tick = start_tick + (change_bar - bar) as f64 * bar_ticks(meter) as f64;
+            if tick < change_tick {
+                break;
+            }
+            bar = change_bar;
+            start_tick = change_tick;
+            meter = change_meter;
+        }
+
+        let bar_len = bar_ticks(meter) as f64;
+        let elapsed_bars = ((tick - start_tick) / bar_len).floor().max(0.0) as u64;
+        bar += elapsed_bars;
+        start_tick += elapsed_bars as f64 * bar_len;
+        let within_bar = (tick - start_tick) / bar_len;
+        let period_bars = match sync {
+            LfoSync::Bar => 1.0,
+            LfoSync::Bars2 => 2.0,
+            LfoSync::Bars4 => 4.0,
+            _ => unreachable!(),
+        };
+        ((bar as f64 + within_bar) / period_bars).rem_euclid(1.0)
+    }
+
     #[test]
     fn rack_timeline_quarter_sync_tracks_tempo_steps_ramps_and_meter_changes() {
         const RATE: u32 = 48_000;
@@ -3449,6 +3478,20 @@ mod rack_timeline_tests {
                 for sync in [LfoSync::L16, LfoSync::L8, LfoSync::L4, LfoSync::L2] {
                     let quarters = sync.quarters(4.0).unwrap() as f64;
                     let expected = (tick / PPQ as f64 / quarters).rem_euclid(1.0);
+                    let actual = timeline.lfo_phase(position, sync).unwrap();
+                    assert!(
+                        (actual - expected).abs() < 1e-9,
+                        "position {position} {sync:?}: expected {expected}, got {actual}"
+                    );
+                }
+                let rounded_tick = tick.round() as i64;
+                let bar_tick = if tempo.frame_at_tick(rounded_tick) == position {
+                    rounded_tick as f64
+                } else {
+                    tick
+                };
+                for sync in [LfoSync::Bar, LfoSync::Bars2, LfoSync::Bars4] {
+                    let expected = expected_bar_phase(bar_tick, changes, sync);
                     let actual = timeline.lfo_phase(position, sync).unwrap();
                     assert!(
                         (actual - expected).abs() < 1e-9,
