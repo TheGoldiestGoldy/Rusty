@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "13ed0b2a8ae076860fe803b8a58effca2bd04ab2067f1cf322c49fc2b6cf5591",
-  "as_of": "2026-12-20T00:03:36+00:00",
+  "snapshot_sha256": "c8d23951b71e3cf4a3b335cbb625be505f9851fa43d795789aa286cedb20ccc5",
+  "as_of": "2026-12-20T00:25:12+00:00",
   "main": "7434bcf6cc2bb6e4260ff76221c597485504545e",
   "legend": [
     [
@@ -366,6 +366,10 @@
     ],
     [
       "Dec 20 00:03",
+      "#5690E3"
+    ],
+    [
+      "Dec 20 00:25",
       "#FF9B54"
     ]
   ],
@@ -712,7 +716,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "29": 25,
@@ -724,7 +728,7 @@
       "title": "Finish mixer controls, meters and solo",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "39": 75
@@ -827,8 +831,8 @@
       "title": "Ship modulation effects",
       "now": 50,
       "delta": 0,
-      "updated": false,
-      "stage": "draft",
+      "updated": true,
+      "stage": "partial",
       "segments": {
         "26": 25,
         "73": 25
@@ -872,8 +876,8 @@
       "title": "Finish the flagship synth editor and sounds",
       "now": 75,
       "delta": 0,
-      "updated": false,
-      "stage": "issue",
+      "updated": true,
+      "stage": "partial",
       "segments": {
         "62": 50,
         "63": 25
@@ -942,7 +946,7 @@
       "title": "Finish cue preview and library hot-swap",
       "now": 0,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {}
     },
