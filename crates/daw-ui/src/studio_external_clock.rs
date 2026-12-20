@@ -208,7 +208,9 @@ mod external_clock_tests {
         let followed = daw_core::TempoMap::new(Tempo::from_bpm(60.0).unwrap());
         studio.adopt_followed_map(followed.clone());
         let mut builder = GraphBuilder::new(48_000);
-        let click = builder.project_timeline(&followed, studio.project.time_signature, &[]);
+        let click = builder
+            .project_timeline(&followed, studio.project.time_signature, &[])
+            .expect("project timeline must attach to the graph builder");
         builder.add_node(NodeSpec::audio(1, click)).add_node(NodeSpec::master(2)).route(1, 2, 1.0);
         let (mut control, mut renderer) = daw_engine::create_engine(builder.build().unwrap());
         control.immediate(EngineCommand::Play).unwrap();

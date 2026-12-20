@@ -3817,19 +3817,21 @@ impl GraphBuilder {
         self
     }
 
+    /// Compile the project's tempo/signature map for plug-in transport and the metronome.
+    /// Returns an error if the modulation timeline cannot be constructed.
     pub fn project_timeline(
         &mut self,
         tempo_map: &TempoMap,
         time_signature: TimeSignature,
         meters: &[(u32, TimeSignature)],
-    ) -> Source {
+    ) -> Result<Source, daw_core::TimeError> {
         self.plugin_transport = PluginTransportTimeline::with_meter_changes(
             self.sample_rate,
             tempo_map,
             time_signature,
             meters,
         );
-        self.modulation_timeline = match crate::beat_effects::RackTimeline::new(
+        match crate::beat_effects::RackTimeline::new(
             tempo_map,
             self.sample_rate,
             time_signature,
@@ -3837,26 +3839,27 @@ impl GraphBuilder {
         ) {
             Ok(timeline) => {
                 self.pending_timeline_error = None;
-                Some(Arc::new(timeline))
+                self.modulation_timeline = Some(Arc::new(timeline));
             }
             Err(error) => {
                 self.pending_timeline_error = Some(error);
-                None
+                self.modulation_timeline = None;
+                return Err(error);
             }
-        };
+        }
         if meters.is_empty() && tempo_map.changes().count() == 1 {
-            return Source::Metronome {
+            return Ok(Source::Metronome {
                 bpm: tempo_map
                     .tempo_at(daw_core::MusicalTime::ZERO)
                     .map_or(120.0, |tempo| tempo.bpm()),
                 beats_per_bar: time_signature.numerator,
                 beat_denominator: time_signature.denominator,
-            };
+            });
         }
-        Source::TimelineMetronome {
+        Ok(Source::TimelineMetronome {
             timeline: self.plugin_transport.clone(),
             click: (0, 0, false),
-        }
+        })
     }
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
@@ -4627,11 +4630,13 @@ mod tests {
         .unwrap();
         map.set_ramp(MusicalTime::ZERO, true);
         let mut builder = GraphBuilder::new(48_000);
-        let mut click = builder.project_timeline(
-            &map,
-            TimeSignature::default(),
-            &[(1, TimeSignature::new(7, 8).unwrap())],
-        );
+        let mut click = builder
+            .project_timeline(
+                &map,
+                TimeSignature::default(),
+                &[(1, TimeSignature::new(7, 8).unwrap())],
+            )
+            .expect("project timeline must compile for the metronome");
         for (tick, accent) in [
             (4 * PPQ, true),
             (4 * PPQ + PPQ / 2, false),

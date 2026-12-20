@@ -2263,11 +2263,13 @@ impl Studio {
         }
         let mut trace_readers = Vec::new();
         let mut builder = GraphBuilder::new(self.sample_rate);
-        let click_source = builder.project_timeline(
-            &self.project.tempo_map,
-            self.project.time_signature,
-            &self.project.meter_changes,
-        );
+        let click_source = builder
+            .project_timeline(
+                &self.project.tempo_map,
+                self.project.time_signature,
+                &self.project.meter_changes,
+            )
+            .map_err(|err| format!("cannot compile project timeline: {err:?}"))?;
         let bpm = self
             .project
             .tempo_map

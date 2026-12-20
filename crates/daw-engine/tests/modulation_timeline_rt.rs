@@ -82,7 +82,9 @@ fn synced_tone_graph(
 ) -> daw_engine::AudioGraph {
     let mut builder = GraphBuilder::new(RATE);
     if old_timeline.is_none() {
-        builder.project_timeline(map, TimeSignature::default(), &[]);
+        builder
+            .project_timeline(map, TimeSignature::default(), &[])
+            .expect("project timeline must attach to the graph builder");
     }
     let mut node = NodeSpec::audio(
         1,
@@ -303,7 +305,9 @@ fn max_node_graph_clock_update_retires_timelines_without_allocation() {
     let max_nodes = 4 * daw_core::session::MAX_TRACKS + 2 + daw_engine::MAX_OUTPUT_PAIRS;
     let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
     let mut builder = GraphBuilder::new(RATE);
-    builder.project_timeline(&map, TimeSignature::default(), &[]);
+    builder
+        .project_timeline(&map, TimeSignature::default(), &[])
+        .expect("project timeline must attach to the graph builder");
     for id in 1..max_nodes as u32 {
         builder.add_node(NodeSpec::audio(id, Source::Silence));
     }
