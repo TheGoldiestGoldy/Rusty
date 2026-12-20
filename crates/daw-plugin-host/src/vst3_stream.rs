@@ -7,7 +7,8 @@
 //! audio thread here, the editor and its `IRunLoop` on the main thread
 //! (`vst3_editor`).
 use daw_engine::live_plugin::{
-    LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming, PluginTransport,
+    LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, LiveMidiMessage, PluginTiming,
+    PluginTransport, encode_worker_ready,
 };
 use daw_engine::plugin_params::{
     LiveParamEvent, OPCODE_REFRESH, PluginParamInfo, PluginParamValue, flags as param_flags,
@@ -37,7 +38,6 @@ use vst3_host::{
 
 const BLOCK: usize = 128;
 const BYTES: usize = BLOCK * 2 * 4;
-const READY_BYTES: usize = 9;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
@@ -424,6 +424,7 @@ fn audio_loop(
     let mut audio = [0u8; BYTES];
     let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
+    let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
     let mut held = [[0_u8; 128]; 16];
     let mut sustained = [false; 16];
     let mut reply = Vec::with_capacity(BYTES + 64);
@@ -551,9 +552,10 @@ fn audio_loop(
             params.apply(processor)?;
             buffers.clear();
             if instrument {
-                for event in LiveMidiEvent::decode_packet(&notes)? {
-                    let event = event?;
-                    deliver_midi(event, &mut held, &mut sustained, |message, offset| {
+                // Validate the whole packet before queueing any event.
+                let count = LiveMidiEvent::decode_packet_into(&notes, &mut midi_events)?;
+                for event in &midi_events[..count] {
+                    deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
                         processor
                             .send_midi_event_at(message, offset)
                             .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
@@ -919,10 +921,7 @@ fn write_ready(output: &mut impl Write, latency: u32, tail: u32, uid: &str) -> R
     if uid.len() != 32 || !uid.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(format!("Invalid VST3 class ID: {uid}"));
     }
-    let mut ready = [0u8; READY_BYTES];
-    ready[0] = b'R';
-    ready[1..5].copy_from_slice(&latency.to_le_bytes());
-    ready[5..9].copy_from_slice(&tail.to_le_bytes());
+    let ready = encode_worker_ready(PluginTiming { latency, tail });
     output
         .write_all(&ready)
         .map_err(|e| format!("VST3 worker readiness: {e}"))?;
@@ -1026,7 +1025,18 @@ mod tests {
     fn pcm_protocol_matches_live_clap_bridge() {
         assert_eq!(BLOCK, 128);
         assert_eq!(BYTES, 1024);
-        assert_eq!(READY_BYTES, 9);
+        let mut ready = Vec::new();
+        write_ready(&mut ready, 12, 34, &"a".repeat(32)).unwrap();
+        let mut handshake = [0_u8; daw_engine::live_plugin::LIVE_WORKER_READY_BYTES];
+        handshake.copy_from_slice(&ready[..daw_engine::live_plugin::LIVE_WORKER_READY_BYTES]);
+        assert_eq!(
+            daw_engine::live_plugin::decode_worker_ready(&handshake),
+            Ok(PluginTiming {
+                latency: 12,
+                tail: 34
+            })
+        );
+        assert_eq!(ready.len(), 16 + 32);
         assert_eq!(STATE_SAVED & STATE_FAILED, 0);
     }
 }

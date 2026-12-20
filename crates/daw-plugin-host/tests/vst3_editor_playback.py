@@ -58,9 +58,13 @@ def editor_command(kind):
 SHARED = False
 
 class SharedRing:
-    # Version 3 fixed wire geometry, independently checked against the worker.
+    # Version 4 fixed wire geometry, independently checked against the worker.
     # The sidechain region follows the parameter packet and is always present.
-    sidechain_at = (24 + 80 + 1024 + 257 + 833 + 3) & ~3
+    midi_at = 1128
+    midi_bytes = 1 + 255 * 4
+    params_at = midi_at + midi_bytes
+    params_bytes = 1 + 64 * 13
+    sidechain_at = (24 + 80 + 1024 + midi_bytes + params_bytes + 3) & ~3
     output_at = (sidechain_at + 1024 + 3) & ~3
     slot_bytes = (output_at + 1024 + 7) & ~7
 
@@ -71,7 +75,7 @@ class SharedRing:
         self.ready = os.eventfd(0, os.EFD_CLOEXEC)
         self.done = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         self.map = mmap.mmap(self.fd, 0)
-        struct.pack_into("<7I", self.map, 0, 0x31485352, 3, RATE, 2, BLOCK, 3, self.slot_bytes)
+        struct.pack_into("<7I", self.map, 0, 0x31485352, 4, RATE, 2, BLOCK, 3, self.slot_bytes)
         self.sequence = 0
         self.sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 6) for fd in (self.fd, self.ready, self.done)]
 
@@ -86,9 +90,9 @@ class SharedRing:
         self.map[at+24:at+104] = transport
         self.map[at+104:at+1128] = struct.pack(f"<{BLOCK*2}f", *([level]*(BLOCK*2)))
         midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
-        self.map[at+1128:at+1385] = midi.ljust(257, b"\0")
+        self.map[at+self.midi_at:at+self.midi_at+self.midi_bytes] = midi.ljust(self.midi_bytes, b"\0")
         params = struct.pack("<BBId", 1, 0, 0, gain) if gain is not None else b""
-        self.map[at+1385:at+2218] = params.ljust(833, b"\0")
+        self.map[at+self.params_at:at+self.params_at+self.params_bytes] = params.ljust(self.params_bytes, b"\0")
         struct.pack_into("<Q", self.map, at, self.sequence)
         os.eventfd_write(self.ready, 1)
         assert select.select([self.done], [], [], 2)[0], "shared worker deadline"
@@ -111,9 +115,10 @@ class Worker:
         self.process = process
         self.instrument = instrument
         self.output = process.stdout.fileno()
-        ready = read_exact(self.output, 41)
-        assert ready[0] == ord("R")
-        self.latency, self.tail = struct.unpack_from("<II", ready, 1)
+        ready = read_exact(self.output, 16 + 32)
+        assert ready[:4] == b"WPRT", ready[:4]
+        assert struct.unpack_from("<I", ready, 4)[0] == 4
+        self.latency, self.tail = struct.unpack_from("<II", ready, 8)
         sized(self.output)  # Parameter list.
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
@@ -137,7 +142,7 @@ class Worker:
             packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
             if self.instrument:
                 midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
-                packet.extend(midi.ljust(257, b"\0"))
+                packet.extend(midi.ljust(1 + 255 * 4, b"\0"))
             if gain is not None:
                 packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
         if command is not None:

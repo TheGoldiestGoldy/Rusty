@@ -146,11 +146,320 @@ fn paint_library_drag_ghost(ctx: &egui::Context) {
     painter.galley(rect.min + Vec2::new(6.0, 4.0), galley, EG_VOID);
 }
 
+/// Sample backing a Library sample row, for cue-loaded pad/sampler targets.
+fn library_item_sample_ref(item: &LibraryItem) -> Option<SampleRef> {
+    match item {
+        LibraryItem::Sample(path) => Some(SampleRef::File { path: path.clone() }),
+        LibraryItem::FactorySample(pack, path, _) => Some(SampleRef::Content {
+            pack: pack.clone(),
+            path: path.clone(),
+        }),
+        _ => None,
+    }
+}
+
 impl Studio {
     /// Apply a dropped Library item to `target` (a track id), or to a new
     /// track when dropped on empty Arrangement space.
     fn apply_library_drop(&mut self, target: Option<u64>, item: LibraryItem) {
         self.apply_library_drop_at(target, item, DeviceInsertPosition::Auto);
+    }
+
+    /// The browser toolbar swap key: arm in-place replacement for the
+    /// selected DRUM RACK pad or MIDI track's instrument, or turn it off.
+    fn toggle_hot_swap_target(&mut self) {
+        if self.library.hot_swap.is_some() {
+            self.library.hot_swap = None;
+            self.status = "hot-swap off".into();
+            return;
+        }
+        let Some(track_id) = self.selected_track else {
+            self.status = "select a midi track or drum pad, then arm swap".into();
+            return;
+        };
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+            self.status = "select a midi track or drum pad, then arm swap".into();
+            return;
+        };
+        if track.kind != TrackKind::Midi {
+            self.status = "hot-swap targets a midi track or drum pad".into();
+            return;
+        }
+        let is_drum = track
+            .instrument
+            .as_ref()
+            .is_some_and(|instrument| instrument.bank == DRUM_RACK_BANK);
+        if is_drum {
+            let (bank, pad) = if self.drum_ui.track == Some(track_id) {
+                (self.drum_ui.bank, self.drum_ui.selected_pad.min(DRUM_PADS - 1))
+            } else {
+                (daw_core::drum_rack::DrumBank::A, 0)
+            };
+            self.library.hot_swap = Some(HotSwapTarget::Pad { track: track_id, bank, pad });
+            self.status = format!(
+                "hot-swap on: pad {:02} · click a library sound to replace it in place",
+                pad + 1
+            );
+        } else {
+            self.library.hot_swap = Some(HotSwapTarget::Instrument { track: track_id });
+            self.status = "hot-swap on: selected instrument · click a library synth or preset to swap it".into();
+        }
+    }
+
+    /// Replace the armed pad or instrument in place with a clicked Library
+    /// item. Returns true when the item belongs to the swap target (applied
+    /// or refused with a status), false for unrelated row types.
+    fn apply_hot_swap_item(&mut self, item: &LibraryItem) -> bool {
+        let Some(target) = self.library.hot_swap else { return false; };
+        match target {
+            HotSwapTarget::Pad { track, bank, pad } => {
+                let Some(sample) = library_item_sample_ref(item) else { return false; };
+                if self.swap_drum_pad_sample(track, bank, pad, sample) {
+                    self.status = format!(
+                        "hot-swapped pad {:02} · undo restores the previous sample",
+                        pad + 1
+                    );
+                } else if !self.project.tracks.iter().any(|candidate| candidate.id == track) {
+                    self.library.hot_swap = None;
+                    self.status = "hot-swap target is gone; swap off".into();
+                }
+                true
+            }
+            HotSwapTarget::Instrument { track } => {
+                let compatible = matches!(
+                    item,
+                    LibraryItem::Instrument(_)
+                        | LibraryItem::Device(..)
+                        | LibraryItem::Native(_)
+                        | LibraryItem::FactoryInstrument(..)
+                        | LibraryItem::FactoryKit(..)
+                );
+                if !compatible {
+                    return false;
+                }
+                let is_midi = self.project.tracks.iter().any(|candidate| {
+                    candidate.id == track && candidate.kind == TrackKind::Midi
+                });
+                if !is_midi {
+                    self.library.hot_swap = None;
+                    self.status = "hot-swap target is gone; swap off".into();
+                    return true;
+                }
+                if self.recorder.is_some() || self.midi_take.is_some() {
+                    self.status = "finish the take before swapping instruments".into();
+                    return true;
+                }
+                let prior = self.selected_track;
+                self.selected_track = Some(track);
+                let applied = match item {
+                    LibraryItem::Instrument(preset) => {
+                        self.assign_preset_to_selected_or_new(*preset);
+                        true
+                    }
+                    LibraryItem::Device(kind, preset) => {
+                        self.assign_native_device(*kind, *preset);
+                        true
+                    }
+                    LibraryItem::Native(bank) => {
+                        self.load_native_device(Some(track), bank);
+                        true
+                    }
+                    LibraryItem::FactoryInstrument(pack, sfz, name) => {
+                        self.load_factory_instrument(Some(track), pack, sfz, name);
+                        true
+                    }
+                    LibraryItem::FactoryKit(pack, index) => {
+                        let kit = self
+                            .factory
+                            .library
+                            .as_ref()
+                            .and_then(|library| library.pack(pack))
+                            .and_then(|pack| pack.manifest.kits.get(*index))
+                            .cloned();
+                        if let Some(kit) = kit {
+                            self.load_factory_kit(Some(track), pack, &kit);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if !applied {
+                    self.selected_track = prior;
+                    return true;
+                }
+                self.status = format!(
+                    "hot-swapped the instrument on track {track} · undo restores the previous device"
+                );
+                true
+            }
+        }
+    }
+
+    /// Replace one DRUM RACK pad's sample in place as a single project edit.
+    /// Used by hot-swap clicks, focused Enter and OS file drops onto a pad.
+    fn swap_drum_pad_sample(
+        &mut self,
+        track_id: u64,
+        bank: daw_core::drum_rack::DrumBank,
+        pad: usize,
+        sample: SampleRef,
+    ) -> bool {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "finish the take before changing pad samples".into();
+            return false;
+        }
+        let valid = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .is_some_and(|track| {
+                track.kind == TrackKind::Midi
+                    && track
+                        .instrument
+                        .as_ref()
+                        .is_some_and(|instrument| instrument.bank == DRUM_RACK_BANK)
+            });
+        if !valid || bank.note(pad).is_none() {
+            self.status = "hot-swap needs a drum rack pad".into();
+            return false;
+        }
+        self.native_samples.retry_failed();
+        self.native_samples.request(&sample);
+        let updated = {
+            let Some(instrument) = self
+                .project
+                .track_mut(track_id)
+                .and_then(|track| track.instrument.as_mut())
+            else {
+                return false;
+            };
+            let uid = instrument.uid;
+            let rack = instrument.drum_rack.get_or_insert_with(DrumRackState::default);
+            let Some(slot) = rack.pad_mut(bank, pad) else { return false; };
+            slot.sample = Some(sample);
+            slot.layers = None;
+            slot.region = None;
+            slot.fade_in_ms = 0;
+            slot.fade_out_ms = 0;
+            slot.reversed = false;
+            if bank == daw_core::drum_rack::DrumBank::A {
+                rack.kit = None;
+            }
+            (uid, daw_engine::DrumRackParams::from_state(rack))
+        };
+        if let Some(handle) = self.drum_rack_handles.get(&(track_id, updated.0)) {
+            handle.set_params(updated.1);
+        }
+        self.dirty = true;
+        self.soundfont_rebuild_pending = true;
+        true
+    }
+
+    /// Enter in the focused Library: load the selected item to the chosen
+    /// target. An armed hot-swap always wins; else a sample goes to the
+    /// selected drum pad or sampler, otherwise the selected track decides.
+    fn activate_library_item(&mut self, item: LibraryItem) {
+        if self.library.hot_swap.is_some() && self.apply_hot_swap_item(&item) {
+            return;
+        }
+        if let Some(track) = self.selected_track {
+            if let Some(sample) = library_item_sample_ref(&item) {
+                let instrument = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|track| track.instrument.as_ref());
+                if instrument.is_some_and(|instrument| instrument.bank == DRUM_RACK_BANK) {
+                    let pad = self.drum_ui.selected_pad.min(DRUM_PADS - 1);
+                    let bank = if self.drum_ui.track == Some(track) {
+                        self.drum_ui.bank
+                    } else {
+                        daw_core::drum_rack::DrumBank::A
+                    };
+                    if self.swap_drum_pad_sample(track, bank, pad, sample) {
+                        self.status = format!(
+                            "loaded into pad {:02} · undo restores the previous sample",
+                            pad + 1
+                        );
+                    }
+                    return;
+                }
+                if instrument.is_some_and(|instrument| instrument.bank == SAMPLER_BANK) {
+                    self.set_sampler_sample(track, sample);
+                    self.status = "loaded into the sampler · undo restores the previous sample".into();
+                    return;
+                }
+            }
+            self.apply_library_drop(Some(track), item);
+        } else {
+            self.apply_library_drop(None, item);
+        }
+    }
+
+    /// Pointer pad target for an OS file drop onto the open DRUM RACK.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn os_drop_pad_at(&self, ctx: &egui::Context) -> Option<(u64, daw_core::drum_rack::DrumBank, usize)> {
+        if self.detail != Detail::Channel {
+            return None;
+        }
+        let pointer = ctx.input(|input| input.pointer.latest_pos())?;
+        let track = self.selected_track?;
+        if self.drum_ui.track != Some(track) || self.native_kind(track) != Some(NativeKind::DrumRack) {
+            return None;
+        }
+        let pad = self.drum_ui.pad_rects.iter().position(|rect| {
+            rect.width() > 0.0 && rect.height() > 0.0 && rect.contains(pointer)
+        })?;
+        Some((track, self.drum_ui.bank, pad))
+    }
+
+    /// OS file-manager drops (paths from egui/winit `text/uri-list` parsing).
+    /// Folders dropped on the Library join the user's places; audio/MIDI
+    /// dropped on a DRUM RACK pad replaces that pad's sample; a MIDI file or
+    /// audio file otherwise follows the existing import route onto tracks.
+    /// Wired from `Studio::update` by the reserved `studio.rs` drop loop.
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let over_library = pointer.is_some_and(|at| self.library.panel.contains(at));
+        for path in paths {
+            if path.is_dir() {
+                if over_library {
+                    self.add_library_place(path.clone());
+                    self.status = format!("added folder to the library: {}", path.display());
+                } else {
+                    self.status = "drop a folder onto the library to add it to your places".into();
+                }
+                continue;
+            }
+            if is_midi_path(&path) {
+                self.import_midi_file(&path, None);
+                continue;
+            }
+            if self.take_sampler_file_drop(ctx, &path) {
+                continue;
+            }
+            if let Some((track, bank, pad)) = self.os_drop_pad_at(ctx) {
+                let name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                if self.swap_drum_pad_sample(track, bank, pad, SampleRef::File { path: path.clone() }) {
+                    self.drum_ui.selected_pad = pad;
+                    self.status = format!(
+                        "pad {:02} now plays {name} · undo restores the previous sample",
+                        pad + 1
+                    );
+                }
+                continue;
+            }
+            self.import_audio(path);
+        }
     }
 
     fn apply_library_drop_at(&mut self, target: Option<u64>, item: LibraryItem, position: DeviceInsertPosition) {
@@ -268,6 +577,322 @@ impl Studio {
 #[cfg(test)]
 mod library_dnd_tests {
     use super::*;
+
+    /// Record a committed project state the way one app frame does.
+    fn observe_swap(studio: &mut Studio) {
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+    }
+
+    /// One MIDI track carrying a DRUM RACK with two named pads and a clean
+    /// history baseline.
+    fn drum_rack_studio(tag: &str) -> (Studio, u64, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("hot-swap", Tempo::from_bpm(120.0).unwrap());
+        let track_id = 1;
+        studio.project.tracks.push(Track::new(track_id, "KIT", TrackKind::Midi));
+        studio.selected_track = Some(track_id);
+        studio.load_native_device(Some(track_id), DRUM_RACK_BANK);
+        if let Some(rack) = studio
+            .project
+            .track_mut(track_id)
+            .and_then(|track| track.instrument.as_mut())
+            .and_then(|instrument| instrument.drum_rack.as_mut())
+        {
+            rack.pads[3].sample = Some(SampleRef::File { path: dir.join("old-kick.wav") });
+            rack.pads[5].sample = Some(SampleRef::File { path: dir.join("old-hit.wav") });
+            rack.kit = Some("Old Kit".into());
+        }
+        studio.drum_ui.track = Some(track_id);
+        studio.drum_ui.selected_pad = 3;
+        studio.dirty = false;
+        studio.soundfont_rebuild_pending = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        (studio, track_id, dir)
+    }
+
+    fn pad_sample(studio: &Studio, track: u64, pad: usize) -> Option<SampleRef> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.drum_rack.as_ref())
+            .and_then(|rack| rack.pads.get(pad))
+            .and_then(|pad| pad.sample.clone())
+    }
+
+    #[test]
+    fn hot_swap_on_a_pad_is_one_undo_step_and_undo_restores_the_previous_sample() {
+        let (mut studio, track, dir) = drum_rack_studio("pad-swap");
+        let before = studio.project.clone();
+        let new_sample = dir.join("new-kick.wav");
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_sample.clone())));
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: new_sample.clone() })
+        );
+        assert_eq!(pad_sample(&studio, track, 5), Some(SampleRef::File { path: dir.join("old-hit.wav") }));
+        assert!(studio.soundfont_rebuild_pending);
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1, "one click is one undo step");
+        // Wrong row types are left to normal selection/audition, never a swap.
+        assert!(!studio.apply_hot_swap_item(&LibraryItem::Effect(BuiltinEffectKind::Eq3)));
+        assert_eq!(pad_sample(&studio, track, 3), Some(SampleRef::File { path: new_sample }));
+        // Still armed until toggled off or replaced.
+        assert!(studio.library.hot_swap.is_some());
+        studio.toggle_hot_swap_target();
+        assert!(studio.library.hot_swap.is_none());
+
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "undo restores the previous pad sample in one step");
+        studio.history_step(true);
+        assert_eq!(pad_sample(&studio, track, 3), Some(SampleRef::File { path: dir.join("new-kick.wav") }));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio.rs install_project_at hook (420): clear self.library.hot_swap = None; remove ignore when the hook lands"]
+    fn hot_swap_does_not_survive_project_replacement_with_reused_track_ids() {
+        let (mut studio, track, dir) = drum_rack_studio("swap-project");
+        let path = dir.join("same-id-reopen.rusty");
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let replacement = studio.project.clone();
+        studio.install_project_at(Some(path), replacement, HashMap::new(), Vec::new());
+        assert!(
+            studio.library.hot_swap.is_none(),
+            "replacing the project, including same-ID reopen/new project, must disarm hot-swap"
+        );
+        let before = studio.project.clone();
+        let new_sample = dir.join("after-reopen.wav");
+        assert!(
+            !studio.apply_hot_swap_item(&LibraryItem::Sample(new_sample)),
+            "a stale target must not replace a same-ID pad in the new project"
+        );
+        assert_eq!(studio.project, before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn hot_swap_on_a_midi_track_replaces_its_instrument_in_one_undo_step() {
+        let (mut studio, track, dir) = drum_rack_studio("instrument-swap");
+        let before = studio.project.clone();
+        studio.library.hot_swap = Some(HotSwapTarget::Instrument { track });
+        let item = LibraryItem::FactoryInstrument(
+            "fixture-pack".into(),
+            "piano.sfz".into(),
+            "Fixture Piano".into(),
+        );
+        assert!(studio.apply_hot_swap_item(&item));
+        let loaded = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.multisampler.clone())
+            .expect("the MIDI track now carries the clicked factory instrument");
+        assert_eq!(loaded.sfz, Some(SampleRef::Content {
+            pack: "fixture-pack".into(),
+            path: "piano.sfz".into(),
+        }));
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+        // A sample does not replace an instrument target; normal audition wins.
+        assert!(!studio.apply_hot_swap_item(&LibraryItem::Sample(dir.join("x.wav"))));
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "undo restores the drum rack instrument");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enter_activates_a_library_sample_into_the_selected_drum_pad() {
+        let (mut studio, track, dir) = drum_rack_studio("enter-pad");
+        let before = studio.project.clone();
+        studio.drum_ui.selected_pad = 5;
+        let path = dir.join("via-enter.wav");
+        studio.activate_library_item(LibraryItem::Sample(path.clone()));
+        assert_eq!(pad_sample(&studio, track, 5), Some(SampleRef::File { path }));
+        assert_eq!(pad_sample(&studio, track, 3), Some(SampleRef::File { path: dir.join("old-kick.wav") }));
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+        studio.history_step(false);
+        assert_eq!(studio.project, before);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn focused_library_arrows_move_selection_and_enter_loads_without_global_keys() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("keyboard");
+        let path = dir.join("arrow-load.wav");
+        studio.library.visible = vec![
+            ("fx:EQ3".into(), LibraryItem::Effect(BuiltinEffectKind::Eq3)),
+            (format!("sample:{}", path.display()), LibraryItem::Sample(path.clone())),
+        ];
+        let press = |studio: &mut Studio, key: egui::Key, focused: bool| {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |ctx| {
+                if focused {
+                    // In the app the Library's focusable widget is drawn every
+                    // frame before this handler; mirror that ownership here.
+                    ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
+                }
+                studio.library_keyboard(ctx);
+                assert_eq!(
+                    !ctx.input(|input| input.key_pressed(key)),
+                    focused,
+                    "library key consumption for {key:?}"
+                );
+            });
+        };
+        // Without the Library keyboard context the browser ignores the keys.
+        press(&mut studio, egui::Key::ArrowDown, false);
+        assert_eq!(studio.library_selected, None);
+        press(&mut studio, egui::Key::ArrowDown, true);
+        assert_eq!(studio.library_selected.as_deref(), Some("fx:EQ3"));
+        press(&mut studio, egui::Key::ArrowDown, true);
+        assert_eq!(
+            studio.library_selected,
+            Some(format!("sample:{}", path.display()))
+        );
+        press(&mut studio, egui::Key::ArrowUp, true);
+        assert_eq!(studio.library_selected.as_deref(), Some("fx:EQ3"));
+        press(&mut studio, egui::Key::ArrowDown, true);
+        press(&mut studio, egui::Key::Enter, true);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: path.clone() }),
+            "Enter loads the selected sample into the selected pad"
+        );
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    fn write_test_wav(path: &Path, frames: usize, rate: u32) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..frames {
+            let sample = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 0.2;
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn os_folder_drop_on_the_library_adds_a_place_without_touching_the_project() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-os-folder-{}", std::process::id()));
+        let config = std::env::temp_dir().join(format!("rusty-460-os-config-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(dir.join("nested")).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings = AppSettings::load(Some(config.clone()));
+        studio.sample_roots.clear();
+        studio.rescan_library();
+        studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 600.0));
+        let before = studio.project.clone();
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(100.0, 100.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![dir.clone()]));
+        assert_eq!(studio.project, before, "a folder drop never imports audio");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.pump_library_index();
+            if studio.library.pending_saves == 0 && studio.settings.library_places.contains(&dir) {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "folder place was not saved/confirmed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(studio.settings.library_places, vec![dir.clone()]);
+        assert!(studio.settings.library_places.len() == 1);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 100.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![dir.clone()]));
+        assert_eq!(studio.settings.library_places, vec![dir.clone()], "a folder dropped elsewhere does not add a place");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(config);
+    }
+
+    #[test]
+    fn os_audio_drop_lands_on_the_selected_audio_track_and_on_a_drum_pad() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-os-audio-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("drop.wav");
+        write_test_wav(&wav, 4_800, 48_000);
+
+        // 1. Selected audio track receives the dropped file as a clip.
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("drop", Tempo::from_bpm(120.0).unwrap());
+        studio.add_audio_track();
+        let audio_track = studio.selected_track.unwrap();
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        let track = studio.project.tracks.iter().find(|track| track.id == audio_track).unwrap();
+        assert_eq!(track.clips.len(), 1, "drop on the selected audio track");
+        assert_eq!(studio.project.tracks.len(), 1, "no extra track created");
+
+        // 2. Drop on an open DRUM RACK pad replaces that pad's sample.
+        let (mut studio, drum_track, drum_dir) = drum_rack_studio("os-pad");
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(drum_track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[2] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let tracks_before = studio.project.tracks.len();
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        assert_eq!(
+            pad_sample(&studio, drum_track, 2),
+            Some(SampleRef::File { path: wav.clone() }),
+            "dropped WAV replaces the pad under the pointer"
+        );
+        assert_eq!(pad_sample(&studio, drum_track, 3), Some(SampleRef::File { path: drum_dir.join("old-kick.wav") }));
+        assert_eq!(studio.project.tracks.len(), tracks_before, "pad drop does not import a new audio track");
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(drum_dir);
+    }
 
     #[test]
     fn a_live_plugin_gap_consumes_the_release_before_the_channel() {

@@ -1407,6 +1407,83 @@ fn beat_effects_pack_sweeps_render_without_allocations() {
 }
 
 #[test]
+fn modulation_effects_sweep_and_automate_without_allocations() {
+    use daw_core::EffectParam as P;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::EffectParams;
+    use daw_engine::beat_effects::RackTempo;
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+
+    let mut chain = [
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Phaser,
+        BuiltinEffectKind::AutoPan,
+        BuiltinEffectKind::Chorus,
+    ]
+    .map(BuiltinEffect::new);
+    chain[1].beat.flanger.through_zero = true;
+    let params: Vec<Arc<EffectParams>> = chain
+        .iter()
+        .map(|effect| Arc::new(EffectParams::from_effect(effect)))
+        .collect();
+    let mut builder = GraphBuilder::new(48_000);
+    let mut audio = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    audio.effects = EffectRack::prepare_shared_with_tempo(
+        &chain,
+        48_000,
+        RackTempo {
+            bpm: 128.0,
+            quarters_per_bar: 4.0,
+        },
+        |slot, _| Arc::clone(&params[slot]),
+    );
+    assert_eq!(
+        audio.effects.latency_samples(),
+        daw_engine::beat_effects::flanger_reference_frames(48_000)
+    );
+    builder.add_node(audio).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut output = [0.0_f32; 256];
+    assert_no_alloc(|| {
+        for block in 0..600 {
+            // Every live knob of every modulation device moves while the
+            // song plays, including the discrete ones.
+            let t = block as f32 / 600.0;
+            let step = |count: usize| (block % count) as f32;
+            for bank in &params {
+                bank.set(P::Wet.index(), t);
+                bank.set(P::LfoSync.index(), step(8));
+                bank.set(P::LfoHz.index(), 0.05 + 19.95 * t);
+                bank.set(P::LfoDepth.index(), t);
+                bank.set(P::FlangerDelay.index(), 0.1 + 9.9 * t);
+                bank.set(P::FlangerFeedback.index(), 1.9 * t - 0.95);
+                bank.set(P::PhaserStages.index(), 2.0 + step(11));
+                bank.set(P::PhaserCentre.index(), 100.0 + 7_900.0 * t);
+                bank.set(P::PhaserFeedback.index(), 0.95 - 1.9 * t);
+                bank.set(P::PhaserStereo.index(), 180.0 * t);
+                bank.set(P::ModShape.index(), step(4));
+                bank.set(P::ModPhase.index(), 360.0 * t);
+                bank.set(P::AutoPanMode.index(), step(2));
+                bank.set(P::ChorusDelay.index(), 2.0 + 28.0 * t);
+            }
+            engine.process_interleaved(&mut output, 2);
+            assert!(output.iter().all(|sample| sample.is_finite()));
+        }
+    });
+    assert!(output.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
 fn lnf1_render_and_atomic_parameter_snapshot_are_allocation_free() {
     let handle = Lnf1ParamStore::new(Lnf1Params::default());
     let mut piano = Lnf1Instrument::with_param_store(48_000, handle.clone());
@@ -2044,14 +2121,22 @@ fn session_audio_loop_reanchors_at_absolute_ticks_across_tempo_change() {
 
 #[test]
 fn saturated_live_plugin_midi_bridge_is_allocation_free() {
-    use daw_engine::live_plugin::{LIVE_BLOCK, LiveMidiMessage, live_plugin_pair};
+    use daw_engine::live_plugin::{
+        LIVE_BLOCK, LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair,
+    };
 
     let (mut bridge, _worker) = live_plugin_pair();
     assert_no_alloc(|| {
         for _ in 0..128 {
             bridge.midi(7, LiveMidiMessage::PolyPressure(60, 93));
-            for note in 0..80 {
-                bridge.midi(7, LiveMidiMessage::NoteOn(note, 100));
+            let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+            for channel in 0..16u8 {
+                for (controller, value) in setup {
+                    bridge.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                }
+            }
+            for step in 0..LIVE_MIDI_CAPACITY + 16 {
+                bridge.midi(7, LiveMidiMessage::NoteOn((step % 128) as u8, 100));
             }
             bridge.midi(7, LiveMidiMessage::Sustain(0));
             bridge.midi(7, LiveMidiMessage::PitchBend(8192));

@@ -1006,6 +1006,7 @@ impl Studio {
         query: &str,
         recipe: MasteringRecipe,
         mark: &mut Option<MarkAction>,
+        visible: &mut Vec<(String, LibraryItem)>,
     ) -> Option<RowTrigger> {
         let def = recipe.def();
         let id = format!("recipe:{}", def.name);
@@ -1041,6 +1042,10 @@ impl Studio {
         if idle {
             row.dnd_set_drag_payload(LibraryItem::MasteringRecipe(recipe));
         }
+        if is_selected && self.library.scroll_to_selected {
+            row.scroll_to_me(Some(egui::Align::Center));
+        }
+        visible.push((id.clone(), LibraryItem::MasteringRecipe(recipe)));
         if row.double_clicked() {
             return Some(RowTrigger::ApplyRecipe(recipe));
         }
@@ -1060,6 +1065,40 @@ impl Studio {
         self.library_matches(&id, &search, query)
     }
 
+    fn recipe_visible_in_library(&self, recipe: MasteringRecipe) -> bool {
+        let category = match self.browser_section {
+            BrowserSection::All => true,
+            BrowserSection::Mixing => recipe.def().destination == RecipeDestination::Bus,
+            BrowserSection::Mastering => recipe.def().destination == RecipeDestination::Master,
+            _ => false,
+        };
+        category && self.recipe_library_matches(recipe, &self.search.trim().to_lowercase())
+    }
+
+    fn effect_visible_in_library(&self, kind: BuiltinEffectKind) -> bool {
+        let role = if matches!(kind, BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner) {
+            "measures only"
+        } else if kind == BuiltinEffectKind::Utility {
+            "channel utility"
+        } else {
+            "processes sound"
+        };
+        let category = match self.browser_section {
+            BrowserSection::All | BrowserSection::Effects | BrowserSection::Mixing => true,
+            BrowserSection::Mastering => matches!(kind,
+                BuiltinEffectKind::Eq3 | BuiltinEffectKind::Eq8 | BuiltinEffectKind::Compressor |
+                BuiltinEffectKind::Saturator | BuiltinEffectKind::Limiter | BuiltinEffectKind::Utility |
+                BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner),
+            _ => false,
+        };
+        let text = if matches!(self.browser_section, BrowserSection::All | BrowserSection::Effects) {
+            format!("{} {}", kind.label(), effect_description(kind))
+        } else {
+            format!("{} {} {}", kind.label(), effect_description(kind), role)
+        };
+        category && self.library_matches(&format!("fx:{}", kind.label()), &text, &self.search.trim().to_lowercase())
+    }
+
     fn effect_browser_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1067,6 +1106,7 @@ impl Studio {
         kind: BuiltinEffectKind,
         role: &'static str,
         mark: &mut Option<MarkAction>,
+        visible: &mut Vec<(String, LibraryItem)>,
     ) -> Option<RowTrigger> {
         let id = format!("fx:{}", kind.label());
         let text = format!("{} {} {}", kind.label(), effect_description(kind), role);
@@ -1108,6 +1148,10 @@ impl Studio {
         if idle {
             row.dnd_set_drag_payload(LibraryItem::Effect(kind));
         }
+        if is_selected && self.library.scroll_to_selected {
+            row.scroll_to_me(Some(egui::Align::Center));
+        }
+        visible.push((id.clone(), LibraryItem::Effect(kind)));
         if row.double_clicked() {
             return Some(RowTrigger::ApplyEffect(kind));
         }
@@ -1134,6 +1178,7 @@ impl Studio {
                             .map(|_| format!("insert target → {}", self.mastering_target_label()))
                     });
                 self.select_library_row(id);
+                self.library.focus_requested = true;
                 if let Some(destination) = destination {
                     self.status = format!(
                         "selected · {destination} · drag to that target, double-click, or press Enter over the library (Ctrl+Enter anywhere)"
@@ -1147,7 +1192,7 @@ impl Studio {
 
     /// Recipe rows in All use the same search and mark filters as their
     /// dedicated categories, without repeating the built-in effect rows.
-    fn all_recipe_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+    fn all_recipe_browser(&mut self, ui: &mut egui::Ui, query: &str, visible: &mut Vec<(String, LibraryItem)>) {
         let mut mark = None;
         let mut trigger = None;
         for (label, recipes) in [
@@ -1160,7 +1205,7 @@ impl Studio {
             if matching.is_empty() { continue; }
             eg_group_row(ui, label, Some(matching.len()));
             for recipe in matching {
-                if let Some(action) = self.recipe_browser_row(ui, query, recipe, &mut mark) {
+                if let Some(action) = self.recipe_browser_row(ui, query, recipe, &mut mark, visible) {
                     trigger = Some(action);
                 }
             }
@@ -1170,7 +1215,7 @@ impl Studio {
         if let Some(action) = trigger { self.apply_browser_trigger(action); }
     }
 
-    fn mixing_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+    fn mixing_browser(&mut self, ui: &mut egui::Ui, query: &str, visible: &mut Vec<(String, LibraryItem)>) {
         let target_label = self.mastering_target_label();
         Self::mastering_target_row(ui, &target_label);
         ui.add_space(6.0);
@@ -1178,7 +1223,7 @@ impl Studio {
         let mut trigger = None;
         eg_group_row(ui, "bus chains · one drop", Some(MasteringRecipe::BUS.len()));
         for recipe in MasteringRecipe::BUS {
-            if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark) {
+            if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark, visible) {
                 trigger = Some(t);
             }
         }
@@ -1188,7 +1233,7 @@ impl Studio {
             .collect();
         eg_group_row(ui, "measures · no sound change", Some(measures.len()));
         for kind in measures {
-            if let Some(t) = self.effect_browser_row(ui, query, kind, "measures only", &mut mark) {
+            if let Some(t) = self.effect_browser_row(ui, query, kind, "measures only", &mut mark, visible) {
                 trigger = Some(t);
             }
         }
@@ -1203,7 +1248,7 @@ impl Studio {
             } else {
                 "processes sound"
             };
-            if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark) {
+            if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark, visible) {
                 trigger = Some(t);
             }
         }
@@ -1215,7 +1260,7 @@ impl Studio {
         }
     }
 
-    fn mastering_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+    fn mastering_browser(&mut self, ui: &mut egui::Ui, query: &str, visible: &mut Vec<(String, LibraryItem)>) {
         let target_label = self.mastering_target_label();
         Self::mastering_target_row(ui, &target_label);
         ui.label(egui::RichText::new("master chains always go on master inserts, before the master fader. compare before/after and match level in the master channel; measure the bounced file after export.")
@@ -1226,7 +1271,7 @@ impl Studio {
         let mut trigger = None;
         eg_group_row(ui, "master chains · one drop", Some(MasteringRecipe::MASTER.len()));
         for recipe in MasteringRecipe::MASTER {
-            if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark) {
+            if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark, visible) {
                 trigger = Some(t);
             }
         }
@@ -1256,7 +1301,7 @@ impl Studio {
             } else {
                 "processes sound"
             };
-            if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark) {
+            if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark, visible) {
                 trigger = Some(t);
             }
         }
@@ -1278,7 +1323,7 @@ impl Studio {
         if self.mastering.pending.is_some() || self.mastering.variation_name.is_some() {
             return;
         }
-        if ctx.wants_keyboard_input() {
+        if ctx.wants_keyboard_input() && !ctx.memory(|memory| memory.has_focus(library_keyboard_id())) {
             return;
         }
         let selected = self.library_selected.clone();
@@ -1298,36 +1343,14 @@ impl Studio {
                 .into_iter()
                 .find(|recipe| recipe.def().name == name)
         }) {
-            let visible = match self.browser_section {
-                BrowserSection::All => true,
-                BrowserSection::Mixing => recipe.def().destination == RecipeDestination::Bus,
-                BrowserSection::Mastering => recipe.def().destination == RecipeDestination::Master,
-                _ => false,
-            };
-            if visible && self.recipe_library_matches(recipe, &self.search.trim().to_lowercase()) {
+            if self.recipe_visible_in_library(recipe) {
                 self.request_recipe(recipe, None);
             }
         } else if let Some(kind) = id
             .strip_prefix("fx:")
             .and_then(|label| BUILTIN_EFFECTS.iter().copied().find(|kind| kind.label() == label))
         {
-            let role = if matches!(kind, BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner) {
-                "measures only"
-            } else if kind == BuiltinEffectKind::Utility {
-                "channel utility"
-            } else {
-                "processes sound"
-            };
-            let visible = self.browser_section != BrowserSection::Mastering || matches!(kind,
-                BuiltinEffectKind::Eq3 | BuiltinEffectKind::Eq8 | BuiltinEffectKind::Compressor |
-                BuiltinEffectKind::Saturator | BuiltinEffectKind::Limiter | BuiltinEffectKind::Utility |
-                BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner);
-            let text = if matches!(self.browser_section, BrowserSection::All | BrowserSection::Effects) {
-                format!("{} {}", kind.label(), effect_description(kind))
-            } else {
-                format!("{} {} {}", kind.label(), effect_description(kind), role)
-            };
-            if visible && self.library_matches(&id, &text, &self.search.trim().to_lowercase()) {
+            if self.effect_visible_in_library(kind) {
                 self.insert_effect_from_library_keyboard(kind);
             }
         }
@@ -1650,7 +1673,7 @@ mod mastering_ui_tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
                 ..Default::default()
             }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| studio.all_recipe_browser(ui, query));
+                egui::CentralPanel::default().show(ctx, |ui| studio.all_recipe_browser(ui, query, &mut Vec::new()));
             });
             let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::epaint::Shape::Text(text) => Some(text.galley.text()),
@@ -1678,17 +1701,43 @@ mod mastering_ui_tests {
             let labels = browser_texts(&mut studio, &ctx);
             assert!(labels.iter().any(|label| label.contains(name)), "All search {query}: {labels:?}");
             studio.library_selected = Some(format!("recipe:{name}"));
-            ctx.memory_mut(|memory| memory.surrender_focus(egui::Id::new("source_search")));
+            assert!(studio.library.visible.iter().any(|(id, _)| Some(id) == studio.library_selected.as_ref()));
+            ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
             let _ = ctx.run(egui::RawInput {
-                modifiers: egui::Modifiers::COMMAND,
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 3200.0))),
                 events: vec![egui::Event::Key {
                     key: egui::Key::Enter, physical_key: None, pressed: true,
-                    repeat: false, modifiers: egui::Modifiers::COMMAND,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
                 }],
                 ..Default::default()
-            }, |ctx| studio.library_mastering_keyboard(ctx));
+            }, |ctx| studio.studio_browser(ctx));
             let effects = if bus { &studio.project.tracks[0].effects } else { &studio.project.master.effects };
             assert!(!effects.is_empty(), "All search did not activate {name}");
+        }
+    }
+
+    #[test]
+    fn focused_library_enter_does_not_activate_a_row_filtered_since_last_draw() {
+        for id in ["recipe:Clean Finish", "fx:EQ3"] {
+            let mut studio = studio_with_master();
+            studio.select_master();
+            studio.browser_section = BrowserSection::All;
+            let ctx = eg_test_context();
+            let _ = browser_texts(&mut studio, &ctx);
+            assert!(studio.library.visible.iter().any(|(visible, _)| visible == id), "row {id} missing");
+            studio.library_selected = Some(id.into());
+            studio.search = "no matching item at all".into();
+            ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
+            let before = studio.project.clone();
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 3200.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            }, |ctx| studio.studio_browser(ctx));
+            assert_eq!(studio.project, before, "stale focused row {id} inserted");
         }
     }
 

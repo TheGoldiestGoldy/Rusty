@@ -43,7 +43,8 @@ pub mod utility;
 pub mod warp_edit;
 
 pub use beat_fx::{
-    BeatFxParams, DelaySync, FilterMode, LfoShape, LfoSync, SatCurve, choice_at, choice_index,
+    AutoPanMode, AutoPanParams, BeatFxParams, DelaySync, FilterMode, FlangerParams, LfoShape,
+    LfoSync, ModShape, PhaserParams, SatCurve, choice_at, choice_index,
 };
 pub use commands::{Command, CommandError, RenameProject, UndoStack};
 pub use controllers::{

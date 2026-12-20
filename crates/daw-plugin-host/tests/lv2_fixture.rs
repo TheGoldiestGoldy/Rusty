@@ -5,19 +5,21 @@
 //! the fixture bundle is compiled here with the system LV2 headers. No LV2
 //! code is linked into the test process.
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, PluginTiming, PluginTransport,
+    LIVE_BLOCK, LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LIVE_WORKER_READY_BYTES, LiveMidiEvent,
+    PluginTransport, decode_worker_ready,
 };
 use daw_engine::plugin_params::{
-    LiveParamEvent, OPCODE_PARAMS, PluginParamValue, STATUS_PARAMS, decode_param_list,
-    decode_param_report, encode_param_events,
+    LIVE_PARAM_CAPACITY, LiveParamEvent, OPCODE_PARAMS, PluginParamValue, STATUS_PARAMS,
+    decode_param_list, decode_param_report, encode_param_events,
 };
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::OnceLock;
 
 const BLOCK: usize = LIVE_BLOCK;
-const READY_BYTES: usize = 9;
+const READY_BYTES: usize = LIVE_WORKER_READY_BYTES;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const CONTROL: u8 = 128;
@@ -296,11 +298,8 @@ fn start(
     let (child, input, mut output, stderr) = spawn_worker(mode, uri, &[], env);
     let mut ready = [0_u8; READY_BYTES];
     read_exact(&mut output, &mut ready, "readiness").unwrap();
-    assert_eq!(ready[0], b'R', "worker did not report activation");
-    assert_eq!(
-        PluginTiming::decode(ready[1..].try_into().unwrap()).latency,
-        0
-    );
+    let timing = decode_worker_ready(&ready).expect("worker did not report activation");
+    assert_eq!(timing.latency, 0);
     let payload = read_message(&mut output, "parameter list").unwrap();
     let list = decode_param_list(&payload).expect("valid parameter list");
     (
@@ -353,7 +352,8 @@ fn send(
     transport: PluginTransport,
 ) -> Reply {
     let control = opcode & CONTROL != 0;
-    let mut packet = Vec::with_capacity(1 + 80 + 1024 + 257 + 64 * 13);
+    let mut packet =
+        Vec::with_capacity(1 + 80 + 1024 + LIVE_MIDI_PACKET_BYTES + LIVE_PARAM_CAPACITY * 13);
     packet.push(opcode);
     if !control {
         packet.extend_from_slice(&transport.encode());
@@ -363,15 +363,15 @@ fn send(
         }
         if worker.instrument {
             let mut midi_packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
-            midi_packet[0] = midi.len().min(64) as u8;
-            for (index, event) in midi.iter().take(64).enumerate() {
+            midi_packet[0] = midi.len().min(LIVE_MIDI_CAPACITY) as u8;
+            for (index, event) in midi.iter().take(LIVE_MIDI_CAPACITY).enumerate() {
                 let at = 1 + index * 4;
                 midi_packet[at..at + 4].copy_from_slice(&event.to_wire());
             }
             packet.extend_from_slice(&midi_packet);
         }
         if opcode & OPCODE_PARAMS != 0 {
-            let mut param_packet = vec![0_u8; 1 + params.len().min(64) * 13];
+            let mut param_packet = vec![0_u8; 1 + params.len().min(LIVE_PARAM_CAPACITY) * 13];
             let used = encode_param_events(params, &mut param_packet);
             packet.extend_from_slice(&param_packet[..used]);
         }
@@ -548,6 +548,114 @@ fn instrument_places_midi_at_its_sample_offset_and_reads_transport() {
 }
 
 #[test]
+fn full_mpe_setup_burst_reaches_the_lv2_instrument_note() {
+    let (mut worker, _list) = start("stream-lv2-instrument", INSTRUMENT_URI, &[]);
+    let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+    let mut midi = Vec::new();
+    for channel in 0..16u8 {
+        for (controller, value) in setup {
+            midi.push(LiveMidiEvent {
+                offset: 0,
+                note: controller,
+                velocity: value,
+                channel,
+                kind: 6,
+            });
+        }
+    }
+    midi.push(LiveMidiEvent {
+        offset: 10,
+        note: 60,
+        velocity: 100,
+        channel: 1,
+        kind: 1,
+    });
+    assert_eq!(midi.len(), 97);
+    let reply = send(
+        &mut worker,
+        0,
+        &silence(),
+        &midi,
+        &[],
+        transport(120.0, 0.0, 0, false),
+    );
+    let expected = 61.0 / 128.0;
+    assert_eq!(reply.left[9], 0.0);
+    assert!(
+        (reply.left[10] - expected).abs() < 1e-6,
+        "full MPE setup burst lost the trailing note: {}",
+        reply.left[10]
+    );
+    assert!((reply.left[127] - expected).abs() < 1e-6);
+    let (status, stderr) = worker.finish();
+    assert!(status.success(), "{status}: {stderr}");
+}
+
+#[test]
+fn lv2_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
+    let (mut child, mut input, mut output, mut stderr) = spawn_worker(
+        "stream-lv2-instrument",
+        INSTRUMENT_URI,
+        &[],
+        &[("RUSTY_DEBUG_WORKER", "1")],
+    );
+    let mut ready = [0_u8; READY_BYTES];
+    read_exact(&mut output, &mut ready, "readiness").unwrap();
+    decode_worker_ready(&ready).unwrap();
+    let _ = read_message(&mut output, "parameter list").unwrap();
+    let mut packet = vec![0_u8];
+    packet.extend_from_slice(&transport(120.0, 0.0, 0, false).encode());
+    for _ in 0..BLOCK {
+        packet.extend_from_slice(&0.0_f32.to_le_bytes());
+        packet.extend_from_slice(&0.0_f32.to_le_bytes());
+    }
+    let mut midi_packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
+    midi_packet[0] = 2;
+    midi_packet[1..5].copy_from_slice(
+        &LiveMidiEvent {
+            offset: 0,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        }
+        .to_wire(),
+    );
+    midi_packet[5..9].copy_from_slice(
+        &LiveMidiEvent {
+            offset: 0,
+            note: 200,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        }
+        .to_wire(),
+    );
+    packet.extend_from_slice(&midi_packet);
+    input.write_all(&packet).unwrap();
+    input.flush().unwrap();
+    let mut descriptor = libc::pollfd {
+        fd: output.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polls this test's own child stdout descriptor.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 2_000) };
+    assert_eq!(ready, 1, "LV2 worker neither replied nor exited");
+    let mut status = [0_u8; 1];
+    let read = output.read(&mut status);
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "LV2 worker must not process a malformed packet: {read:?}"
+    );
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    let mut text = String::new();
+    stderr.read_to_string(&mut text).ok();
+    assert!(!text.is_empty(), "worker exited without a diagnostic");
+}
+
+#[test]
 fn instrument_state_round_trips_into_a_fresh_worker() {
     let (mut worker, _list) = start("stream-lv2-instrument", INSTRUMENT_URI, &[]);
     let midi = [LiveMidiEvent {
@@ -594,7 +702,7 @@ fn instrument_state_round_trips_into_a_fresh_worker() {
     };
     let mut ready = [0_u8; READY_BYTES];
     read_exact(&mut worker.output, &mut ready, "restored readiness").unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("restored worker did not activate");
     let _ = read_message(&mut worker.output, "restored parameter list").unwrap();
     let reply = send(
         &mut worker,
@@ -667,7 +775,7 @@ fn log_feature_reaches_stderr_without_crashing() {
     );
     let mut ready = [0_u8; READY_BYTES];
     read_exact(&mut output, &mut ready, "log readiness").unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("log worker did not activate");
     let _ = read_message(&mut output, "log parameter list").unwrap();
     drop(_input);
     let mut text = String::new();
@@ -726,7 +834,7 @@ fn start_from_state(mode: &str, uri: &str, state: &[u8], name: &str) -> Worker {
     };
     let mut ready = [0_u8; READY_BYTES];
     read_exact(&mut worker.output, &mut ready, "restored readiness").unwrap();
-    assert_eq!(ready[0], b'R', "restored worker did not activate");
+    decode_worker_ready(&ready).expect("restored worker did not activate");
     let _ = read_message(&mut worker.output, "restored parameter list").unwrap();
     worker
 }
