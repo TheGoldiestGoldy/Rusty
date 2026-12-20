@@ -4759,9 +4759,9 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = path;
-        // Pad drop hit geometry and bank selection belong to the previous
-        // project's instrument/layout identity.
+        // Pad and sampler drop hit geometry may be from the previous project.
         self.drum_ui = DrumRackUi::default();
+        self.sampler_ui.clear_drop_geometry();
         // stop_playback reset live notes. Discard old strokes without
         // committing them or restarting playback on the new project.
         self.step_ui = StepUi {
@@ -5383,7 +5383,7 @@ impl Studio {
 }
 
 impl eframe::App for Studio {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.midi_fx_editor.preview_visible = false;
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5416,9 +5416,10 @@ impl eframe::App for Studio {
             // Route the whole desktop batch through the bounded classifier so
             // stalled mount metadata never blocks the UI frame, while keeping
             // MIDI, audio, sampler/pad and folder/library destination rules.
-            self.handle_os_drop(ctx, dropped);
+            let frame_pointer = Self::frame_drop_pointer(ctx, frame);
+            self.handle_os_drop_with_frame_pointer(ctx, dropped, frame_pointer);
         }
-        self.sampler_ui.drop_rect = None;
+        self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);
         self.poll_factory(ctx);
         self.factory_credits_window(ctx);

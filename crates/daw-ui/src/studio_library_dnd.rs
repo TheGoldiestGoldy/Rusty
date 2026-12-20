@@ -283,6 +283,9 @@ struct PadLoadPending {
     rate: u32,
     intent_seq: u64,
     accepted_epoch: u64,
+    /// View in which this gesture was admitted; Arrangement freezes block
+    /// delivery and commit while Session keeps frozen Arrangement tracks usable.
+    view: View,
     from_drop: bool,
     latest_from_drop: bool,
     library_hot_swap: bool,
@@ -1080,13 +1083,14 @@ impl PadLoadManager {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SamplerDropTarget {
     track: u64,
     zones: bool,
     instrument_uid: u64,
     expected_state: SamplerState,
     baseline_epoch: u64,
+    view: View,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1167,6 +1171,38 @@ struct OsDropClassified {
     /// True when this project-only batch stopped early because the project
     /// generation changed between path classifications.
     aborted_stale: bool,
+}
+
+/// Position source for a desktop drop frame. A native X11 query is
+/// authoritative even when it fails (so stale egui pointer state is never
+/// reused); unsupported backends (for example Wayland here) fall back to the
+/// existing same-pass PointerMoved rule.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FrameDropPointer {
+    Unsupported,
+    Queried(Option<Pos2>),
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FRAME_DROP_POINTER: std::cell::Cell<Option<Option<(i32, i32)>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+struct TestFrameDropPointerGuard(Option<Option<(i32, i32)>>);
+
+#[cfg(test)]
+impl Drop for TestFrameDropPointerGuard {
+    fn drop(&mut self) {
+        TEST_FRAME_DROP_POINTER.with(|cell| cell.set(self.0));
+    }
+}
+
+#[cfg(test)]
+fn set_test_frame_drop_pointer(pointer: Option<(i32, i32)>) -> TestFrameDropPointerGuard {
+    let previous = TEST_FRAME_DROP_POINTER.with(|cell| cell.replace(Some(pointer)));
+    TestFrameDropPointerGuard(previous)
 }
 
 struct DropClassifyJob {
@@ -1847,6 +1883,28 @@ impl Studio {
         self.native_samples.slots.retain(|sample, _| referenced.contains(sample));
     }
 
+    fn track_is_frozen(&self, track_id: u64) -> bool {
+        self.project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .is_some_and(|track| track.frozen.is_some())
+    }
+
+    /// Arrangement freeze blocks edits to the Arrangement destination;
+    /// Session keeps using the live instrument on the same track.
+    fn arrangement_frozen_track(&self, track_id: u64) -> bool {
+        self.view == View::Arrangement && self.track_is_frozen(track_id)
+    }
+
+    /// Revalidate a captured drop view as well as the current view so an
+    /// Arrangement gesture cannot commit after the user switches to Session,
+    /// while a Session gesture remains allowed in Session on a frozen track.
+    fn drop_track_frozen_blocked(&self, track_id: u64, drop_view: View) -> bool {
+        self.track_is_frozen(track_id)
+            && (drop_view == View::Arrangement || self.view == View::Arrangement)
+    }
+
     /// Apply a validated pad swap as one project edit and refresh the live
     /// params. The decoded sample is inserted before this is called.
     fn apply_pad_sample_swap(
@@ -1854,7 +1912,12 @@ impl Studio {
         target: &PadSwapTargetState,
         sample: SampleRef,
         select_pad: bool,
+        view: View,
     ) -> Option<PadMutation> {
+        if self.drop_track_frozen_blocked(target.track, view) {
+            self.status = "pad unchanged: unfreeze the track in arrangement before editing its pad".into();
+            return None;
+        }
         if self.pad_swap_target_state(target.track, target.bank, target.pad).as_ref() != Some(target) {
             return None;
         }
@@ -1958,6 +2021,7 @@ impl Studio {
             None,
             None,
             intent_seq,
+            None,
         )
     }
 
@@ -1974,9 +2038,15 @@ impl Studio {
         expected_target: Option<&PadSwapTargetState>,
         baseline_epoch: Option<u64>,
         intent_seq: u64,
+        intent_view: Option<View>,
     ) -> PadSwapOutcome {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before changing pad samples".into();
+            return PadSwapOutcome::Rejected;
+        }
+        let intent_view = intent_view.unwrap_or(self.view);
+        if self.drop_track_frozen_blocked(track_id, intent_view) {
+            self.status = "pad unchanged: unfreeze the track in arrangement before editing its pad".into();
             return PadSwapOutcome::Rejected;
         }
         if let SampleRef::File { path } = &sample
@@ -2096,7 +2166,7 @@ impl Studio {
         {
             let effective_select = job_select_pad
                 && job_selection_nav == self.library.pad_load.selection_nav;
-            match self.apply_pad_sample_swap(&target, sample, effective_select) {
+            match self.apply_pad_sample_swap(&target, sample, effective_select, intent_view) {
                 Some(mutation) => {
                     self.record_pad_commit(&target, job_intent_seq);
                     self.prune_native_sample_cache();
@@ -2130,6 +2200,7 @@ impl Studio {
             rate: self.sample_rate,
             intent_seq: job_intent_seq,
             accepted_epoch,
+            view: intent_view,
             from_drop: job_from_drop,
             latest_from_drop: job_latest_from_drop,
             library_hot_swap: job_library_hot_swap,
@@ -2169,6 +2240,11 @@ impl Studio {
             self.prune_native_sample_cache();
             return;
         }
+        if self.drop_track_frozen_blocked(pending.target.track, pending.view) {
+            self.status = "pad unchanged: unfreeze the track in arrangement before editing its pad".into();
+            self.prune_native_sample_cache();
+            return;
+        }
         let Some(current) =
             self.pad_swap_target_state(pending.target.track, pending.target.bank, pending.target.pad)
         else {
@@ -2186,6 +2262,11 @@ impl Studio {
             self.prune_native_sample_cache();
             return;
         }
+        if self.drop_track_frozen_blocked(pending.target.track, pending.view) {
+            self.status = "pad unchanged: unfreeze the track in arrangement before editing its pad".into();
+            self.prune_native_sample_cache();
+            return;
+        }
         self.native_samples.set_rate(self.sample_rate);
         self.native_samples.slots.insert(
             pending.sample.clone(),
@@ -2200,6 +2281,7 @@ impl Studio {
             &pending.target,
             pending.sample.clone(),
             select_pad,
+            pending.view,
         ) {
             Some(mutation) => mutation,
             None => {
@@ -2415,6 +2497,74 @@ impl Studio {
     /// use the current project generation/track/instrument/bank/detail layout
     /// and be clipped to the actually visible widget. Missing/stale pointer
     /// positions never target a pad.
+    /// True when the pointer is over the rendered visible portion of a
+    /// pad or sampler target whose topmost layer is some other egui layer
+    /// (for example the floating History window). Such covered targets must
+    /// not fall through to global audio import behind the overlay.
+    fn os_drop_pointer_over_covered_target(
+        &self,
+        ctx: &egui::Context,
+        pointer: Pos2,
+    ) -> bool {
+        let top = ctx.layer_id_at(pointer);
+        let generation = self.factory.previewer.clear_generation;
+        if self.detail == Detail::Channel
+            && !self.master_selected()
+            && let Some(geometry) = self.drum_ui.pad_drop_geometry.as_ref()
+            && geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
+            && geometry.generation == generation
+            && self.selected_track == Some(geometry.track)
+            && self.drum_ui.track == Some(geometry.track)
+            && self.drum_ui.bank as u8 == geometry.bank
+            && self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == geometry.track)
+                .and_then(|track| track.instrument.as_ref())
+                .is_some_and(|instrument| {
+                    instrument.uid == geometry.instrument_uid
+                        && instrument.bank == DRUM_RACK_BANK
+                })
+            && (geometry.detail_height - self.detail_height).abs() <= 0.01
+            && geometry.detail_rect == self.detail_rect
+            && geometry.content_rect == ctx.content_rect()
+            && geometry
+                .visible_pad_rects
+                .iter()
+                .any(|rect| rect.is_positive() && rect.contains(pointer))
+            && top != Some(geometry.layer_id)
+        {
+            return true;
+        }
+        self.detail == Detail::Channel
+            && !self.master_selected()
+            && self.sampler_ui.drop_geometry.as_ref().is_some_and(|geometry| {
+                geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
+                    && geometry.generation == generation
+                    && self.selected_track == Some(geometry.track)
+                    && self
+                        .project
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == geometry.track)
+                        .and_then(|track| track.instrument.as_ref())
+                        .is_some_and(|instrument| {
+                            instrument.uid == geometry.instrument_uid
+                                && instrument.bank == SAMPLER_BANK
+                        })
+                    && (geometry.detail_height - self.detail_height).abs() <= 0.01
+                    && geometry.detail_rect == self.detail_rect
+                    && geometry.content_rect == ctx.content_rect()
+                    && ((geometry.base_rect.is_positive()
+                        && geometry.base_rect.contains(pointer))
+                        || geometry.zone_rect.is_some_and(|zone| {
+                            zone.is_positive() && zone.contains(pointer)
+                        }))
+                    && top != Some(geometry.layer_id)
+            })
+    }
+
     fn os_drop_pad_at(
         &mut self,
         ctx: &egui::Context,
@@ -2470,7 +2620,8 @@ impl Studio {
             && geometry.content_rect == ctx.content_rect()
             && (geometry.detail_height - self.detail_height).abs() <= 0.01
             && geometry.detail_rect == self.detail_rect
-            && geometry.clip_rect.contains(pointer);
+            && geometry.clip_rect.contains(pointer)
+            && ctx.layer_id_at(pointer) == Some(geometry.layer_id);
         if !valid {
             self.drum_ui.clear_pad_drop_geometry();
             return None;
@@ -2491,23 +2642,28 @@ impl Studio {
             .then(|| instrument.sampler.clone().unwrap_or_default())
     }
 
-    /// Sampler drop target for one OS path, resolved from geometry and the
-    /// sampler's identity/state at drop time so a delayed classification
-    /// cannot redirect the edit to another track or overwrite a later edit.
+    /// Sampler drop target for one OS path, resolved from rendered clipped
+    /// layer geometry and the sampler's identity/state at drop time so a
+    /// delayed classification cannot redirect the edit to another track or
+    /// overwrite a later edit. Missing/stale/covered/clipped geometry never
+    /// targets the sampler.
     fn os_drop_sampler_target(
         &mut self,
+        ctx: &egui::Context,
         pointer: Option<Pos2>,
     ) -> Option<SamplerDropTarget> {
-        let rect = self.sampler_ui.drop_rect?;
         let pointer = pointer?;
+        let geometry = self.sampler_ui.drop_geometry.clone()?;
         let track_id = self.selected_track?;
         if self.detail != Detail::Channel
+            || self.master_selected()
             || self.native_kind(track_id) != Some(NativeKind::Sampler)
-            || !rect.contains(pointer)
+            || self.arrangement_frozen_track(track_id)
         {
+            self.sampler_ui.clear_drop_geometry();
             return None;
         }
-        let (instrument_uid, expected_state, zones) = {
+        let (instrument_uid, expected_state) = {
             let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
             if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
                 return None;
@@ -2516,32 +2672,90 @@ impl Studio {
             if instrument.bank != SAMPLER_BANK {
                 return None;
             }
-            let zones = self
-                .sampler_ui
-                .zone_rect
-                .is_some_and(|zone| zone.contains(pointer));
             (
                 instrument.uid,
                 instrument.sampler.clone().unwrap_or_default(),
-                zones,
             )
         };
+        let zones = {
+            #[cfg(test)]
+            if geometry.test_fixture {
+                let zones = geometry
+                    .zone_rect
+                    .is_some_and(|zone| zone.contains(pointer));
+                if !geometry.base_rect.contains(pointer) && !zones {
+                    return None;
+                }
+                zones
+            } else {
+                let valid = geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
+                    && geometry.generation == self.factory.previewer.clear_generation
+                    && geometry.track == track_id
+                    && geometry.instrument_uid == instrument_uid
+                    && geometry.content_rect == ctx.content_rect()
+                    && (geometry.detail_height - self.detail_height).abs() <= 0.01
+                    && geometry.detail_rect == self.detail_rect
+                    && geometry.clip_rect.contains(pointer)
+                    && ctx.layer_id_at(pointer) == Some(geometry.layer_id);
+                if !valid {
+                    self.sampler_ui.clear_drop_geometry();
+                    return None;
+                }
+                let in_zone = geometry
+                    .zone_rect
+                    .is_some_and(|zone| zone.is_positive() && zone.contains(pointer));
+                let in_base = geometry.base_rect.is_positive() && geometry.base_rect.contains(pointer);
+                if !in_zone && !in_base {
+                    return None;
+                }
+                in_zone
+            }
+            #[cfg(not(test))]
+            {
+                let valid = geometry.pass_nr.checked_add(1) == Some(ctx.cumulative_pass_nr())
+                    && geometry.generation == self.factory.previewer.clear_generation
+                    && geometry.track == track_id
+                    && geometry.instrument_uid == instrument_uid
+                    && geometry.content_rect == ctx.content_rect()
+                    && (geometry.detail_height - self.detail_height).abs() <= 0.01
+                    && geometry.detail_rect == self.detail_rect
+                    && geometry.clip_rect.contains(pointer)
+                    && ctx.layer_id_at(pointer) == Some(geometry.layer_id);
+                if !valid {
+                    self.sampler_ui.clear_drop_geometry();
+                    return None;
+                }
+                let in_zone = geometry
+                    .zone_rect
+                    .is_some_and(|zone| zone.is_positive() && zone.contains(pointer));
+                let in_base = geometry.base_rect.is_positive() && geometry.base_rect.contains(pointer);
+                if !in_zone && !in_base {
+                    return None;
+                }
+                in_zone
+            }
+        };
         let generation = self.factory.previewer.clear_generation;
-        let baseline_epoch =
-            self.library
-                .pad_load
-                .lineage
-                .observe_sampler(generation, track_id, instrument_uid, expected_state.clone());
+        let baseline_epoch = self.library.pad_load.lineage.observe_sampler(
+            generation,
+            track_id,
+            instrument_uid,
+            expected_state.clone(),
+        );
         Some(SamplerDropTarget {
             track: track_id,
             zones,
             instrument_uid,
             expected_state,
             baseline_epoch,
+            view: self.view,
         })
     }
 
     fn sampler_drop_target_matches(&mut self, target: &SamplerDropTarget, intent_seq: u64) -> bool {
+        if self.drop_track_frozen_blocked(target.track, target.view) {
+            return false;
+        }
         let generation = self.factory.previewer.clear_generation;
         let Some(current) = self.current_sampler_state(target.track, target.instrument_uid) else {
             let key = SamplerLineageKey {
@@ -2833,12 +3047,10 @@ impl Studio {
         }
     }
 
-    /// Native X11/winit 0.30 ignores XDND drag coordinates, so a drop frame
-    /// can carry no fresh pointer movement or a pointer left over from an
-    /// earlier cursor location. Only a same-frame PointerMoved position may
-    /// target pointer-dependent destinations (pad, sampler, library folder);
-    /// missing/stale positions fall back to unbound file import instead of
-    /// guessing a hidden or wrong target.
+    /// Fallback for backends where a native drop pointer query is not
+    /// supported. A same-frame PointerMoved plus a recent timestamp is the
+    /// only trustworthy egui source; missing/stale positions fall back to
+    /// unbound file import instead of guessing a hidden or wrong target.
     fn fresh_os_drop_pointer(ctx: &egui::Context) -> Option<Pos2> {
         ctx.input(|input| {
             let moved = input
@@ -2853,13 +3065,131 @@ impl Studio {
         })
     }
 
+    /// Query the live X11 pointer for a stationary release: pinned winit 0.30
+    /// XDND ignores drag coordinates and delivers `DroppedFile` paths without
+    /// a same-frame PointerMoved event. The native query returns window-local
+    /// physical pixels, converted with the current egui pixels-per-point.
+    #[cfg(target_os = "linux")]
+    fn query_x11_pointer(
+        display: *mut std::ffi::c_void,
+        window: std::ffi::c_ulong,
+    ) -> Option<(i32, i32)> {
+        use std::ffi::{c_int, c_uint, c_ulong, c_void};
+        type XQueryPointer = unsafe extern "C" fn(
+            *mut c_void,
+            c_ulong,
+            *mut c_ulong,
+            *mut c_ulong,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_uint,
+        ) -> c_int;
+        if display.is_null() || window == 0 {
+            return None;
+        }
+        // SAFETY: libX11 is already the X11 client library loaded by winit on
+        // this display. The resolved symbol matches the Xlib XQueryPointer
+        // ABI, and display/window come from the live frame's raw handles.
+        let library = unsafe { libloading::Library::new("libX11.so.6") }.ok()?;
+        let query = unsafe { library.get::<XQueryPointer>(b"XQueryPointer") }.ok()?;
+        let mut root = 0;
+        let mut child = 0;
+        let mut root_x = 0;
+        let mut root_y = 0;
+        let mut win_x = 0;
+        let mut win_y = 0;
+        let mut mask = 0;
+        // SAFETY: every out-pointer is valid for the call on the UI thread.
+        let same_screen = unsafe {
+            query(
+                display,
+                window,
+                &mut root,
+                &mut child,
+                &mut root_x,
+                &mut root_y,
+                &mut win_x,
+                &mut win_y,
+                &mut mask,
+            )
+        };
+        (same_screen != 0).then_some((win_x, win_y))
+    }
+
+    /// Convert X11 window-local physical pixels into egui points and reject
+    /// invalid or outside-window positions instead of reusing stale state.
+    fn x11_pointer_to_points(ctx: &egui::Context, x: i32, y: i32) -> Option<Pos2> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let pixels_per_point = ctx.pixels_per_point();
+        if !pixels_per_point.is_finite() || pixels_per_point <= 0.0 {
+            return None;
+        }
+        let pos = Pos2::new(x as f32 / pixels_per_point, y as f32 / pixels_per_point);
+        let content = ctx.content_rect();
+        (content.contains(pos) && pos.x >= 0.0 && pos.y >= 0.0).then_some(pos)
+    }
+
+    fn frame_drop_pointer(
+        ctx: &egui::Context,
+        frame: &eframe::Frame,
+    ) -> FrameDropPointer {
+        #[cfg(test)]
+        if let Some(pointer) = TEST_FRAME_DROP_POINTER.with(|cell| cell.get()) {
+            return FrameDropPointer::Queried(
+                pointer.and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y)),
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use raw_window_handle::{
+                HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
+            };
+            let (Ok(window), Ok(display)) = (frame.window_handle(), frame.display_handle())
+            else {
+                return FrameDropPointer::Unsupported;
+            };
+            match (window.as_raw(), display.as_raw()) {
+                (RawWindowHandle::Xlib(window), RawDisplayHandle::Xlib(display)) => {
+                    let Some(display) = display.display else {
+                        return FrameDropPointer::Queried(None);
+                    };
+                    let queried = Self::query_x11_pointer(display.as_ptr(), window.window)
+                        .and_then(|(x, y)| Self::x11_pointer_to_points(ctx, x, y));
+                    FrameDropPointer::Queried(queried)
+                }
+                _ => FrameDropPointer::Unsupported,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (ctx, frame);
+            FrameDropPointer::Unsupported
+        }
+    }
+
     /// OS file-manager drops (paths from egui/winit `text/uri-list` parsing),
     /// called as one multi-path batch from `Studio::update` `dropped_files`.
     /// Folder/file classification runs on one bounded `rusty-drop-classify`
     /// worker so stalled mount metadata cannot freeze the UI. The drop's
     /// project generation, gesture order and destination intent are captured
     /// before classification; delivery rejects results that became stale.
+    /// Test/direct entry point for callers with a same-frame PointerMoved
+    /// source; production frames use the native frame pointer query.
+    #[cfg(test)]
     fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.handle_os_drop_with_frame_pointer(ctx, paths, FrameDropPointer::Unsupported);
+    }
+
+    fn handle_os_drop_with_frame_pointer(
+        &mut self,
+        ctx: &egui::Context,
+        paths: Vec<PathBuf>,
+        frame_pointer: FrameDropPointer,
+    ) {
         let generation = self.factory.previewer.clear_generation;
         if paths.is_empty() {
             ctx.request_repaint();
@@ -2869,7 +3199,15 @@ impl Studio {
             self.status = format!("drop unavailable: {error}");
             return;
         }
-        let pointer = Self::fresh_os_drop_pointer(ctx);
+        let pointer = match frame_pointer {
+            FrameDropPointer::Queried(pointer) => pointer,
+            FrameDropPointer::Unsupported => Self::fresh_os_drop_pointer(ctx),
+        };
+        if pointer.is_some_and(|at| self.os_drop_pointer_over_covered_target(ctx, at)) {
+            self.status = "drop ignored: close the floating window covering the target".into();
+            ctx.request_repaint();
+            return;
+        }
         let selection_nav = self.sync_pad_selection_navigation();
         let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
         // MIDI paths route before pad samples, so a MIDI-only drop must not
@@ -2900,7 +3238,7 @@ impl Studio {
             }
         });
         let sampler = if has_non_midi {
-            self.os_drop_sampler_target(pointer)
+            self.os_drop_sampler_target(ctx, pointer)
         } else {
             None
         };
@@ -3053,6 +3391,13 @@ impl Studio {
                 if self.selected_track != selected_before || self.detail != detail_before {
                     midi_import_changed_ui = true;
                 }
+                // A successful MIDI selection transition invalidates a new
+                // audio lane cached earlier in this batch; the next WAV must
+                // create the second lane like the old sequential loop. Failed
+                // MIDI leaves selection untouched and keeps that cached lane.
+                if imported && self.selected_track != selected_before {
+                    audio_new_track = None;
+                }
                 let after_tempo = self.current_midi_tempo_meter_state();
                 if after_tempo != before_tempo {
                     self.library.pad_load.lineage.record_midi_managed(
@@ -3073,16 +3418,24 @@ impl Studio {
                 let allowed = if let Some(allowed) = sampler_allowed {
                     allowed
                 } else {
-                    let allowed =
-                        self.sampler_drop_target_matches(target, result.context.drop_seq);
+                    let frozen = self.drop_track_frozen_blocked(target.track, target.view);
+                    let allowed = !frozen
+                        && self.sampler_drop_target_matches(target, result.context.drop_seq);
                     sampler_allowed = Some(allowed);
                     if !allowed {
-                        self.status =
-                            "drop ignored: sampler target changed while classifying".into();
+                        self.status = if frozen {
+                            "drop ignored: unfreeze the track in arrangement before editing its sampler".into()
+                        } else {
+                            "drop ignored: sampler target changed while classifying".into()
+                        };
                     }
                     allowed
                 };
                 if !allowed {
+                    continue;
+                }
+                if self.drop_track_frozen_blocked(target.track, result.context.view) {
+                    self.status = "drop ignored: unfreeze the track in arrangement before editing its sampler".into();
                     continue;
                 }
                 let before_state =
@@ -3134,6 +3487,7 @@ impl Studio {
                             Some(&target),
                             Some(baseline_epoch),
                             result.context.drop_seq,
+                            Some(result.context.view),
                         ) {
                             PadSwapOutcome::Applied => {
                                 self.status = format!(
@@ -3647,8 +4001,10 @@ mod library_dnd_tests {
         studio.selected_track = Some(track_id);
         studio.load_native_device(Some(track_id), SAMPLER_BANK);
         studio.detail = Detail::Channel;
-        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
-        studio.sampler_ui.zone_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.sampler_ui.set_test_drop_rects(
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)),
+            Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0))),
+        );
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         (studio, track_id)
     }
@@ -5080,7 +5436,10 @@ mod library_dnd_tests {
         studio.load_native_device(Some(track_id), SAMPLER_BANK);
         assert_eq!(studio.native_kind(track_id), Some(NativeKind::Sampler));
         studio.detail = Detail::Channel;
-        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.sampler_ui.set_test_drop_rects(
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)),
+            None,
+        );
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let _ = ctx.run(egui::RawInput {
             events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
@@ -5156,7 +5515,10 @@ mod library_dnd_tests {
         studio.selected_track = Some(track_id);
         studio.load_native_device(Some(track_id), SAMPLER_BANK);
         studio.detail = Detail::Channel;
-        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.sampler_ui.set_test_drop_rects(
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)),
+            None,
+        );
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -5485,7 +5847,10 @@ mod library_dnd_tests {
         studio.selected_track = Some(track_id);
         studio.load_native_device(Some(track_id), SAMPLER_BANK);
         studio.detail = Detail::Channel;
-        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.sampler_ui.set_test_drop_rects(
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)),
+            None,
+        );
         studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         let _ = ctx.run(egui::RawInput {
@@ -6634,7 +6999,7 @@ mod library_dnd_tests {
         write_test_wav(&second, 2_400, 48_000);
         write_test_wav(&external, 2_400, 48_000);
         let (mut studio, track) = sampler_drop_studio();
-        studio.sampler_ui.zone_rect = None;
+        studio.sampler_ui.set_test_zone_rect(None);
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         for path in [&first, &second] {
             let _ = ctx.run(egui::RawInput {
@@ -6659,7 +7024,7 @@ mod library_dnd_tests {
 
         // Sample-file route external edit rejects the older gesture.
         let (mut studio, track) = sampler_drop_studio();
-        studio.sampler_ui.zone_rect = None;
+        studio.sampler_ui.set_test_zone_rect(None);
         let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
         for path in [&first, &second] {
             let _ = ctx.run(egui::RawInput {
@@ -12244,15 +12609,17 @@ mod library_dnd_tests {
         frame: &mut eframe::Frame,
     ) -> (Rect, Rect) {
         studio.midi_last_scan = Some(Instant::now());
+        studio.detail_height = 760.0;
         let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
             eframe::App::update(studio, ctx, frame)
         });
-        let drop_rect = studio
+        let geometry = studio
             .sampler_ui
-            .drop_rect
+            .drop_geometry
+            .as_ref()
             .expect("full-frame sampler panel exposes drop geometry");
-        let zone_rect = studio
-            .sampler_ui
+        let drop_rect = geometry.base_rect;
+        let zone_rect = geometry
             .zone_rect
             .expect("full-frame empty sampler still draws its zone map");
         (drop_rect, zone_rect)
@@ -13466,6 +13833,1021 @@ mod library_dnd_tests {
         assert!(
             library.settings.library_places.is_empty(),
             "stale pointer must not add a Library folder place"
+        );
+    }
+
+    fn full_frame_step(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+        events: Vec<egui::Event>,
+        dropped: Vec<PathBuf>,
+        time: Option<f64>,
+    ) -> egui::FullOutput {
+        let mut raw = full_frame_raw(events);
+        raw.time = time;
+        raw.dropped_files = dropped
+            .into_iter()
+            .map(|path| egui::DroppedFile {
+                path: Some(path),
+                ..Default::default()
+            })
+            .collect();
+        studio.midi_last_scan = Some(Instant::now());
+        ctx.run(raw, |ctx| eframe::App::update(studio, ctx, frame))
+    }
+
+    fn pump_full_frame_idle(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = full_frame_step(ctx, studio, frame, Vec::new(), Vec::new(), None);
+            if os_drop_idle(studio) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "full-frame OS drop did not idle: {}", studio.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn history_window_rect(ctx: &egui::Context) -> Option<Rect> {
+        ctx.memory(|memory| {
+            memory.area_rect(egui::Id::new(("eg_window", "history".to_owned())))
+        })
+    }
+
+    fn drag_history_window_over(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+        target: Pos2,
+    ) {
+        studio.history_panel_open = true;
+        let _ = full_frame_step(ctx, studio, frame, Vec::new(), Vec::new(), Some(1.0));
+        let rect = history_window_rect(ctx).expect("history panel rendered its floating window");
+        if rect.contains(target) {
+            return;
+        }
+        let grab = Pos2::new(rect.center().x, rect.top() + 12.0);
+        let offset = grab - rect.min;
+        let new_grab = target - rect.size() / 2.0 + offset;
+        let press = egui::Event::PointerButton {
+            pos: grab,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let release = egui::Event::PointerButton {
+            pos: new_grab,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = full_frame_step(
+            ctx,
+            studio,
+            frame,
+            vec![egui::Event::PointerMoved(grab), press],
+            Vec::new(),
+            Some(2.0),
+        );
+        let _ = full_frame_step(
+            ctx,
+            studio,
+            frame,
+            vec![egui::Event::PointerMoved(new_grab)],
+            Vec::new(),
+            Some(2.1),
+        );
+        let _ = full_frame_step(
+            ctx,
+            studio,
+            frame,
+            vec![egui::Event::PointerMoved(new_grab), release],
+            Vec::new(),
+            Some(2.2),
+        );
+        let _ = full_frame_step(ctx, studio, frame, Vec::new(), Vec::new(), Some(2.3));
+        let moved = history_window_rect(ctx).expect("history panel still rendered");
+        assert!(
+            moved.contains(target),
+            "history window drag must cover target {target:?}; rect {moved:?}"
+        );
+    }
+
+    #[test]
+    fn sol897_stationary_release_targets_pad() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-stationary-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("stationary-pad.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) = geometry_drum_rack_studio("stationary-pad");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let mut frame = eframe::Frame::_new_kittest();
+        ctx.set_pixels_per_point(2.0);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        // The zoom update rescales the first pass once; settle the layout at
+        // 1600x1000 points before taking the target geometry.
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.05));
+        let center = studio.drum_ui.pad_rects[3].center();
+        assert!(center.is_finite());
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            Vec::new(),
+            Some(1.1),
+        );
+        // Intervening repaint with no pointer motion.
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
+        // Stationary release: winit X11 delivers DroppedFile without coordinates.
+        // The native query returns physical pixels at the current 2x scale.
+        let ppp = ctx.pixels_per_point();
+        let physical = (
+            (center.x * ppp).round() as i32,
+            (center.y * ppp).round() as i32,
+        );
+        let native_pointer = set_test_frame_drop_pointer(Some(physical));
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], Some(3.0));
+        drop(native_pointer);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: wav }),
+            "stationary native release after an intervening repaint must target the visible pad; status {}",
+            studio.status
+        );
+    }
+
+    #[test]
+    fn sol897_stationary_release_targets_sampler_base_and_zone() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-stationary-sampler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let base_wav = dir.join("stationary-base.wav");
+        let zone_wav = dir.join("stationary-zone.wav");
+        write_test_wav(&base_wav, 2_400, 48_000);
+        write_test_wav(&zone_wav, 48_000, 48_000);
+
+        // Base target.
+        let (mut studio, track_id) = sampler_drop_studio();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let base_pos = sampler_base_point(drop_rect, zone_rect);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(base_pos)],
+            Vec::new(),
+            Some(1.1),
+        );
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
+        let physical = (base_pos.x.round() as i32, base_pos.y.round() as i32);
+        let native_pointer = set_test_frame_drop_pointer(Some(physical));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            Vec::new(),
+            vec![base_wav.clone()],
+            Some(3.0),
+        );
+        drop(native_pointer);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            sampler_sample(&studio, track_id),
+            Some(SampleRef::File { path: base_wav }),
+            "stationary base release must reach the visible sampler; status {}",
+            studio.status
+        );
+
+        // Zone target.
+        let (mut studio, track_id) = sampler_drop_studio();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (_drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let zone_pos = zone_rect.center();
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(zone_pos)],
+            Vec::new(),
+            Some(4.1),
+        );
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
+        let physical = (zone_pos.x.round() as i32, zone_pos.y.round() as i32);
+        let native_pointer = set_test_frame_drop_pointer(Some(physical));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            Vec::new(),
+            vec![zone_wav.clone()],
+            Some(6.0),
+        );
+        drop(native_pointer);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            sampler_zones(&studio, track_id),
+            vec![SampleRef::File { path: zone_wav }],
+            "stationary zone release must reach the visible zone map; status {}",
+            studio.status
+        );
+    }
+
+    #[test]
+    fn sol897_stationary_release_adds_library_place() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-stationary-library-{}",
+            std::process::id()
+        ));
+        let config = std::env::temp_dir().join(format!(
+            "rusty-460-stationary-library-config-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&config);
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let _config_scratch = ScratchDir(config.clone());
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings = AppSettings::load(Some(config));
+        studio.library.panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(260.0, 600.0));
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let library_pos = Pos2::new(100.0, 300.0);
+        assert!(
+            studio.library.panel.contains(library_pos),
+            "library panel fixture: {:?}",
+            studio.library.panel
+        );
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(library_pos)],
+            Vec::new(),
+            Some(1.1),
+        );
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
+        let physical = (library_pos.x.round() as i32, library_pos.y.round() as i32);
+        let native_pointer = set_test_frame_drop_pointer(Some(physical));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            Vec::new(),
+            vec![dir.clone()],
+            Some(3.0),
+        );
+        drop(native_pointer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            studio.pump_library_index();
+            if os_drop_idle(&studio)
+                && studio.library.pending_saves == 0
+                && studio.settings.library_places.contains(&dir)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stationary folder release did not add a Library place; status {}",
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(studio.settings.library_places, vec![dir]);
+    }
+
+    #[test]
+    fn sol897_freeze_classifier_rejects_pad_without_history() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-freeze-classifier-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("freeze-pad.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) = geometry_drum_rack_studio("freeze-classifier-pad");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let center = studio.drum_ui.pad_rects[3].center();
+        assert!(studio.detail_rect.contains(center));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            vec![wav.clone()],
+            Some(2.0),
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.project.track_mut(track).unwrap().frozen = Some(daw_core::FrozenRender {
+            path: dir.join("freeze.wav"),
+            frames: 48_000,
+        });
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let frozen_project = studio.project.clone();
+        let position = studio.history.position();
+        let undo = studio.history.undo_len();
+        release_tx.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            studio.project, frozen_project,
+            "freeze while the classifier is held must reject the stale pad target; status {}",
+            studio.status
+        );
+        assert_eq!(studio.history.position(), position, "no false pad history step");
+        assert_eq!(studio.history.undo_len(), undo, "no false pad undo entry");
+        drop(release_tx);
+    }
+
+    #[test]
+    fn sol897_freeze_decoder_rejects_pad_commit_without_history() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-freeze-decoder-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("freeze-decoder-pad.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) = geometry_drum_rack_studio("freeze-decoder-pad");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let center = studio.drum_ui.pad_rects[3].center();
+        assert!(studio.detail_rect.contains(center));
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            vec![wav.clone()],
+            Some(2.0),
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        release_tx.send(()).unwrap();
+        pump_until(&mut studio, &ctx, "pad decoder entered", |studio| {
+            studio.library.pad_load.pending.is_some()
+        });
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked pad decoder entered");
+        studio.project.track_mut(track).unwrap().frozen = Some(daw_core::FrozenRender {
+            path: dir.join("freeze.wav"),
+            frames: 48_000,
+        });
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let frozen_project = studio.project.clone();
+        let position = studio.history.position();
+        let undo = studio.history.undo_len();
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("blocked pad decoder delivered its result");
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            studio.project, frozen_project,
+            "freeze before decoder release must reject the stale pad commit; status {}",
+            studio.status
+        );
+        assert_eq!(studio.history.position(), position, "no false pad history step");
+        assert_eq!(studio.history.undo_len(), undo, "no false pad undo entry");
+        drop(release_tx);
+    }
+
+    #[test]
+    fn sol897_freeze_classifier_rejects_sampler_without_history() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-freeze-classifier-sampler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("freeze-sampler.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track_id) = sampler_drop_studio();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let base_pos = sampler_base_point(drop_rect, zone_rect);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(base_pos)],
+            vec![wav.clone()],
+            Some(2.0),
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.project.track_mut(track_id).unwrap().frozen = Some(daw_core::FrozenRender {
+            path: dir.join("freeze.wav"),
+            frames: 48_000,
+        });
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection, false);
+        let frozen_project = studio.project.clone();
+        let position = studio.history.position();
+        let undo = studio.history.undo_len();
+        release_tx.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            studio.project, frozen_project,
+            "freeze while the classifier is held must reject the stale sampler target; status {}",
+            studio.status
+        );
+        assert_eq!(studio.history.position(), position, "no false sampler history step");
+        assert_eq!(studio.history.undo_len(), undo, "no false sampler undo entry");
+
+        // Session drops remain allowed on a frozen Arrangement track.
+        let (mut session_studio, session_track) = sampler_drop_studio();
+        session_studio.view = View::Session;
+        session_studio.sampler_ui.set_test_zone_rect(None);
+        session_studio.project.track_mut(session_track).unwrap().frozen = Some(daw_core::FrozenRender {
+            path: dir.join("freeze-session.wav"),
+            frames: 48_000,
+        });
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut session_studio);
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            },
+            |ctx| session_studio.handle_os_drop(ctx, vec![wav.clone()]),
+        );
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut session_studio, &ctx, |studio| {
+            sampler_sample(studio, session_track) == Some(SampleRef::File { path: wav.clone() })
+        });
+        assert_eq!(
+            sampler_sample(&session_studio, session_track),
+            Some(SampleRef::File { path: wav }),
+            "Session sampler drop should not be blocked by Arrangement freeze; status {}",
+            session_studio.status
+        );
+        drop(release_tx);
+    }
+
+    #[test]
+    fn sol897_mixed_drop_clears_cached_audio_lane_after_midi() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-mixed-order-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let a = dir.join("a.wav");
+        let b = dir.join("b.wav");
+        let midi = dir.join("ok.mid");
+        let bad_midi = dir.join("bad.mid");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        fs::write(&bad_midi, b"not a midi file").unwrap();
+
+        let mixed_studio = |view: View| {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("mixed order", Tempo::from_bpm(120.0).unwrap());
+            studio.project.tracks.push(Track::new(1, "EXISTING MIDI", TrackKind::Midi));
+            studio.selected_track = Some(1);
+            studio.view = view;
+            studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+            studio
+        };
+        let audio_sources = |studio: &Studio, view: View| -> Vec<Vec<PathBuf>> {
+            studio
+                .project
+                .tracks
+                .iter()
+                .filter(|track| track.kind == TrackKind::Audio)
+                .map(|track| match view {
+                    View::Arrangement => track_clip_sources(studio, track.id),
+                    View::Session => track_session_sources(studio, track.id),
+                })
+                .collect()
+        };
+        let sorted_sources = |mut sources: Vec<Vec<PathBuf>>| -> Vec<Vec<PathBuf>> {
+            sources.sort();
+            sources
+        };
+
+        let view_label = |view: View| match view {
+            View::Arrangement => "Arrangement",
+            View::Session => "Session",
+        };
+        for view in [View::Arrangement, View::Session] {
+            // [MIDI, WAV]
+            let mut studio = mixed_studio(view);
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = full_frame_step(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                vec![midi.clone(), a.clone()],
+                Some(1.0),
+            );
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(
+                sorted_sources(audio_sources(&studio, view)),
+                vec![vec![a.clone()]],
+                "{}: [MIDI, WAV] creates one new audio lane; status {}",
+                view_label(view),
+                studio.status
+            );
+
+            // [WAV A, MIDI, WAV B]
+            let mut studio = mixed_studio(view);
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = full_frame_step(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                vec![a.clone(), midi.clone(), b.clone()],
+                Some(2.0),
+            );
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(
+                sorted_sources(audio_sources(&studio, view)),
+                sorted_sources(vec![vec![a.clone()], vec![b.clone()]]),
+                "{}: [WAV A, MIDI, WAV B] creates two new audio lanes; status {}",
+                view_label(view),
+                studio.status
+            );
+
+            // [WAV A, failed MIDI, WAV B] keeps the old sequential append.
+            let mut studio = mixed_studio(view);
+            let mut frame = eframe::Frame::_new_kittest();
+            let _ = full_frame_step(
+                &ctx,
+                &mut studio,
+                &mut frame,
+                Vec::new(),
+                vec![a.clone(), bad_midi.clone(), b.clone()],
+                Some(3.0),
+            );
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(
+                sorted_sources(audio_sources(&studio, view)),
+                vec![vec![a.clone(), b.clone()]],
+                "{}: failed MIDI must not clear the cached new audio lane; status {}",
+                view_label(view),
+                studio.status
+            );
+        }
+    }
+
+    #[test]
+    fn sol897_history_window_blocks_pad_drop() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-overlay-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let covered_wav = dir.join("covered-pad.wav");
+        let visible_wav = dir.join("visible-pad.wav");
+        write_test_wav(&covered_wav, 2_400, 48_000);
+        write_test_wav(&visible_wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) = geometry_drum_rack_studio("overlay-pad");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let old_pad = pad_sample(&studio, track, 3);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let center = studio.drum_ui.pad_rects[3].center();
+        assert!(studio.detail_rect.contains(center));
+        drag_history_window_over(&ctx, &mut studio, &mut frame, center);
+        assert!(
+            history_window_rect(&ctx).is_some_and(|rect| rect.contains(center)),
+            "History window must cover the pad"
+        );
+        let before_covered = studio.project.clone();
+        let selection_before_covered = studio.selected_track;
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            vec![covered_wav],
+            Some(4.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            old_pad,
+            "floating History window must block the pad behind it; status {}",
+            studio.status
+        );
+        assert_eq!(
+            studio.project, before_covered,
+            "covered pad drop must not fall through to global audio import behind the overlay"
+        );
+        assert_eq!(studio.selected_track, selection_before_covered);
+
+        studio.history_panel_open = false;
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            vec![visible_wav.clone()],
+            Some(6.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: visible_wav }),
+            "uncovered visible pad receives the drop; status {}",
+            studio.status
+        );
+    }
+
+    #[test]
+    fn sol897_history_window_blocks_sampler_base_and_zone() {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-overlay-sampler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let ctx = eg_test_context();
+        let base_wav = dir.join("covered-base.wav");
+        let zone_wav = dir.join("covered-zone.wav");
+        let visible_base = dir.join("visible-base.wav");
+        let visible_zone = dir.join("visible-zone.wav");
+        write_test_wav(&base_wav, 2_400, 48_000);
+        write_test_wav(&zone_wav, 48_000, 48_000);
+        write_test_wav(&visible_base, 2_400, 48_000);
+        write_test_wav(&visible_zone, 48_000, 48_000);
+
+        // Covered base target.
+        let (mut studio, track_id) = sampler_drop_studio();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let base_pos = sampler_base_point(drop_rect, zone_rect);
+        drag_history_window_over(&ctx, &mut studio, &mut frame, base_pos);
+        let before_covered_base = studio.project.clone();
+        let selection_before_covered_base = studio.selected_track;
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(base_pos)],
+            vec![base_wav],
+            Some(4.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            sampler_sample(&studio, track_id),
+            None,
+            "History window must block the sampler base behind it; status {}",
+            studio.status
+        );
+        assert_eq!(
+            studio.project, before_covered_base,
+            "covered sampler base drop must not fall through to global audio import behind the overlay"
+        );
+        assert_eq!(studio.selected_track, selection_before_covered_base);
+        studio.history_panel_open = false;
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.0));
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(5.1));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(base_pos)],
+            vec![visible_base.clone()],
+            Some(6.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            sampler_sample(&studio, track_id),
+            Some(SampleRef::File { path: visible_base }),
+            "uncovered sampler base receives the drop; status {}",
+            studio.status
+        );
+
+        // Covered zone target (fresh context keeps egui time monotonic).
+        let ctx = eg_test_context();
+        let (mut studio, track_id) = sampler_drop_studio();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (_drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let zone_pos = zone_rect.center();
+        drag_history_window_over(&ctx, &mut studio, &mut frame, zone_pos);
+        let before_covered_zone = studio.project.clone();
+        let selection_before_covered_zone = studio.selected_track;
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(zone_pos)],
+            vec![zone_wav],
+            Some(7.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert!(
+            sampler_zones(&studio, track_id).is_empty(),
+            "History window must block the sampler zone map behind it; status {}",
+            studio.status
+        );
+        assert_eq!(
+            studio.project, before_covered_zone,
+            "covered sampler zone drop must not fall through to global audio import behind the overlay"
+        );
+        assert_eq!(studio.selected_track, selection_before_covered_zone);
+        studio.history_panel_open = false;
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(8.0));
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(8.1));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(zone_pos)],
+            vec![visible_zone.clone()],
+            Some(9.0),
+        );
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            sampler_zones(&studio, track_id),
+            vec![SampleRef::File { path: visible_zone }],
+            "uncovered sampler zone map receives the drop; status {}",
+            studio.status
+        );
+    }
+
+    #[test]
+    fn sol897_clipped_sampler_geometry_rejects_hidden_points() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-clipped-sampler-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let hidden_base_wav = dir.join("hidden-base.wav");
+        let hidden_zone_wav = dir.join("hidden-zone.wav");
+        let visible_wav = dir.join("visible-base.wav");
+        write_test_wav(&hidden_base_wav, 2_400, 48_000);
+        write_test_wav(&hidden_zone_wav, 48_000, 48_000);
+        write_test_wav(&visible_wav, 2_400, 48_000);
+
+        let clipped_studio = || {
+            let (mut studio, track_id) = sampler_drop_studio();
+            studio.view = View::Arrangement;
+            studio.detail = Detail::Channel;
+            studio.library.panel =
+                Rect::from_min_size(Pos2::new(1200.0, 0.0), Vec2::new(260.0, 600.0));
+            (studio, track_id)
+        };
+        let render_clipped = |studio: &mut Studio, track_id: u64, ctx: &egui::Context| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 320.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("clipped_sampler_drop_fixture")
+                            .max_width(300.0)
+                            .max_height(80.0)
+                            .show(ui, |ui| {
+                                studio.draw_sampler_device(ui, track_id);
+                            });
+                    });
+                },
+            );
+        };
+        let raw_rects = |studio: &Studio| {
+            let geometry = studio
+                .sampler_ui
+                .drop_geometry
+                .as_ref()
+                .expect("clipped sampler rendered drop geometry");
+            (
+                geometry.raw_base_rect,
+                geometry.raw_zone_rect.expect("raw sampler zone rect"),
+                geometry.clip_rect,
+            )
+        };
+        let grid_point = |rect: Rect, predicate: &dyn Fn(Pos2) -> bool| {
+            (0..20)
+                .flat_map(|row| (0..20).map(move |col| (row, col)))
+                .map(|(row, col)| {
+                    rect.min
+                        + Vec2::new(
+                            rect.width() * (col as f32 + 0.5) / 20.0,
+                            rect.height() * (row as f32 + 0.5) / 20.0,
+                        )
+                })
+                .find(|pos| rect.contains(*pos) && predicate(*pos))
+                .expect("clipped sampler has the required point")
+        };
+
+        // Clipped-away zone map.
+        {
+            let (mut studio, track_id) = clipped_studio();
+            render_clipped(&mut studio, track_id, &ctx);
+            let (_raw_base, raw_zone, clip_rect) = raw_rects(&studio);
+            let hidden_zone = raw_zone.center();
+            assert!(!clip_rect.contains(hidden_zone), "zone map clipped below viewport");
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 320.0))),
+                    events: vec![egui::Event::PointerMoved(hidden_zone)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, vec![hidden_zone_wav.clone()]),
+            );
+            pump_os_drop(&mut studio, &ctx, os_drop_idle);
+            assert!(
+                sampler_zones(&studio, track_id).is_empty(),
+                "clipped-away zone map must not receive the drop; status {}",
+                studio.status
+            );
+        }
+
+        // Clipped-away base area of the same raw panel.
+        {
+            let (mut studio, track_id) = clipped_studio();
+            render_clipped(&mut studio, track_id, &ctx);
+            let (raw_base, raw_zone, clip_rect) = raw_rects(&studio);
+            let hidden_base = grid_point(raw_base, &|pos| {
+                !raw_zone.contains(pos) && !clip_rect.contains(pos)
+            });
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 320.0))),
+                    events: vec![egui::Event::PointerMoved(hidden_base)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, vec![hidden_base_wav.clone()]),
+            );
+            pump_os_drop(&mut studio, &ctx, os_drop_idle);
+            assert_eq!(
+                sampler_sample(&studio, track_id),
+                None,
+                "clipped-away panel area must not receive the base drop; status {}",
+                studio.status
+            );
+        }
+
+        // Visible part of the clipped panel still receives a base drop.
+        {
+            let (mut studio, track_id) = clipped_studio();
+            render_clipped(&mut studio, track_id, &ctx);
+            let geometry = studio
+                .sampler_ui
+                .drop_geometry
+                .as_ref()
+                .expect("clipped sampler re-rendered geometry");
+            let visible_base = geometry.base_rect;
+            let raw_zone = geometry.raw_zone_rect.expect("raw sampler zone rect");
+            assert!(
+                visible_base.is_positive(),
+                "clipped base rect must have a visible intersection: {visible_base:?}"
+            );
+            let visible_point = grid_point(visible_base, &|pos| !raw_zone.contains(pos));
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 320.0))),
+                    events: vec![egui::Event::PointerMoved(visible_point)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, vec![visible_wav.clone()]),
+            );
+            pump_os_drop(&mut studio, &ctx, os_drop_idle);
+            assert_eq!(
+                sampler_sample(&studio, track_id),
+                Some(SampleRef::File { path: visible_wav }),
+                "visible clipped sampler area remains a valid base hit; status {}",
+                studio.status
+            );
+        }
+    }
+
+    #[test]
+    fn sol897_native_x11_pointer_conversion_respects_scale_and_bounds() {
+        let ctx = eg_test_context();
+        ctx.set_pixels_per_point(1.5);
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0))),
+                    ..Default::default()
+                },
+                |_| {},
+            );
+        }
+        assert!((ctx.pixels_per_point() - 1.5).abs() < 0.001);
+        assert!((ctx.content_rect().width() - 1000.0).abs() < 0.5);
+        assert_eq!(
+            Studio::x11_pointer_to_points(&ctx, 150, 90),
+            Some(Pos2::new(100.0, 60.0)),
+            "physical pixels scale by egui pixels-per-point"
+        );
+        assert_eq!(
+            Studio::x11_pointer_to_points(&ctx, 1600, 1400),
+            None,
+            "out-of-window physical coordinates are rejected"
+        );
+        assert_eq!(
+            Studio::x11_pointer_to_points(&ctx, -1, 10),
+            None,
+            "negative window coordinates are rejected"
+        );
+    }
+
+    #[test]
+    fn sol897_failed_native_pointer_query_does_not_reuse_stale_pad_target() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-files-failed-pointer-pad-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("failed-pointer.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track, drum_dir) =
+            geometry_drum_rack_studio("failed-pointer-pad");
+        let _drum_scratch = ScratchDir(drum_dir);
+        let old_pad = pad_sample(&studio, track, 3);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(1.0));
+        let center = studio.drum_ui.pad_rects[3].center();
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(center)],
+            Vec::new(),
+            Some(1.1),
+        );
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), Some(2.0));
+        let failed_query = set_test_frame_drop_pointer(None);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            Vec::new(),
+            vec![wav],
+            Some(3.0),
+        );
+        drop(failed_query);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            old_pad,
+            "a failed native query must not fall back to stale egui pointer state; status {}",
+            studio.status
         );
     }
 }

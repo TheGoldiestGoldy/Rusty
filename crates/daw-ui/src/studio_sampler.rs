@@ -12,19 +12,76 @@ enum SamplerMarker {
     LoopEnd,
 }
 
+/// One rendered frame's clipped, layered sampler drop hit geometry. Drop
+/// targeting only uses this snapshot while it still matches the immediately
+/// preceding rendered frame, live track/instrument, detail layout and
+/// topmost egui layer.
+#[derive(Clone, Debug)]
+struct SamplerDropGeometry {
+    pass_nr: u64,
+    generation: u64,
+    track: u64,
+    instrument_uid: u64,
+    content_rect: Rect,
+    detail_height: f32,
+    detail_rect: Rect,
+    clip_rect: Rect,
+    layer_id: egui::LayerId,
+    base_rect: Rect,
+    zone_rect: Option<Rect>,
+    #[cfg(test)]
+    raw_base_rect: Rect,
+    #[cfg(test)]
+    raw_zone_rect: Option<Rect>,
+    #[cfg(test)]
+    test_fixture: bool,
+}
+
 #[derive(Default)]
 struct SamplerUi {
     dragging: Option<SamplerMarker>,
     /// Keyboard note held by the pointer, as (graph node, note).
     pressed: Option<(u32, u8)>,
-    /// Where the sampler was drawn last frame, for desktop file drops.
-    drop_rect: Option<Rect>,
-    /// Where the zone map was drawn last frame, for multi-file drops.
-    zone_rect: Option<Rect>,
+    /// Last rendered sampler drop hit geometry; cleared at frame start.
+    drop_geometry: Option<SamplerDropGeometry>,
     /// Selected zone row in the zone map.
     selected_zone: Option<usize>,
     /// Selected slice row in the slice bar.
     selected_slice: Option<usize>,
+}
+
+impl SamplerUi {
+    fn clear_drop_geometry(&mut self) {
+        self.drop_geometry = None;
+    }
+
+    #[cfg(test)]
+    fn set_test_drop_rects(&mut self, base: Rect, zone: Option<Rect>) {
+        self.drop_geometry = Some(SamplerDropGeometry {
+            pass_nr: 0,
+            generation: 0,
+            track: 0,
+            instrument_uid: 0,
+            content_rect: Rect::NOTHING,
+            detail_height: 0.0,
+            detail_rect: Rect::NOTHING,
+            clip_rect: Rect::NOTHING,
+            layer_id: egui::LayerId::background(),
+            base_rect: base,
+            zone_rect: zone,
+            raw_base_rect: base,
+            raw_zone_rect: zone,
+            test_fixture: true,
+        });
+    }
+
+    #[cfg(test)]
+    fn set_test_zone_rect(&mut self, zone: Option<Rect>) {
+        if let Some(geometry) = self.drop_geometry.as_mut() {
+            geometry.zone_rect = zone;
+            geometry.raw_zone_rect = zone;
+        }
+    }
 }
 
 /// Largest zone list the sampler keeps, matching the engine's match array.
@@ -204,6 +261,10 @@ impl Studio {
     }
 
     fn set_sampler_sample(&mut self, track_id: u64, sample: SampleRef) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
+        }
         self.native_samples.retry_failed();
         self.native_samples.request(&sample);
         let name = sample.label();
@@ -227,6 +288,10 @@ impl Studio {
     /// Add zones for dropped files in one project edit, so the gesture is one
     /// undo step. Decoding waits here on the UI thread, never on the callback.
     fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
+        }
         self.native_samples.set_rate(self.sample_rate);
         self.native_samples.retry_failed();
         let rate = self.sample_rate;
@@ -300,6 +365,15 @@ impl Studio {
     }
 
     fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let instrument_uid = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)
+            .map(|instrument| instrument.uid);
+        self.sampler_ui.clear_drop_geometry();
         let state = self
             .project
             .tracks
@@ -316,7 +390,10 @@ impl Studio {
         let mut clear = false;
         let mut slice = false;
         let mut key_target: Option<u8> = None;
-        self.sampler_ui.zone_rect = None;
+        let mut zone_raw = None;
+        let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
+        let pass_nr = ui.ctx().cumulative_pass_nr();
+        let content_rect = ui.ctx().content_rect();
         let playhead = self.instrument_key(track_id)
             .and_then(|key| self.sampler_handles.get(&key))
             .and_then(|handle| handle.playhead());
@@ -717,7 +794,7 @@ impl Studio {
                     })
                     .map(|(index, _)| index);
             }
-            self.sampler_ui.zone_rect = Some(map);
+            zone_raw = Some(map);
             if let Some(index) = self.sampler_ui.selected_zone {
                 if let Some(zone) = edited.zones.get_mut(index) {
                     ui.horizontal(|ui| {
@@ -871,7 +948,27 @@ impl Studio {
             }
         });
         let panel = frame.response.rect;
-        self.sampler_ui.drop_rect = Some(panel);
+        if let Some(instrument_uid) = instrument_uid {
+            self.sampler_ui.drop_geometry = Some(SamplerDropGeometry {
+                pass_nr,
+                generation: self.factory.previewer.clear_generation,
+                track: track_id,
+                instrument_uid,
+                content_rect,
+                detail_height: self.detail_height,
+                detail_rect: self.detail_rect,
+                clip_rect,
+                layer_id: frame.response.layer_id,
+                base_rect: panel.intersect(clip_rect),
+                zone_rect: zone_raw.map(|zone| zone.intersect(clip_rect)),
+                #[cfg(test)]
+                raw_base_rect: panel,
+                #[cfg(test)]
+                raw_zone_rect: zone_raw,
+                #[cfg(test)]
+                test_fixture: false,
+            });
+        }
         if let Some(sample) = library_sample_drop_on(ui, panel) {
             self.set_sampler_sample(track_id, sample);
         }

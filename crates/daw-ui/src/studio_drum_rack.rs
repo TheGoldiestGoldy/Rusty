@@ -794,6 +794,7 @@ struct PadDropGeometry {
     detail_height: f32,
     detail_rect: Rect,
     clip_rect: Rect,
+    layer_id: egui::LayerId,
     visible_pad_rects: [Rect; DRUM_PADS],
     #[cfg(test)]
     test_fixture: bool,
@@ -877,6 +878,7 @@ impl DrumRackUi {
             detail_height: 0.0,
             detail_rect: Rect::NOTHING,
             clip_rect: Rect::NOTHING,
+            layer_id: egui::LayerId::background(),
             visible_pad_rects: self.pad_rects,
             test_fixture: true,
         });
@@ -1462,6 +1464,7 @@ impl Studio {
                         detail_height: self.detail_height,
                         detail_rect: self.detail_rect,
                         clip_rect,
+                        layer_id: grid_response.layer_id,
                         visible_pad_rects,
                         #[cfg(test)]
                         test_fixture: false,
