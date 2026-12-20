@@ -462,7 +462,7 @@ pub fn flam(
                 start: MusicalTime::from_ticks(start),
                 duration: MusicalTime::from_ticks(note.duration.ticks().min(spacing_ticks).max(1)),
                 velocity,
-                ..*note
+                ..note.clone()
             });
         }
     }
@@ -515,7 +515,7 @@ pub fn arpeggiate(
         result.push(MidiNote {
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(gate.min(end.saturating_sub(start).max(1))),
-            ..pitches[pitch_index]
+            ..pitches[pitch_index].clone()
         });
     }
     Some(result)
@@ -540,7 +540,7 @@ pub fn chop(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>, piec
             notes.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
                 duration: MusicalTime::from_ticks(length),
-                ..note
+                ..note.clone()
             });
             start = start.saturating_add(length);
         }
@@ -708,6 +708,7 @@ pub fn chord_stamp(
     pitches
         .into_iter()
         .map(|pitch| MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: (pitch - octave_shift) as u8,
             start,
@@ -756,6 +757,7 @@ pub fn euclidean_notes(pattern: EuclideanNotePattern) -> Vec<MidiNote> {
         .enumerate()
         .filter(|(_, hit)| *hit)
         .map(|(index, _)| MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: pattern.pitch,
             start: MusicalTime::from_ticks(
@@ -804,6 +806,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, duration: i64) -> MidiNote {
         MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
@@ -859,7 +862,7 @@ mod tests {
     #[test]
     fn quantize_parts_and_humanize_use_endpoint_tempo_without_crossing() {
         let input = [note(60, 700, 500), note(64, 945, 5)];
-        let mut notes = input;
+        let mut notes = input.clone();
         let settings = QuantizeSettings {
             grid_ticks: 960,
             part: QuantizePart::Ends,
@@ -884,13 +887,13 @@ mod tests {
             humanize_after_ms: 10.0,
             ..settings
         };
-        let mut humanized = input;
+        let mut humanized = input.clone();
         quantize_at_tempo(&mut humanized, Some(&BTreeSet::from([0])), settings, |_| {
             180.0
         });
         assert!(humanized[0].start.ticks().abs_diff(960) <= 29);
         assert_eq!(humanized[1], input[1]);
-        let mut a = input;
+        let mut a = input.clone();
         let mut b = input;
         quantize(&mut a, None, settings);
         quantize(&mut b, None, settings);
@@ -1021,7 +1024,7 @@ mod tests {
         transpose_in_scale(&mut notes, None, -8, scale);
         assert_eq!(notes[0].pitch, 60);
         let mut a = [note(60, 0, 100), note(64, 20, 100)];
-        let mut b = a;
+        let mut b = a.clone();
         let options = RandomizeOptions {
             pitch_range: Some((60, 72)),
             velocity_amount: 8,

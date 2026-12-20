@@ -512,7 +512,7 @@ pub fn commit_groove(
             if !(0..clip_ticks).contains(&rel)
                 || pitch.is_some_and(|p| p.plan_for(n.pitch).is_some())
             {
-                return *n;
+                return n.clone();
             }
             let (abs, velocity) =
                 plan.apply(origin.saturating_add(rel), rel, n.pitch, n.velocity, tempo);
@@ -525,7 +525,7 @@ pub fn commit_groove(
                 start: MusicalTime::from_ticks(start),
                 velocity,
                 step,
-                ..*n
+                ..n.clone()
             }
         })
         .collect()
@@ -538,6 +538,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, length: i64) -> MidiNote {
         MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),

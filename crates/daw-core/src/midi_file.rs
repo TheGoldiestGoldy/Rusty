@@ -81,6 +81,7 @@ impl Builder {
             // First in, first out: overlapping same-pitch notes end in order.
             let (start, velocity) = stack.remove(0);
             self.notes.push(MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: key,
                 start: MusicalTime::from_ticks(start),
@@ -402,6 +403,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, duration: i64, velocity: u8) -> MidiNote {
         MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
