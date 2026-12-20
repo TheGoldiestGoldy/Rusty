@@ -1896,6 +1896,63 @@ mod tests {
     }
 
     #[test]
+    fn legacy_rack_preset_structural_mappings_load_and_round_trip() {
+        use crate::device_rack::{
+            DeviceRack, MacroMapping, MacroTarget, RackChain, RackDevice, RackKind,
+        };
+        for (kind, param) in [
+            (BuiltinEffectKind::Gate, 60_u16),
+            (BuiltinEffectKind::Flanger, 90_u16),
+        ] {
+            let mut rack = DeviceRack {
+                uid: 20,
+                kind: RackKind::Audio,
+                selector: 0,
+                chains: vec![RackChain::new(21)],
+                macros: Default::default(),
+            };
+            let mut effect = BuiltinEffect::new(kind);
+            effect.uid = 22;
+            rack.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(effect)));
+            rack.macros[0].mappings.push(MacroMapping {
+                target: MacroTarget::Native { uid: 22, param },
+                min: 0.0,
+                max: 1.0,
+            });
+            let preset = rack_preset(&rack, "legacy rack");
+            assert_eq!(
+                preset.validate().unwrap(),
+                PresetFamily::Rack(RackKind::Audio)
+            );
+            let store = store(&format!("legacy-rack-{kind:?}-{param}"));
+            let path = store.save(&preset).expect("legacy rack preset saves");
+            let loaded = store.load(&path).expect("legacy rack preset loads");
+            assert_eq!(loaded, preset);
+            let mut project = Project::new("preset", Tempo::default());
+            let mut track = crate::Track::new(1, "Audio", crate::TrackKind::Audio);
+            track.device_chain = Some(crate::TrackDeviceChain {
+                effects: vec![crate::TrackEffectRef::Rack(1)],
+                ..Default::default()
+            });
+            project.tracks.push(track);
+            let uid = project
+                .insert_rack_preset(1, loaded.rack.as_ref().unwrap())
+                .expect("legacy rack preset inserts");
+            let mapping = project.tracks[0].racks[0].macros[0]
+                .mappings
+                .first()
+                .expect("mapping preserved");
+            assert!(matches!(mapping.target, MacroTarget::Native { param: p, .. } if p == param));
+            assert!(mapping.target != MacroTarget::Native { uid: 22, param });
+            let saved = crate::project_to_json(&project, false).expect("project resaves");
+            crate::migrate::load_project_bytes(&saved).expect("resaved project loads");
+            assert_ne!(uid, 0);
+        }
+    }
+
+    #[test]
     fn effect_presets_round_trip_exactly_for_every_kind() {
         let kinds = [
             BuiltinEffectKind::Eq3,

@@ -864,6 +864,89 @@ mod modulation_face {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct SteppedState {
+        accum: f32,
+        last_raw: f32,
+        was_dragging: bool,
+    }
+
+    fn stepped_knob(
+        ui: &mut egui::Ui,
+        effect: &mut BuiltinEffect,
+        param: u16,
+        info: daw_core::params::EffectParamInfo,
+        color: Color32,
+    ) -> (egui::Response, bool, bool) {
+        let values = effect.param_values();
+        let raw = values[usize::from(param)];
+        let quantized = info.normalize(raw);
+        let state_id = egui::Id::new(("mod-stepped-state", effect.uid, param));
+        let mut state = ui.data_mut(|data| {
+            *data.get_temp_mut_or_insert_with(state_id, || SteppedState {
+                accum: quantized,
+                last_raw: raw,
+                was_dragging: false,
+            })
+        });
+        if (state.last_raw - raw).abs() > f32::EPSILON && !state.was_dragging {
+            state.accum = quantized;
+            state.last_raw = raw;
+        }
+        let before = quantized;
+        let mut shown = quantized;
+        let response = ui
+            .push_id(("mod-knob", effect.uid, param), |ui| {
+                eg_knob_wired(ui, &mut shown, 34.0, false, color)
+            })
+            .inner;
+        let delta = shown - before;
+        let touch = response.hovered()
+            || response.dragged()
+            || response.changed()
+            || response.double_clicked()
+            || response.clicked();
+        let mut changed = false;
+        let was_dragging = state.was_dragging;
+        let dragging = response.dragged();
+        if response.double_clicked() {
+            changed = effect.set_param_value(param, info.default);
+            state.accum = info.normalize(info.default);
+            state.last_raw = info.default;
+            if changed {
+                state.last_raw = effect.param_values()[usize::from(param)];
+            }
+        } else {
+            if delta != 0.0 && delta.is_finite() {
+                let mut next_accum = (state.accum + delta).clamp(0.0, 1.0);
+                let next_raw = info.denormalize(next_accum);
+                if (next_raw - raw).abs() > f32::EPSILON {
+                    changed = effect.set_param_value(param, next_raw);
+                    if changed {
+                        let committed = effect.param_values()[usize::from(param)];
+                        state.last_raw = committed;
+                        if committed <= info.min + f32::EPSILON
+                            || committed >= info.max - f32::EPSILON
+                        {
+                            next_accum = info.normalize(committed);
+                        }
+                    }
+                }
+                state.accum = next_accum;
+            }
+            let current = effect.param_values()[usize::from(param)];
+            if (was_dragging && !dragging) || (!response.hovered() && !dragging) {
+                state.accum = info.normalize(current);
+            }
+            if changed {
+                state.last_raw = effect.param_values()[usize::from(param)];
+            }
+        }
+        state.was_dragging = dragging;
+        ui.data_mut(|data| data.insert_temp(state_id, state));
+        (response, changed, touch)
+    }
+
     fn param_control(
         ui: &mut egui::Ui,
         effect: &mut BuiltinEffect,
@@ -907,28 +990,36 @@ mod modulation_face {
             ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
             return (changed, interacted);
         }
-        let mut normalized = info.normalize(raw);
-        let response = ui
-            .push_id(("mod-knob", effect.uid, param), |ui| {
-                if info.min < 0.0 && info.max > 0.0 {
-                    eg_knob_bipolar(ui, &mut normalized, 34.0, color)
-                } else {
-                    eg_knob_wired(ui, &mut normalized, 34.0, false, color)
-                }
-            })
-            .inner;
-        let touch = response.hovered()
-            || response.dragged()
-            || response.changed()
-            || response.double_clicked()
-            || response.clicked();
-        interacted |= touch;
-        if response.double_clicked() {
-            changed = effect.set_param_value(param, info.default);
-        } else if response.changed() {
-            let next = info.denormalize(normalized);
-            changed = effect.set_param_value(param, next);
-        }
+        let response = if info.taper == daw_core::params::ParamTaper::Stepped {
+            let (response, edit, touch) = stepped_knob(ui, effect, param, info, color);
+            changed |= edit;
+            interacted |= touch;
+            response
+        } else {
+            let mut normalized = info.normalize(raw);
+            let response = ui
+                .push_id(("mod-knob", effect.uid, param), |ui| {
+                    if info.min < 0.0 && info.max > 0.0 {
+                        eg_knob_bipolar(ui, &mut normalized, 34.0, color)
+                    } else {
+                        eg_knob_wired(ui, &mut normalized, 34.0, false, color)
+                    }
+                })
+                .inner;
+            let touch = response.hovered()
+                || response.dragged()
+                || response.changed()
+                || response.double_clicked()
+                || response.clicked();
+            interacted |= touch;
+            if response.double_clicked() {
+                changed = effect.set_param_value(param, info.default);
+            } else if response.changed() {
+                let next = info.denormalize(normalized);
+                changed = effect.set_param_value(param, next);
+            }
+            response
+        };
         let current = effect.param_values()[usize::from(param)];
         let readout = format_param(param, info, current);
         response.on_hover_text(format!("{label} · {readout} · {help}"));
@@ -1892,6 +1983,186 @@ mod beat_fx_panel_tests {
             };
             assert_eq!(seen.len(), expected, "{kind:?} pages must expose every control");
         }
+    }
+
+    fn knob_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+        let label_pos = text_center(output, label);
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Circle(circle)
+                    if (circle.radius - 8.0).abs() < 0.2
+                        && (circle.center.x - label_pos.x).abs() < 30.0
+                        && circle.center.y < label_pos.y
+                        && label_pos.y - circle.center.y < 90.0 =>
+                {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+            .min_by(|a, b| {
+                (label_pos.y - a.y)
+                    .abs()
+                    .total_cmp(&(label_pos.y - b.y).abs())
+            })
+            .unwrap_or_else(|| panic!("missing knob for label {label:?} near {label_pos:?}"))
+    }
+
+    fn wheel_event(notches: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, notches),
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn single_effect_studio(kind: BuiltinEffectKind) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let id = studio.project.tracks[0].id;
+        studio.selected_track = Some(id);
+        studio.project.track_mut(id).unwrap().effects = vec![BuiltinEffect::new(kind)];
+        studio
+    }
+
+    fn click_chain_text(ctx: &egui::Context, studio: &mut Studio, label: &str) {
+        let output = chain_frame(ctx, studio, Vec::new());
+        let pos = text_center(&output, label);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            ctx,
+            studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            ctx,
+            studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+    }
+
+    #[test]
+    fn stepped_modulation_controls_accept_wheels_and_slow_multi_frame_drags() {
+        // Auto Pan Mode and Shape: one line-unit wheel notch per frame.
+        let ctx = eg_test_context();
+        let mut studio = single_effect_studio(BuiltinEffectKind::AutoPan);
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let mode = knob_center(&output, "mode");
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Pan
+        );
+        for _ in 0..30 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(mode), wheel_event(-1.0)],
+            );
+        }
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Tremolo,
+            "repeated wheel notches must reach the next mode"
+        );
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        assert!(has_text(&output, "tremolo"), "mode readout follows the saved choice");
+        let shape = knob_center(&output, "shape");
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.shape,
+            daw_core::ModShape::Sine
+        );
+        for _ in 0..20 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(shape), wheel_event(1.0)],
+            );
+        }
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.shape,
+            daw_core::ModShape::Triangle,
+            "shape wheel steps accumulate"
+        );
+
+        // Slow multi-frame drag across 120 pt: Pan -> Tremolo.
+        let ctx = eg_test_context();
+        let mut studio = single_effect_studio(BuiltinEffectKind::AutoPan);
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let start = knob_center(&output, "mode");
+        let down = egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(start), down],
+        );
+        let mut end = start;
+        for step in 1..=40 {
+            end = start + Vec2::new(0.0, 3.0 * step as f32);
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(end)],
+            );
+        }
+        let up = egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(end), up],
+        );
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Tremolo,
+            "a slow 120 pt drag must accumulate across frames"
+        );
+
+        // Phaser Stages: wheel steps through the integer stages.
+        let ctx = eg_test_context();
+        let mut studio = single_effect_studio(BuiltinEffectKind::Phaser);
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let stages = knob_center(&output, "stages");
+        let before = studio.project.tracks[0].effects[0].beat.phaser.stages;
+        for _ in 0..20 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(stages), wheel_event(1.0)],
+            );
+        }
+        let after = studio.project.tracks[0].effects[0].beat.phaser.stages;
+        assert!(after > before, "stage wheel steps changed {before} to {after}");
+
+        // Flanger Sync on the motion page: wheel steps through divisions.
+        let ctx = eg_test_context();
+        let mut studio = single_effect_studio(BuiltinEffectKind::Flanger);
+        click_chain_text(&ctx, &mut studio, "2 motion");
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let sync = knob_center(&output, "sync");
+        let before = studio.project.tracks[0].effects[0].beat.flanger.sync;
+        for _ in 0..30 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(sync), wheel_event(1.0)],
+            );
+        }
+        let after = studio.project.tracks[0].effects[0].beat.flanger.sync;
+        assert_ne!(before, after, "sync wheel steps move the saved division");
     }
 
     #[test]

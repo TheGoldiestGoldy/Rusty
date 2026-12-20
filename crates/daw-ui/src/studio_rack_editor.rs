@@ -642,20 +642,23 @@ fn rack_child_editor(
                     if info.unit == daw_core::params::ParamUnit::Boolean {
                         let label = info.name.to_lowercase();
                         let width = (14.0 + 7.0 * label.chars().count() as f32).max(64.0);
-                        if eg_key(
-                            ui,
-                            ("rack-structural", effect.uid, info.index),
-                            Vec2::new(width, 22.0),
-                            &label,
-                            value >= 0.5,
-                            EgKeyStyle::Toggle,
-                        )
-                        .help(
-                            &info.name.to_uppercase(),
-                            "structural: changes the reported latency and rebuilds the graph.",
-                        )
-                        .clicked()
-                        {
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                eg_key(
+                                    ui,
+                                    ("rack-structural", effect.uid, info.index),
+                                    Vec2::new(width, 22.0),
+                                    &label,
+                                    value >= 0.5,
+                                    EgKeyStyle::Toggle,
+                                )
+                            })
+                            .inner
+                            .help(
+                                &info.name.to_uppercase(),
+                                "structural: changes the reported latency and rebuilds the graph.",
+                            );
+                        if enabled && response.clicked() {
                             *edit = Some(RackEdit::EffectStructural {
                                 uid: effect.uid,
                                 param: info.index,
@@ -904,5 +907,106 @@ mod rack_structural_editor_tests {
             .expect("rack flanger");
         assert!(effect.beat.flanger.through_zero);
         studio.compiled_graph_with_live(false).unwrap();
+    }
+
+    #[test]
+    fn disabled_rack_structural_key_does_not_emit_an_edit() {
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut rack = DeviceRack {
+            uid: 1,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(2)],
+            macros: Default::default(),
+        };
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.uid = 3;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(flanger)));
+        let chain = &rack.chains[0];
+        let effect = chain.devices[0].builtin().unwrap();
+        let mut edit = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let header = text_center(&output, "FLANGER");
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(header), press(header, true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(header), press(header, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        assert!(has_text(&output, "through zero"));
+        let key = text_center(&output, "through zero");
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(key), press(key, true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(key), press(key, false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
+        assert!(edit.is_none(), "disabled structural key must not emit an edit");
     }
 }
