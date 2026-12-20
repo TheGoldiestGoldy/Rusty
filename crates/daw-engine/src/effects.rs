@@ -20,7 +20,8 @@ use daw_core::{EFFECT_PARAM_COUNT, EffectParam as P};
 use crate::analysis::{AnalysisReader, AnalysisTap, analysis_tap};
 use crate::arrangement_schedule::AutomationSpan;
 use crate::beat_effects::{
-    AutoPan, Bitcrusher, Chorus, Delay, Filter, Flanger, Limiter, Phaser, RackTempo, Saturator,
+    AutoPan, Bitcrusher, Chorus, Delay, Filter, Flanger, Limiter, Phaser, RackTempo, RackTimeline,
+    Saturator,
 };
 use crate::graph::StereoFrame;
 use crate::live_plugin::{LiveMidiMessage, LivePluginEffect, PluginTransport};
@@ -76,6 +77,9 @@ pub struct EffectRack {
     /// Song position (frames) of the next frame, for tempo-synced LFOs.
     /// Set by [`Self::begin_block_at`], advanced by every processed frame.
     position: u64,
+    /// Project tempo/meter timeline for synced modulation units. Optional so
+    /// standalone racks keep the opening [`RackTempo`] behavior.
+    modulation_timeline: Option<Arc<RackTimeline>>,
 }
 
 /// One insert: its DSP plus, for built-in units, the shared live
@@ -257,7 +261,15 @@ impl EffectRack {
             units,
             position: 0,
             input_instrument_latency: None,
+            modulation_timeline: None,
         }
+    }
+
+    /// Attach the project tempo/meter timeline used by synced modulation
+    /// units. The timeline is immutable and shared; per-frame lookups are
+    /// allocation-free. Call after graph construction on the control thread.
+    pub fn set_modulation_timeline(&mut self, timeline: Arc<RackTimeline>) {
+        self.modulation_timeline = Some(timeline);
     }
 
     /// Frames of delay the rack's built-in units add (LIMITER lookahead,
@@ -387,10 +399,16 @@ impl EffectRack {
     ) -> (StereoFrame, StereoFrame) {
         let position = self.position;
         self.position = position.wrapping_add(1);
+        let modulation_timeline = self.modulation_timeline.as_deref();
         let (pre_fx, inserts) = if self.input_instrument_latency.is_some()
             && let Some((instrument, inserts)) = self.units.split_first_mut()
         {
-            (instrument.unit.process(input, position), inserts)
+            (
+                instrument
+                    .unit
+                    .process(input, position, modulation_timeline),
+                inserts,
+            )
         } else {
             (input, self.units.as_mut_slice())
         };
@@ -413,7 +431,7 @@ impl EffectRack {
                     };
                     plugin.process_with_key(frame, key)
                 }
-                other => other.process(frame, position),
+                other => other.process(frame, position, modulation_timeline),
             };
             if let Some(tap) = &mut unit.analysis_tap {
                 tap.capture(rendered);
@@ -898,8 +916,13 @@ impl EffectUnit {
         }
     }
 
-    /// `position`: song frame of this frame (synced FILTER LFO).
-    fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+    /// `position`: song frame of this frame (synced modulation LFOs).
+    fn process(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         match self {
             Self::Eq3(eq) => eq.process(frame),
             Self::Eq8(eq) => eq.process(frame),
@@ -907,14 +930,14 @@ impl EffectUnit {
             Self::Dynamics(d) => d.process(frame, &KeyInputs::default()),
             Self::Compressor(comp) => comp.process(frame),
             Self::Delay(delay) => delay.process(frame),
-            Self::Filter(filter) => filter.process(frame, position),
+            Self::Filter(filter) => filter.process_at(frame, position, timeline),
             Self::Saturator(saturator) => saturator.process(frame),
             Self::Limiter(limiter) => limiter.process(frame),
             Self::Bitcrusher(crusher) => crusher.process(frame),
-            Self::Chorus(chorus) => chorus.process(frame, position),
-            Self::Flanger(unit) => unit.process(frame, position),
-            Self::Phaser(unit) => unit.process(frame, position),
-            Self::AutoPan(unit) => unit.process(frame, position),
+            Self::Chorus(chorus) => chorus.process_at(frame, position, timeline),
+            Self::Flanger(unit) => unit.process_at(frame, position, timeline),
+            Self::Phaser(unit) => unit.process_at(frame, position, timeline),
+            Self::AutoPan(unit) => unit.process_at(frame, position, timeline),
             Self::Utility(utility) => utility.process(frame),
             Self::Spatial(device, _) => device.process(frame),
             Self::Live(plugin) => plugin.process(frame),

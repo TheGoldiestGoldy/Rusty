@@ -8,9 +8,11 @@
 //! and reads its knobs from the effect's live parameter bank through
 //! `retarget`, like the EQ/COMP/reverb units in `effects.rs`.
 
+use daw_core::meter::{MeterTimeline, bar_ticks};
+use daw_core::time::{PPQ, TempoMap, TempoTimeline};
 use daw_core::{
     AutoPanMode, BuiltinEffectKind, DelaySync, EFFECT_PARAM_COUNT, EffectParam as P, FilterMode,
-    LfoShape, LfoSync, ModShape, SatCurve, choice_at,
+    LfoShape, LfoSync, ModShape, SatCurve, TimeSignature, choice_at,
 };
 
 use crate::graph::StereoFrame;
@@ -66,6 +68,75 @@ impl RackTempo {
     fn frames(self, quarters: f32, rate: f32) -> f32 {
         quarters * 60.0 / self.bpm() * rate
     }
+}
+
+/// Project tempo and meter timelines prepared off the audio thread.
+///
+/// Synced LFOs read musical ticks from the same timeline as the transport,
+/// so tempo steps, ramps and meter changes stay aligned in live playback,
+/// seeking and offline exports. When no timeline is attached the units keep
+/// the original opening-[`RackTempo`] clock.
+#[derive(Clone, Debug)]
+pub struct RackTimeline {
+    tempo: TempoTimeline,
+    meters: MeterTimeline,
+}
+
+impl RackTimeline {
+    pub fn new(
+        tempo_map: &TempoMap,
+        sample_rate: u32,
+        time_signature: TimeSignature,
+        meter_changes: &[(u32, TimeSignature)],
+    ) -> Result<Self, daw_core::TimeError> {
+        Ok(Self {
+            tempo: TempoTimeline::new(tempo_map, sample_rate)?,
+            meters: MeterTimeline::new(time_signature, meter_changes),
+        })
+    }
+
+    #[inline]
+    fn lfo_phase(&self, position: u64, sync: LfoSync) -> Option<f64> {
+        let tick = self.tempo.position_at_frame(position as f64).0;
+        match sync {
+            LfoSync::Free => None,
+            LfoSync::L16 | LfoSync::L8 | LfoSync::L4 | LfoSync::L2 => {
+                let quarters = sync.quarters(4.0)? as f64;
+                Some((tick / PPQ as f64 / quarters).rem_euclid(1.0))
+            }
+            LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
+                let (bar, offset, meter) = self.meters.bar_at_tick(tick.round() as i64);
+                let bar_len = bar_ticks(meter).max(1) as f64;
+                let bars = match sync {
+                    LfoSync::Bar => 1.0,
+                    LfoSync::Bars2 => 2.0,
+                    LfoSync::Bars4 => 4.0,
+                    _ => unreachable!(),
+                };
+                Some(((bar as f64 + offset as f64 / bar_len) / bars).rem_euclid(1.0))
+            }
+        }
+    }
+}
+
+/// Phase of a synced LFO at `position`. Uses the project timeline when one is
+/// attached and falls back to the opening [`RackTempo`] otherwise.
+#[inline]
+fn synced_lfo_phase(
+    position: u64,
+    sync: LfoSync,
+    tempo: RackTempo,
+    rate: f32,
+    timeline: Option<&RackTimeline>,
+) -> Option<f64> {
+    let quarters = sync.quarters(tempo.quarters_per_bar())?;
+    Some(match timeline {
+        Some(timeline) => timeline.lfo_phase(position, sync).unwrap_or(0.0),
+        None => {
+            let period = f64::from(tempo.frames(quarters, rate)).max(1.0);
+            (position as f64 / period).rem_euclid(1.0)
+        }
+    })
 }
 
 fn glide_frames(seconds: f32, rate: f32) -> u32 {
@@ -181,7 +252,17 @@ impl Chorus {
         .current()
     }
 
+    #[cfg(test)]
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.process_at(frame, position, None)
+    }
+
+    pub(crate) fn process_at(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         let [
             hz,
             sync,
@@ -194,12 +275,15 @@ impl Chorus {
             mix,
         ] = self.knobs.each_mut().map(AutomatedLinear::next);
         let sync = choice_at(&LfoSync::ALL, sync);
-        let phase = if let Some(quarters) = sync.quarters(self.tempo.quarters_per_bar()) {
-            (position as f64 / f64::from(self.tempo.frames(quarters, self.rate))).fract() as f32
-        } else {
-            self.phase
-        };
-        self.phase = (phase + hz / self.rate).fract();
+        let phase = lfo_phase(
+            &mut self.phase,
+            sync,
+            hz,
+            self.tempo,
+            self.rate,
+            position,
+            timeline,
+        );
         let center = delay_ms * (0.001 * self.rate);
         let span = 0.4 * center * depth;
         let angle = std::f32::consts::TAU * phase;
@@ -329,17 +413,16 @@ fn clear_knobs(knobs: &mut [AutomatedLinear], slots: &[P], glide: u32) {
 /// the prepared sample rate.
 fn lfo_phase(
     free_phase: &mut f32,
-    sync: f32,
+    sync: LfoSync,
     hz: f32,
     tempo: RackTempo,
     rate: f32,
     position: u64,
+    timeline: Option<&RackTimeline>,
 ) -> f32 {
-    let sync = choice_at(&LfoSync::ALL, sync);
-    let phase = if let Some(quarters) = sync.quarters(tempo.quarters_per_bar()) {
-        (position as f64 / f64::from(tempo.frames(quarters, rate))).fract() as f32
-    } else {
-        *free_phase
+    let phase = match synced_lfo_phase(position, sync, tempo, rate, timeline) {
+        Some(phase) => phase as f32,
+        None => *free_phase,
     };
     *free_phase = (phase + hz / rate).fract();
     phase
@@ -447,10 +530,29 @@ impl Flanger {
         .current()
     }
 
+    #[cfg(test)]
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.process_at(frame, position, None)
+    }
+
+    pub(crate) fn process_at(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         let [hz, sync, depth, delay_ms, feedback, mix] =
             self.knobs.each_mut().map(AutomatedLinear::next);
-        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let sync = choice_at(&LfoSync::ALL, sync);
+        let phase = lfo_phase(
+            &mut self.phase,
+            sync,
+            hz,
+            self.tempo,
+            self.rate,
+            position,
+            timeline,
+        );
         let lfo = (std::f32::consts::TAU * phase).sin();
         let delay = delay_ms * (0.001 * self.rate);
         let longest = (self.left.len() - 2) as f32;
@@ -606,10 +708,29 @@ impl Phaser {
         .current()
     }
 
+    #[cfg(test)]
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.process_at(frame, position, None)
+    }
+
+    pub(crate) fn process_at(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         let [hz, sync, depth, centre, feedback, stages, stereo, mix] =
             self.knobs.each_mut().map(AutomatedLinear::next);
-        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let sync = choice_at(&LfoSync::ALL, sync);
+        let phase = lfo_phase(
+            &mut self.phase,
+            sync,
+            hz,
+            self.tempo,
+            self.rate,
+            position,
+            timeline,
+        );
         let stages = stages.clamp(2.0, PHASER_MAX_STAGES as f32);
         let whole = stages as usize;
         let fraction = stages - whole as f32;
@@ -777,10 +898,29 @@ impl AutoPan {
         }
     }
 
+    #[cfg(test)]
     pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        self.process_at(frame, position, None)
+    }
+
+    pub(crate) fn process_at(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         let [hz, sync, depth, shape, phase_deg, mode] =
             self.knobs.each_mut().map(AutomatedLinear::next);
-        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let sync = choice_at(&LfoSync::ALL, sync);
+        let phase = lfo_phase(
+            &mut self.phase,
+            sync,
+            hz,
+            self.tempo,
+            self.rate,
+            position,
+            timeline,
+        );
         let lfo = mod_shape(choice_at(&ModShape::ALL, shape), phase + phase_deg / 360.0);
         let targets = Self::targets(choice_at(&AutoPanMode::ALL, mode), depth, lfo);
         for (gain, target) in self.gains.iter_mut().zip(targets) {
@@ -1388,12 +1528,10 @@ impl Filter {
     /// the song position so every pass of a loop (and an export) is
     /// identical; free rates run on.
     #[inline]
-    fn lfo(&mut self, position: u64, hz: f32) -> f32 {
-        let phase = match self.lfo_sync.quarters(self.tempo.quarters_per_bar()) {
-            Some(quarters) => {
-                let period = f64::from(self.tempo.frames(quarters, self.rate)).max(1.0);
-                (position as f64 / period).fract()
-            }
+    fn lfo(&mut self, position: u64, hz: f32, timeline: Option<&RackTimeline>) -> f32 {
+        let phase = match synced_lfo_phase(position, self.lfo_sync, self.tempo, self.rate, timeline)
+        {
+            Some(phase) => phase,
             None => {
                 let phase = self.phase;
                 self.phase = (self.phase + f64::from(hz / self.rate)).fract();
@@ -1414,7 +1552,12 @@ impl Filter {
     }
 
     #[inline]
-    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+    pub(crate) fn process_at(
+        &mut self,
+        frame: StereoFrame,
+        position: u64,
+        timeline: Option<&RackTimeline>,
+    ) -> StereoFrame {
         self.advance_choices();
         let hz = self.lfo_hz_log.next().exp2();
         let log_target = self
@@ -1424,10 +1567,10 @@ impl Filter {
         self.log_cutoff += (log_target - self.log_cutoff) * self.smooth;
         let depth = self.lfo_depth.next();
         let modulation = if depth > 0.0 {
-            depth * 4.0 * self.lfo(position, hz)
+            depth * 4.0 * self.lfo(position, hz, timeline)
         } else {
             if self.lfo_sync == LfoSync::Free {
-                self.lfo(position, hz);
+                self.lfo(position, hz, timeline);
             }
             0.0
         };
@@ -3258,5 +3401,89 @@ mod modulation_tests {
             separated |= (y.left - y.right).abs() > 1e-3;
         }
         assert!(separated, "phaser 180 degrees must separate a mono source");
+    }
+}
+
+#[cfg(test)]
+mod rack_timeline_tests {
+    use super::*;
+    use daw_core::meter::MeterTimeline;
+    use daw_core::time::{MusicalTime, TempoMap, TempoTimeline};
+
+    #[test]
+    fn rack_timeline_phase_tracks_tempo_steps_ramps_and_meter_changes_for_every_sync() {
+        const RATE: u32 = 48_000;
+        let mut step_map = TempoMap::new(daw_core::Tempo::from_bpm(120.0).unwrap());
+        step_map
+            .insert(
+                MusicalTime::from_ticks(480),
+                daw_core::Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        let mut ramp_map = TempoMap::new(daw_core::Tempo::from_bpm(120.0).unwrap());
+        ramp_map
+            .insert(
+                MusicalTime::from_ticks(3_840),
+                daw_core::Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        assert!(ramp_map.set_ramp(MusicalTime::ZERO, true));
+        let meter_map = TempoMap::new(daw_core::Tempo::from_bpm(120.0).unwrap());
+        let meter_changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+        let cases: [(&TempoMap, &[(u32, TimeSignature)]); 3] = [
+            (&step_map, &[]),
+            (&ramp_map, &[]),
+            (&meter_map, &meter_changes),
+        ];
+        for (map, changes) in cases {
+            let timeline = RackTimeline::new(map, RATE, TimeSignature::default(), changes).unwrap();
+            let tempo = TempoTimeline::new(map, RATE).unwrap();
+            let meters = MeterTimeline::new(TimeSignature::default(), changes);
+            for position in [
+                0_u64, 1_234, 24_000, 25_000, 48_000, 73_000, 119_999, 145_000,
+            ] {
+                let (tick, _) = tempo.position_at_frame(position as f64);
+                for sync in LfoSync::ALL {
+                    if sync == LfoSync::Free {
+                        assert_eq!(timeline.lfo_phase(position, sync), None);
+                        continue;
+                    }
+                    let expected = match sync {
+                        LfoSync::L16 | LfoSync::L8 | LfoSync::L4 | LfoSync::L2 => {
+                            let quarters = sync.quarters(4.0).unwrap() as f64;
+                            (tick / PPQ as f64 / quarters).rem_euclid(1.0)
+                        }
+                        LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
+                            let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+                            let bars = match sync {
+                                LfoSync::Bar => 1.0,
+                                LfoSync::Bars2 => 2.0,
+                                LfoSync::Bars4 => 4.0,
+                                _ => unreachable!(),
+                            };
+                            let bar_len = bar_ticks(meter).max(1) as f64;
+                            ((bar as f64 + offset as f64 / bar_len) / bars).rem_euclid(1.0)
+                        }
+                        LfoSync::Free => unreachable!(),
+                    };
+                    let actual = timeline.lfo_phase(position, sync).unwrap();
+                    assert!(
+                        (actual - expected).abs() < 1e-9,
+                        "position {position} {sync:?}: expected {expected}, got {actual}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rack_timeline_falls_back_to_opening_tempo_when_absent() {
+        let opening = RackTempo {
+            bpm: 120.0,
+            quarters_per_bar: 4.0,
+        };
+        let expected = (48_000_f64 / 48_000.0).rem_euclid(1.0);
+        let phase = synced_lfo_phase(48_000, LfoSync::L4, opening, 48_000.0, None).unwrap();
+        assert!((phase - expected).abs() < 1e-9);
     }
 }

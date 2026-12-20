@@ -390,3 +390,199 @@ fn modulation_instance_cost() {
         );
     }
 }
+use daw_core::meter::{MeterTimeline, bar_ticks};
+use daw_core::time::{MusicalTime, PPQ, Tempo, TempoMap, TempoTimeline, TimeSignature};
+use daw_engine::beat_effects::RackTimeline;
+use daw_engine::{EngineCommand, GraphBuilder, NodeSpec, Source, create_engine};
+use std::sync::Arc;
+
+const TIMELINE_TEST_RATE: u32 = 48_000;
+
+fn timeline_render_tone(
+    effect: &BuiltinEffect,
+    tempo: RackTempo,
+    timeline: Option<&RackTimeline>,
+    builder_timeline: Option<(&TempoMap, &[(u32, TimeSignature)])>,
+    frames: usize,
+) -> Vec<f32> {
+    let mut builder = GraphBuilder::new(TIMELINE_TEST_RATE);
+    if let Some((map, meters)) = builder_timeline {
+        let _ = builder.project_timeline(map, TimeSignature::default(), meters);
+    }
+    let mut node = NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 220.0,
+            phase: 0.0,
+        },
+    );
+    let mut rack =
+        EffectRack::prepare_with_tempo(std::slice::from_ref(effect), TIMELINE_TEST_RATE, tempo);
+    if let Some(timeline) = timeline {
+        rack.set_modulation_timeline(Arc::new(timeline.clone()));
+    }
+    node.effects = rack;
+    builder
+        .add_node(node)
+        .add_node(NodeSpec::master(9))
+        .route(1, 9, 1.0);
+    let graph = builder.build().unwrap();
+    let (mut controller, mut engine) = create_engine(graph);
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut out = Vec::with_capacity(frames);
+    let mut buffer = [0.0_f32; 512];
+    while out.len() < frames {
+        let take = (frames - out.len()).min(buffer.len() / 2);
+        engine.process_interleaved(&mut buffer[..take * 2], 2);
+        out.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+    }
+    out
+}
+
+fn timeline_rms(samples: &[f32], center: usize, half: usize) -> f32 {
+    let start = center.saturating_sub(half);
+    let end = (center + half).min(samples.len());
+    (samples[start..end]
+        .iter()
+        .map(|sample| sample * sample)
+        .sum::<f32>()
+        / (end - start).max(1) as f32)
+        .sqrt()
+}
+
+fn check_timeline_tremolo(samples: &[f32], label: &str, phase_at: impl Fn(usize) -> f64) -> String {
+    let mut checked = 0;
+    for frame in (4_000..samples.len() - 500).step_by(3_000) {
+        let phase = phase_at(frame).rem_euclid(1.0);
+        let level = timeline_rms(samples, frame, 96);
+        if (0.10..=0.40).contains(&phase) {
+            if level <= 0.05 {
+                return format!(
+                    "{label} frame {frame} phase {phase:.3}: expected audible, got rms {level:.4}"
+                );
+            }
+            checked += 1;
+        } else if (0.60..=0.90).contains(&phase) {
+            if level >= 0.02 {
+                return format!(
+                    "{label} frame {frame} phase {phase:.3}: expected muted, got rms {level:.4}"
+                );
+            }
+            checked += 1;
+        }
+    }
+    if checked < 4 {
+        format!("{label}: too few checked windows ({checked})")
+    } else {
+        String::new()
+    }
+}
+
+fn opening_tempo() -> RackTempo {
+    RackTempo {
+        bpm: 120.0,
+        quarters_per_bar: 4.0,
+    }
+}
+
+fn timeline_test_effect() -> BuiltinEffect {
+    let mut effect = auto_pan(AutoPanMode::Tremolo, ModShape::Square, 1.0);
+    effect.beat.auto_pan.depth = 1.0;
+    effect.beat.auto_pan.phase_deg = 0.0;
+    effect
+}
+
+#[test]
+fn timeline_synced_auto_pan_follows_tempo_steps_ramps_and_meter_changes() {
+    let opening = opening_tempo();
+    let mut effect = timeline_test_effect();
+
+    // Step: 120 -> 60 bpm at half a quarter note.
+    let mut step_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    step_map
+        .insert(MusicalTime::from_ticks(480), Tempo::from_bpm(60.0).unwrap())
+        .unwrap();
+    let step_timeline = TempoTimeline::new(&step_map, TIMELINE_TEST_RATE).unwrap();
+    let step_rack_timeline =
+        RackTimeline::new(&step_map, TIMELINE_TEST_RATE, TimeSignature::default(), &[]).unwrap();
+    effect.beat.auto_pan.sync = LfoSync::L2;
+    let step_samples =
+        timeline_render_tone(&effect, opening, Some(&step_rack_timeline), None, 150_000);
+    let mut failures = Vec::new();
+    let step = check_timeline_tremolo(&step_samples, "tempo step", |frame| {
+        let (tick, _) = step_timeline.position_at_frame(frame as f64);
+        (tick / PPQ as f64) / 2.0
+    });
+    if !step.is_empty() {
+        failures.push(step);
+    }
+
+    // Ramp: 120 -> 60 bpm linearly over four quarters.
+    let mut ramp_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    ramp_map
+        .insert(
+            MusicalTime::from_ticks(3_840),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+    assert!(ramp_map.set_ramp(MusicalTime::ZERO, true));
+    let ramp_timeline = TempoTimeline::new(&ramp_map, TIMELINE_TEST_RATE).unwrap();
+    let ramp_rack_timeline =
+        RackTimeline::new(&ramp_map, TIMELINE_TEST_RATE, TimeSignature::default(), &[]).unwrap();
+    let ramp_samples =
+        timeline_render_tone(&effect, opening, Some(&ramp_rack_timeline), None, 180_000);
+    let ramp = check_timeline_tremolo(&ramp_samples, "tempo ramp", |frame| {
+        let (tick, _) = ramp_timeline.position_at_frame(frame as f64);
+        (tick / PPQ as f64) / 2.0
+    });
+    if !ramp.is_empty() {
+        failures.push(ramp);
+    }
+
+    // Meter change: 4/4 for bar 0, then 3/4 from bar 1 with a bar-synced LFO.
+    let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    let meter_timeline = TempoTimeline::new(&meter_map, TIMELINE_TEST_RATE).unwrap();
+    let meter_changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+    let meters = MeterTimeline::new(TimeSignature::default(), &meter_changes);
+    let meter_rack_timeline = RackTimeline::new(
+        &meter_map,
+        TIMELINE_TEST_RATE,
+        TimeSignature::default(),
+        &meter_changes,
+    )
+    .unwrap();
+    effect.beat.auto_pan.sync = LfoSync::Bar;
+    let meter_samples =
+        timeline_render_tone(&effect, opening, Some(&meter_rack_timeline), None, 180_000);
+    let meter = check_timeline_tremolo(&meter_samples, "meter change", |frame| {
+        let (tick, _) = meter_timeline.position_at_frame(frame as f64);
+        let (bar, offset, meter) = meters.bar_at_tick(tick.round() as i64);
+        let bar_len = bar_ticks(meter) as f64;
+        bar as f64 + offset as f64 / bar_len
+    });
+    if !meter.is_empty() {
+        failures.push(meter);
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Reserved-hook regression: once `GraphBuilder` attaches its project
+/// timeline to node effect racks, this passes without a manual timeline.
+#[test]
+#[ignore = "blocked on reserved graph.rs hook: attach RackTimeline from GraphBuilder::project_timeline to node EffectRacks"]
+fn graph_builder_project_timeline_reaches_synced_effect_racks() {
+    let opening = opening_tempo();
+    let mut effect = timeline_test_effect();
+    effect.beat.auto_pan.sync = LfoSync::L2;
+    let mut step_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+    step_map
+        .insert(MusicalTime::from_ticks(480), Tempo::from_bpm(60.0).unwrap())
+        .unwrap();
+    let step_timeline = TempoTimeline::new(&step_map, TIMELINE_TEST_RATE).unwrap();
+    let samples = timeline_render_tone(&effect, opening, None, Some((&step_map, &[])), 150_000);
+    let issue = check_timeline_tremolo(&samples, "tempo step", |frame| {
+        let (tick, _) = step_timeline.position_at_frame(frame as f64);
+        (tick / PPQ as f64) / 2.0
+    });
+    assert!(issue.is_empty(), "{issue}");
+}
