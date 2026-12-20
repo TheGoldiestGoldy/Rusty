@@ -457,6 +457,10 @@ impl Studio {
             Ok(plan) => plan,
             Err(error) => match daw_core::plan_recipe(&self.project, target, recipe, true) {
                 Ok(plan) if plan.duplicate_limiter && !plan.removed.is_empty() => plan,
+                Err(replacement_error) => {
+                    self.error = Some(replacement_error);
+                    return;
+                }
                 _ => {
                     self.error = Some(error);
                     return;
@@ -674,6 +678,7 @@ impl Studio {
                     let replacement = daw_core::plan_recipe(&self.project, *target, *recipe, true);
                     let display = match (&unmodified, &replacement) {
                         (Err(_), Ok(plan)) if plan.duplicate_limiter && !plan.removed.is_empty() => Ok(plan.clone()),
+                        (Err(_), Err(error)) => Err(error.clone()),
                         _ => unmodified,
                     };
                     match display {
@@ -1399,6 +1404,41 @@ mod mastering_ui_tests {
                 BuiltinEffectKind::Limiter,
             ]
         );
+    }
+
+    #[test]
+    fn full_chain_recipe_reports_unsafe_replacement_identity() {
+        let mut studio = studio_with_master();
+        let mut eq = BuiltinEffect::new(BuiltinEffectKind::Eq3);
+        let mut limiter = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        eq.uid = 42;
+        limiter.uid = 42;
+        studio.project.master.effects = vec![eq, limiter];
+        for _ in 0..5 {
+            studio.project.master.effects.push(BuiltinEffect::new(BuiltinEffectKind::Delay));
+        }
+        let before = studio.project.clone();
+        studio.request_recipe(MasteringRecipe::Punch, None);
+        assert!(studio.error.as_deref().unwrap_or_default().contains("missing or duplicate device ID"));
+        assert!(studio.mastering.pending.is_none());
+        assert_eq!(studio.project, before);
+
+        studio.mastering.pending = Some(PendingMasteringApply::Recipe {
+            recipe: MasteringRecipe::Punch,
+            target: RecipeTarget::Master,
+        });
+        let ctx = eg_test_context();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.mastering_preview_window(ctx));
+        let output = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 1000.0))),
+            ..Default::default()
+        }, |ctx| studio.mastering_preview_window(ctx));
+        let text = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text()), _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("missing or duplicate device ID"), "preview: {text}");
+        assert!(!text.contains("replace limiter + apply"));
+        assert_eq!(studio.project, before);
     }
 
     #[test]
