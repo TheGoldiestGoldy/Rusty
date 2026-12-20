@@ -66,6 +66,8 @@ pub struct IsolatedPluginImpl {
     /// Latched while [`Self::poll`] is failing, so a host polling every UI frame logs the
     /// helper's death once rather than once per frame. Cleared by the next successful poll.
     poll_error_logged: std::sync::atomic::AtomicBool,
+    /// A helper-side deferred MIDI panic needs a priority flush before younger controls.
+    pending_panic_flush: bool,
 }
 
 /// Cap on buffered output MIDI, matching the in-process path's MAX_OUTPUT_MIDI.
@@ -113,6 +115,7 @@ impl IsolatedPluginImpl {
             auto_recover_max_retries,
             recovery_count: std::sync::atomic::AtomicU64::new(0),
             poll_error_logged: std::sync::atomic::AtomicBool::new(false),
+            pending_panic_flush: false,
         }
     }
 
@@ -569,7 +572,23 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        self.expect_success(HostCommand::MidiPanic, "MidiPanic")
+        let result = self.expect_success(HostCommand::MidiPanic, "MidiPanic");
+        self.pending_panic_flush = result.is_err();
+        result
+    }
+
+    fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        if !self.pending_panic_flush {
+            return Ok(());
+        }
+        let result = self.expect_success(
+            HostCommand::FlushPendingMidiPanic,
+            "FlushPendingMidiPanic",
+        );
+        if result.is_ok() {
+            self.pending_panic_flush = false;
+        }
+        result
     }
 
     fn set_bus_active(

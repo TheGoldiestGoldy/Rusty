@@ -2081,17 +2081,12 @@ impl HostEventList {
     }
 
     pub fn clear(&self) {
-        match self.events.lock() {
-            Ok(mut events) => {
-                for event in events.drain(..) {
-                    self.recycle(event);
-                }
-                self.payload_bytes.store(0, Ordering::Relaxed);
-                log::trace!("HostEventList: Cleared all events");
+        // Called from the audio callback on the output event list every chunk: stay silent.
+        if let Ok(mut events) = self.events.lock() {
+            for event in events.drain(..) {
+                self.recycle(event);
             }
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for clear");
-            }
+            self.payload_bytes.store(0, Ordering::Relaxed);
         }
     }
 
@@ -2159,13 +2154,10 @@ impl HostEventList {
     /// Queue `event`. Returns `false` when the list is full or over its payload budget, and
     /// the event is dropped.
     pub fn add_event(&self, event: PluginEvent) -> bool {
+        // Audio-callback path (note/panic events and reserved SysEx copies): never log here.
         match self.events.lock() {
             Ok(mut events) => {
                 if events.len() >= MAX_QUEUED_EVENTS {
-                    log::warn!(
-                        "HostEventList: dropping event, queue full at {MAX_QUEUED_EVENTS} \
-                         (is the plugin processing?)"
-                    );
                     drop(events);
                     self.recycle(event);
                     return false;
@@ -2174,10 +2166,6 @@ impl HostEventList {
                 if queued_payload_bytes.saturating_add(event.payload_bytes())
                     > MAX_QUEUED_EVENT_PAYLOAD_BYTES
                 {
-                    log::warn!(
-                        "HostEventList: dropping event, payload budget exceeds \
-                         {MAX_QUEUED_EVENT_PAYLOAD_BYTES} bytes"
-                    );
                     drop(events);
                     self.recycle(event);
                     return false;
@@ -2187,14 +2175,9 @@ impl HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(event);
-                log::trace!(
-                    "HostEventList: Added event via add_event, total count: {}",
-                    events.len()
-                );
                 true
             }
             Err(_) => {
-                log::error!("HostEventList: Failed to lock events for add_event");
                 self.recycle(event);
                 false
             }
@@ -2230,58 +2213,32 @@ impl Class for HostEventList {
 
 impl IEventListTrait for HostEventList {
     unsafe fn getEventCount(&self) -> i32 {
-        match self.events.lock() {
-            Ok(events) => events.len() as i32,
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for getEventCount");
-                0
-            }
-        }
+        self.events
+            .lock()
+            .map(|events| events.len() as i32)
+            .unwrap_or(0)
     }
 
     unsafe fn getEvent(&self, index: i32, event: *mut Event) -> i32 {
-        if event.is_null() {
-            log::warn!("HostEventList: getEvent called with null event pointer");
-            return kResultFalse;
-        }
-
-        if index < 0 {
-            log::warn!(
-                "HostEventList: getEvent called with negative index: {}",
-                index
-            );
+        if event.is_null() || index < 0 {
             return kResultFalse;
         }
 
         match self.events.lock() {
-            Ok(events) => {
-                if let Some(e) = events.get(index as usize) {
-                    match plugin_event_to_raw(e) {
-                        Ok(raw) => {
-                            *event = raw;
-                            kResultOk
-                        }
-                        Err(()) => kResultFalse,
-                    }
-                } else {
-                    log::warn!(
-                        "HostEventList: getEvent index {} out of bounds (count: {})",
-                        index,
-                        events.len()
-                    );
-                    kResultFalse
-                }
-            }
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for getEvent");
-                kResultFalse
-            }
+            Ok(events) => events
+                .get(index as usize)
+                .and_then(|e| plugin_event_to_raw(e).ok())
+                .map(|raw| {
+                    *event = raw;
+                    kResultOk
+                })
+                .unwrap_or(kResultFalse),
+            Err(_) => kResultFalse,
         }
     }
 
     unsafe fn addEvent(&self, event: *mut Event) -> i32 {
         if event.is_null() {
-            log::warn!("HostEventList: addEvent called with null event pointer");
             return kResultFalse;
         }
 
@@ -2290,9 +2247,6 @@ impl IEventListTrait for HostEventList {
                 // Bound what a plugin can emit into the output list in a single block, so a
                 // misbehaving plugin can't drive unbounded growth from inside `process()`.
                 if events.len() >= MAX_QUEUED_EVENTS {
-                    log::warn!(
-                        "HostEventList: dropping plugin event, queue full at {MAX_QUEUED_EVENTS}"
-                    );
                     return kResultFalse;
                 }
                 let owned = match raw_event_to_plugin_event(&*event) {
@@ -2303,10 +2257,6 @@ impl IEventListTrait for HostEventList {
                 if queued_payload_bytes.saturating_add(owned.payload_bytes())
                     > MAX_QUEUED_EVENT_PAYLOAD_BYTES
                 {
-                    log::warn!(
-                        "HostEventList: dropping plugin event, payload budget exceeds \
-                         {MAX_QUEUED_EVENT_PAYLOAD_BYTES} bytes"
-                    );
                     return kResultFalse;
                 }
                 self.payload_bytes.store(
@@ -2314,13 +2264,9 @@ impl IEventListTrait for HostEventList {
                     Ordering::Relaxed,
                 );
                 events.push(owned);
-                log::trace!("HostEventList: Added event, total count: {}", events.len());
                 kResultOk
             }
-            Err(_) => {
-                log::error!("HostEventList: Failed to lock events for addEvent");
-                kResultFalse
-            }
+            Err(_) => kResultFalse,
         }
     }
 }
@@ -2682,32 +2628,20 @@ impl Class for ParameterChanges {
 }
 
 impl IParameterChangesTrait for ParameterChanges {
+    // These COM callbacks run inside the plugin's process(); stay silent there. Higher-level
+    // host diagnostics are reported outside the audio callback.
     unsafe fn getParameterCount(&self) -> i32 {
         match self.queues.lock() {
             Ok(_queues) => {
                 // Only the active slots, not the recycled pool capacity.
-                let count = self.used.load(Ordering::Relaxed) as i32;
-                log::trace!(
-                    "Internal ParameterChanges: getParameterCount returning {}",
-                    count
-                );
-                count
+                self.used.load(Ordering::Relaxed) as i32
             }
-            Err(_) => {
-                log::error!(
-                    "Internal ParameterChanges: Failed to lock queues for getParameterCount"
-                );
-                0
-            }
+            Err(_) => 0,
         }
     }
 
     unsafe fn getParameterData(&self, index: i32) -> *mut IParamValueQueue {
         if index < 0 {
-            log::warn!(
-                "Internal ParameterChanges: getParameterData called with negative index: {}",
-                index
-            );
             return ptr::null_mut();
         }
 
@@ -2715,34 +2649,20 @@ impl IParameterChangesTrait for ParameterChanges {
             Ok(queues) => {
                 let used = self.used.load(Ordering::Relaxed);
                 if (index as usize) < used {
-                    let queue = &queues[index as usize];
-                    match queue.as_com_ref::<IParamValueQueue>() {
-                        Some(ptr) => {
-                            log::trace!("Internal ParameterChanges: getParameterData returning queue for index {}", index);
-                            ptr.as_ptr()
-                        }
-                        None => {
-                            log::error!("Internal ParameterChanges: Failed to convert queue to COM pointer for index {}", index);
-                            ptr::null_mut()
-                        }
-                    }
+                    queues[index as usize]
+                        .as_com_ref::<IParamValueQueue>()
+                        .map(|ptr| ptr.as_ptr())
+                        .unwrap_or(ptr::null_mut())
                 } else {
-                    log::warn!("Internal ParameterChanges: getParameterData index {} out of bounds (count: {})", index, used);
                     ptr::null_mut()
                 }
             }
-            Err(_) => {
-                log::error!(
-                    "Internal ParameterChanges: Failed to lock queues for getParameterData"
-                );
-                ptr::null_mut()
-            }
+            Err(_) => ptr::null_mut(),
         }
     }
 
     unsafe fn addParameterData(&self, id: *const u32, index: *mut i32) -> *mut IParamValueQueue {
         if id.is_null() {
-            log::warn!("Internal ParameterChanges: addParameterData called with null id pointer");
             return ptr::null_mut();
         }
 
@@ -2757,17 +2677,10 @@ impl IParameterChangesTrait for ParameterChanges {
                         if !index.is_null() {
                             *index = i as i32;
                         }
-                        log::trace!(
-                            "Internal ParameterChanges: Found existing queue for parameter {}",
-                            param_id
-                        );
                         return queue
                             .as_com_ref::<IParamValueQueue>()
                             .map(|ptr| ptr.as_ptr())
-                            .unwrap_or_else(|| {
-                                log::error!("Internal ParameterChanges: Failed to convert existing queue to COM pointer");
-                                ptr::null_mut()
-                            });
+                            .unwrap_or(ptr::null_mut());
                     }
                 }
 
@@ -2780,31 +2693,16 @@ impl IParameterChangesTrait for ParameterChanges {
                 let queue_ptr = queues[used]
                     .as_com_ref::<IParamValueQueue>()
                     .map(|ptr| ptr.as_ptr())
-                    .unwrap_or_else(|| {
-                        log::error!(
-                            "Internal ParameterChanges: Failed to convert new queue to COM pointer"
-                        );
-                        ptr::null_mut()
-                    });
+                    .unwrap_or(ptr::null_mut());
 
                 if !index.is_null() {
                     *index = used as i32;
                 }
 
                 self.used.store(used + 1, Ordering::Relaxed);
-                log::trace!(
-                    "Internal ParameterChanges: Activated queue for parameter {}, active count: {}",
-                    param_id,
-                    used + 1
-                );
                 queue_ptr
             }
-            Err(_) => {
-                log::error!(
-                    "Internal ParameterChanges: Failed to lock queues for addParameterData"
-                );
-                ptr::null_mut()
-            }
+            Err(_) => ptr::null_mut(),
         }
     }
 }

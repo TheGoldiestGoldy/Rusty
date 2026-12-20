@@ -49,7 +49,7 @@ const MAX_TRACKED_NOTES: usize = 1024;
 /// before playback starts, would otherwise grow it forever and then flood a single block with the
 /// whole backlog. The sibling of `MAX_QUEUED_EVENTS` on the MIDI side: pre-reserved so the audio
 /// path never reallocates, and changes past the cap are dropped (and counted).
-const MAX_PENDING_PARAM_CHANGES: usize = 4096;
+pub(crate) const MAX_PENDING_PARAM_CHANGES: usize = 4096;
 const MIDI_CONTROLLER_COUNT: usize = ControllerNumbers_::kCtrlProgramChange as usize + 1;
 const MIDI_CHANNEL_COUNT: usize = 16;
 const MAX_OUTPUT_PARAMETER_FEEDBACK: usize = 4096;
@@ -215,12 +215,8 @@ pub struct PluginImpl {
 
     // Parameter changes queued by the host (set_parameter / automation) to be fed into the
     // processor's input parameter queue at the start of the next process() block. Serialized
-    // with process() by the caller's &mut access, so a plain Vec (no lock) is sufficient.
-    // Pre-reserved to MAX_PENDING_PARAM_CHANGES and capped there — see the constant.
-    pending_param_changes: Vec<ParameterChange>,
-    // How many parameter changes have been dropped because the queue was full. Reported in the
-    // warning so a host sees a running total rather than one line per lost change.
-    dropped_param_changes: u64,
+    // with process() by the caller's &mut access, so a plain queue (no lock) is sufficient.
+    pending_param_changes: PendingParameterChanges,
 
     // Parameter edits the plugin's *own editor* reported via `IComponentHandler::performEdit`,
     // after `process()` has routed them into the processor's input queue. Drained by the host
@@ -1640,27 +1636,6 @@ fn enqueue_panic_note_releases(
     Ok(())
 }
 
-/// Capture the current note trackers as the release set for a panic request. Live tracking is
-/// cleared immediately, so notes sent after a rejected request are not included in its retry.
-fn snapshot_panic_releases(
-    panic_pending: &mut bool,
-    active_notes: &mut Vec<(i32, i16, i16)>,
-    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
-    pending_release_notes: &mut Vec<(i32, i16, i16)>,
-    pending_release_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
-) {
-    pending_release_notes.extend_from_slice(active_notes);
-    active_notes.clear();
-    for (pending, live) in pending_release_counts
-        .iter_mut()
-        .zip(ordinary_note_counts.iter_mut())
-    {
-        *pending = (*pending).saturating_add(*live);
-        *live = 0;
-    }
-    *panic_pending = true;
-}
-
 /// Attempt one pending panic note-release flush. The caller in `process_buffer_view` invokes
 /// this at most once per block; an admission failure leaves the snapshotted release set pending
 /// for the next block. Outside the callback, `midi_panic` maps the same result to a descriptive
@@ -1677,6 +1652,104 @@ pub(crate) fn flush_pending_panic_releases(
     enqueue_panic_note_releases(input_events, pending_release_notes, pending_release_counts)?;
     *panic_pending = false;
     Ok(())
+}
+
+/// Bounded processor parameter queue plus deferred overflow diagnostics.
+///
+/// `push` is allocation-free and never logs, so it is safe from audio callbacks (including
+/// mapped MIDI and panic controllers); a control-thread service point reports the deferred
+/// warning with `report_dropped_on_control_thread`.
+pub(crate) struct PendingParameterChanges {
+    changes: Vec<ParameterChange>,
+    dropped: u64,
+    warning_id: u32,
+    warning_pending: bool,
+}
+
+impl PendingParameterChanges {
+    /// Create a preallocated queue at the fixed pending-parameter cap.
+    pub(crate) fn new() -> Self {
+        Self {
+            changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
+            dropped: 0,
+            warning_id: 0,
+            warning_pending: false,
+        }
+    }
+
+    /// Forget queued changes for the next block while retaining the backing allocation.
+    pub(crate) fn clear(&mut self) {
+        self.changes.clear();
+    }
+
+    /// Borrow the queued changes in insertion order.
+    pub(crate) fn as_slice(&self) -> &[ParameterChange] {
+        &self.changes
+    }
+
+    /// Queue one normalized parameter change. Returns `false` and records a deferred warning
+    /// when the queue is full; never allocates or logs.
+    pub(crate) fn push(&mut self, id: u32, value: f64, sample_offset: i32) -> bool {
+        if self.changes.len() >= MAX_PENDING_PARAM_CHANGES {
+            self.dropped += 1;
+            self.warning_id = id;
+            self.warning_pending = true;
+            return false;
+        }
+        self.changes.push(ParameterChange {
+            id,
+            value,
+            sample_offset,
+        });
+        true
+    }
+
+    /// Number of changes dropped because the queue was full (test observability).
+    #[cfg(test)]
+    pub(crate) fn dropped_count(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Emit the deferred queue-full warning once. Call only from a non-audio service point.
+    pub(crate) fn report_dropped_on_control_thread(&mut self) {
+        if self.warning_pending {
+            self.warning_pending = false;
+            log::warn!(
+                "dropping parameter change for {}, queue full at \
+                 {MAX_PENDING_PARAM_CHANGES} (is the plugin processing?); \
+                 {} dropped so far",
+                self.warning_id,
+                self.dropped
+            );
+        }
+    }
+}
+
+impl Default for PendingParameterChanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Capture the current note trackers as the release set for a panic request. Live tracking is
+/// cleared immediately, so notes sent after a rejected request are not included in its retry.
+pub(crate) fn snapshot_panic_releases(
+    panic_pending: &mut bool,
+    active_notes: &mut Vec<(i32, i16, i16)>,
+    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+    pending_release_notes: &mut Vec<(i32, i16, i16)>,
+    pending_release_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+) {
+    pending_release_notes.extend_from_slice(active_notes);
+    active_notes.clear();
+    for (pending, live) in pending_release_counts
+        .iter_mut()
+        .zip(ordinary_note_counts.iter_mut())
+    {
+        *pending = (*pending).saturating_add(*live);
+        *live = 0;
+    }
+    *panic_pending = true;
 }
 
 impl PluginImpl {
@@ -2301,8 +2374,7 @@ impl PluginImpl {
                 process_data: None,
                 component_handler: Some(component_handler),
                 connection: initialized.take_connection(),
-                pending_param_changes: Vec::with_capacity(MAX_PENDING_PARAM_CHANGES),
-                dropped_param_changes: 0,
+                pending_param_changes: PendingParameterChanges::new(),
                 gui_param_changes_for_host: Arc::new(Mutex::new(Vec::with_capacity(
                     MAX_EDITOR_FEEDBACK,
                 ))),
@@ -2908,7 +2980,7 @@ impl PluginImpl {
                 // processor's input queue, rebased to the chunk — the same routing the events
                 // got in `stage_chunk_events`, so automation and MIDI stay aligned across a
                 // split block.
-                for pc in &self.pending_param_changes {
+                for pc in self.pending_param_changes.as_slice() {
                     if let Some(off) = chunk_offset(pc.sample_offset, frame_offset, frames, is_last)
                     {
                         data.input_param_changes.enqueue(pc.id, off, pc.value);
@@ -3187,6 +3259,14 @@ impl PluginInternal for PluginImpl {
     fn remaining_input_event_capacity(&self) -> usize {
         self.input_events.remaining_capacity()
     }
+    fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        flush_pending_panic_releases(
+            &mut self.panic_pending,
+            &self.input_events,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
+        )
+    }
     fn midi_controller_assignments(
         &self,
         direction: crate::audio::BusDirection,
@@ -3312,7 +3392,11 @@ impl PluginInternal for PluginImpl {
         // VST3 requires both halves: the controller (for GUI/display/formatting) and the
         // processor's input queue (so the change reaches the audio DSP) at `sample_offset` in
         // the next process() block. `queue_processor_parameter_at` owns both.
-        self.queue_processor_parameter_at(id, value, sample_offset)
+        self.queue_processor_parameter_at(id, value, sample_offset)?;
+        // Control-thread parameter API: report any deferred overflow captured since the last
+        // service point instead of logging inside the audio callback.
+        self.pending_param_changes.report_dropped_on_control_thread();
+        Ok(())
     }
 
     fn queue_processor_parameter_at(
@@ -3324,27 +3408,10 @@ impl PluginInternal for PluginImpl {
         // Every route into the processor queue also updates the controller, so a value set
         // through `AudioHandle`/`RtControl` (or a mapped MIDI controller) is reflected by the
         // plugin's own editor, `get_parameter`, `format_parameter` and saved state — deferred
-        // to the control thread when it arrives from the audio callback.
+        // to the control thread when it arrives from the audio callback. Queue overflow only
+        // records a deferred warning here; it never formats or logs on the callback path.
         self.mirror_parameter_to_controller(id, value);
-        if self.pending_param_changes.len() >= MAX_PENDING_PARAM_CHANGES {
-            // Only reachable when nothing is draining the queue (the plugin isn't
-            // processing), so the dropped change would have arrived as part of a stale flood
-            // anyway. The controller half above still ran, so the plugin's own display
-            // stays correct.
-            self.dropped_param_changes += 1;
-            log::warn!(
-                "dropping parameter change for {id}, queue full at \
-                     {MAX_PENDING_PARAM_CHANGES} (is the plugin processing?); \
-                     {} dropped so far",
-                self.dropped_param_changes
-            );
-            return Ok(());
-        }
-        self.pending_param_changes.push(ParameterChange {
-            id,
-            value,
-            sample_offset,
-        });
+        self.pending_param_changes.push(id, value, sample_offset);
         Ok(())
     }
 
@@ -3808,9 +3875,7 @@ impl PluginInternal for PluginImpl {
             }
 
             if !self.input_events.add_raw_event(&vst_event) {
-                return Err(Error::Other(
-                    "VST3 input event queue full or event rejected".to_string(),
-                ));
+                return Err(Error::InputQueueRejected);
             }
             if let Some((index, count)) = note_count_update {
                 self.ordinary_note_counts[index] = count;
@@ -3823,9 +3888,7 @@ impl PluginInternal for PluginImpl {
         if self.input_events.add_event(event) {
             Ok(())
         } else {
-            Err(Error::Other(
-                "VST3 input event queue full or event rejected".to_string(),
-            ))
+            Err(Error::InputQueueRejected)
         }
     }
 
@@ -4082,6 +4145,8 @@ impl PluginInternal for PluginImpl {
                 "restart requests must be serviced on the plugin control thread".to_string(),
             ));
         }
+        // Deferred queue-overflow diagnostics are reported here, never from the audio callback.
+        self.pending_param_changes.report_dropped_on_control_thread();
 
         for _ in 0..self.live_controllers.capacity() {
             let Some((channel, controller)) = self.live_controllers.pop() else {
@@ -4217,9 +4282,7 @@ impl PluginInternal for PluginImpl {
             ev.__field0.noteOn.velocity = velocity as f32 / 127.0;
             ev.__field0.noteOn.noteId = id;
             if !self.input_events.add_raw_event(&ev) {
-                return Err(Error::Other(
-                    "VST3 input event queue full or event rejected".to_string(),
-                ));
+                return Err(Error::InputQueueRejected);
             }
         }
         // Remember which (channel, pitch) this id stands for. VST3 note-off carries both the
@@ -4259,9 +4322,7 @@ impl PluginInternal for PluginImpl {
             }
             // A release velocity of 0 is the SDK's own default for "unspecified".
             if !self.input_events.add_raw_event(&ev) {
-                return Err(Error::Other(
-                    "VST3 input event queue full or event rejected".to_string(),
-                ));
+                return Err(Error::InputQueueRejected);
             }
         }
         if let Some(index) = tracked_index {
@@ -4287,9 +4348,7 @@ impl PluginInternal for PluginImpl {
             ev.__field0.noteExpressionValue.noteId = id.0;
             ev.__field0.noteExpressionValue.value = value.clamp(0.0, 1.0);
             if !self.input_events.add_raw_event(&ev) {
-                return Err(Error::Other(
-                    "VST3 input event queue full or event rejected".to_string(),
-                ));
+                return Err(Error::InputQueueRejected);
             }
         }
         Ok(())
@@ -4792,12 +4851,7 @@ impl PluginInternal for PluginImpl {
         );
         // The failure carries only counters, so returning it from the audio callback allocates
         // nothing; normal callers still receive the descriptive Display message.
-        let note_releases = flush_pending_panic_releases(
-            &mut self.panic_pending,
-            &self.input_events,
-            &mut self.pending_release_notes,
-            &mut self.pending_release_counts,
-        );
+        let note_releases = self.flush_pending_midi_panic();
 
         // Also route the standard panic controllers through IMidiMapping for plugins that
         // explicitly expose them as parameters. Never place legacy-MIDI-out events on input.
@@ -6642,5 +6696,37 @@ mod panic_queue_tests {
             2050,
             "a later block must not duplicate the already released panic"
         );
+    }
+
+    #[test]
+    fn real_event_list_and_mapped_controller_overflow_are_callback_silent_with_logger() {
+        let mut pending_parameter_changes = PendingParameterChanges::new();
+        for index in 0..MAX_PENDING_PARAM_CHANGES {
+            assert!(pending_parameter_changes.push(index as u32, 0.25, 0));
+        }
+        let list = HostEventList::new();
+        let filler = filler_note_on();
+        let (alloc_counts, logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                for _ in 0..MAX_QUEUED_EVENTS {
+                    assert!(list.add_event(filler.clone()));
+                }
+                assert!(!list.add_event(filler.clone()));
+                // A full mapped-controller destination drops panic CC values silently here;
+                // the warning is deferred until non-RT servicing.
+                for controller in 0..48u32 {
+                    assert!(!pending_parameter_changes.push(10_000 + controller, 0.0, 0));
+                }
+                list.clear();
+            });
+            counts
+        });
+        assert_eq!(alloc_counts, crate::test_alloc::AllocCounts::ZERO);
+        assert_eq!(logs, 0);
+        assert_eq!(pending_parameter_changes.dropped_count(), 48);
+        let ((), records) = crate::test_log::capture(|| {
+            pending_parameter_changes.report_dropped_on_control_thread();
+        });
+        assert_eq!(records, 1);
     }
 }

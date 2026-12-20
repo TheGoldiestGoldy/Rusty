@@ -53,10 +53,26 @@ struct AudioSideChannels {
     control_rx: Consumer<HybridCommand>,
     out_midi_tx: Producer<MidiEvent>,
     param_tx: Producer<(u32, f64)>,
+    /// A younger control command whose event queue was temporarily full; retried at the start of
+    /// the next block instead of being dropped, preserving bounded progress and order.
+    deferred_command: Option<HybridCommand>,
     /// One `AtomicU32` per output channel holding the max per-block peak (f32 bits) since the
     /// UI last read it. Peaks are non-negative, so `fetch_max` on the bit pattern is a valid
     /// float max.
     levels: Arc<[AtomicU32]>,
+}
+
+fn apply_hybrid_command(plugin: &mut Plugin, command: &HybridCommand) -> Result<()> {
+    match command {
+        HybridCommand::LiveMidi { event } => plugin.send_live_midi_event(*event),
+        HybridCommand::Midi { event, offset } => plugin.send_midi_event_at(*event, *offset),
+        HybridCommand::Param { id, value } => plugin.queue_processor_parameter_at(*id, *value, 0),
+        HybridCommand::Transport(change) => {
+            (*change).apply(plugin);
+            Ok(())
+        }
+        HybridCommand::Panic => plugin.midi_panic(),
+    }
 }
 
 impl AudioSideChannels {
@@ -64,39 +80,55 @@ impl AudioSideChannels {
     ///
     /// Drains at most one ring's worth per block: a control thread pushing in a tight loop
     /// refills the ring as fast as this drains it, so an unbounded loop would pin the audio
-    /// callback indefinitely. Anything still queued is applied on the next block.
+    /// callback indefinitely. Anything still queued is applied on the next block. A deferred
+    /// panic stops the drain so younger commands stay queued until the pending snapshot gets
+    /// priority next block; a command rejected by a temporarily full event queue is stashed and
+    /// retried next block instead of being lost.
     ///
     /// Returns the first control error for diagnostics/tests. The playback callbacks deliberately
     /// discard the returned error: a MIDI-panic admission failure is retained as pending state in
-    /// the processor and retried once per block, and the audio callback must not format/log or
-    /// allocate on that error path.
+    /// the processor and retried before younger controls on the next block, and the audio
+    /// callback must not format/log or allocate on that error path.
     fn apply_control(&mut self, plugin: &mut Plugin) -> Result<()> {
         let mut failure = None;
-        crate::realtime::drain_commands(&mut self.control_rx, |command| match command {
-            HybridCommand::LiveMidi { event } => {
-                if let Err(error) = plugin.send_live_midi_event(event) {
+        if let Some(command) = self.deferred_command.take() {
+            match apply_hybrid_command(plugin, &command) {
+                Ok(()) => {}
+                Err(error @ Error::InputQueueRejected) => {
+                    self.deferred_command = Some(command);
+                    return Err(error);
+                }
+                Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
-            HybridCommand::Midi { event, offset } => {
-                if let Err(error) = plugin.send_midi_event_at(event, offset) {
+        }
+        let budget = self.control_rx.buffer().capacity();
+        for _ in 0..budget {
+            let Ok(command) = self.control_rx.pop() else {
+                break;
+            };
+            let is_panic = matches!(&command, HybridCommand::Panic);
+            match apply_hybrid_command(plugin, &command) {
+                Ok(()) => {}
+                Err(error @ Error::MidiPanicPending { .. }) => {
+                    failure.get_or_insert(error);
+                    break;
+                }
+                Err(error @ Error::InputQueueRejected) if is_panic => {
+                    failure.get_or_insert(error);
+                    break;
+                }
+                Err(error @ Error::InputQueueRejected) => {
+                    failure.get_or_insert(error);
+                    self.deferred_command = Some(command);
+                    break;
+                }
+                Err(error) => {
                     failure.get_or_insert(error);
                 }
             }
-            HybridCommand::Param { id, value } => {
-                if let Err(error) = plugin.queue_processor_parameter_at(id, value, 0) {
-                    failure.get_or_insert(error);
-                }
-            }
-            HybridCommand::Transport(change) => {
-                change.apply(plugin);
-            }
-            HybridCommand::Panic => {
-                if let Err(error) = plugin.midi_panic() {
-                    failure.get_or_insert(error);
-                }
-            }
-        });
+        }
         match failure {
             Some(error) => Err(error),
             None => Ok(()),
@@ -161,6 +193,7 @@ fn make_side_channels(channels: usize) -> (AudioSideChannels, UiSideChannels) {
         control_rx,
         out_midi_tx,
         param_tx,
+        deferred_command: None,
         levels: Arc::clone(&levels),
     };
     let ui = UiSideChannels {
@@ -611,11 +644,17 @@ pub fn play_with_backend<B: AudioBackend>(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // Apply queued control before rendering; render; then forward feedback. Levels need a
-        // successful render, but MIDI/param feedback is published even when stopped so the UI
-        // stays in sync. A deferred panic is retried by process_audio without callback logging
-        // or allocation on the error path.
-        let _ = side.apply_control(&mut p);
+        // Flush any deferred panic snapshot before younger queued controls, so its releases keep
+        // chronological priority and cannot be starved by a saturated control stream. If it is
+        // still pending, leave the control ring untouched this block; process_audio drains the
+        // existing queue and the next block retries. No logging or allocation on this path.
+        let panic_still_pending = matches!(
+            p.flush_pending_midi_panic(),
+            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
+        );
+        if !panic_still_pending {
+            let _ = side.apply_control(&mut p);
+        }
         if p.process_audio(&mut scratch).is_ok() {
             interleave_outputs(&scratch.outputs, data, channels);
             side.publish_levels(&scratch.outputs);
@@ -711,8 +750,14 @@ pub fn play_with_input_backend<B: AudioBackend>(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // Same silent deferred-panic contract as the output-only callback.
-        let _ = side.apply_control(&mut p);
+        // Same silent deferred-panic priority and stash contract as the output-only callback.
+        let panic_still_pending = matches!(
+            p.flush_pending_midi_panic(),
+            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
+        );
+        if !panic_still_pending {
+            let _ = side.apply_control(&mut p);
+        }
         if p.process_audio(&mut scratch).is_ok() {
             interleave_outputs(&scratch.outputs, data, out_channels);
             side.publish_levels(&scratch.outputs);
@@ -822,9 +867,12 @@ pub fn play_realtime_with_backend<B: AudioBackend>(
 mod tests {
     use super::*;
     use crate::internal::com_implementations::HostEventList;
-    use crate::internal::plugin_impl::flush_pending_panic_releases;
+    use crate::internal::plugin_impl::{
+        MAX_PENDING_PARAM_CHANGES, PendingParameterChanges, flush_pending_panic_releases,
+        snapshot_panic_releases,
+    };
     use crate::midi::{MidiChannel, PluginEvent, PluginEventData};
-    use crate::test_alloc;
+    use crate::{test_alloc, test_log};
 
     #[test]
     fn interleaves_two_channels() {
@@ -1166,25 +1214,41 @@ mod tests {
         active_notes: Vec<(i32, i16, i16)>,
         ordinary_note_counts: [u16; 16 * 128],
         panic_pending: bool,
+        pending_release_notes: Vec<(i32, i16, i16)>,
+        pending_release_counts: [u16; 16 * 128],
+        pending_parameter_changes: PendingParameterChanges,
         chunk_events: Vec<Option<PluginEvent>>,
         observed: Vec<ObservedCallbackEvent>,
         next_block: u32,
         panic_commands: u32,
+        priority_flush_attempts: u32,
         process_flush_attempts: u32,
+        mapped_panic_controller_pushes: u32,
     }
 
     impl CallbackPanicState {
         fn new() -> Self {
+            let mut pending_parameter_changes = PendingParameterChanges::new();
+            // Leave the mapped-controller queue saturated before the callback starts so the
+            // panic's CC123/120/121 writes exercise the overflow path under the logger guard.
+            for index in 0..MAX_PENDING_PARAM_CHANGES {
+                assert!(pending_parameter_changes.push(index as u32, 0.25, 0));
+            }
             Self {
                 input_events: HostEventList::new(),
                 active_notes: vec![(42, 0, 60), (77, 1, 64)],
                 ordinary_note_counts: [0; 16 * 128],
                 panic_pending: false,
+                pending_release_notes: Vec::with_capacity(4096),
+                pending_release_counts: [0; 16 * 128],
+                pending_parameter_changes,
                 chunk_events: Vec::with_capacity(4096),
-                observed: Vec::with_capacity(8192),
+                observed: Vec::with_capacity(16384),
                 next_block: 0,
                 panic_commands: 0,
+                priority_flush_attempts: 0,
                 process_flush_attempts: 0,
+                mapped_panic_controller_pushes: 0,
             }
         }
     }
@@ -1220,8 +1284,8 @@ mod tests {
             let _ = flush_pending_panic_releases(
                 &mut state.panic_pending,
                 &state.input_events,
-                &mut state.active_notes,
-                &mut state.ordinary_note_counts,
+                &mut state.pending_release_notes,
+                &mut state.pending_release_counts,
             );
             state.input_events.take_into_slots(&mut state.chunk_events);
             for slot in &mut state.chunk_events {
@@ -1239,7 +1303,13 @@ mod tests {
                             note_id,
                             ..
                         } => (1, channel, pitch, note_id),
-                        _ => (2, 0, 0, -1),
+                        PluginEventData::PolyPressure {
+                            channel,
+                            pitch,
+                            note_id,
+                            ..
+                        } => (2, channel, pitch, note_id),
+                        _ => (3, 0, 0, -1),
                     };
                     state.observed.push(ObservedCallbackEvent {
                         block,
@@ -1261,23 +1331,24 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = &mut *guard;
-            let data = match event {
+            let (data, count_update) = match event {
                 MidiEvent::NoteOn {
                     channel,
                     note,
                     velocity,
                 } => {
                     let index = channel.as_index() as usize * 128 + note as usize;
-                    state.ordinary_note_counts[index] =
-                        state.ordinary_note_counts[index].saturating_add(1);
-                    PluginEventData::NoteOn {
-                        channel: channel.as_index() as i16,
-                        pitch: note as i16,
-                        tuning: 0.0,
-                        velocity: velocity as f32 / 127.0,
-                        length: 0,
-                        note_id: -1,
-                    }
+                    (
+                        PluginEventData::NoteOn {
+                            channel: channel.as_index() as i16,
+                            pitch: note as i16,
+                            tuning: 0.0,
+                            velocity: velocity as f32 / 127.0,
+                            length: 0,
+                            note_id: -1,
+                        },
+                        Some((index, true)),
+                    )
                 }
                 MidiEvent::NoteOff {
                     channel,
@@ -1285,16 +1356,30 @@ mod tests {
                     velocity,
                 } => {
                     let index = channel.as_index() as usize * 128 + note as usize;
-                    state.ordinary_note_counts[index] =
-                        state.ordinary_note_counts[index].saturating_sub(1);
-                    PluginEventData::NoteOff {
+                    (
+                        PluginEventData::NoteOff {
+                            channel: channel.as_index() as i16,
+                            pitch: note as i16,
+                            velocity: velocity as f32 / 127.0,
+                            note_id: -1,
+                            tuning: 0.0,
+                        },
+                        Some((index, false)),
+                    )
+                }
+                MidiEvent::PolyAftertouch {
+                    channel,
+                    note,
+                    pressure,
+                } => (
+                    PluginEventData::PolyPressure {
                         channel: channel.as_index() as i16,
                         pitch: note as i16,
-                        velocity: velocity as f32 / 127.0,
+                        pressure: pressure as f32 / 127.0,
                         note_id: -1,
-                        tuning: 0.0,
-                    }
-                }
+                    },
+                    None,
+                ),
                 _ => return Ok(()),
             };
             let plugin_event = PluginEvent {
@@ -1304,11 +1389,17 @@ mod tests {
                 flags: 0,
                 data,
             };
-            if state.input_events.add_event(plugin_event) {
-                Ok(())
-            } else {
-                Err(Error::InputQueueRejected)
+            if !state.input_events.add_event(plugin_event) {
+                return Err(Error::InputQueueRejected);
             }
+            if let Some((index, increment)) = count_update {
+                state.ordinary_note_counts[index] = if increment {
+                    state.ordinary_note_counts[index].saturating_add(1)
+                } else {
+                    state.ordinary_note_counts[index].saturating_sub(1)
+                };
+            }
+            Ok(())
         }
         fn midi_panic(&mut self) -> Result<()> {
             let mut guard = self
@@ -1317,12 +1408,44 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let state = &mut *guard;
             state.panic_commands += 1;
-            state.panic_pending = true;
+            snapshot_panic_releases(
+                &mut state.panic_pending,
+                &mut state.active_notes,
+                &mut state.ordinary_note_counts,
+                &mut state.pending_release_notes,
+                &mut state.pending_release_counts,
+            );
+            // Model the 16 channels x 3 mapped panic controllers flowing into the real
+            // PendingParameterChanges queue (overflow must be silent on this callback).
+            for channel in 0..16u32 {
+                for controller in [123u32, 120, 121] {
+                    state.mapped_panic_controller_pushes += 1;
+                    state
+                        .pending_parameter_changes
+                        .push(channel * 1000 + controller, 0.0, 0);
+                }
+            }
             flush_pending_panic_releases(
                 &mut state.panic_pending,
                 &state.input_events,
-                &mut state.active_notes,
-                &mut state.ordinary_note_counts,
+                &mut state.pending_release_notes,
+                &mut state.pending_release_counts,
+            )
+        }
+        fn flush_pending_midi_panic(&mut self) -> Result<()> {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = &mut *guard;
+            if state.panic_pending {
+                state.priority_flush_attempts += 1;
+            }
+            flush_pending_panic_releases(
+                &mut state.panic_pending,
+                &state.input_events,
+                &mut state.pending_release_notes,
+                &mut state.pending_release_counts,
             )
         }
         fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
@@ -1506,40 +1629,82 @@ mod tests {
     fn drive_callback_blocks(
         mut output: OutputCallback,
         mut input: Option<InputCallback>,
-    ) -> [test_alloc::AllocCounts; 3] {
+        blocks: usize,
+        mut before_block: impl FnMut(usize),
+    ) -> Vec<(test_alloc::AllocCounts, usize)> {
         let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
         let mut output_data = vec![0.0f32; frames];
         let input_data = vec![0.0f32; frames];
-        let mut counts = [test_alloc::AllocCounts::default(); 3];
-        for count in &mut counts {
+        let mut results = Vec::with_capacity(blocks);
+        for index in 0..blocks {
+            before_block(index);
             if let Some(input) = input.as_mut() {
                 input(&input_data);
             }
-            let ((), measured) = test_alloc::measure(|| output(&mut output_data));
-            *count = measured;
+            let (counts, logs) = test_log::capture(|| {
+                let ((), counts) = test_alloc::measure(|| {
+                    output(&mut output_data);
+                });
+                counts
+            });
+            results.push((counts, logs));
             assert!(
                 output_data.iter().all(|&sample| sample == 0.0),
                 "fake plugin leaves output silent"
             );
         }
-        counts
+        results
     }
 
-    fn assert_callback_panic_retry(state: &CallbackPanicState) {
-        assert_eq!(state.panic_commands, 1);
+    fn assert_callback_results_silent(results: &[(test_alloc::AllocCounts, usize)]) {
+        for (index, (counts, records)) in results.iter().enumerate() {
+            assert_eq!(
+                *counts,
+                test_alloc::AllocCounts::ZERO,
+                "callback block {index} allocated or freed"
+            );
+            assert_eq!(
+                *records, 0,
+                "callback block {index} logged while the logger was enabled"
+            );
+        }
+    }
+
+    fn assert_mapped_controller_overflow_reports_outside(
+        state: &mut CallbackPanicState,
+        expected_pushes: u32,
+    ) {
+        assert_eq!(state.mapped_panic_controller_pushes, expected_pushes);
         assert_eq!(
-            state.process_flush_attempts, 2,
-            "one bounded process flush in each of the two pending blocks"
+            state.pending_parameter_changes.dropped_count(),
+            u64::from(expected_pushes)
         );
+        let ((), records) =
+            test_log::capture(|| state.pending_parameter_changes.report_dropped_on_control_thread());
+        assert_eq!(records, 1, "overflow warning is retained for non-RT service");
+        let ((), records) =
+            test_log::capture(|| state.pending_parameter_changes.report_dropped_on_control_thread());
+        assert_eq!(records, 0, "the deferred warning is reported once");
+    }
+
+    fn assert_old_releases_and_state(state: &CallbackPanicState) {
+        assert_eq!(state.panic_commands, 1);
+        assert_eq!(state.priority_flush_attempts, 1);
+        assert_eq!(state.process_flush_attempts, 1);
         assert!(!state.panic_pending);
+        assert!(state.pending_release_notes.is_empty());
+        assert!(state
+            .pending_release_counts
+            .iter()
+            .all(|&count| count == 0));
         assert!(state.active_notes.is_empty());
         assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
         assert_eq!(state.observed.len(), 3000 + 2 + 2048);
 
         let first_block = &state.observed[..3000];
-        assert!(first_block.iter().all(|event| event.block == 0
-            && event.kind == 0
-            && event.note_id == -1));
+        assert!(first_block
+            .iter()
+            .all(|event| event.block == 0 && event.kind == 0 && event.note_id == -1));
         for (index, event) in first_block.iter().enumerate() {
             assert_eq!(
                 (event.channel, event.pitch),
@@ -1576,41 +1741,257 @@ mod tests {
                 ((index / 128) as i16, (index % 128) as i16)
             );
         }
-        assert!(
-            second_block
-                .iter()
-                .all(|event| !(event.note_id == 42 || event.note_id == 77)
-                    || second_block[..2].contains(event)),
-            "exact note ids are released once"
-        );
+    }
+
+    fn run_output_or_duplex_callback_retry(duplex: bool) {
+        let backend = FakeBackend::new();
+        let (plugin, state) = callback_plugin();
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        queue_callback_panic_scenario(&handle);
+        let output = backend.take_output();
+        let input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let results = drive_callback_blocks(output, input, 3, |_| {});
+        assert_callback_results_silent(&results);
+        let mut guard = state.lock().unwrap();
+        assert_old_releases_and_state(&guard);
+        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        drop(guard);
+        drop(handle);
     }
 
     #[test]
     fn playback_output_callback_retries_deferred_panic_without_allocating_or_duplicating() {
-        let backend = FakeBackend::new();
-        let (plugin, state) = callback_plugin();
-        let handle = play_with_backend(&backend, plugin, callback_config(0)).expect("play");
-        queue_callback_panic_scenario(&handle);
-        let output = backend.take_output();
-        let counts = drive_callback_blocks(output, None);
-        assert_eq!(counts, [test_alloc::AllocCounts::ZERO; 3]);
-        assert_callback_panic_retry(&state.lock().unwrap());
-        drop(handle);
+        run_output_or_duplex_callback_retry(false);
     }
 
     #[test]
     fn playback_input_callback_retries_deferred_panic_without_allocating_or_duplicating() {
+        run_output_or_duplex_callback_retry(true);
+    }
+
+    fn assert_new_note_after_panic_order(state: &CallbackPanicState) {
+        assert_eq!(state.panic_commands, 1);
+        assert_eq!(state.priority_flush_attempts, 1);
+        assert_eq!(state.process_flush_attempts, 1);
+        assert!(!state.panic_pending);
+        assert!(state.pending_release_notes.is_empty());
+        assert!(state
+            .pending_release_counts
+            .iter()
+            .all(|&count| count == 0));
+        assert!(state.active_notes.is_empty());
+        assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
+        assert_eq!(state.observed.len(), 3000 + 2 + 2048 + 2);
+
+        let first_block = &state.observed[..3000];
+        assert!(first_block
+            .iter()
+            .all(|event| event.block == 0 && event.kind == 0 && event.note_id == -1));
+        let second_block = &state.observed[3000..];
+        assert_eq!(second_block[0].kind, 1);
+        assert_eq!(
+            (
+                second_block[0].note_id,
+                second_block[0].channel,
+                second_block[0].pitch
+            ),
+            (42, 0, 60)
+        );
+        assert_eq!(second_block[1].kind, 1);
+        assert_eq!(
+            (
+                second_block[1].note_id,
+                second_block[1].channel,
+                second_block[1].pitch
+            ),
+            (77, 1, 64)
+        );
+        for (index, event) in second_block[2..2050].iter().enumerate() {
+            assert_eq!(event.block, 1);
+            assert_eq!(event.kind, 1);
+            assert_eq!(event.note_id, -1);
+            assert_eq!(
+                (event.channel, event.pitch),
+                ((index / 128) as i16, (index % 128) as i16)
+            );
+        }
+        assert!(second_block[2..2050]
+            .iter()
+            .all(|event| event.kind == 1));
+        let new_note_on = second_block[2050];
+        let new_note_off = second_block[2051];
+        assert_eq!(
+            (new_note_on.block, new_note_on.kind, new_note_on.channel, new_note_on.pitch, new_note_on.note_id),
+            (1, 0, 0, 60, -1),
+            "younger same-pitch note-on waits until after every old panic release"
+        );
+        assert_eq!(
+            (new_note_off.block, new_note_off.kind, new_note_off.channel, new_note_off.pitch, new_note_off.note_id),
+            (1, 1, 0, 60, -1),
+            "younger note-on keeps its own matching note-off after the panic releases"
+        );
+    }
+
+    fn run_new_note_after_panic(duplex: bool) {
         let backend = FakeBackend::new();
         let (plugin, state) = callback_plugin();
-        let handle =
+        let handle = if duplex {
             play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
-                .expect("play with input");
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        // Older held notes, then panic, then a younger same-pitch note-on and its own off in
+        // the control ring. The callback must stop draining at the deferred panic so these
+        // younger commands stay behind the pending release snapshot.
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            assert!(handle.send_midi(MidiEvent::NoteOn {
+                channel,
+                note,
+                velocity: 100,
+            }));
+        }
+        assert!(handle.midi_panic());
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(handle.send_midi(MidiEvent::NoteOff {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 0,
+        }));
+        let output = backend.take_output();
+        let input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let results = drive_callback_blocks(output, input, 3, |_| {});
+        assert_callback_results_silent(&results);
+        let mut guard = state.lock().unwrap();
+        assert_new_note_after_panic_order(&guard);
+        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        drop(guard);
+        drop(handle);
+    }
+
+    #[test]
+    fn playback_output_callback_orders_pending_panic_before_new_same_pitch_note() {
+        run_new_note_after_panic(false);
+    }
+
+    #[test]
+    fn playback_input_callback_orders_pending_panic_before_new_same_pitch_note() {
+        run_new_note_after_panic(true);
+    }
+
+    fn queue_poly_pressure_block(handle: &AudioHandle) {
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            assert!(handle.send_midi(MidiEvent::PolyAftertouch {
+                channel,
+                note,
+                pressure: 64,
+            }));
+        }
+    }
+
+    fn run_repeated_saturation(duplex: bool) {
+        let backend = FakeBackend::new();
+        let (plugin, state) = callback_plugin();
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
         queue_callback_panic_scenario(&handle);
         let output = backend.take_output();
-        let input = backend.take_input();
-        let counts = drive_callback_blocks(output, Some(input));
-        assert_eq!(counts, [test_alloc::AllocCounts::ZERO; 3]);
-        assert_callback_panic_retry(&state.lock().unwrap());
+        let input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let results = drive_callback_blocks(output, input, 3, |index| {
+            if index > 0 {
+                queue_poly_pressure_block(&handle);
+            }
+        });
+        assert_callback_results_silent(&results);
+
+        let mut guard = state.lock().unwrap();
+        assert_eq!(guard.panic_commands, 1);
+        assert_eq!(guard.priority_flush_attempts, 1);
+        assert_eq!(guard.process_flush_attempts, 1);
+        assert!(!guard.panic_pending);
+        assert!(guard.pending_release_notes.is_empty());
+        assert!(guard
+            .pending_release_counts
+            .iter()
+            .all(|&count| count == 0));
+        assert!(guard.active_notes.is_empty());
+        assert!(guard.ordinary_note_counts.iter().all(|&count| count == 0));
+
+        let release_count = guard
+            .observed
+            .iter()
+            .filter(|event| event.kind == 1)
+            .count();
+        assert_eq!(release_count, 2050);
+        assert!(guard
+            .observed
+            .iter()
+            .filter(|event| event.kind == 1)
+            .all(|event| event.block == 1));
+        let block_one: Vec<_> = guard
+            .observed
+            .iter()
+            .filter(|event| event.block == 1)
+            .copied()
+            .collect();
+        assert_eq!(block_one.len(), 2050 + 2046);
+        assert!(block_one[..2050].iter().all(|event| event.kind == 1));
+        assert!(block_one[2050..].iter().all(|event| event.kind == 2));
+        assert_eq!(
+            guard
+                .observed
+                .iter()
+                .filter(|event| event.kind == 2)
+                .count(),
+            6000,
+            "all repeated saturation pressure events survive via bounded sibling stashing"
+        );
+        assert!(guard
+            .observed
+            .iter()
+            .filter(|event| event.block == 2)
+            .all(|event| event.kind == 2));
+        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        drop(guard);
         drop(handle);
+    }
+
+    #[test]
+    fn playback_output_callback_progresses_under_repeated_pressure_saturation() {
+        run_repeated_saturation(false);
+    }
+
+    #[test]
+    fn playback_input_callback_progresses_under_repeated_pressure_saturation() {
+        run_repeated_saturation(true);
     }
 }

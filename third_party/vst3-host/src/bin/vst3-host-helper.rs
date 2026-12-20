@@ -358,6 +358,13 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             },
             Err(e) => err("MidiPanic", e),
         }),
+        HostCommand::FlushPendingMidiPanic => with(plugin, |p| match p.flush_pending_midi_panic()
+        {
+            Ok(()) => HostResponse::Success {
+                message: "pending MIDI panic flushed".to_string(),
+            },
+            Err(e) => err("FlushPendingMidiPanic", e),
+        }),
         HostCommand::SetBusActive {
             media_type,
             direction,

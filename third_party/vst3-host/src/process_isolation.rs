@@ -596,6 +596,8 @@ pub enum HostCommand {
     },
     /// Release all notes currently tracked by the plugin.
     MidiPanic,
+    /// Flush note releases retained from a previously deferred MIDI panic before newer controls.
+    FlushPendingMidiPanic,
     /// Process one block of audio. `inputs` is per-channel; `frames` is the block length.
     Process {
         /// Per-channel input samples (`[channel][frame]`), carried as base64 bit patterns.

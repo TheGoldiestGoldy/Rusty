@@ -195,6 +195,72 @@ mod tests {
     }
 }
 
+/// Test-only thread-guarded logger used to prove audio callback paths emit no log records while
+/// a capturing logger is enabled, without printing to stdout/stderr.
+#[cfg(test)]
+pub(crate) mod test_log {
+    use log::{LevelFilter, Log, Metadata, Record};
+    use std::cell::Cell;
+    use std::sync::Once;
+
+    thread_local! {
+        static CAPTURING: Cell<bool> = const { Cell::new(false) };
+        static RECORDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct CaptureLogger;
+
+    impl Log for CaptureLogger {
+        fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
+            CAPTURING.try_with(Cell::get).unwrap_or(false)
+        }
+
+        fn log(&self, _record: &Record<'_>) {
+            let _ = CAPTURING.try_with(|capturing| {
+                if capturing.get() {
+                    let _ = RECORDS.try_with(|records| records.set(records.get() + 1));
+                }
+            });
+        }
+
+        fn flush(&self) {}
+    }
+
+    static LOGGER: CaptureLogger = CaptureLogger;
+    static INIT: Once = Once::new();
+
+    fn init() {
+        INIT.call_once(|| {
+            let _ = log::set_logger(&LOGGER);
+            log::set_max_level(LevelFilter::Trace);
+        });
+    }
+
+    struct CaptureGuard;
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            let _ = CAPTURING.try_with(|capturing| capturing.set(false));
+        }
+    }
+
+    /// Run `run` with a capturing logger enabled on the current thread only and return its result
+    /// plus the number of log records emitted on that thread. Nothing is written to stdout or
+    /// stderr; other test threads are unaffected.
+    pub(crate) fn capture<R>(run: impl FnOnce() -> R) -> (R, usize) {
+        init();
+        let _ = CAPTURING.with(Cell::get);
+        let _ = RECORDS.with(Cell::get);
+        RECORDS.with(|records| records.set(0));
+        CAPTURING.with(|capturing| capturing.set(true));
+        let guard = CaptureGuard;
+        let result = run();
+        drop(guard);
+        let records = RECORDS.try_with(Cell::get).unwrap_or(0);
+        (result, records)
+    }
+}
+
 /// Test-only thread-guarded allocation counter used to prove audio callback paths perform no
 /// allocation, reallocation or free while armed on the test thread.
 #[cfg(test)]

@@ -1079,6 +1079,13 @@ pub(crate) trait PluginInternal: Send {
         }
         Ok(())
     }
+    /// Enqueue note releases retained from a previously deferred MIDI panic before newer
+    /// control events are queued for the next block.
+    ///
+    /// Allocation-free; an admission failure leaves the snapshot pending for another block.
+    fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        Ok(())
+    }
     /// Start a note and return a per-voice [`NoteId`] for targeting note-expression. Default:
     /// unsupported, for implementations that don't support per-note expression.
     fn note_on(
@@ -2481,15 +2488,32 @@ impl Plugin {
     /// Send MIDI panic (all notes off, all sounds off, reset controllers).
     ///
     /// If the processor's bounded input-event queue cannot admit all pending note releases yet,
-    /// this returns [`Error::MidiPanicPending`] with the required/available slot counts while
-    /// keeping the releases pending for one retry at the start of each subsequent processed
-    /// block. The error carries no heap allocation, so playback callbacks can discard it without
-    /// formatting or logging; direct callers still get the descriptive `Display` message.
+    /// this snapshots the notes active at the request, clears the live trackers, and returns
+    /// [`Error::MidiPanicPending`] with the required/available slot counts. The snapshot stays
+    /// pending and is retried at the start of each subsequent processed block; playback callers
+    /// flush it before applying younger control commands so its releases keep chronological
+    /// priority. The error carries no heap allocation, so playback callbacks can discard it
+    /// without formatting or logging; direct callers still get the descriptive `Display` message.
     pub fn midi_panic(&mut self) -> Result<()> {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .midi_panic()
+    }
+
+    /// Try to enqueue note releases retained from a previously deferred MIDI panic before newer
+    /// control events are queued for the next block.
+    ///
+    /// Playback callbacks call this at the start of every block so a deferred panic's snapshot is
+    /// admitted ahead of younger commands rather than starved by a saturated control stream. The
+    /// operation is allocation-free; if the queue still cannot fit the snapshot it returns
+    /// [`Error::MidiPanicPending`] (or [`Error::InputQueueRejected`]) and leaves the releases
+    /// pending for another block. Direct callers outside the callback can inspect that error.
+    pub fn flush_pending_midi_panic(&mut self) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .flush_pending_midi_panic()
     }
 
     /// Drain the parameter values that changed behind the host's back, as
