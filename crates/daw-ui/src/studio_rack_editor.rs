@@ -805,6 +805,48 @@ mod rack_structural_editor_tests {
         let effect = rack.chains[0].devices[0].builtin().unwrap();
         let mut edit = None;
         let screen_rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0));
+        let header_output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let header_pos = text_center(&header_output, "gate");
+        let header_button = |pressed| egui::Event::PointerButton {
+            pos: header_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header_pos), header_button(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(header_pos), header_button(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
