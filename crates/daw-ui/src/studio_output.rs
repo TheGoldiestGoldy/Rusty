@@ -122,6 +122,7 @@ impl Studio {
                 let mut driver = parked.driver;
                 match driver.replace_graph(graph) {
                     Ok(()) => {
+                        self.seed_master_monitor_for_driver(&mut driver)?;
                         self.spatial_ui.activate(spatial, true);
                         return Ok(driver);
                     },
@@ -129,7 +130,8 @@ impl Studio {
                 }
             }
         }
-        let driver = self.open_playback_route(graph, config)?;
+        let mut driver = self.open_playback_route(graph, config)?;
+        self.seed_master_monitor_for_driver(&mut driver)?;
         self.spatial_ui.activate(spatial, false);
         Ok(driver)
     }

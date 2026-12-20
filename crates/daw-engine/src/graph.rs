@@ -3226,13 +3226,13 @@ impl AudioGraph {
             &mut self.hardware_master_delay,
             &mut old.hardware_master_delay,
         );
-        if self.master_dry_delay.delay_samples() == old.master_dry_delay.delay_samples() {
-            if inherit_timing {
-                self.master_dry_delay
-                    .inherit_timing_from(&mut old.master_dry_delay);
-            } else {
-                self.master_dry_delay.copy_state_from(&old.master_dry_delay);
-            }
+        if inherit_timing
+            || self.master_dry_delay.delay_samples() == old.master_dry_delay.delay_samples()
+        {
+            // A surviving worker may have changed latency since the new graph
+            // was prepared. Its phase history and the PCM it references must
+            // move together even when the nominal delays differ.
+            adopt_delay(&mut self.master_dry_delay, &mut old.master_dry_delay);
         }
         for (&(pair, node), delay) in self
             .hardware_outputs
@@ -5924,6 +5924,76 @@ mod live_plugin_adoption_tests {
                 }
                 assert!(worker.send(block));
             }
+        }
+        assert_eq!(worker.missed_blocks(), 0);
+    }
+
+    #[test]
+    fn adopted_master_worker_retains_dry_history_after_latency_change() {
+        let frames: std::sync::Arc<[StereoFrame]> = (0..8192)
+            .map(|n| StereoFrame {
+                left: ((n % 251) as f32 - 125.0) / 1000.0,
+                right: 0.0,
+            })
+            .collect::<Vec<_>>()
+            .into();
+        let graph = |mut effect: crate::live_plugin::LivePluginEffect,
+                     frames: std::sync::Arc<[StereoFrame]>| {
+            effect.set_runtime_key(77);
+            let mut master = NodeSpec::master(9);
+            master.effects.add_live(effect);
+            master.latency_samples = LIVE_DELAY;
+            let mut builder = GraphBuilder::new(48_000);
+            builder.add_node(NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames,
+                    start_frame: 0,
+                },
+            ));
+            builder.add_node(master).route(1, 9, 1.0);
+            builder.build().unwrap()
+        };
+        let (effect, mut worker) = live_plugin_pair();
+        let mut old = graph(effect, frames.clone());
+        let mut history = [StereoFrame::ZERO; 256];
+        let mut processed = 0;
+        let mut service = |worker: &mut LivePluginWorker| {
+            while let Some(mut block) = worker.recv() {
+                block.timing = Some(PluginTiming {
+                    latency: 256,
+                    tail: 0,
+                });
+                for sample in &mut block.frames {
+                    *sample = std::mem::replace(&mut history[processed % 256], *sample);
+                    processed += 1;
+                }
+                assert!(worker.send(block));
+            }
+        };
+        for frame in 0..4096_u64 {
+            let wet = old.render_frame(frame);
+            if frame > 2048 {
+                assert!((wet.left - old.master_dry_frame().left).abs() < 1e-6);
+            }
+            service(&mut worker);
+        }
+        let (placeholder, _fresh_worker) = live_plugin_pair();
+        let mut next = graph(placeholder, frames);
+        assert_ne!(
+            old.master_dry_delay.delay_samples(),
+            next.master_dry_delay.delay_samples()
+        );
+        next.set_previous(&old.node_keys());
+        next.adopt_state_from(&mut old);
+        for frame in 4096..5120_u64 {
+            let wet = next.render_frame(frame);
+            let dry = next.master_dry_frame();
+            assert!(
+                (wet.left - dry.left).abs() < 1e-6,
+                "frame {frame}: wet {wet:?}, dry {dry:?}"
+            );
+            service(&mut worker);
         }
         assert_eq!(worker.missed_blocks(), 0);
     }

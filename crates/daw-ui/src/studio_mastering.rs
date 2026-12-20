@@ -212,6 +212,18 @@ impl Studio {
         (gain_db, Some(delta))
     }
 
+    /// A newly acquired stopped driver must receive the current state before
+    /// any Play or live Monitoring command can make it audible.
+    fn seed_master_monitor_for_driver(&mut self, driver: &mut AudioDriver) -> Result<(), String> {
+        let (gain_db, _) = self.master_audition_match_db();
+        let before = self.mastering.before;
+        let mono = self.mastering.mono;
+        driver.controller().immediate(EngineCommand::SetMasterMonitor { before, gain_db, mono })
+            .map_err(|_| "cannot initialize the master audition state".to_owned())?;
+        self.mastering.sent_monitor = Some((before, gain_db.to_bits(), mono));
+        Ok(())
+    }
+
     /// Send the monitoring-only comparison state when it changed. The engine
     /// glides every change and never uses it for exports or renders.
     fn push_master_monitor(&mut self) {
@@ -1338,21 +1350,24 @@ impl Studio {
         if !enter {
             return;
         }
-        if let Some(recipe) = id.strip_prefix("recipe:").and_then(|name| {
+        let action = if let Some(recipe) = id.strip_prefix("recipe:").and_then(|name| {
             MasteringRecipe::ALL
                 .into_iter()
                 .find(|recipe| recipe.def().name == name)
         }) {
-            if self.recipe_visible_in_library(recipe) {
-                self.request_recipe(recipe, None);
-            }
-        } else if let Some(kind) = id
-            .strip_prefix("fx:")
-            .and_then(|label| BUILTIN_EFFECTS.iter().copied().find(|kind| kind.label() == label))
-        {
-            if self.effect_visible_in_library(kind) {
-                self.insert_effect_from_library_keyboard(kind);
-            }
+            self.recipe_visible_in_library(recipe).then_some(RowTrigger::ApplyRecipe(recipe))
+        } else {
+            id.strip_prefix("fx:")
+                .and_then(|label| BUILTIN_EFFECTS.iter().copied().find(|kind| kind.label() == label))
+                .filter(|&kind| self.effect_visible_in_library(kind))
+                .map(RowTrigger::ApplyEffect)
+        };
+        if let Some(action) = action {
+            let consumed = ctx.input_mut(|input| {
+                let modifiers = input.modifiers;
+                input.consume_key(modifiers, egui::Key::Enter)
+            });
+            if consumed { self.apply_browser_trigger(action); }
         }
     }
 
@@ -1513,6 +1528,26 @@ mod mastering_ui_tests {
         assert_eq!(studio.mastering.sent_monitor, None, "a new engine needs a fresh command");
         studio.push_master_monitor();
         assert_eq!(studio.mastering.sent_monitor, Some(key));
+    }
+
+    #[test]
+    fn acquiring_fresh_and_parked_drivers_seeds_monitor_before_start() {
+        let mut studio = studio_with_master();
+        studio.mastering.before = true;
+        studio.mastering.mono = true;
+        let config = DriverConfig { promote_realtime: false, ..DriverConfig::default() };
+        let graph = studio.compiled_graph().unwrap();
+        let first = studio.acquire_driver(graph, &config).expect("private null ALSA route");
+        assert_eq!(studio.mastering.sent_monitor, Some((true, 0.0_f32.to_bits(), true)));
+        let telemetry = Arc::clone(first.telemetry());
+        studio.driver = Some(first);
+        studio.park_driver();
+        studio.mastering.before = false;
+        studio.mastering.mono = false;
+        let graph = studio.compiled_graph().unwrap();
+        let second = studio.acquire_driver(graph, &config).expect("reuse parked route");
+        assert!(Arc::ptr_eq(&telemetry, second.telemetry()), "the parked driver was not reused");
+        assert_eq!(studio.mastering.sent_monitor, Some((false, 0.0_f32.to_bits(), false)));
     }
 
     #[test]
@@ -1779,6 +1814,51 @@ mod mastering_ui_tests {
             studio.library_selected = Some(id.into());
             enter(&mut studio);
             assert!(!studio.project.master.effects.is_empty(), "visible {id} did not insert");
+        }
+    }
+
+    #[test]
+    fn library_enter_inserts_without_launching_a_session_clip() {
+        for id in ["recipe:Clean Finish", "fx:EQ3"] {
+            for command in [false, true] {
+                let mut studio = studio_with_master();
+                let mut track = Track::new(7, "Session", TrackKind::Midi);
+                track.session_slots.insert(1, Clip {
+                    id: 100,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Midi(MidiClip::default()),
+                    scale_override: None, groove: None, color: None,
+                    envelopes: Vec::new(), session_capture: None, take_id: None,
+                });
+                studio.project.tracks.push(track);
+                studio.select_master();
+                studio.view = View::Session;
+                studio.session_slot = Some((7, 1));
+                studio.browser_section = BrowserSection::All;
+                let ctx = eg_test_context();
+                let _ = browser_texts(&mut studio, &ctx);
+                studio.library_selected = Some(id.into());
+                ctx.memory_mut(|memory| {
+                    memory.surrender_focus(library_keyboard_id());
+                    memory.surrender_focus(egui::Id::new("source_search"));
+                });
+                let modifiers = if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
+                let mut events = Vec::new();
+                if !command { events.push(egui::Event::PointerMoved(studio.library.panel.center())); }
+                events.push(egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers,
+                });
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 3200.0))),
+                    modifiers, events, ..Default::default()
+                }, |ctx| {
+                    studio.studio_browser(ctx);
+                    egui::CentralPanel::default().show(ctx, |ui| studio.session_keys(ui));
+                });
+                assert!(!studio.project.master.effects.is_empty(), "{id} did not insert");
+                assert!(studio.session_active.is_empty(), "{id}, command {command}: Session also launched");
+            }
         }
     }
 

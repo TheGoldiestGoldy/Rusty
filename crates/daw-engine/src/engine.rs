@@ -957,6 +957,15 @@ impl MasterMonitor {
             || self.mono != self.target_mono;
     }
 
+    /// There is no audible signal to crossfade while stopped and not
+    /// monitoring. Settle before the first Play or Monitoring callback.
+    fn settle(&mut self) {
+        self.before = self.target_before;
+        self.gain = self.target_gain;
+        self.mono = self.target_mono;
+        self.active = self.before != 0.0 || self.gain != 1.0 || self.mono != 0.0;
+    }
+
     #[inline]
     fn step(&mut self, wet: StereoFrame, dry: StereoFrame) -> StereoFrame {
         if !self.active {
@@ -1728,7 +1737,12 @@ impl RenderEngine {
                 before,
                 gain_db,
                 mono,
-            } => self.master_monitor.set_target(before, gain_db, mono),
+            } => {
+                self.master_monitor.set_target(before, gain_db, mono);
+                if !self.playing && !self.monitoring {
+                    self.master_monitor.settle();
+                }
+            }
             EngineCommand::ResetClipMeters => {
                 self.telemetry.master_clip.store(false, Ordering::Relaxed);
                 self.graph.reset_clip_meters();
@@ -4072,6 +4086,55 @@ mod master_monitor_tests {
             done += take;
         }
         data
+    }
+
+    #[test]
+    fn fresh_and_replaced_stopped_graphs_start_with_settled_monitor_state() {
+        for monitoring in [false, true] {
+            for replaced in [false, true] {
+                let graph = || {
+                    let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+                    gain.utility.gain_db = -6.0;
+                    let mut node = NodeSpec::midi(1);
+                    node.source = constant_source(0.2, -0.1, 128);
+                    let mut master = NodeSpec::master(10);
+                    master.effects = crate::effects::EffectRack::prepare(&[gain], RATE);
+                    let mut builder = GraphBuilder::new(RATE);
+                    builder.add_node(node).add_node(master).route(1, 10, 1.0);
+                    builder.build().unwrap()
+                };
+                let (mut controller, mut engine) = create_engine(graph());
+                if replaced {
+                    controller.immediate(EngineCommand::Play).unwrap();
+                    let _ = render(&mut controller, &mut engine, 1);
+                    controller.immediate(EngineCommand::Stop).unwrap();
+                    controller
+                        .immediate(EngineCommand::SetMonitoring(false))
+                        .unwrap();
+                    let _ = render(&mut controller, &mut engine, 1);
+                    assert!(controller.replace_graph(graph()).is_ok());
+                }
+                controller
+                    .immediate(EngineCommand::SetMasterMonitor {
+                        before: true,
+                        gain_db: 0.0,
+                        mono: true,
+                    })
+                    .unwrap();
+                controller
+                    .immediate(if monitoring {
+                        EngineCommand::SetMonitoring(true)
+                    } else {
+                        EngineCommand::Play
+                    })
+                    .unwrap();
+                let first = render(&mut controller, &mut engine, 1);
+                assert!(
+                    (first[0] - 0.05).abs() < 1e-5 && (first[1] - 0.05).abs() < 1e-5,
+                    "monitoring {monitoring}, replaced {replaced}: first {first:?}"
+                );
+            }
+        }
     }
 
     #[test]

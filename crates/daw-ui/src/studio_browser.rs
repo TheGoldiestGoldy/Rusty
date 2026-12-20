@@ -176,7 +176,6 @@ impl Studio {
 
     fn studio_browser(&mut self, ctx: &egui::Context) {
         if !self.browser_ready { self.refresh_library(); }
-        self.library_keyboard(ctx);
         self.library.visible.clear();
         self.ensure_presets_loaded();
         if let Some(workers) = &self.library.workers {
@@ -787,6 +786,10 @@ impl Studio {
         if std::mem::take(&mut self.library.focus_requested) {
             ctx.memory_mut(|memory| memory.request_focus(library_keyboard_id()));
         }
+        // Use the rows and filters drawn in this frame, before Session handles
+        // keys, so a same-frame search or category change cannot activate a
+        // stale selection.
+        self.library_keyboard(ctx);
         self.library_mastering_keyboard(ctx);
     }
 }
