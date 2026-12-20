@@ -2620,6 +2620,11 @@ impl RenderEngine {
         self.process_interleaved_impl(data, channels, live_clock_ns(), false, None, false);
     }
 
+    /// Render a clamped offline mix without the live audition or clip meter.
+    pub(crate) fn process_offline_interleaved(&mut self, data: &mut [f32], channels: usize) {
+        self.process_interleaved_impl(data, channels, live_clock_ns(), true, None, false);
+    }
+
     pub(crate) fn process_export_interleaved(
         &mut self,
         data: &mut [f32],
@@ -2790,7 +2795,11 @@ impl RenderEngine {
                         (0.0, 0.0)
                     }
                 };
-                self.output_true_peak.push_frame(left, right);
+                // This detector feeds the live output clip latch only; offline
+                // renders keep the separate wet-mix analysis above.
+                if apply_monitor {
+                    self.output_true_peak.push_frame(left, right);
+                }
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
                 if self.scope_phase == 0 {
@@ -2854,7 +2863,11 @@ impl RenderEngine {
         self.telemetry
             .master_true_peak_bits
             .store(true_peak.to_bits(), Ordering::Relaxed);
-        let output_true_peak = self.output_true_peak.take_block_peak();
+        let output_true_peak = if apply_monitor {
+            self.output_true_peak.take_block_peak()
+        } else {
+            0.0
+        };
         if peak >= 1.0 || true_peak >= 1.0 || output_true_peak >= 1.0 {
             self.telemetry.master_clip.store(true, Ordering::Relaxed);
         }
@@ -4172,6 +4185,39 @@ mod master_monitor_tests {
             engine.telemetry.master_clip.load(Ordering::Relaxed),
             "monitored intersample over must latch clip"
         );
+    }
+
+    #[test]
+    fn offline_paths_keep_mix_analysis_without_running_output_detector() {
+        for path in 0..3 {
+            let (mut controller, mut engine) =
+                create_engine(master_graph(&[], constant_source(0.3, -0.1, 1_000)));
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut output = [0.0; 256];
+            match path {
+                0 => engine.process_offline_interleaved(&mut output, 2),
+                1 => engine.process_interleaved_unclamped(&mut output, 2),
+                _ => engine.process_export_interleaved(&mut output, &mut [0; 128], true),
+            }
+            assert!(output.iter().any(|sample| sample.abs() > 0.05));
+            assert!(
+                f32::from_bits(
+                    engine
+                        .telemetry
+                        .master_true_peak_bits
+                        .load(Ordering::Relaxed)
+                ) > 0.05,
+                "the mix analyser must remain active on offline path {path}"
+            );
+            // A detector that was fed the preceding nonzero frames would
+            // retain them in its FIR history after the block peak was read.
+            engine.output_true_peak.push_frame(0.0, 0.0);
+            assert_eq!(
+                engine.output_true_peak.take_block_peak(),
+                0.0,
+                "offline path {path}"
+            );
+        }
     }
 
     #[test]
