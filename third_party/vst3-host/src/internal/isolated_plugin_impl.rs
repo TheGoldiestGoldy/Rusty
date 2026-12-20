@@ -218,6 +218,14 @@ impl IsolatedPluginImpl {
         match self.send_command(command)? {
             HostResponse::Success { .. } => Ok(()),
             HostResponse::Error { message } => Err(Error::Other(format!("{what}: {message}"))),
+            HostResponse::MidiPanicPending {
+                required,
+                available,
+            } => Err(Error::MidiPanicPending {
+                required,
+                available,
+            }),
+            HostResponse::InputQueueRejected => Err(Error::InputQueueRejected),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
     }
@@ -1237,6 +1245,8 @@ mod tests {
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
+                    "    *FlushPendingMidiPanic*) printf '%s\\n' '\"InputQueueRejected\"' ;;\n",
+                    "    *MidiPanic*) printf '%s\\n' '{{\"MidiPanicPending\":{{\"required\":3,\"available\":1}}}}' ;;\n",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
                     "  esac\n",
                     "done\n"
@@ -1295,6 +1305,41 @@ mod tests {
             false,
             0,
         )
+    }
+
+    #[test]
+    fn midi_panic_queue_errors_survive_the_isolation_boundary() {
+        let fake = FakeHelper::new("midi_panic_queue_errors");
+        let mut plugin = isolated(&fake);
+
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending {
+                required: 3,
+                available: 1
+            })
+        ));
+        assert!(plugin.pending_panic_flush);
+        assert!(matches!(
+            plugin.flush_pending_midi_panic(),
+            Err(Error::InputQueueRejected)
+        ));
+        assert!(plugin.pending_panic_flush);
+
+        let requests = fake.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "expected panic then priority flush: {requests:?}"
+        );
+        assert!(
+            requests[0].contains("MidiPanic"),
+            "unexpected first request: {requests:?}"
+        );
+        assert!(
+            requests[1].contains("FlushPendingMidiPanic"),
+            "unexpected second request: {requests:?}"
+        );
     }
 
     #[test]

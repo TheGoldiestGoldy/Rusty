@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use vst3_host::{
     audio::AudioBuffers,
     process_isolation::{HostCommand, HostResponse, ProtocolChannel},
-    Plugin, Vst3Host,
+    Error, Plugin, Vst3Host,
 };
 
 /// Loaded plugin shared between the command worker and (on macOS) the UI main thread.
@@ -98,9 +98,19 @@ fn respond(protocol: &mut ProtocolChannel, response: &HostResponse) {
     }
 }
 
-fn err<E: std::fmt::Display>(prefix: &str, e: E) -> HostResponse {
-    HostResponse::Error {
-        message: format!("{prefix}: {e}"),
+fn err(prefix: &str, error: Error) -> HostResponse {
+    match error {
+        Error::MidiPanicPending {
+            required,
+            available,
+        } => HostResponse::MidiPanicPending {
+            required,
+            available,
+        },
+        Error::InputQueueRejected => HostResponse::InputQueueRejected,
+        error => HostResponse::Error {
+            message: format!("{prefix}: {error}"),
+        },
     }
 }
 

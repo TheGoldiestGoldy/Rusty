@@ -853,6 +853,15 @@ pub enum HostResponse {
         /// Error detail.
         message: String,
     },
+    /// MIDI panic releases could not fit in the plugin's input-event queue yet.
+    MidiPanicPending {
+        /// Release events required for all tracked notes.
+        required: usize,
+        /// Input-event slots that were free when admission was attempted.
+        available: usize,
+    },
+    /// The plugin's input-event queue rejected an event.
+    InputQueueRejected,
     /// Plugin crashed
     Crashed {
         /// Crash detail.
