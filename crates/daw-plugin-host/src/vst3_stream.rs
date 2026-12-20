@@ -428,6 +428,7 @@ fn audio_loop(
     let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+    let mut midi_voice_admissions = [true; LIVE_MIDI_CAPACITY];
     let mut held = [[0_u32; 128]; 16];
     let mut sustained = [false; 16];
     let mut reply = Vec::with_capacity(BYTES + 64);
@@ -565,12 +566,8 @@ fn audio_loop(
                     &sustained,
                     processor.remaining_input_event_capacity(),
                 )?;
-                // Cross-block voice budget: preflight the entire packet against the host's
-                // combined ordinary/exact/pending release capacity before mutating `held` or
-                // queueing any event. A packet that would exceed the bound (for example
-                // [NoteOn, NoteOff] after 4096 held voices) is dropped atomically and
-                // nonretryably; the worker keeps its prior state and stream alive so later
-                // releases and control packets continue to work.
+                // Simulate admissions and releases in order, but preserve release events even
+                // when the host's combined ordinary/exact/pending voice capacity is exhausted.
                 let remaining_voices =
                     processor
                         .remaining_midi_voice_capacity()
@@ -582,28 +579,33 @@ fn audio_loop(
                                     .sum::<usize>(),
                             )
                         });
-                if let Err(error) =
-                    check_midi_voice_budget(&midi_events[..count], &held, remaining_voices)
+                check_midi_voice_budget(
+                    &midi_events[..count],
+                    &held,
+                    remaining_voices,
+                    &mut midi_voice_admissions[..count],
+                )?;
+                for (event, admitted) in midi_events[..count]
+                    .iter()
+                    .zip(&midi_voice_admissions[..count])
                 {
-                    eprintln!("Dropped VST3 MIDI packet: {error}");
-                } else {
-                    for event in &midi_events[..count] {
-                        if let Err(error) =
-                            deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
-                                processor
-                                    .send_midi_event_at(message, offset)
-                                    .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
-                            })
-                        {
-                            // Preflight should reject an over-budget packet atomically before
-                            // delivery. If the host still refuses an event (for example an
-                            // unexpected queue contraction), stop this packet at the accepted
-                            // prefix; deliver_midi commits accounting only after accepted sends,
-                            // so worker state stays coherent and later release packets/stream
-                            // liveness continue instead of terminating the audio worker.
-                            eprintln!("Dropped remaining VST3 MIDI packet: {error}");
-                            break;
-                        }
+                    if !*admitted {
+                        eprintln!("Dropped VST3 NoteOn: voice budget exhausted");
+                        continue;
+                    }
+                    if let Err(error) =
+                        deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
+                            processor
+                                .send_midi_event_at(message, offset)
+                                .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
+                        })
+                    {
+                        // If the host refuses an event (for example an unexpected queue
+                        // contraction), stop this packet at the accepted prefix; deliver_midi
+                        // commits accounting only after accepted sends, so worker state stays
+                        // coherent and later release packets/stream liveness continue.
+                        eprintln!("Dropped remaining VST3 MIDI packet: {error}");
+                        break;
                     }
                 }
             } else {
@@ -948,19 +950,23 @@ fn check_midi_event_budget(
 
 /// Simulate one packet's sequential voice admissions/releases against the host's cross-block
 /// remaining release capacity without mutating the live `held` accounting. Starting from the
-/// combined ordinary/exact/pending remainder, each NoteOn consumes one slot, each NoteOff (or
-/// zero-velocity alias) frees one slot only when a held voice actually exists, and panic releases
-/// free all held voices they cover. This lets an atomic packet preflight reject a packet such as
-/// [NoteOn, NoteOff] at the 4096-voice limit even though its per-block event count is small,
-/// while still admitting [NoteOff, NoteOn] at the limit because the release precedes admission.
+/// combined ordinary/exact/pending remainder, each admitted NoteOn consumes one slot, each
+/// NoteOff (or zero-velocity alias) frees one slot only when a held voice actually exists, and
+/// panic releases free all held voices they cover. Over-budget NoteOns are marked for omission
+/// without preventing later releases in the packet from reaching the plug-in.
 fn check_midi_voice_budget(
     events: &[LiveMidiEvent],
     held: &[[u32; 128]; 16],
     remaining_voice_capacity: usize,
+    admissions: &mut [bool],
 ) -> Result<(), String> {
+    if admissions.len() != events.len() {
+        return Err("VST3 MIDI admission buffer length mismatch".into());
+    }
     let mut live_held = *held;
     let mut remaining = remaining_voice_capacity;
-    for event in events {
+    for (event, admitted) in events.iter().zip(admissions) {
+        *admitted = true;
         let channel = usize::from(event.channel);
         if channel >= 16 {
             return Err("Invalid VST3 MIDI channel".into());
@@ -991,13 +997,9 @@ fn check_midi_voice_budget(
                         *count -= 1;
                         remaining = remaining.saturating_add(1);
                     }
+                } else if remaining == 0 {
+                    *admitted = false;
                 } else {
-                    if remaining == 0 {
-                        return Err(format!(
-                            "VST3 MIDI voice budget exceeded: NoteOn at offset {} exceeds the bounded {LIVE_MIDI_VOICE_BUDGET}-voice release capacity",
-                            event.offset
-                        ));
-                    }
                     remaining -= 1;
                     *count = (*count).checked_add(1).ok_or_else(|| {
                         "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
@@ -1909,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn cross_block_voice_budget_preflight_orders_releases_and_never_mutates_held() {
+    fn cross_block_voice_budget_skips_only_overflowing_note_ons() {
         let note_on = |note: u8, velocity: u8| LiveMidiEvent {
             offset: 0,
             note,
@@ -1927,22 +1929,53 @@ mod tests {
         let mut held = [[0_u32; 128]; 16];
         held[0][60] = 4096;
         let before = held;
-        let error = check_midi_voice_budget(&[note_on(60, 100), note_off(60)], &held, 0)
-            .expect_err("NoteOn before release exceeds the cross-block voice budget");
-        assert!(error.contains("voice budget exceeded"), "{error}");
-        assert_eq!(held, before, "preflight must not mutate live accounting");
+        let mut overflow_then_release = [true; 2];
+        check_midi_voice_budget(
+            &[note_on(60, 100), note_off(60)],
+            &held,
+            0,
+            &mut overflow_then_release,
+        )
+        .expect("an over-budget NoteOn is skipped without rejecting a following release");
+        assert_eq!(overflow_then_release, [false, true]);
+        assert_eq!(held, before, "simulation must not mutate live accounting");
 
-        check_midi_voice_budget(&[note_off(60), note_on(60, 100)], &held, 0)
-            .expect("release before NoteOn frees the slot needed for recovery");
-        check_midi_voice_budget(&[note_on(60, 0)], &held, 0)
+        let mut release_then_admit = [true; 2];
+        check_midi_voice_budget(
+            &[note_off(60), note_on(60, 100)],
+            &held,
+            0,
+            &mut release_then_admit,
+        )
+        .expect("release before NoteOn frees the slot needed for recovery");
+        assert_eq!(release_then_admit, [true, true]);
+
+        let mut zero_velocity_release = [true; 1];
+        check_midi_voice_budget(&[note_on(60, 0)], &held, 0, &mut zero_velocity_release)
             .expect("zero-velocity note-on releases a held voice without needing a slot");
-        check_midi_voice_budget(&[note_on(61, 0), note_on(62, 100)], &held, 0).expect_err(
-            "zero-velocity release with no held voice frees no slot for a later NoteOn",
-        );
+        assert_eq!(zero_velocity_release, [true]);
+        let mut empty_zero_velocity_then_admit = [true; 2];
+        check_midi_voice_budget(
+            &[note_on(61, 0), note_on(62, 100)],
+            &held,
+            0,
+            &mut empty_zero_velocity_then_admit,
+        )
+        .expect("an empty zero-velocity release cannot create admission capacity");
+        assert_eq!(empty_zero_velocity_then_admit, [true, false]);
+
         let mut one_slot = [[0_u32; 128]; 16];
         one_slot[0][60] = 1;
-        check_midi_voice_budget(&[note_on(60, 100), note_off(60)], &one_slot, 1)
-            .expect("one remaining slot admits NoteOn then releases it");
+        let mut one_slot_admissions = [true; 2];
+        check_midi_voice_budget(
+            &[note_on(60, 100), note_off(60)],
+            &one_slot,
+            1,
+            &mut one_slot_admissions,
+        )
+        .expect("one remaining slot admits NoteOn then releases it");
+        assert_eq!(one_slot_admissions, [true, true]);
+
         let mut full_exact_and_ordinary = [[0_u32; 128]; 16];
         full_exact_and_ordinary[0][60] = 2;
         let panic = LiveMidiEvent {
@@ -1952,8 +1985,15 @@ mod tests {
             channel: 0,
             kind: 2,
         };
-        check_midi_voice_budget(&[panic, note_on(62, 100)], &full_exact_and_ordinary, 0)
-            .expect("panic releases held voices before a trailing NoteOn");
+        let mut panic_admissions = [true; 2];
+        check_midi_voice_budget(
+            &[panic, note_on(62, 100)],
+            &full_exact_and_ordinary,
+            0,
+            &mut panic_admissions,
+        )
+        .expect("panic releases held voices before a trailing NoteOn");
+        assert_eq!(panic_admissions, [true, true]);
     }
     #[test]
     fn delivery_failure_commits_only_accepted_prefix_and_keeps_state_coherent() {

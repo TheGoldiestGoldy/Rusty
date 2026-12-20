@@ -602,17 +602,24 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
                 0.0, midi_events=[(0, 60, 100, 0, 1)] * count
             )
             assert set(pcm) == {0.125}, set(pcm)
-        # Cross-block overflow packet [nonzero NoteOn, NoteOff] at 4096 held
-        # voices: worker must drop the whole packet atomically, stay alive and
-        # keep its prior held accounting (no stale 4097th voice).
+        # At the 4096-voice limit, skip only the first NoteOn and preserve the
+        # following NoteOff in this packet.
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 100, 0, 1), (64, 60, 0, 0, 0)]
         )
         assert set(pcm) == {0.125}, set(pcm)
-        # Subsequent release still works, a new voice can be admitted after the
-        # release, and a following panic releases the exact 4096 live voices.
-        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 0, 0, 0)])
+        # Drain the remaining 4095 voices. Silence here proves the NoteOff in
+        # the overflow packet was delivered instead of dropping the whole packet.
+        for _ in range(16):
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 0, 0, 0)] * 255
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 60, 0, 0, 0)] * 15
+        )
         assert set(pcm) == {0.0}, set(pcm)
+        # A new voice can be admitted after the releases, and panic still clears it.
         pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 60, 100, 0, 1)])
         assert set(pcm) == {0.125}, set(pcm)
         pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
@@ -621,11 +628,11 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
         assert abs(gain - 1.0) < 1e-9, gain
         assert params == [], params
         assert sum(1 for event in events if event[2] == 0) == 4096 + 1
-        assert sum(1 for event in events if event[2] == 1) == 1 + 4096
+        assert sum(1 for event in events if event[2] == 1) == 4097
         assert worker.substitutions == 0
     print(
-        f"{bundle.stem} instrument: cross-block 4096-voice overflow dropped "
-        "atomically, release and recovery stream stayed live passed",
+        f"{bundle.stem} instrument: cross-block overflow dropped only the "
+        "over-budget NoteOn while preserving the release and recovery passed",
         flush=True,
     )
 
