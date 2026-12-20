@@ -279,7 +279,15 @@ struct PadLoadPending {
     generation: u64,
     rate: u32,
     intent_seq: u64,
+    from_drop: bool,
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
+}
+
+#[derive(Clone)]
+struct PadDropCommit {
+    generation: u64,
+    intent_seq: u64,
+    target_after: PadSwapTargetState,
 }
 
 #[derive(Default)]
@@ -288,6 +296,7 @@ struct PadLoadManager {
     pending: Option<PadLoadPending>,
     drop_classify: DropClassifyManager,
     intent_clock: u64,
+    last_drop_pad_commit: Option<PadDropCommit>,
 }
 
 impl PadLoadManager {
@@ -334,10 +343,30 @@ enum PadDropIntent {
     Unavailable(&'static str),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AudioDestinationSnapshot {
+    Session {
+        scenes: Vec<u64>,
+        slots: Vec<(u64, u64, i64, i64)>,
+    },
+    Arrangement {
+        clips: Vec<(u64, i64, i64)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum AudioDropIntent {
-    ExistingTrack { track: u64, scene: Option<u64> },
+    ExistingTrack {
+        track: u64,
+        snapshot: AudioDestinationSnapshot,
+    },
     NewTrack,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MidiTempoMeterSnapshot {
+    tempo_map: daw_core::TempoMap,
+    time_signature: TimeSignature,
 }
 
 #[derive(Clone, PartialEq)]
@@ -353,6 +382,7 @@ struct OsDropContext {
     pad: Option<PadDropIntent>,
     sampler: Option<SamplerDropTarget>,
     audio: AudioDropIntent,
+    midi_tempo_meter: Option<MidiTempoMeterSnapshot>,
 }
 
 struct OsDropClassified {
@@ -1021,12 +1051,31 @@ impl Studio {
             self.status = "finish the take before changing pad samples".into();
             return PadSwapOutcome::Rejected;
         }
+        let from_drop = expected_target.is_some();
         let target = if let Some(expected) = expected_target {
-            if self.pad_swap_target_state(track_id, bank, pad).as_ref() != Some(expected) {
-                self.status = "drop ignored: pad target changed while classifying".into();
-                return PadSwapOutcome::Rejected;
+            match self.pad_swap_target_state(track_id, bank, pad) {
+                Some(current) if &current == expected => current,
+                Some(current) => {
+                    // Same-pad drops A then B can race with A's decode: when
+                    // A has already committed before B is classified, B may
+                    // reconcile only against our own earlier managed drop
+                    // commit. Any manual/later snapshot change still rejects.
+                    let reconciled = self.library.pad_load.last_drop_pad_commit.as_ref().is_some_and(|commit| {
+                        commit.generation == self.factory.previewer.clear_generation
+                            && commit.intent_seq < intent_seq
+                            && commit.target_after == current
+                    });
+                    if !reconciled {
+                        self.status = "drop ignored: pad target changed while classifying".into();
+                        return PadSwapOutcome::Rejected;
+                    }
+                    current
+                }
+                None => {
+                    self.status = "drop ignored: pad target changed while classifying".into();
+                    return PadSwapOutcome::Rejected;
+                }
             }
-            expected.clone()
         } else {
             let Some(target) = self.pad_swap_target_state(track_id, bank, pad) else {
                 self.status = self.pad_swap_unavailable_status(track_id).into();
@@ -1068,6 +1117,9 @@ impl Studio {
             && self.native_samples.ready(&sample).is_some()
         {
             if self.apply_pad_sample_swap(&target, sample, select_pad) {
+                if from_drop {
+                    self.record_drop_pad_commit(&target, intent_seq);
+                }
                 self.prune_native_sample_cache();
                 return PadSwapOutcome::Applied;
             }
@@ -1089,6 +1141,7 @@ impl Studio {
             generation,
             rate: self.sample_rate,
             intent_seq,
+            from_drop,
             receiver,
         };
         if let Err(error) = self.library.pad_load.submit(job, pending) {
@@ -1097,6 +1150,17 @@ impl Studio {
         }
         self.prune_native_sample_cache();
         PadSwapOutcome::Pending
+    }
+
+    fn record_drop_pad_commit(&mut self, target: &PadSwapTargetState, intent_seq: u64) {
+        let Some(target_after) = self.pad_swap_target_state(target.track, target.bank, target.pad) else {
+            return;
+        };
+        self.library.pad_load.last_drop_pad_commit = Some(PadDropCommit {
+            generation: self.factory.previewer.clear_generation,
+            intent_seq,
+            target_after,
+        });
     }
 
     fn finish_pad_swap(&mut self, pending: PadLoadPending, decoded: NativeSample) {
@@ -1128,6 +1192,9 @@ impl Studio {
             self.status = "pad unchanged: target changed before the swap applied".into();
             self.prune_native_sample_cache();
             return;
+        }
+        if pending.from_drop {
+            self.record_drop_pad_commit(&pending.target, pending.intent_seq);
         }
         self.status = if pending.select_pad {
             format!(
@@ -1306,13 +1373,77 @@ impl Studio {
                 .any(|track| track.id == *id && track.kind == TrackKind::Audio)
         });
         match selected_audio {
-            Some(track) => {
-                let scene = (self.view == View::Session)
-                    .then(|| self.first_empty_scene(track))
-                    .flatten();
-                AudioDropIntent::ExistingTrack { track, scene }
+            Some(track_id) => {
+                let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+                    return AudioDropIntent::NewTrack;
+                };
+                let snapshot = match self.view {
+                    View::Session => AudioDestinationSnapshot::Session {
+                        scenes: self
+                            .project
+                            .session
+                            .as_ref()
+                            .map(|session| session.scenes.clone())
+                            .unwrap_or_default(),
+                        slots: track
+                            .session_slots
+                            .iter()
+                            .map(|(&scene, clip)| {
+                                (scene, clip.id, clip.start.ticks(), clip.duration.ticks())
+                            })
+                            .collect(),
+                    },
+                    View::Arrangement => AudioDestinationSnapshot::Arrangement {
+                        clips: track
+                            .clips
+                            .iter()
+                            .map(|clip| (clip.id, clip.start.ticks(), clip.duration.ticks()))
+                            .collect(),
+                    },
+                };
+                AudioDropIntent::ExistingTrack { track: track_id, snapshot }
             }
             None => AudioDropIntent::NewTrack,
+        }
+    }
+
+    fn audio_drop_destination_matches(
+        &self,
+        track_id: u64,
+        snapshot: &AudioDestinationSnapshot,
+    ) -> bool {
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+            return false;
+        };
+        if track.kind != TrackKind::Audio {
+            return false;
+        }
+        match snapshot {
+            AudioDestinationSnapshot::Session { scenes, slots } => {
+                self.project
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| &session.scenes == scenes)
+                    && track
+                        .session_slots
+                        .iter()
+                        .map(|(&scene, clip)| {
+                            (scene, clip.id, clip.start.ticks(), clip.duration.ticks())
+                        })
+                        .eq(slots.iter().copied())
+            }
+            AudioDestinationSnapshot::Arrangement { clips } => track
+                .clips
+                .iter()
+                .map(|clip| (clip.id, clip.start.ticks(), clip.duration.ticks()))
+                .eq(clips.iter().copied()),
+        }
+    }
+
+    fn audio_drop_after_import(&mut self, path: &Path) {
+        if self.media.contains_key(path) {
+            self.import_tempo_notice = Some(path.to_path_buf());
+            self.poll_import_tempo();
         }
     }
 
@@ -1335,6 +1466,13 @@ impl Studio {
         });
         let sampler = self.os_drop_sampler_target(ctx);
         let audio = self.os_drop_audio_intent();
+        let midi_tempo_meter = paths
+            .iter()
+            .any(|path| is_midi_path(path))
+            .then(|| MidiTempoMeterSnapshot {
+                tempo_map: self.project.tempo_map.clone(),
+                time_signature: self.project.time_signature,
+            });
         let context = OsDropContext {
             generation: self.factory.previewer.clear_generation,
             drop_seq,
@@ -1343,6 +1481,7 @@ impl Studio {
             pad,
             sampler,
             audio,
+            midi_tempo_meter,
         };
         match self.library.pad_load.drop_classify.submit(paths, context) {
             Ok(()) => ctx.request_repaint(),
@@ -1383,6 +1522,11 @@ impl Studio {
 
     fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
         let generation = result.context.generation;
+        let view = result.context.view;
+        let mut midi_allowed: Option<bool> = None;
+        let mut sampler_allowed: Option<bool> = None;
+        let mut audio_allowed: Option<bool> = None;
+        let mut audio_new_track: Option<u64> = None;
         for (path, is_dir) in result.entries {
             if is_dir {
                 if result.context.over_library {
@@ -1398,19 +1542,48 @@ impl Studio {
                 continue;
             }
             if is_midi_path(&path) {
+                let allowed = if let Some(allowed) = midi_allowed {
+                    allowed
+                } else {
+                    let allowed = result.context.midi_tempo_meter.as_ref().is_none_or(|snapshot| {
+                        self.project.tempo_map == snapshot.tempo_map
+                            && self.project.time_signature == snapshot.time_signature
+                    });
+                    midi_allowed = Some(allowed);
+                    if !allowed {
+                        self.status =
+                            "drop ignored: project tempo or meter changed while classifying".into();
+                    }
+                    allowed
+                };
+                if !allowed {
+                    continue;
+                }
                 let previous_view = self.view;
-                let view_changed = previous_view != result.context.view;
-                self.view = result.context.view;
+                let view_changed = previous_view != view;
+                let next_id_before = self.next_id;
+                self.view = view;
                 self.import_midi_file(&path, None);
+                let imported = self.next_id != next_id_before;
                 self.view = previous_view;
-                if view_changed {
+                if view_changed && imported {
                     self.restart_for_edit();
                 }
                 continue;
             }
             if let Some(target) = &result.context.sampler {
-                if !self.sampler_drop_target_matches(target) {
-                    self.status = "drop ignored: sampler target changed while classifying".into();
+                let allowed = if let Some(allowed) = sampler_allowed {
+                    allowed
+                } else {
+                    let allowed = self.sampler_drop_target_matches(target);
+                    sampler_allowed = Some(allowed);
+                    if !allowed {
+                        self.status =
+                            "drop ignored: sampler target changed while classifying".into();
+                    }
+                    allowed
+                };
+                if !allowed {
                     continue;
                 }
                 if target.zones {
@@ -1458,56 +1631,88 @@ impl Studio {
                 }
                 continue;
             }
-            match result.context.audio {
-                AudioDropIntent::ExistingTrack { track, scene } => {
-                    let track_exists = self
-                        .project
-                        .tracks
-                        .iter()
-                        .find(|candidate| candidate.id == track)
-                        .is_some_and(|candidate| candidate.kind == TrackKind::Audio);
-                    let valid = track_exists
-                        && if result.context.view == View::Session {
-                            scene.is_some_and(|scene| {
-                                self.project
-                                    .session
-                                    .as_ref()
-                                    .is_some_and(|session| session.scenes.contains(&scene))
-                                    && self
-                                        .project
-                                        .tracks
-                                        .iter()
-                                        .find(|candidate| candidate.id == track)
-                                        .is_some_and(|candidate| {
-                                            !candidate.session_slots.contains_key(&scene)
-                                        })
-                            })
-                        } else {
-                            true
-                        };
-                    if !valid {
-                        if result.context.view == View::Session && scene.is_none() {
-                            self.error = Some("add an empty scene to import this clip".into());
+            match &result.context.audio {
+                AudioDropIntent::ExistingTrack { track, snapshot } => {
+                    let track = *track;
+                    let allowed = if let Some(allowed) = audio_allowed {
+                        allowed
+                    } else {
+                        let allowed = self.audio_drop_destination_matches(track, snapshot);
+                        audio_allowed = Some(allowed);
+                        if !allowed {
+                            self.status =
+                                "drop ignored: audio destination changed while classifying".into();
                         }
-                        self.status = "drop ignored: audio destination changed while classifying".into();
+                        allowed
+                    };
+                    if !allowed {
                         continue;
                     }
                     let previous_view = self.view;
-                    let view_changed = previous_view != result.context.view;
-                    self.view = result.context.view;
-                    self.import_audio_cell(track, scene, path);
+                    let view_changed = previous_view != view;
+                    self.view = view;
+                    let imported = if view == View::Session {
+                        match self.first_empty_scene(track) {
+                            Some(scene) => {
+                                let next_id_before = self.next_id;
+                                self.import_audio_cell(track, Some(scene), path.clone());
+                                self.next_id != next_id_before
+                            }
+                            None => {
+                                self.error = Some("add an empty scene to import this clip".into());
+                                false
+                            }
+                        }
+                    } else {
+                        let next_id_before = self.next_id;
+                        self.import_audio_cell(track, None, path.clone());
+                        self.next_id != next_id_before
+                    };
+                    self.audio_drop_after_import(&path);
                     self.view = previous_view;
-                    if view_changed {
+                    if view_changed && imported {
                         self.restart_for_edit();
                     }
                 }
                 AudioDropIntent::NewTrack => {
                     let previous_view = self.view;
-                    let view_changed = previous_view != result.context.view;
-                    self.view = result.context.view;
-                    self.add_audio(path);
+                    let view_changed = previous_view != view;
+                    self.view = view;
+                    let next_id_before = self.next_id;
+                    let imported = if let Some(track) = audio_new_track {
+                        if view == View::Session {
+                            match self.first_empty_scene(track) {
+                                Some(scene) => {
+                                    self.import_audio_cell(track, Some(scene), path.clone());
+                                    self.next_id != next_id_before
+                                }
+                                None => {
+                                    self.error =
+                                        Some("add an empty scene to import this clip".into());
+                                    false
+                                }
+                            }
+                        } else {
+                            self.import_audio_cell(track, None, path.clone());
+                            self.next_id != next_id_before
+                        }
+                    } else {
+                        self.add_audio(path.clone());
+                        let imported = self.next_id != next_id_before;
+                        if imported
+                            && let Some(track) = self.selected_track.filter(|id| {
+                                self.project.tracks.iter().any(|candidate| {
+                                    candidate.id == *id && candidate.kind == TrackKind::Audio
+                                })
+                            })
+                        {
+                            audio_new_track = Some(track);
+                        }
+                        imported
+                    };
+                    self.audio_drop_after_import(&path);
                     self.view = previous_view;
-                    if view_changed {
+                    if view_changed && imported {
                         self.restart_for_edit();
                     }
                 }
@@ -1727,6 +1932,92 @@ mod library_dnd_tests {
         studio.library.pad_load.drop_classify.receiver = Some(result_rx);
         studio.library.pad_load.drop_classify.outstanding = 0;
         (entered_rx, release_tx)
+    }
+
+    fn wait_drop_classifier_idle(studio: &mut Studio, ctx: &egui::Context) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            studio.poll_factory(ctx);
+            if studio.library.pad_load.drop_classify.outstanding == 0 {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "classifier result did not arrive");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn release_blocked_classifier_batch(
+        entered_rx: &std::sync::mpsc::Receiver<PathBuf>,
+        release_tx: &std::sync::mpsc::Sender<()>,
+        paths: &[PathBuf],
+    ) {
+        for path in paths {
+            assert_eq!(
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("blocked classifier entry"),
+                *path
+            );
+            release_tx.send(()).unwrap();
+        }
+    }
+
+    fn sampler_drop_studio() -> (Studio, u64) {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.kind == TrackKind::Midi)
+            .unwrap()
+            .id;
+        studio.selected_track = Some(track_id);
+        studio.load_native_device(Some(track_id), SAMPLER_BANK);
+        studio.detail = Detail::Channel;
+        studio.sampler_ui.drop_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.sampler_ui.zone_rect = Some(Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(80.0, 40.0)));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        (studio, track_id)
+    }
+
+    fn sampler_zones(studio: &Studio, track_id: u64) -> Vec<SampleRef> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .map(|sampler| sampler.zones.iter().map(|zone| zone.sample.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    fn audio_drop_studio(view: View, with_track: bool) -> (Studio, Option<u64>) {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("audio batch", Tempo::from_bpm(120.0).unwrap());
+        studio.selected_track = None;
+        studio.project.tracks.clear();
+        let track = if with_track {
+            studio.add_audio_track();
+            studio.selected_track
+        } else {
+            None
+        };
+        studio.selected_track = track;
+        studio.view = view;
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        (studio, track)
+    }
+
+    fn clip_sources(track: &Track) -> Vec<PathBuf> {
+        track
+            .clips
+            .iter()
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Audio(audio) => Some(audio.source.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -3207,7 +3498,7 @@ mod library_dnd_tests {
             Some(y_ref.clone())
         );
         release_tx.send(()).unwrap();
-        studio.poll_factory(&ctx);
+        wait_drop_classifier_idle(&mut studio, &ctx);
         assert!(
             studio.library.pad_load.pending.is_some(),
             "older drop must not cancel the newer pending pad request"
@@ -3423,13 +3714,11 @@ mod library_dnd_tests {
         release_tx.send(()).unwrap();
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
         release_tx.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
         let old_pad_one = pad_sample(&studio, track, 1);
-        // Both classifier results are now queued; one poll drains them in
-        // FIFO order. Pad loads remain globally latest-pending: the later pad
-        // B request supersedes the earlier pad A request.
-        studio.poll_factory(&ctx);
-        assert_eq!(studio.library.pad_load.drop_classify.outstanding, 0);
+        // Both classifier results are processed while the pad worker stays
+        // blocked; FIFO routing reaches A then B and the later pad request
+        // owns the single pending slot without any timing assumption.
+        wait_drop_classifier_idle(&mut studio, &ctx);
         pad_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
             studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
@@ -3501,6 +3790,474 @@ mod library_dnd_tests {
         exited_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("detached classifier exits after metadata returns");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_os_midi_drop_rejects_later_tempo_or_meter_edit() {
+        let ctx = eg_test_context();
+        let source = Studio::with_sample_rate(48_000);
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-460-midi-intent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let midi = dir.join("drop.mid");
+        fs::write(&midi, bytes).unwrap();
+        for (edit_tempo, edit_meter) in [(true, false), (false, true)] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("midi intent", Tempo::from_bpm(120.0).unwrap());
+            studio.selected_track = None;
+            studio.project.tracks.clear();
+            studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![midi.clone()]));
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
+            if edit_tempo {
+                studio.project.tempo_map =
+                    daw_core::TempoMap::new(Tempo::from_bpm(90.0).unwrap());
+            }
+            if edit_meter {
+                studio.project.time_signature = TimeSignature::new(3, 4).unwrap();
+            }
+            let after_edit = studio.project.clone();
+            release_tx.send(()).unwrap();
+            pump_os_drop(&mut studio, &ctx, os_drop_idle);
+            assert_eq!(
+                studio.project, after_edit,
+                "midi drop must not overwrite a later tempo/meter edit"
+            );
+            assert!(studio.project.tracks.is_empty());
+            assert!(
+                studio.status.contains("project tempo or meter changed while classifying"),
+                "{}",
+                studio.status
+            );
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_os_midi_batch_imports_both_files() {
+        let ctx = eg_test_context();
+        let source = Studio::with_sample_rate(48_000);
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
+        let dir = std::env::temp_dir().join(format!("rusty-460-midi-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("one.mid");
+        let second = dir.join("two.mid");
+        fs::write(&first, &bytes).unwrap();
+        fs::write(&second, &bytes).unwrap();
+        let mut counter = Studio::with_sample_rate(48_000);
+        counter.project = Project::new("count", Tempo::from_bpm(120.0).unwrap());
+        counter.selected_track = None;
+        counter.project.tracks.clear();
+        counter.import_midi_file(&first, None);
+        let per_file = counter.project.tracks.len();
+        assert!(per_file > 0);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("midi batch", Tempo::from_bpm(120.0).unwrap());
+        studio.selected_track = None;
+        studio.project.tracks.clear();
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio.project.tracks.len() == per_file * 2 && os_drop_idle(studio)
+        });
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.tracks.len(), per_file * 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_os_audio_batch_imports_two_files_for_session_arrangement_and_new_track() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-audio-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        write_test_wav(&first, 2_400, 48_000);
+        write_test_wav(&second, 2_400, 48_000);
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+
+        // Existing Session lane: the batch fills two different empty scenes.
+        let (mut studio, track) = audio_drop_studio(View::Session, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .is_some_and(|candidate| candidate.session_slots.len() == 2)
+        });
+        let track_ref = studio.project.tracks.iter().find(|t| t.id == track).unwrap();
+        let mut scenes: Vec<u64> = track_ref.session_slots.keys().copied().collect();
+        scenes.sort();
+        scenes.dedup();
+        assert_eq!(scenes.len(), 2, "two files use two distinct Session scenes");
+        let mut sources: Vec<PathBuf> = track_ref
+            .session_slots
+            .values()
+            .map(|clip| match &clip.kind {
+                ClipKind::Audio(audio) => audio.source.clone(),
+                _ => panic!("audio session clip expected"),
+            })
+            .collect();
+        sources.sort();
+        assert_eq!(sources, expected);
+        assert!(studio.view == View::Session);
+
+        // Existing Arrangement lane: the batch appends both clips.
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .is_some_and(|candidate| candidate.clips.len() == 2)
+        });
+        let track_ref = studio.project.tracks.iter().find(|t| t.id == track).unwrap();
+        let mut sources = clip_sources(track_ref);
+        sources.sort();
+        assert_eq!(sources, expected);
+
+        // New-track route: two files make one new audio track with two clips.
+        let (mut studio, _) = audio_drop_studio(View::Arrangement, false);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio.project.tracks.len() == 1
+                && studio.project.tracks[0].clips.len() == 2
+        });
+        let mut sources = clip_sources(&studio.project.tracks[0]);
+        sources.sort();
+        assert_eq!(sources, expected);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_os_audio_batch_rejects_external_destination_edits() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-audio-batch-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        let external = dir.join("external.wav");
+        write_test_wav(&first, 2_400, 48_000);
+        write_test_wav(&second, 2_400, 48_000);
+        write_test_wav(&external, 2_400, 48_000);
+
+        // Session external edit fills a slot while the batch is classifying.
+        let (mut studio, track) = audio_drop_studio(View::Session, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        studio.import_audio_cell(track, Some(1), external.clone());
+        let after_external = studio.project.clone();
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_external, "external Session edit rejects the older batch");
+        assert!(studio.status.contains("audio destination changed while classifying"), "{}", studio.status);
+
+        // Arrangement external edit appends a clip while the batch is classifying.
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        studio.import_audio_cell(track, None, external.clone());
+        let after_external = studio.project.clone();
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_external, "external Arrangement edit rejects the older batch");
+        assert!(studio.status.contains("audio destination changed while classifying"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_os_sampler_zone_batch_adds_two_zones_and_rejects_external_edit() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-sampler-batch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("zone-a.wav");
+        let second = dir.join("zone-b.wav");
+        write_test_wav(&first, 48_000, 48_000);
+        write_test_wav(&second, 48_000, 48_000);
+
+        let (mut studio, track) = sampler_drop_studio();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first.clone(), second.clone()]);
+        pump_os_drop(&mut studio, &ctx, |studio| sampler_zones(studio, track).len() == 2);
+        let zones = sampler_zones(&studio, track);
+        assert!(zones.contains(&SampleRef::File { path: first.clone() }), "{zones:?}");
+        assert!(zones.contains(&SampleRef::File { path: second.clone() }), "{zones:?}");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+
+        let (mut studio, track) = sampler_drop_studio();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![first.clone(), second.clone()]));
+        let external = SampleRef::File { path: dir.join("external.wav") };
+        studio.edit_sampler(track, true, |state| state.sample = Some(external.clone()));
+        let after_edit = studio.project.clone();
+        release_blocked_classifier_batch(&entered_rx, &release_tx, &[first, second]);
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_edit, "external sampler edit rejects the older zone batch");
+        assert!(studio.status.contains("sampler target changed while classifying"), "{}", studio.status);
+        assert!(sampler_zones(&studio, track).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delayed_audio_import_restores_tempo_notice() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-audio-notice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("notice.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            studio.poll_os_drop_route(&ctx);
+            if studio.library.pad_load.drop_classify.outstanding == 0 {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "classifier result missing");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(clip_sources(studio.project.tracks.iter().find(|t| t.id == track).unwrap()).len(), 1);
+        assert_eq!(
+            studio.import_tempo_notice,
+            Some(wav.clone()),
+            "ordinary audio import tempo notice is restored"
+        );
+        assert!(studio.media.contains_key(&wav));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_cross_view_audio_and_midi_imports_restore_view_without_mutation() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-cross-view-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad_wav = dir.join("bad.wav");
+        fs::write(&bad_wav, b"not wave data").unwrap();
+        let bad_mid = dir.join("bad.mid");
+        fs::write(&bad_mid, b"not midi data").unwrap();
+
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let before = studio.project.clone();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![bad_wav.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), bad_wav);
+        studio.view = View::Session;
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert!(studio.view == View::Session);
+        assert_eq!(studio.project, before);
+        assert!(studio.error.is_some(), "failed audio decode reports an error");
+        assert!(clip_sources(studio.project.tracks.iter().find(|t| t.id == track).unwrap()).is_empty());
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("midi fail", Tempo::from_bpm(120.0).unwrap());
+        studio.selected_track = None;
+        studio.project.tracks.clear();
+        studio.view = View::Arrangement;
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let before = studio.project.clone();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![bad_mid.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), bad_mid);
+        studio.view = View::Session;
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert!(studio.view == View::Session);
+        assert_eq!(studio.project, before);
+        assert!(studio.error.as_deref().is_some_and(|error| error.contains("midi import failed")));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_pad_drops_newest_wins_when_earlier_is_still_pending() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("same-pad-pending");
+        let a = dir.join("drop-a.wav");
+        let b = dir.join("drop-b.wav");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        let (pad_worker, _pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![a.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![b.clone()]));
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        let b_ref = SampleRef::File { path: b.clone() };
+        assert_eq!(
+            studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+            Some(b_ref.clone()),
+            "newest same-pad intent owns the pending slot"
+        );
+        pad_release_tx.send(()).unwrap();
+        pad_release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(b_ref.clone())
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(b_ref), "newest B wins");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_pad_drops_newest_wins_after_earlier_commit_and_preserves_manual_edit() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("same-pad-commit");
+        let a = dir.join("drop-a.wav");
+        let b = dir.join("drop-b.wav");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![a.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![b.clone()]));
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        let a_ref = SampleRef::File { path: a.clone() };
+        let b_ref = SampleRef::File { path: b.clone() };
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(a_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(b_ref.clone()) && os_drop_idle(studio)
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(b_ref), "newest B wins after earlier A commit");
+        let _ = fs::remove_dir_all(dir);
+
+        // A later manual edit after A's commit must block B's stale drop.
+        let (mut studio, track, dir) = drum_rack_studio("same-pad-manual");
+        let a = dir.join("drop-a.wav");
+        let b = dir.join("drop-b.wav");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![a.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![b.clone()]));
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        let a_ref = SampleRef::File { path: a };
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(a_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        let manual = SampleRef::File { path: dir.join("manual-edit.wav") };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(manual.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        let after_manual = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_manual, "stale B must not overwrite the manual edit");
+        assert_eq!(pad_sample(&studio, track, 3), Some(manual));
+        assert!(!studio.soundfont_rebuild_pending);
+        assert!(studio.status.contains("pad target changed while classifying"), "{}", studio.status);
         let _ = fs::remove_dir_all(dir);
     }
 }
