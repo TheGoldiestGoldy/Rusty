@@ -318,18 +318,41 @@ impl RealtimePluginRunner {
         // drains the events already staged and the next block retries the snapshot first.
         let panic_still_pending = plugin.flush_pending_midi_panic_for_callback().is_err();
         if !panic_still_pending {
+            let mut ring_blocked = false;
             if let Some(deferred) = self.deferred_command.take() {
                 if plugin.generation() == deferred.generation {
+                    let deferred_is_panic = matches!(&deferred.command, RtCommand::Panic);
                     match apply_rt_command(plugin, &deferred.command) {
                         Ok(()) => {}
-                        Err(Error::InputQueueRejected) => {
-                            self.deferred_command = Some(deferred);
+                        Err(Error::MidiPanicPending { .. }) => {
+                            if !deferred_is_panic {
+                                self.deferred_command = Some(deferred);
+                            }
+                            ring_blocked = true;
                         }
-                        Err(_) => {}
+                        Err(Error::InputQueueRejected) if deferred_is_panic => {
+                            // Obligations captured/retained inside the processor; dropping the
+                            // deferred command avoids duplicate snapshot replay while the
+                            // pending callback gate keeps younger controls queued.
+                            ring_blocked = true;
+                        }
+                        Err(Error::MidiPanicBacklogFull) if deferred_is_panic => {
+                            self.deferred_command = Some(deferred);
+                            ring_blocked = true;
+                        }
+                        Err(Error::InputQueueRejected | Error::MidiPanicBacklogFull) => {
+                            self.deferred_command = Some(deferred);
+                            ring_blocked = true;
+                        }
+                        Err(_) => {
+                            if plugin.has_pending_midi_panic() {
+                                ring_blocked = true;
+                            }
+                        }
                     }
                 }
             }
-            if self.deferred_command.is_none() {
+            if !ring_blocked && self.deferred_command.is_none() {
                 let budget = self.rx.buffer().capacity();
                 for _ in 0..budget {
                     let Ok(command) = self.rx.pop() else {
@@ -341,6 +364,13 @@ impl RealtimePluginRunner {
                         Ok(()) => {}
                         Err(Error::MidiPanicPending { .. }) => break,
                         Err(Error::InputQueueRejected) if is_panic => break,
+                        Err(Error::MidiPanicBacklogFull) if is_panic => {
+                            self.deferred_command = Some(DeferredRtCommand {
+                                command,
+                                generation,
+                            });
+                            break;
+                        }
                         Err(Error::InputQueueRejected) => {
                             self.deferred_command = Some(DeferredRtCommand {
                                 command,
@@ -351,6 +381,11 @@ impl RealtimePluginRunner {
                         Err(_) => {
                             // Crash/timeout are fatal (the helper exchange kills or latches the
                             // helper) and are dropped rather than retried across generations.
+                            // Preserve pending-panic priority if the command left an
+                            // authoritative obligation retained before younger controls drain.
+                            if plugin.has_pending_midi_panic() {
+                                break;
+                            }
                         }
                     }
                 }

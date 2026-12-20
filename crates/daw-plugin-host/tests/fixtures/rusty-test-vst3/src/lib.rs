@@ -93,7 +93,17 @@ fn fixture_midi2_fallback_overbound(mode: &str, direction: BusDirections) -> boo
     (mode == "input-overbound" && input) || (mode == "output-overbound" && !input)
 }
 
-fn fixture_midi_mapping2_count(direction: BusDirections) -> u32 {
+fn fixture_panic_batch_mode() -> bool {
+    std::env::var_os("RUSTY_VST3_TEST_PANIC_BATCHES").is_some()
+}
+
+fn fixture_midi_mapping2_count(direction: BusDirections, panic_batch_phase: u32) -> u32 {
+    if fixture_panic_batch_mode() {
+        if direction != BusDirections_::kInput as BusDirections {
+            return 0;
+        }
+        return if panic_batch_phase == 0 { 3000 } else { 1500 };
+    }
     if fixture_midi2_full() {
         return MIDI2_FULL_COUNT as u32;
     }
@@ -125,12 +135,13 @@ fn fixture_midi_mapping2_count(direction: BusDirections) -> u32 {
 unsafe fn fixture_midi_mapping2(
     direction: BusDirections,
     list: *const Midi1ControllerParamIDAssignmentList,
+    panic_batch_phase: u32,
 ) -> tresult {
     if list.is_null() {
         return kInvalidArgument;
     }
     let list = unsafe { &*list };
-    let expected = fixture_midi_mapping2_count(direction) as usize;
+    let expected = fixture_midi_mapping2_count(direction, panic_batch_phase) as usize;
     if list.count as usize != expected || (expected > 0 && list.map.is_null()) {
         return kInvalidArgument;
     }
@@ -138,6 +149,18 @@ unsafe fn fixture_midi_mapping2(
         return kResultOk;
     }
     let out = unsafe { slice::from_raw_parts_mut(list.map, expected) };
+    if fixture_panic_batch_mode() {
+        let base = if panic_batch_phase == 0 { 10_000 } else { 20_000 };
+        for (index, entry) in out.iter_mut().enumerate() {
+            *entry = Midi1ControllerParamIDAssignment {
+                pId: base + index as u32,
+                busIndex: 0,
+                channel: 0,
+                controller: 123,
+            };
+        }
+        return kResultOk;
+    }
     if fixture_midi2_full() {
         if direction == BusDirections_::kInput as BusDirections {
             for (index, entry) in out.iter_mut().enumerate() {
@@ -419,6 +442,7 @@ impl Class for GainProcessor {
         IEditController,
         IMidiMapping,
         IMidiMapping2,
+        IMidiLearn,
     );
 }
 
@@ -971,10 +995,12 @@ struct GainController {
     gain: Rc<Cell<f64>>,
     handler: RefCell<Option<ComPtr<IComponentHandler>>>,
     dynamic_latency: bool,
+    panic_batch_mode: bool,
+    panic_batch_phase: Cell<u32>,
 }
 
 impl Class for GainController {
-    type Interfaces = (IEditController, IMidiMapping, IMidiMapping2);
+    type Interfaces = (IEditController, IMidiMapping, IMidiMapping2, IMidiLearn);
 }
 
 impl IMidiMappingTrait for GainController {
@@ -1003,7 +1029,7 @@ impl IMidiMapping2Trait for GainController {
     }
 
     unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
-        fixture_midi_mapping2_count(direction)
+        fixture_midi_mapping2_count(direction, self.panic_batch_phase.get())
     }
 
     unsafe fn getMidi1ControllerAssignments(
@@ -1011,7 +1037,29 @@ impl IMidiMapping2Trait for GainController {
         direction: BusDirections,
         list: *const Midi1ControllerParamIDAssignmentList,
     ) -> tresult {
-        unsafe { fixture_midi_mapping2(direction, list) }
+        unsafe { fixture_midi_mapping2(direction, list, self.panic_batch_phase.get()) }
+    }
+}
+
+impl IMidiLearnTrait for GainController {
+    unsafe fn onLiveMIDIControllerInput(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_cc: CtrlNumber,
+    ) -> tresult {
+        if self.panic_batch_mode
+            && bus_index == 0
+            && channel == 0
+            && midi_cc as u32 == 123
+            && self.panic_batch_phase.get() == 0
+        {
+            self.panic_batch_phase.set(1);
+            if let Some(handler) = self.handler.borrow().as_ref() {
+                return handler.restartComponent(RestartFlags_::kMidiCCAssignmentChanged);
+            }
+        }
+        kResultFalse
     }
 }
 
@@ -1043,7 +1091,7 @@ impl IMidiMapping2Trait for GainProcessor {
     }
 
     unsafe fn getNumMidi1ControllerAssignments(&self, direction: BusDirections) -> uint32 {
-        fixture_midi_mapping2_count(direction)
+        fixture_midi_mapping2_count(direction, self.controller.panic_batch_phase.get())
     }
 
     unsafe fn getMidi1ControllerAssignments(
@@ -1051,7 +1099,30 @@ impl IMidiMapping2Trait for GainProcessor {
         direction: BusDirections,
         list: *const Midi1ControllerParamIDAssignmentList,
     ) -> tresult {
-        unsafe { fixture_midi_mapping2(direction, list) }
+        unsafe { fixture_midi_mapping2(direction, list, self.controller.panic_batch_phase.get()) }
+    }
+}
+
+#[cfg(feature = "single-component")]
+impl IMidiLearnTrait for GainProcessor {
+    unsafe fn onLiveMIDIControllerInput(
+        &self,
+        bus_index: int32,
+        channel: int16,
+        midi_cc: CtrlNumber,
+    ) -> tresult {
+        if self.controller.panic_batch_mode
+            && bus_index == 0
+            && channel == 0
+            && midi_cc as u32 == 123
+            && self.controller.panic_batch_phase.get() == 0
+        {
+            self.controller.panic_batch_phase.set(1);
+            if let Some(handler) = self.controller.handler.borrow().as_ref() {
+                return handler.restartComponent(RestartFlags_::kMidiCCAssignmentChanged);
+            }
+        }
+        kResultFalse
     }
 }
 
@@ -1063,6 +1134,8 @@ impl GainController {
             gain: Rc::new(Cell::new(1.0)),
             handler: RefCell::new(None),
             dynamic_latency: std::env::var_os("RUSTY_VST3_TEST_LATENCY").is_some(),
+            panic_batch_mode: fixture_panic_batch_mode(),
+            panic_batch_phase: Cell::new(0),
         }
     }
 }

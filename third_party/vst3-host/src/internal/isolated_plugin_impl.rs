@@ -231,11 +231,42 @@ impl IsolatedPluginImpl {
         if note_scoped {
             match &result {
                 Ok(()) => self.pending_panic_flush = false,
-                Err(Error::MidiPanicPending { .. }) => self.pending_panic_flush = true,
+                Err(Error::MidiPanicPending { .. } | Error::MidiPanicBacklogFull) => {
+                    self.pending_panic_flush = true;
+                }
                 Err(_) => {}
             }
         }
         result
+    }
+
+    /// Decode a panic or priority-flush outcome, preferring the helper's structured authoritative
+    /// pending latch when present and preserving the prior latch for bare legacy permanent errors.
+    fn map_midi_panic_response(&mut self, response: HostResponse, what: &str) -> Result<()> {
+        match response {
+            HostResponse::MidiPanicError {
+                response,
+                pending_midi_panic,
+            } => {
+                self.pending_panic_flush = pending_midi_panic;
+                Self::map_success(*response, what)
+            }
+            other => {
+                let result = Self::map_success(other, what);
+                match &result {
+                    Ok(()) => self.pending_panic_flush = false,
+                    Err(
+                        Error::MidiPanicPending { .. }
+                        | Error::InputQueueRejected
+                        | Error::MidiPanicBacklogFull,
+                    ) => {
+                        self.pending_panic_flush = true;
+                    }
+                    Err(_) => {}
+                }
+                result
+            }
+        }
     }
 
     /// Map a command response to `Result`, preserving the typed allocation-free queue errors
@@ -253,6 +284,7 @@ impl IsolatedPluginImpl {
             }),
             HostResponse::InputQueueRejected => Err(Error::InputQueueRejected),
             HostResponse::MappingBatchTooLarge => Err(Error::MappingBatchTooLarge),
+            HostResponse::MidiPanicBacklogFull => Err(Error::MidiPanicBacklogFull),
             HostResponse::MidiVoiceLimitExceeded => Err(Error::MidiVoiceLimitExceeded),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
@@ -693,24 +725,24 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        let result = self.expect_success_once(HostCommand::MidiPanic, "MidiPanic");
-        self.pending_panic_flush = matches!(
-            result,
-            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
-        );
-        result
+        let response = match self.send_command_once(HostCommand::MidiPanic) {
+            Ok(response) => response,
+            Err(error) => {
+                // A dead/latched helper cannot retain a snapshot; match the prior callback behavior
+                // by allowing the next control pass to drain the ring.
+                self.pending_panic_flush = false;
+                return Err(error);
+            }
+        };
+        self.map_midi_panic_response(response, "MidiPanic")
     }
 
     fn flush_pending_midi_panic(&mut self) -> Result<()> {
         if !self.pending_panic_flush {
             return Ok(());
         }
-        let result =
-            self.expect_success_once(HostCommand::FlushPendingMidiPanic, "FlushPendingMidiPanic");
-        if result.is_ok() {
-            self.pending_panic_flush = false;
-        }
-        result
+        let response = self.send_command_once(HostCommand::FlushPendingMidiPanic)?;
+        self.map_midi_panic_response(response, "FlushPendingMidiPanic")
     }
 
     fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
@@ -1406,7 +1438,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
-                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":4,\"capabilities\":3}}}}' ;;\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                     "{cases}",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
@@ -2007,4 +2039,66 @@ mod tests {
             let _ = std::fs::remove_file(&state);
         }
     }
+
+    #[test]
+    fn wrapped_midi_panic_errors_carry_transient_backlog_and_pending_latch() {
+        let marker = std::env::temp_dir().join(format!(
+            "vst3_iso_wrapped_backlog_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let cases = format!(
+            "    *MidiPanic*) if [ ! -f '{marker}' ]; then touch '{marker}'; printf '%s\\n' '{{\"MidiPanicError\":{{\"response\":\"MappingBatchTooLarge\",\"pending_midi_panic\":true}}}}'; else printf '%s\\n' '{{\"MidiPanicError\":{{\"response\":\"MidiPanicBacklogFull\",\"pending_midi_panic\":true}}}}'; fi ;;\n",
+            marker = marker.display()
+        );
+        let fake = FakeHelper::with_cases("wrapped_panic_backlog", &cases);
+        let mut plugin = isolated(&fake);
+        let first = plugin.midi_panic().expect_err("permanent batch error");
+        assert!(matches!(first, Error::MappingBatchTooLarge));
+        assert!(
+            plugin.pending_panic_flush,
+            "wrapped pending latch must remain set after permanent batch error"
+        );
+        let second = plugin.midi_panic().expect_err("transient backlog error");
+        assert!(matches!(second, Error::MidiPanicBacklogFull));
+        assert!(plugin.pending_panic_flush);
+        assert!(plugin.flush_pending_midi_panic_for_callback().is_err());
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn bare_permanent_panic_error_preserves_prior_latch_and_wrapped_false_clears_it() {
+        let fake = FakeHelper::with_cases(
+            "bare_latch",
+            "    *MidiPanic*) printf '%s\\n' '\"MappingBatchTooLarge\"' ;;\n",
+        );
+        let mut plugin = isolated(&fake);
+        plugin.pending_panic_flush = true;
+        let result = plugin.midi_panic();
+        assert!(
+            matches!(&result, Err(Error::MappingBatchTooLarge)),
+            "unexpected bare panic result: {result:?}"
+        );
+        assert!(
+            plugin.pending_panic_flush,
+            "bare legacy permanent error must preserve the prior latch"
+        );
+
+        let clear = FakeHelper::with_cases(
+            "wrapped_latch_clear",
+            "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicError\":{\"response\":\"MappingBatchTooLarge\",\"pending_midi_panic\":false}}' ;;\n",
+        );
+        let mut plugin = isolated(&clear);
+        plugin.pending_panic_flush = true;
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MappingBatchTooLarge)
+        ));
+        assert!(
+            !plugin.pending_panic_flush,
+            "authoritative wrapped false must clear the latch"
+        );
+    }
+
 }

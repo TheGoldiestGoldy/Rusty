@@ -191,10 +191,23 @@ fn err(prefix: &str, error: Error) -> HostResponse {
         },
         Error::InputQueueRejected => HostResponse::InputQueueRejected,
         Error::MappingBatchTooLarge => HostResponse::MappingBatchTooLarge,
+        Error::MidiPanicBacklogFull => HostResponse::MidiPanicBacklogFull,
         Error::MidiVoiceLimitExceeded => HostResponse::MidiVoiceLimitExceeded,
         error => HostResponse::Error {
             message: format!("{prefix}: {error}"),
         },
+    }
+}
+
+/// Wrap a MIDI panic or flush failure with the helper's authoritative pending-panic latch.
+fn panic_error_response(
+    plugin: &Plugin,
+    prefix: &str,
+    error: Error,
+) -> HostResponse {
+    HostResponse::MidiPanicError {
+        response: Box::new(err(prefix, error)),
+        pending_midi_panic: plugin.has_pending_midi_panic(),
     }
 }
 
@@ -482,14 +495,14 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
             Ok(()) => HostResponse::Success {
                 message: "MIDI panic queued".to_string(),
             },
-            Err(e) => err("MidiPanic", e),
+            Err(e) => panic_error_response(p, "MidiPanic", e),
         }),
         HostCommand::FlushPendingMidiPanic => {
             with(plugin, |p| match p.flush_pending_midi_panic() {
                 Ok(()) => HostResponse::Success {
                     message: "pending MIDI panic flushed".to_string(),
                 },
-                Err(e) => err("FlushPendingMidiPanic", e),
+                Err(e) => panic_error_response(p, "FlushPendingMidiPanic", e),
             })
         }
         HostCommand::SetBusActive {
@@ -1122,6 +1135,10 @@ mod tests {
         assert!(matches!(
             err("NoteOn", Error::MidiVoiceLimitExceeded),
             HostResponse::MidiVoiceLimitExceeded
+        ));
+        assert!(matches!(
+            err("MidiPanic", Error::MidiPanicBacklogFull),
+            HostResponse::MidiPanicBacklogFull
         ));
         match err("MidiPanic", Error::Other("legacy detail".into())) {
             HostResponse::Error { message } => {

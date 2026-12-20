@@ -87,6 +87,12 @@ pub enum Error {
     #[error("VST3 mapped MIDI controller batch exceeds the bounded staging capacity")]
     MappingBatchTooLarge,
 
+    /// The bounded queue of older mapped panic-controller reset batches is temporarily full.
+    /// Existing batches remain retained; the panic command is transient and must be retried
+    /// before younger controls instead of being dropped.
+    #[error("VST3 mapped MIDI panic controller backlog is temporarily full")]
+    MidiPanicBacklogFull,
+
     /// A note admission would exceed the bounded set of voices that can be released by one
     /// deferred panic snapshot. The command is permanently unadmittable at this point; callbacks
     /// drop it and continue the ring instead of deferring forever.

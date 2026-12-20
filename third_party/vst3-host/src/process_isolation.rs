@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 /// This version requires a [`HostCommand::Hello`] / [`HostResponse::Hello`] negotiation before any
 /// plugin command, and both peers reject unknown peers deterministically. Version 3 added the
 /// typed permanent-batch and voice-limit responses so a version-2 peer cannot accept a newer
-/// helper and then fail to decode one of those error replies.
-pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 3;
+/// helper and then fail to decode one of those error replies. Version 4 added structured panic
+/// outcomes carrying the helper's authoritative pending latch and the transient panic-backlog
+/// response, so older peers reject rather than misdecode those replies.
+pub const PROCESS_ISOLATION_PROTOCOL_VERSION: u32 = 4;
 
 /// Helper supports typed `MidiPanicPending` / `InputQueueRejected` replies.
 pub const PROCESS_ISOLATION_CAP_TYPED_QUEUE_ERRORS: u32 = 1 << 0;
@@ -920,6 +922,17 @@ pub enum HostResponse {
     InputQueueRejected,
     /// A mapped MIDI controller batch is permanently larger than bounded staging capacity.
     MappingBatchTooLarge,
+    /// The bounded mapped-panic controller backlog is temporarily full; older reset batches
+    /// remain retained and the panic command should be retried.
+    MidiPanicBacklogFull,
+    /// Structured MIDI panic or priority-flush outcome carrying the helper's authoritative
+    /// pending latch alongside the typed inner response.
+    MidiPanicError {
+        /// Typed response produced for the panic or flush operation.
+        response: Box<HostResponse>,
+        /// Whether the helper still retains a deferred MIDI panic obligation.
+        pending_midi_panic: bool,
+    },
     /// A note admission exceeds the bounded panic-release voice capacity.
     MidiVoiceLimitExceeded,
     /// Plugin crashed
@@ -2998,7 +3011,7 @@ mod wire_tests {
                 "#!/bin/sh\n\
                  while IFS= read -r line; do\n\
                  \x20 case \"$line\" in\n\
-                 \x20   *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":3,\"capabilities\":3}}}}' ;;\n\
+                 \x20   *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":4,\"capabilities\":3}}}}' ;;\n\
                  \x20   *LoadPlugin*)\n\
                  \x20     n=$(cat '{attempts}' 2>/dev/null || echo 0)\n\
                  \x20     n=$((n+1))\n\
@@ -3204,8 +3217,13 @@ mod wire_tests {
                 "version",
             ),
             (
+                "version_v3",
+                r#"{"Hello":{"protocol_version":3,"capabilities":3}}"#,
+                "version",
+            ),
+            (
                 "capabilities",
-                r#"{"Hello":{"protocol_version":3,"capabilities":1}}"#,
+                r#"{"Hello":{"protocol_version":4,"capabilities":1}}"#,
                 "capabilities",
             ),
         ] {
@@ -3227,7 +3245,7 @@ mod wire_tests {
     fn matched_helper_handshake_succeeds_before_commands() {
         let (dir, script, log) = write_handshake_script(
             "matched",
-            r#"{"Hello":{"protocol_version":3,"capabilities":3}}"#,
+            r#"{"Hello":{"protocol_version":4,"capabilities":3}}"#,
         );
         let mut process = PluginHostProcess::new(Some(script), Duration::from_secs(5))
             .expect("matched helper must negotiate");
@@ -3308,6 +3326,7 @@ mod wire_tests {
             },
             HostResponse::InputQueueRejected,
             HostResponse::MappingBatchTooLarge,
+            HostResponse::MidiPanicBacklogFull,
             HostResponse::MidiVoiceLimitExceeded,
         ] {
             let json = serde_json::to_string(&response).expect("serialize typed response");
@@ -3318,9 +3337,27 @@ mod wire_tests {
                 } => assert_eq!((required, available), (2050, 1096)),
                 HostResponse::InputQueueRejected => {}
                 HostResponse::MappingBatchTooLarge => {}
+                HostResponse::MidiPanicBacklogFull => {}
                 HostResponse::MidiVoiceLimitExceeded => {}
                 other => panic!("typed queue response changed variant: {other:?}"),
             }
+        }
+
+        let wrapped = HostResponse::MidiPanicError {
+            response: Box::new(HostResponse::MidiPanicBacklogFull),
+            pending_midi_panic: true,
+        };
+        let json = serde_json::to_string(&wrapped).expect("serialize wrapped panic response");
+        assert!(json.contains("pending_midi_panic"));
+        match serde_json::from_str::<HostResponse>(&json).expect("deserialize wrapped response") {
+            HostResponse::MidiPanicError {
+                response,
+                pending_midi_panic,
+            } => {
+                assert!(pending_midi_panic);
+                assert!(matches!(*response, HostResponse::MidiPanicBacklogFull));
+            }
+            other => panic!("wrapped panic response changed shape: {other:?}"),
         }
 
         let legacy: HostResponse = serde_json::from_str(

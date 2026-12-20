@@ -2199,6 +2199,20 @@ impl HostEventList {
             .map(|events| MAX_QUEUED_EVENTS.saturating_sub(events.len()))
             .unwrap_or(0)
     }
+
+    /// Largest non-negative sample offset among queued events, or 0 when empty/unavailable.
+    pub fn max_sample_offset(&self) -> i32 {
+        self.events
+            .lock()
+            .ok()
+            .and_then(|events| {
+                events
+                    .iter()
+                    .map(|event| event.sample_offset.max(0))
+                    .max()
+            })
+            .unwrap_or(0)
+    }
 }
 
 impl Default for HostEventList {

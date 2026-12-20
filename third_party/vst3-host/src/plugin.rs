@@ -830,6 +830,16 @@ impl LiveProcessor<'_> {
             .remaining_input_event_capacity()
     }
 
+    /// Remaining cross-block MIDI voice slots before the host's bounded panic-release budget,
+    /// when the backing implementation can report it.
+    pub fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .remaining_midi_voice_capacity()
+    }
+
     /// Process one block without acquiring the host meter lock.
     pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         // Match the normal API's DSP path without taking its audio meter lock.
@@ -977,6 +987,12 @@ pub(crate) trait PluginInternal: Send {
     /// Remaining input-event slots for the next processing block.
     fn remaining_input_event_capacity(&self) -> usize {
         0
+    }
+    /// Remaining cross-block MIDI voice slots before the bounded panic-release capacity, when
+    /// known. In-process hosts report the exact combined ordinary/exact/pending obligation
+    /// remainder; implementations that cannot query it return `None`.
+    fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        None
     }
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
     /// Query the current per-bus channel counts and activation state.
@@ -2525,6 +2541,15 @@ impl Plugin {
         let mut update = ParameterUpdate::new(self);
         f(&mut update)?;
         update.apply()
+    }
+
+    /// Remaining cross-block MIDI voice slots before the bounded panic-release capacity.
+    /// Returns `None` when the backing implementation cannot report the exact combined
+    /// ordinary/exact/pending obligation count (for example an isolated helper).
+    pub fn remaining_midi_voice_capacity(&self) -> Option<usize> {
+        self.internal
+            .as_ref()
+            .and_then(|internal| internal.remaining_midi_voice_capacity())
     }
 
     /// Send MIDI panic (all notes off, all sounds off, reset controllers).

@@ -41,6 +41,9 @@ const BYTES: usize = BLOCK * 2 * 4;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
+/// Fixed host panic-release/voice budget mirrored as a fallback when the inner host cannot
+/// report a combined exact/ordinary capacity query.
+const LIVE_MIDI_VOICE_BUDGET: usize = 4096;
 
 /// VST3 parameter flag bits (`ParameterInfo::ParameterFlags`).
 const VST3_CAN_AUTOMATE: u32 = 1;
@@ -562,12 +565,46 @@ fn audio_loop(
                     &sustained,
                     processor.remaining_input_event_capacity(),
                 )?;
-                for event in &midi_events[..count] {
-                    deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
-                        processor
-                            .send_midi_event_at(message, offset)
-                            .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
-                    })?;
+                // Cross-block voice budget: preflight the entire packet against the host's
+                // combined ordinary/exact/pending release capacity before mutating `held` or
+                // queueing any event. A packet that would exceed the bound (for example
+                // [NoteOn, NoteOff] after 4096 held voices) is dropped atomically and
+                // nonretryably; the worker keeps its prior state and stream alive so later
+                // releases and control packets continue to work.
+                let remaining_voices =
+                    processor
+                        .remaining_midi_voice_capacity()
+                        .unwrap_or_else(|| {
+                            LIVE_MIDI_VOICE_BUDGET.saturating_sub(
+                                held.iter()
+                                    .flatten()
+                                    .map(|&count| count as usize)
+                                    .sum::<usize>(),
+                            )
+                        });
+                if let Err(error) =
+                    check_midi_voice_budget(&midi_events[..count], &held, remaining_voices)
+                {
+                    eprintln!("Dropped VST3 MIDI packet: {error}");
+                } else {
+                    for event in &midi_events[..count] {
+                        if let Err(error) =
+                            deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
+                                processor
+                                    .send_midi_event_at(message, offset)
+                                    .map_err(|e| format!("VST3 instrument MIDI delivery: {e}"))
+                            })
+                        {
+                            // Preflight should reject an over-budget packet atomically before
+                            // delivery. If the host still refuses an event (for example an
+                            // unexpected queue contraction), stop this packet at the accepted
+                            // prefix; deliver_midi commits accounting only after accepted sends,
+                            // so worker state stays coherent and later release packets/stream
+                            // liveness continue instead of terminating the audio worker.
+                            eprintln!("Dropped remaining VST3 MIDI packet: {error}");
+                            break;
+                        }
+                    }
                 }
             } else {
                 for (channel, samples) in buffers.inputs.iter_mut().enumerate() {
@@ -909,6 +946,84 @@ fn check_midi_event_budget(
     Ok(())
 }
 
+/// Simulate one packet's sequential voice admissions/releases against the host's cross-block
+/// remaining release capacity without mutating the live `held` accounting. Starting from the
+/// combined ordinary/exact/pending remainder, each NoteOn consumes one slot, each NoteOff (or
+/// zero-velocity alias) frees one slot only when a held voice actually exists, and panic releases
+/// free all held voices they cover. This lets an atomic packet preflight reject a packet such as
+/// [NoteOn, NoteOff] at the 4096-voice limit even though its per-block event count is small,
+/// while still admitting [NoteOff, NoteOn] at the limit because the release precedes admission.
+fn check_midi_voice_budget(
+    events: &[LiveMidiEvent],
+    held: &[[u32; 128]; 16],
+    remaining_voice_capacity: usize,
+) -> Result<(), String> {
+    let mut live_held = *held;
+    let mut remaining = remaining_voice_capacity;
+    for event in events {
+        let channel = usize::from(event.channel);
+        if channel >= 16 {
+            return Err("Invalid VST3 MIDI channel".into());
+        }
+        match event.message() {
+            LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
+                let channel_panic = event.message() == LiveMidiMessage::ChannelPanic;
+                for (target, notes) in live_held.iter_mut().enumerate() {
+                    if channel_panic && target != channel {
+                        continue;
+                    }
+                    for count in notes.iter_mut() {
+                        let released = usize::try_from(std::mem::take(count))
+                            .map_err(|_| "VST3 held-note count overflow".to_string())?;
+                        remaining = remaining
+                            .checked_add(released)
+                            .ok_or_else(|| "VST3 MIDI voice count overflow".to_string())?;
+                    }
+                }
+            }
+            LiveMidiMessage::NoteOn(note, velocity) => {
+                if usize::from(note) >= 128 {
+                    return Err("Invalid VST3 MIDI note".into());
+                }
+                let count = &mut live_held[channel][usize::from(note)];
+                if velocity == 0 {
+                    if *count > 0 {
+                        *count -= 1;
+                        remaining = remaining.saturating_add(1);
+                    }
+                } else {
+                    if remaining == 0 {
+                        return Err(format!(
+                            "VST3 MIDI voice budget exceeded: NoteOn at offset {} exceeds the bounded {LIVE_MIDI_VOICE_BUDGET}-voice release capacity",
+                            event.offset
+                        ));
+                    }
+                    remaining -= 1;
+                    *count = (*count).checked_add(1).ok_or_else(|| {
+                        "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
+                    })?;
+                }
+            }
+            LiveMidiMessage::NoteOff(note) => {
+                if usize::from(note) >= 128 {
+                    return Err("Invalid VST3 MIDI note".into());
+                }
+                let count = &mut live_held[channel][usize::from(note)];
+                if *count > 0 {
+                    *count -= 1;
+                    remaining = remaining.saturating_add(1);
+                }
+            }
+            LiveMidiMessage::Sustain(_)
+            | LiveMidiMessage::ControlChange(_, _)
+            | LiveMidiMessage::PitchBend(_)
+            | LiveMidiMessage::ChannelPressure(_)
+            | LiveMidiMessage::PolyPressure(_, _) => {}
+        }
+    }
+    Ok(())
+}
+
 fn deliver_midi(
     event: LiveMidiEvent,
     held: &mut [[u32; 128]; 16],
@@ -920,54 +1035,66 @@ fn deliver_midi(
     let mut send = |message| send(message, i32::from(event.offset));
     let message = match event.message() {
         LiveMidiMessage::NoteOn(note, velocity) => {
-            let count = &mut held[index][usize::from(note)];
             if velocity == 0 {
                 // Normalize the MIDI zero-velocity note-on alias to an explicit
                 // note-off consistently with the VST3 host's own conversion.
-                *count = count.saturating_sub(1);
-                MidiEvent::NoteOff {
+                let message = MidiEvent::NoteOff {
                     channel,
                     note,
                     velocity: 0,
-                }
-            } else {
-                *count = (*count).checked_add(1).ok_or_else(|| {
+                };
+                send(message)?;
+                let count = &mut held[index][usize::from(note)];
+                *count = count.saturating_sub(1);
+                return Ok(());
+            }
+            let count = held[index][usize::from(note)]
+                .checked_add(1)
+                .ok_or_else(|| {
                     "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
                 })?;
-                MidiEvent::NoteOn {
-                    channel,
-                    note,
-                    velocity,
-                }
-            }
+            let message = MidiEvent::NoteOn {
+                channel,
+                note,
+                velocity,
+            };
+            send(message)?;
+            held[index][usize::from(note)] = count;
+            return Ok(());
         }
         LiveMidiMessage::NoteOff(note) => {
-            let count = &mut held[index][usize::from(note)];
-            *count = count.saturating_sub(1);
-            MidiEvent::NoteOff {
+            let message = MidiEvent::NoteOff {
                 channel,
                 note,
                 velocity: 0,
-            }
+            };
+            send(message)?;
+            let count = &mut held[index][usize::from(note)];
+            *count = count.saturating_sub(1);
+            return Ok(());
         }
         LiveMidiMessage::Sustain(value) => {
-            sustained[index] = value >= 64;
-            MidiEvent::ControlChange {
+            let message = MidiEvent::ControlChange {
                 channel,
                 controller: 64,
                 value,
-            }
+            };
+            send(message)?;
+            sustained[index] = value >= 64;
+            return Ok(());
         }
         LiveMidiMessage::PitchBend(value) => MidiEvent::PitchBend { channel, value },
         LiveMidiMessage::ControlChange(controller, value) => {
-            if controller == 64 {
-                sustained[index] = value >= 64;
-            }
-            MidiEvent::ControlChange {
+            let message = MidiEvent::ControlChange {
                 channel,
                 controller,
                 value,
+            };
+            send(message)?;
+            if controller == 64 {
+                sustained[index] = value >= 64;
             }
+            return Ok(());
         }
         LiveMidiMessage::PolyPressure(note, pressure) => MidiEvent::PolyAftertouch {
             channel,
@@ -983,20 +1110,22 @@ fn deliver_midi(
                     continue;
                 }
                 let channel = MidiChannel::from_index(i as u8).expect("16 MIDI channels");
-                if std::mem::take(&mut sustained[i]) {
+                if sustained[i] {
                     send(MidiEvent::ControlChange {
                         channel,
                         controller: 64,
                         value: 0,
                     })?;
+                    sustained[i] = false;
                 }
                 for (note, count) in notes.iter_mut().enumerate() {
-                    for _ in 0..std::mem::take(count) {
+                    while *count > 0 {
                         send(MidiEvent::NoteOff {
                             channel,
                             note: note as u8,
                             velocity: 0,
                         })?;
+                        *count -= 1;
                     }
                 }
             }
@@ -1777,5 +1906,142 @@ mod tests {
         );
         assert_eq!(ready.len(), 16 + 32);
         assert_eq!(STATE_SAVED & STATE_FAILED, 0);
+    }
+
+    #[test]
+    fn cross_block_voice_budget_preflight_orders_releases_and_never_mutates_held() {
+        let note_on = |note: u8, velocity: u8| LiveMidiEvent {
+            offset: 0,
+            note,
+            velocity,
+            channel: 0,
+            kind: 1,
+        };
+        let note_off = |note: u8| LiveMidiEvent {
+            offset: 64,
+            note,
+            velocity: 0,
+            channel: 0,
+            kind: 0,
+        };
+        let mut held = [[0_u32; 128]; 16];
+        held[0][60] = 4096;
+        let before = held;
+        let error = check_midi_voice_budget(&[note_on(60, 100), note_off(60)], &held, 0)
+            .expect_err("NoteOn before release exceeds the cross-block voice budget");
+        assert!(error.contains("voice budget exceeded"), "{error}");
+        assert_eq!(held, before, "preflight must not mutate live accounting");
+
+        check_midi_voice_budget(&[note_off(60), note_on(60, 100)], &held, 0)
+            .expect("release before NoteOn frees the slot needed for recovery");
+        check_midi_voice_budget(&[note_on(60, 0)], &held, 0)
+            .expect("zero-velocity note-on releases a held voice without needing a slot");
+        check_midi_voice_budget(&[note_on(61, 0), note_on(62, 100)], &held, 0).expect_err(
+            "zero-velocity release with no held voice frees no slot for a later NoteOn",
+        );
+        let mut one_slot = [[0_u32; 128]; 16];
+        one_slot[0][60] = 1;
+        check_midi_voice_budget(&[note_on(60, 100), note_off(60)], &one_slot, 1)
+            .expect("one remaining slot admits NoteOn then releases it");
+        let mut full_exact_and_ordinary = [[0_u32; 128]; 16];
+        full_exact_and_ordinary[0][60] = 2;
+        let panic = LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        check_midi_voice_budget(&[panic, note_on(62, 100)], &full_exact_and_ordinary, 0)
+            .expect("panic releases held voices before a trailing NoteOn");
+    }
+    #[test]
+    fn delivery_failure_commits_only_accepted_prefix_and_keeps_state_coherent() {
+        let mut held = [[0_u32; 128]; 16];
+        held[0][60] = 1;
+        held[0][62] = 2;
+        let mut sustained = [false; 16];
+        sustained[0] = true;
+        let mut events = Vec::new();
+        let mut fail_after = Some(3usize);
+        let result = deliver_midi(
+            LiveMidiEvent {
+                offset: 0,
+                note: 0,
+                velocity: 0,
+                channel: 0,
+                kind: 2,
+            },
+            &mut held,
+            &mut sustained,
+            |message, offset| {
+                if let Some(remaining) = fail_after.as_mut() {
+                    if *remaining == 0 {
+                        return Err("injected queue rejection".into());
+                    }
+                    *remaining -= 1;
+                }
+                events.push((message, offset));
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        // CC64 reset, pitch 60 release, then one of the two pitch 62 releases were accepted
+        // before the injected failure; worker accounting reflects exactly that accepted prefix.
+        assert_eq!(events.len(), 3);
+        assert!(!sustained[0]);
+        assert_eq!(held[0][60], 0);
+        assert_eq!(held[0][62], 1);
+
+        // A later release packet succeeds and clears the remaining worker voice.
+        deliver_midi(
+            LiveMidiEvent {
+                offset: 0,
+                note: 62,
+                velocity: 0,
+                channel: 0,
+                kind: 0,
+            },
+            &mut held,
+            &mut sustained,
+            |message, offset| {
+                events.push((message, offset));
+                Ok(())
+            },
+        )
+        .expect("subsequent release recovers");
+        assert_eq!(held[0][62], 0);
+
+        // A failed NoteOn is not counted; a subsequent successful NoteOn is counted once.
+        assert!(
+            deliver_midi(
+                LiveMidiEvent {
+                    offset: 0,
+                    note: 64,
+                    velocity: 100,
+                    channel: 0,
+                    kind: 1,
+                },
+                &mut held,
+                &mut sustained,
+                |_, _| Err("reject".into()),
+            )
+            .is_err()
+        );
+        assert_eq!(held[0][64], 0);
+        deliver_midi(
+            LiveMidiEvent {
+                offset: 0,
+                note: 64,
+                velocity: 100,
+                channel: 0,
+                kind: 1,
+            },
+            &mut held,
+            &mut sustained,
+            |_, _| Ok(()),
+        )
+        .expect("accepted NoteOn");
+        assert_eq!(held[0][64], 1);
     }
 }
