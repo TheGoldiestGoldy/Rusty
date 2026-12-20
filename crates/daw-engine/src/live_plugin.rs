@@ -18,9 +18,28 @@ use std::time::Duration;
 
 pub const LIVE_BLOCK: usize = 128;
 /// Maximum number of timestamped note messages per 128-frame callback block.
-pub const LIVE_MIDI_CAPACITY: usize = 64;
+/// The count byte on the wire limits this to 255; a full MPE lower-zone setup
+/// burst (six RPN messages on each of 16 channels) plus notes fits in one block.
+pub const LIVE_MIDI_CAPACITY: usize = 255;
 pub const LIVE_MIDI_EVENT_BYTES: usize = 4;
 pub const LIVE_MIDI_PACKET_BYTES: usize = 1 + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
+const _: () = assert!(
+    LIVE_MIDI_CAPACITY > 0 && LIVE_MIDI_CAPACITY <= u8::MAX as usize,
+    "the MIDI packet count is a u8"
+);
+/// Version of the isolated plug-in worker wire protocol. Shared-memory
+/// geometry and the startup handshake both carry this version; bump it
+/// whenever either changes incompatibly.
+pub const LIVE_WORKER_PROTOCOL_VERSION: u32 = 4;
+/// Startup handshake marker. Its first byte is deliberately not the legacy
+/// unversioned readiness marker, so an old app rejects a new worker before
+/// sending any block and a new app rejects a legacy worker before reading a
+/// packet layout it cannot know.
+pub const LIVE_WORKER_READY_MAGIC: [u8; 4] = *b"WPRT";
+/// `magic:4` + `protocol_version:u32` + latency/tail timing (8 bytes).
+pub const LIVE_WORKER_READY_BYTES: usize = 16;
+/// Worker handshake header (magic + version) before the timing fields.
+pub const LIVE_WORKER_READY_HEADER_BYTES: usize = 8;
 /// Fixed per-block transport header sent before audio. Keeping it inside the
 /// existing packet avoids a second syscall and makes the block's first frame
 /// the single source of truth for both CLAP and VST3.
@@ -279,6 +298,21 @@ impl LiveMidiEvent {
         ]
     }
 
+    fn decode_event(event: &[u8; LIVE_MIDI_EVENT_BYTES]) -> Result<Self, &'static str> {
+        let [offset, note, velocity, status] = [event[0], event[1], event[2], event[3]];
+        let kind = status & 15;
+        if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 8 {
+            return Err("Invalid live MIDI event");
+        }
+        Ok(Self {
+            offset,
+            note,
+            velocity,
+            channel: status >> 4,
+            kind,
+        })
+    }
+
     pub fn decode_packet(
         packet: &[u8; LIVE_MIDI_PACKET_BYTES],
     ) -> Result<impl Iterator<Item = Result<Self, &'static str>> + '_, &'static str> {
@@ -291,20 +325,38 @@ impl LiveMidiEvent {
             .0
             .iter()
             .take(count)
-            .map(|event| {
-                let [offset, note, velocity, status] = [event[0], event[1], event[2], event[3]];
-                let kind = status & 15;
-                if usize::from(offset) >= LIVE_BLOCK || note > 127 || velocity > 127 || kind > 8 {
-                    return Err("Invalid live MIDI event");
-                }
-                Ok(Self {
-                    offset,
-                    note,
-                    velocity,
-                    channel: status >> 4,
-                    kind,
-                })
-            }))
+            .map(Self::decode_event))
+    }
+
+    /// Decode and validate a whole packet before any event is delivered.
+    /// Returns the number of events written to `out`. A malformed trailing
+    /// event rejects the packet without exposing its valid prefix.
+    pub fn decode_packet_into(
+        packet: &[u8; LIVE_MIDI_PACKET_BYTES],
+        out: &mut [Self; LIVE_MIDI_CAPACITY],
+    ) -> Result<usize, &'static str> {
+        let count = usize::from(packet[0]);
+        if count > LIVE_MIDI_CAPACITY {
+            return Err("Invalid live MIDI event count");
+        }
+        for index in 0..count {
+            let at = 1 + index * LIVE_MIDI_EVENT_BYTES;
+            Self::decode_event(
+                packet[at..at + LIVE_MIDI_EVENT_BYTES]
+                    .try_into()
+                    .expect("fixed MIDI record"),
+            )?;
+        }
+        for (index, slot) in out.iter_mut().enumerate().take(count) {
+            let at = 1 + index * LIVE_MIDI_EVENT_BYTES;
+            *slot = Self::decode_event(
+                packet[at..at + LIVE_MIDI_EVENT_BYTES]
+                    .try_into()
+                    .expect("fixed MIDI record"),
+            )
+            .expect("validated live MIDI event");
+        }
+        Ok(count)
     }
 
     pub fn message(self) -> LiveMidiMessage {
@@ -377,6 +429,63 @@ impl PluginTiming {
             tail: u32::from_le_bytes(bytes[4..].try_into().unwrap()),
         }
     }
+}
+
+/// Versioned worker startup handshake: magic, protocol version, then timing.
+/// New workers write this before the parameter list (and the VST3 class ID)
+/// so the app can reject an incompatible worker before any block is sent.
+pub fn encode_worker_ready(timing: PluginTiming) -> [u8; LIVE_WORKER_READY_BYTES] {
+    let mut ready = [0_u8; LIVE_WORKER_READY_BYTES];
+    ready[..4].copy_from_slice(&LIVE_WORKER_READY_MAGIC);
+    ready[4..8].copy_from_slice(&LIVE_WORKER_PROTOCOL_VERSION.to_le_bytes());
+    ready[8..].copy_from_slice(&timing.encode());
+    ready
+}
+
+/// Validate the handshake marker before reading any further worker bytes.
+pub fn validate_worker_ready_magic(magic: &[u8; 4]) -> Result<(), String> {
+    if *magic != LIVE_WORKER_READY_MAGIC {
+        return Err(format!(
+            "live worker protocol marker mismatch: got {magic:?}, expected {:?} \
+             (legacy or incompatible worker)",
+            LIVE_WORKER_READY_MAGIC
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the handshake protocol version before reading timing or payloads.
+pub fn validate_worker_ready_version(version: &[u8; 4]) -> Result<(), String> {
+    let version = u32::from_le_bytes(*version);
+    if version != LIVE_WORKER_PROTOCOL_VERSION {
+        return Err(format!(
+            "live worker protocol version {version} does not match required version \
+             {LIVE_WORKER_PROTOCOL_VERSION}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate the magic and version of a worker startup header without
+/// interpreting the timing or any later payload.
+pub fn decode_worker_ready_header(
+    header: &[u8; LIVE_WORKER_READY_HEADER_BYTES],
+) -> Result<(), String> {
+    let magic: [u8; 4] = header[..4].try_into().expect("four magic bytes");
+    validate_worker_ready_magic(&magic)?;
+    let version: [u8; 4] = header[4..8].try_into().expect("four version bytes");
+    validate_worker_ready_version(&version)
+}
+
+/// Decode a complete versioned worker startup handshake.
+pub fn decode_worker_ready(ready: &[u8; LIVE_WORKER_READY_BYTES]) -> Result<PluginTiming, String> {
+    let header: [u8; LIVE_WORKER_READY_HEADER_BYTES] = ready[..LIVE_WORKER_READY_HEADER_BYTES]
+        .try_into()
+        .expect("header");
+    decode_worker_ready_header(&header)?;
+    Ok(PluginTiming::decode(
+        ready[8..].try_into().expect("timing bytes"),
+    ))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1024,14 +1133,16 @@ impl LivePluginEffect {
             channel,
             kind,
         };
-        let index = self.pending_midi_count as usize;
-        if index == LIVE_MIDI_CAPACITY {
+        let index = usize::from(self.pending_midi_count);
+        if index >= LIVE_MIDI_CAPACITY {
             // Drop later events and silence all channels after the retained prefix.
             self.pending_midi[LIVE_MIDI_CAPACITY - 1] = LiveMidiEvent { kind: 2, ..event };
             self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.pending_midi[index] = event;
+        // `index < LIVE_MIDI_CAPACITY <= u8::MAX`, so the count neither
+        // wraps nor overflows in debug builds when the packet is saturated.
         self.pending_midi_count += 1;
     }
 
@@ -2000,17 +2111,151 @@ mod live_instrument_event_tests {
         );
     }
     #[test]
+    fn full_mpe_setup_burst_and_note_survive_one_block() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        let setup: [(u8, u8); 6] = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+        let mut expected = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in setup {
+                effect.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                expected.push(LiveMidiEvent {
+                    offset: 0,
+                    note: controller,
+                    velocity: value,
+                    channel,
+                    kind: 6,
+                });
+            }
+        }
+        for _ in 0..40 {
+            effect.process(StereoFrame::ZERO);
+        }
+        // Two member channels play the same pitch after the full setup burst.
+        effect.midi(1, LiveMidiMessage::NoteOn(60, 100));
+        effect.midi(2, LiveMidiMessage::NoteOn(60, 110));
+        expected.push(LiveMidiEvent {
+            offset: 40,
+            note: 60,
+            velocity: 100,
+            channel: 1,
+            kind: 1,
+        });
+        expected.push(LiveMidiEvent {
+            offset: 40,
+            note: 60,
+            velocity: 110,
+            channel: 2,
+            kind: 1,
+        });
+        for _ in 40..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        assert_eq!(usize::from(block.midi_count), expected.len());
+        assert_eq!(
+            &block.midi[..usize::from(block.midi_count)],
+            expected.as_slice(),
+            "the full MPE setup burst and member-channel notes must survive one block"
+        );
+        assert!(
+            block.midi[..usize::from(block.midi_count)]
+                .iter()
+                .all(|event| event.kind != 2)
+        );
+    }
+
+    #[test]
     fn overflow_emits_panic_instead_of_dropping_release_events_silently() {
         let (mut effect, mut worker) = live_plugin_pair();
-        for note in 0..80 {
-            effect.note_on(note, 90);
+        let overflow = 16;
+        for step in 0..LIVE_MIDI_CAPACITY + overflow {
+            effect.note_on((step % 128) as u8, 90);
         }
         for _ in 0..LIVE_BLOCK {
             effect.process(StereoFrame::ZERO);
         }
         let block = worker.recv().unwrap();
         assert_eq!(block.midi_count as usize, LIVE_MIDI_CAPACITY);
+        assert_eq!(block.midi[LIVE_MIDI_CAPACITY - 2].kind, 1);
         assert_eq!(block.midi[LIVE_MIDI_CAPACITY - 1].kind, 2);
+        assert_eq!(
+            effect.missed_counter().load(Ordering::Relaxed),
+            overflow as u64
+        );
+    }
+
+    #[test]
+    fn midi_wire_packet_round_trips_a_full_capacity_packet() {
+        assert_eq!(LIVE_MIDI_CAPACITY, usize::from(u8::MAX));
+        assert_eq!(LIVE_MIDI_PACKET_BYTES, 1 + 255 * 4);
+        let (mut effect, mut worker) = live_plugin_pair();
+        for index in 0..LIVE_MIDI_CAPACITY {
+            let channel = (index % 16) as u8;
+            let note = (index % 128) as u8;
+            effect.midi(channel, LiveMidiMessage::NoteOn(note, 100));
+        }
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        assert_eq!(usize::from(block.midi_count), LIVE_MIDI_CAPACITY);
+        let mut packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
+        packet[0] = block.midi_count;
+        for (slot, event) in packet[1..]
+            .as_chunks_mut::<LIVE_MIDI_EVENT_BYTES>()
+            .0
+            .iter_mut()
+            .zip(block.midi)
+        {
+            slot.copy_from_slice(&event.to_wire());
+        }
+        let mut decoded = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+        let count = LiveMidiEvent::decode_packet_into(&packet, &mut decoded).unwrap();
+        assert_eq!(count, LIVE_MIDI_CAPACITY);
+        assert_eq!(&decoded[..count], &block.midi[..]);
+        // A malformed trailing event rejects the packet atomically.
+        let mut broken = packet;
+        broken[1 + (LIVE_MIDI_CAPACITY - 1) * LIVE_MIDI_EVENT_BYTES + 1] = 200;
+        let mut untouched = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+        assert!(LiveMidiEvent::decode_packet_into(&broken, &mut untouched).is_err());
+        assert!(
+            untouched
+                .iter()
+                .all(|event| *event == LiveMidiEvent::default())
+        );
+    }
+}
+
+#[cfg(test)]
+mod live_worker_protocol_tests {
+    use super::*;
+
+    #[test]
+    fn versioned_worker_handshake_round_trips_and_rejects_other_versions() {
+        let timing = PluginTiming {
+            latency: 17,
+            tail: 4096,
+        };
+        let ready = encode_worker_ready(timing);
+        assert_eq!(decode_worker_ready(&ready), Ok(timing));
+        assert_eq!(ready[..4], LIVE_WORKER_READY_MAGIC);
+        assert_eq!(LIVE_WORKER_PROTOCOL_VERSION, 4);
+        assert_ne!(LIVE_WORKER_READY_MAGIC[0], b'R');
+
+        // A legacy readiness prefix begins with b'R' and is not 16 bytes.
+        let mut legacy = [0_u8; LIVE_WORKER_READY_BYTES];
+        legacy[0] = b'R';
+        assert!(
+            decode_worker_ready(&legacy)
+                .unwrap_err()
+                .contains("protocol marker mismatch")
+        );
+
+        let mut wrong = ready;
+        wrong[4..8].copy_from_slice(&3_u32.to_le_bytes());
+        let error = decode_worker_ready(&wrong).unwrap_err();
+        assert!(error.contains("version 3"), "{error}");
+        assert!(error.contains("version 4"), "{error}");
     }
 }
 

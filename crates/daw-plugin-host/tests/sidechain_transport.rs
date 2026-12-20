@@ -2,7 +2,9 @@
 //! Brief 280: the CLAP fixture's second input port carries the key signal,
 //! separately tagged from primary audio, on both worker transports.
 use daw_engine::graph::StereoFrame;
-use daw_engine::live_plugin::{LiveAudioBlock, PluginTransport};
+use daw_engine::live_plugin::{
+    LIVE_WORKER_READY_BYTES, LiveAudioBlock, PluginTransport, decode_worker_ready,
+};
 use daw_engine::live_shm::HostShm;
 use daw_engine::plugin_editor::OPCODE_SIDECHAIN;
 use std::io::{Read, Write};
@@ -75,9 +77,9 @@ fn spawn(mode: &str, shared: Option<&HostShm>) -> Worker {
         .unwrap();
     let input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
-    let mut ready = [0_u8; 9];
+    let mut ready = [0_u8; LIVE_WORKER_READY_BYTES];
     output.read_exact(&mut ready).unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("versioned worker handshake");
     read_sized(&mut output); // parameter list
     Worker {
         child,
@@ -126,9 +128,9 @@ fn spawn_vst3(mode: &str) -> Worker {
         .unwrap();
     let input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
-    let mut ready = [0_u8; 9];
+    let mut ready = [0_u8; LIVE_WORKER_READY_BYTES];
     output.read_exact(&mut ready).unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("versioned VST3 worker handshake");
     let mut uid = [0_u8; 32];
     output.read_exact(&mut uid).unwrap();
     read_sized(&mut output); // parameter list

@@ -4,7 +4,7 @@
 //! build). The tests start a private Xvfb unless CI supplies one explicitly
 //! with `RUSTY_EDITOR_TEST_USE_DISPLAY`. `RUSTY_REQUIRE_X11_TEST` fails the
 //! suite if it cannot start or connect to its test display.
-use daw_engine::live_plugin::PluginTransport;
+use daw_engine::live_plugin::{LIVE_WORKER_READY_BYTES, PluginTransport, decode_worker_ready};
 use daw_engine::plugin_editor::{
     EditorCommand, Notice, OPCODE_COMMAND, OPCODE_CONTROL, STATUS_CONTROL, STATUS_NOTICES, notice,
     read_notices,
@@ -157,9 +157,9 @@ fn spawn(display: &str) -> Worker {
         .unwrap();
     let input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
-    let mut ready = [0_u8; 9];
+    let mut ready = [0_u8; LIVE_WORKER_READY_BYTES];
     output.read_exact(&mut ready).unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("versioned worker handshake");
     let mut length = [0_u8; 4];
     output.read_exact(&mut length).unwrap();
     let mut list = vec![0_u8; u32::from_le_bytes(length) as usize];
