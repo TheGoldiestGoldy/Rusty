@@ -860,26 +860,39 @@ mod rack_structural_editor_tests {
         );
         assert!(has_text(&output, "lookahead"));
         let label_pos = text_center(&output, "lookahead");
-        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen_rect),
-                events: vec![
-                    egui::Event::PointerMoved(knob_pos),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: Vec2::new(0.0, 1.0),
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    rack_child_editor(ui, &rack, effect, true, &mut edit);
-                });
-            },
-        );
+        // The knob's 36 px response rect sits immediately above its 26 px
+        // label row. Sweep points through that rendered hit area instead of
+        // relying on one guessed offset from the painted glyph bounds.
+        for y_offset in [-40.0, -32.0, -24.0, -16.0, -8.0] {
+            edit = None;
+            let knob_pos = Pos2::new(label_pos.x, label_pos.y + y_offset);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    events: vec![
+                        egui::Event::PointerMoved(knob_pos),
+                        egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            delta: Vec2::new(0.0, 3.0),
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        rack_child_editor(ui, &rack, effect, true, &mut edit);
+                    });
+                },
+            );
+            if matches!(
+                edit,
+                Some(RackEdit::EffectStructural { uid: 3, param, .. })
+                    if param == daw_core::EffectParam::GateLookahead as u16
+            ) {
+                break;
+            }
+        }
         let (param, value) = match edit {
             Some(RackEdit::EffectStructural { uid, param, value }) => {
                 assert_eq!(uid, 3);
