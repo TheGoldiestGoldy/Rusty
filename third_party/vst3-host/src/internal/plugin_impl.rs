@@ -3053,6 +3053,9 @@ impl PluginImpl {
 }
 
 impl PluginInternal for PluginImpl {
+    fn remaining_input_event_capacity(&self) -> usize {
+        self.input_events.remaining_capacity()
+    }
     fn midi_controller_assignments(
         &self,
         direction: crate::audio::BusDirection,
@@ -3559,6 +3562,7 @@ impl PluginInternal for PluginImpl {
         // Floor to non-negative (the VST3 SDK treats a negative sampleOffset as undefined);
         // `process()` additionally clamps queued offsets to the actual block length.
         let sample_offset = sample_offset.max(0);
+        let mut note_count_update: Option<(usize, u16)> = None;
         unsafe {
             let mut vst_event: Event = std::mem::zeroed();
             vst_event.busIndex = 0;
@@ -3574,11 +3578,12 @@ impl PluginInternal for PluginImpl {
                 } => {
                     let index = channel.as_index() as usize * 128 + note as usize;
                     let released = write_midi_note_on(&mut vst_event, channel, note, velocity);
-                    self.ordinary_note_counts[index] = if released {
+                    let next = if released {
                         self.ordinary_note_counts[index].saturating_sub(1)
                     } else {
                         self.ordinary_note_counts[index].saturating_add(1)
                     };
+                    note_count_update = Some((index, next));
                 }
                 MidiEvent::NoteOff {
                     channel,
@@ -3586,8 +3591,8 @@ impl PluginInternal for PluginImpl {
                     velocity,
                 } => {
                     let index = channel.as_index() as usize * 128 + note as usize;
-                    self.ordinary_note_counts[index] =
-                        self.ordinary_note_counts[index].saturating_sub(1);
+                    let next = self.ordinary_note_counts[index].saturating_sub(1);
+                    note_count_update = Some((index, next));
                     write_note_off_event(&mut vst_event, channel, note, velocity);
                 }
                 MidiEvent::ControlChange {
@@ -3671,14 +3676,26 @@ impl PluginInternal for PluginImpl {
                 }
             }
 
-            self.input_events.add_raw_event(&vst_event);
+            if !self.input_events.add_raw_event(&vst_event) {
+                return Err(Error::Other(
+                    "VST3 input event queue full or event rejected".to_string(),
+                ));
+            }
+            if let Some((index, count)) = note_count_update {
+                self.ordinary_note_counts[index] = count;
+            }
         }
         Ok(())
     }
 
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
-        self.input_events.add_event(event);
-        Ok(())
+        if self.input_events.add_event(event) {
+            Ok(())
+        } else {
+            Err(Error::Other(
+                "VST3 input event queue full or event rejected".to_string(),
+            ))
+        }
     }
 
     fn reserve_sysex(&mut self, messages: usize, bytes: usize) -> Result<()> {
@@ -4058,17 +4075,6 @@ impl PluginInternal for PluginImpl {
     ) -> Result<crate::midi::NoteId> {
         let id = self.next_note_id;
         self.next_note_id = self.next_note_id.wrapping_add(1).max(1);
-        // Remember which (channel, pitch) this id stands for. VST3 note-off carries both the
-        // noteId *and* the pitch/channel, and plugins that don't track note ids (most non-MPE
-        // synths) match the release by pitch — so `note_off` has to reproduce them.
-        if self.active_notes.len() >= MAX_TRACKED_NOTES {
-            // Full only if a caller started notes it never released (a MIDI panic sends CCs, not
-            // note-offs, so entries can also be left behind that way). Evict one in O(1) rather
-            // than refusing to track, so new notes keep getting correct releases.
-            self.active_notes.swap_remove(0);
-        }
-        self.active_notes
-            .push((id, channel.as_index() as i16, note as i16));
         unsafe {
             let mut ev: Event = std::mem::zeroed();
             ev.busIndex = 0;
@@ -4079,8 +4085,24 @@ impl PluginInternal for PluginImpl {
             ev.__field0.noteOn.pitch = note as i16;
             ev.__field0.noteOn.velocity = velocity as f32 / 127.0;
             ev.__field0.noteOn.noteId = id;
-            self.input_events.add_raw_event(&ev);
+            if !self.input_events.add_raw_event(&ev) {
+                return Err(Error::Other(
+                    "VST3 input event queue full or event rejected".to_string(),
+                ));
+            }
         }
+        // Remember which (channel, pitch) this id stands for. VST3 note-off carries both the
+        // noteId *and* the pitch/channel, and plugins that don't track note ids (most non-MPE
+        // synths) match the release by pitch — so `note_off` has to reproduce them. Only track
+        // it after the event was accepted, so a bounded failure never leaves a stale note.
+        if self.active_notes.len() >= MAX_TRACKED_NOTES {
+            // Full only if a caller started notes it never released (a MIDI panic sends CCs, not
+            // note-offs, so entries can also be left behind that way). Evict one in O(1) rather
+            // than refusing to track, so new notes keep getting correct releases.
+            self.active_notes.swap_remove(0);
+        }
+        self.active_notes
+            .push((id, channel.as_index() as i16, note as i16));
         Ok(crate::midi::NoteId(id))
     }
 
@@ -4088,11 +4110,11 @@ impl PluginInternal for PluginImpl {
         // Recover the note's channel and pitch from the note-on. Without them the event carries
         // pitch 0 on channel 1, which any synth matching releases by pitch ignores — leaving the
         // real note sounding forever.
-        let tracked = self
+        let tracked_index = self
             .active_notes
             .iter()
-            .position(|&(tracked_id, _, _)| tracked_id == id.0)
-            .map(|i| self.active_notes.swap_remove(i));
+            .position(|&(tracked_id, _, _)| tracked_id == id.0);
+        let tracked = tracked_index.map(|i| self.active_notes[i]);
         unsafe {
             let mut ev: Event = std::mem::zeroed();
             ev.busIndex = 0;
@@ -4105,7 +4127,14 @@ impl PluginInternal for PluginImpl {
                 ev.__field0.noteOff.pitch = pitch;
             }
             // A release velocity of 0 is the SDK's own default for "unspecified".
-            self.input_events.add_raw_event(&ev);
+            if !self.input_events.add_raw_event(&ev) {
+                return Err(Error::Other(
+                    "VST3 input event queue full or event rejected".to_string(),
+                ));
+            }
+        }
+        if let Some(index) = tracked_index {
+            self.active_notes.swap_remove(index);
         }
         Ok(())
     }
@@ -4126,7 +4155,11 @@ impl PluginInternal for PluginImpl {
             ev.__field0.noteExpressionValue.typeId = kind.type_id();
             ev.__field0.noteExpressionValue.noteId = id.0;
             ev.__field0.noteExpressionValue.value = value.clamp(0.0, 1.0);
-            self.input_events.add_raw_event(&ev);
+            if !self.input_events.add_raw_event(&ev) {
+                return Err(Error::Other(
+                    "VST3 input event queue full or event rejected".to_string(),
+                ));
+            }
         }
         Ok(())
     }
@@ -4628,7 +4661,11 @@ impl PluginInternal for PluginImpl {
                 event.__field0.noteOff.noteId = note_id;
                 event.__field0.noteOff.channel = channel;
                 event.__field0.noteOff.pitch = pitch;
-                self.input_events.add_raw_event(&event);
+                if !self.input_events.add_raw_event(&event) {
+                    return Err(Error::Other(
+                        "VST3 input event queue full or event rejected".to_string(),
+                    ));
+                }
             }
         }
         self.active_notes.clear();
@@ -4649,7 +4686,11 @@ impl PluginInternal for PluginImpl {
                 event.__field0.noteOff.noteId = -1;
                 event.__field0.noteOff.channel = channel;
                 event.__field0.noteOff.pitch = pitch;
-                self.input_events.add_raw_event(&event);
+                if !self.input_events.add_raw_event(&event) {
+                    return Err(Error::Other(
+                        "VST3 input event queue full or event rejected".to_string(),
+                    ));
+                }
             }
             self.ordinary_note_counts[index] = 0;
         }

@@ -28,6 +28,20 @@ NOTICES = 8
 SUBSTITUTED = 16
 TIMING = 32
 TRANSPORT = struct.pack("<BBBB8dQi", 1, 4, 4, 0, 120.0, *([0.0] * 7), 0, 0)
+MIDI_PACKET_BYTES = 1 + 255 * 4
+
+
+def encode_midi_events(events):
+    """Encode (offset, note, velocity, channel, kind) records into the v4 packet."""
+    assert len(events) <= 255, "the live protocol carries at most 255 events"
+    packet = bytearray(MIDI_PACKET_BYTES)
+    packet[0] = len(events)
+    for index, (offset, note, velocity, channel, kind) in enumerate(events):
+        at = 1 + index * 4
+        packet[at:at + 4] = bytes(
+            (offset, note, velocity, ((channel & 0xF) << 4) | (kind & 0xF))
+        )
+    return bytes(packet)
 
 
 def read_exact(fd, size):
@@ -83,17 +97,22 @@ class SharedRing:
         for source, dest in zip(self.sources, (3, 4, 5)):
             os.dup2(source, dest)
 
-    def exchange(self, level, opcode, note_on, gain, transport):
+    def prepare(self, level, opcode, midi, gain, transport):
         self.sequence += 1
         at = 64 + (self.sequence - 1) % 3 * self.slot_bytes
         struct.pack_into("<I", self.map, at + 16, (opcode & STATE) | (2 if opcode & 4 else 0))
         self.map[at+24:at+104] = transport
         self.map[at+104:at+1128] = struct.pack(f"<{BLOCK*2}f", *([level]*(BLOCK*2)))
-        midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
+        midi = midi or b""
+        assert len(midi) <= self.midi_bytes, len(midi)
         self.map[at+self.midi_at:at+self.midi_at+self.midi_bytes] = midi.ljust(self.midi_bytes, b"\0")
         params = struct.pack("<BBId", 1, 0, 0, gain) if gain is not None else b""
         self.map[at+self.params_at:at+self.params_at+self.params_bytes] = params.ljust(self.params_bytes, b"\0")
         struct.pack_into("<Q", self.map, at, self.sequence)
+        return at
+
+    def exchange(self, level, opcode, midi, gain, transport):
+        at = self.prepare(level, opcode, midi, gain, transport)
         os.eventfd_write(self.ready, 1)
         assert select.select([self.done], [], [], 2)[0], "shared worker deadline"
         os.eventfd_read(self.done)
@@ -123,8 +142,18 @@ class Worker:
         self.blocks = self.late = self.substitutions = 0
         self.worst = 0.0
         self.notice_records = []
+        self.stderr = None
 
-    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, gain=None, transport=TRANSPORT):
+    def midi_packet(self, note_on, midi_events):
+        if not self.instrument:
+            return None
+        if midi_events is not None:
+            return encode_midi_events(midi_events)
+        if note_on:
+            return encode_midi_events([(0, 60, 100, 0, 1)])
+        return None
+
+    def exchange(self, level=None, *, opcode=0, command=None, note_on=False, midi_events=None, gain=None, transport=TRANSPORT):
         command_notices = []
         if self.ring is not None and level is not None and command is not None:
             command_notices = self.exchange(command=command)[3]
@@ -136,13 +165,13 @@ class Worker:
             opcode |= COMMAND
         if gain is not None:
             opcode |= PARAMS
+        midi = self.midi_packet(note_on, midi_events)
         packet = bytearray([opcode])
         if not control:
             packet.extend(transport)
             packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
             if self.instrument:
-                midi = bytes([1, 0, 60, 100, 1]) if note_on else b""
-                packet.extend(midi.ljust(1 + 255 * 4, b"\0"))
+                packet.extend((midi or b"").ljust(MIDI_PACKET_BYTES, b"\0"))
             if gain is not None:
                 packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
         if command is not None:
@@ -150,7 +179,7 @@ class Worker:
         start = time.monotonic()
         if self.ring is not None and not control:
             assert command is None, "shared editor commands use the control pipe"
-            pcm, flags = self.ring.exchange(level, opcode, note_on, gain, transport)
+            pcm, flags = self.ring.exchange(level, opcode, midi, gain, transport)
             status = (TIMING if flags & 16 else 0) | (REPORT if flags & 1 else 0) | (NOTICES if flags & 8 else 0)
             if status & TIMING:
                 self.latency, self.tail = struct.unpack("<II", read_exact(self.output, 8))
@@ -185,6 +214,25 @@ class Worker:
         assert 3 not in notices, "worker refused the editor"
         return pcm, state, report, command_notices + notices
 
+    def send_block_no_wait(self, level, *, midi_events=None, gain=None, transport=TRANSPORT):
+        """Send one block without waiting, so a fatal worker error is visible."""
+        midi = self.midi_packet(False, midi_events)
+        opcode = PARAMS if gain is not None else 0
+        if self.ring is not None:
+            assert self.instrument, "event capacity test uses an instrument"
+            self.ring.prepare(level, opcode, midi, gain, transport)
+            os.eventfd_write(self.ring.ready, 1)
+            return
+        packet = bytearray([opcode])
+        packet.extend(transport)
+        packet.extend(struct.pack(f"<{BLOCK * 2}f", *([level] * (BLOCK * 2))))
+        if self.instrument:
+            packet.extend((midi or b"").ljust(MIDI_PACKET_BYTES, b"\0"))
+        if gain is not None:
+            packet.extend(struct.pack("<BBId", 1, 0, 0, gain))
+        self.process.stdin.write(packet)
+        self.process.stdin.flush()
+
     def wet(self, level, expected_gain=1.0, **kwargs):
         pcm, state, report, notices = self.exchange(level, **kwargs)
         expected = 0.125 * expected_gain if self.instrument else 0.5 * expected_gain * level
@@ -193,7 +241,7 @@ class Worker:
 
 
 @contextmanager
-def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False):
+def start_worker(executable, bundle, gate, instrument, state=None, dynamic_latency=False, transport_echo=False, edit_feedback=False, capture_stderr=False):
     ring = SharedRing() if SHARED else None
     mode = ("stream-vst3-shm-instrument" if instrument else "stream-vst3-shm-effect") if SHARED else ("stream-vst3-instrument" if instrument else "stream-vst3-effect")
     args = [executable, mode, bundle, str(RATE)]
@@ -210,9 +258,12 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
         env["RUSTY_VST3_TEST_INSTRUMENT"] = "1"
     else:
         env.pop("RUSTY_VST3_TEST_INSTRUMENT", None)
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
+    stderr = subprocess.PIPE if capture_stderr else None
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env, preexec_fn=ring.inherit if ring else None, close_fds=not bool(ring)) as process:
         try:
-            yield Worker(process, instrument, ring)
+            worker = Worker(process, instrument, ring)
+            worker.stderr = process.stderr
+            yield worker
             if process.poll() is None:
                 process.stdin.close()
                 assert process.wait(timeout=4) == 0, "worker failed to shut down cleanly"
@@ -222,6 +273,67 @@ def start_worker(executable, bundle, gate, instrument, state=None, dynamic_laten
                 process.wait(timeout=4)
             if ring:
                 ring.close()
+
+
+def capacity_held_events():
+    # 249 distinct (channel, pitch) slots, repeated in each of 16 blocks:
+    # 249 * 16 = 3984 held note-ons in the worker's panic/release accounting.
+    slots = [(channel, pitch) for channel in range(16) for pitch in range(60, 76)]
+    assert len(slots) == 256
+    return [(0, pitch, 100, channel, 1) for channel, pitch in slots[:249]]
+
+
+def capacity_block(pressure_count, pressures_before=False):
+    panic = (0, 0, 0, 0, 2)
+    pressures = [
+        (1 + (index % 120), 60, 100, index % 16, 8)
+        for index in range(pressure_count)
+    ]
+    note = (64, 60, 100, 0, 1)
+    if pressures_before:
+        return pressures + [panic, note]
+    return [panic] + pressures + [note]
+
+
+def establish_3984_held(worker):
+    held = capacity_held_events()
+    for _ in range(16):
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=held)
+        assert set(pcm) == {0.125}, set(pcm)
+
+
+def check_midi_capacity(executable, bundle, directory):
+    directory.mkdir()
+    # 3984 releases + 111 pressure + note = exactly the 4096-event queue cap.
+    with start_worker(executable, bundle, directory / "fits", True) as worker:
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111))
+        assert set(pcm) == {0.125}, set(pcm)
+    # Pressure before the panic keeps the same releases and trailing note.
+    with start_worker(executable, bundle, directory / "ordered", True) as worker:
+        establish_3984_held(worker)
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=capacity_block(111, pressures_before=True))
+        assert set(pcm) == {0.125}, set(pcm)
+    # 3984 releases + 112 pressure + note = 4097: must fail explicitly, not succeed.
+    with start_worker(executable, bundle, directory / "overflow", True, capture_stderr=True) as worker:
+        establish_3984_held(worker)
+        worker.send_block_no_wait(0.0, midi_events=capacity_block(112))
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "VST3 worker reported success after overflowing the 4096-event queue"
+            )
+        assert rc != 0, "VST3 worker exited successfully after overflowing the 4096-event queue"
+        text = worker.stderr.read().decode(errors="replace") if worker.stderr else ""
+        assert "Plugin worker error" in text or "could not be processed" in text, text
+    print(
+        f"{bundle.stem} instrument: 3984 held notes fit at 4096 events, preserve "
+        "pressure/panic order, and reject 4097 explicitly",
+        flush=True,
+    )
 
 
 def wait_for(description, check):
@@ -409,6 +521,9 @@ def main():
             shutil.copyfile(options.target_dir / "debug/librusty_slow_view_fixture.so", contents / f"{name}.so")
             for instrument in (False, True):
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
+            check_midi_capacity(
+                options.worker.resolve(), bundle, root / f"{name}-midi-capacity"
+            )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
             check_edit_feedback(options.worker.resolve(), bundle, root / f"{name}-feedback")

@@ -805,6 +805,15 @@ impl LiveProcessor<'_> {
         self.0.send_midi_event_at(event, offset)
     }
 
+    /// Remaining input-event slots before the processor's fixed event queue cap.
+    pub fn remaining_input_event_capacity(&self) -> usize {
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .remaining_input_event_capacity()
+    }
+
     /// Process one block without acquiring the host meter lock.
     pub fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()> {
         // Match the normal API's DSP path without taking its audio meter lock.
@@ -943,6 +952,10 @@ pub(crate) trait PluginInternal: Send {
     fn get_parameter(&self, id: u32) -> Result<f64>;
     fn get_all_parameters(&self) -> Result<Vec<Parameter>>;
     fn format_parameter(&self, id: u32, normalized: f64) -> Result<String>;
+    /// Remaining input-event slots for the next processing block.
+    fn remaining_input_event_capacity(&self) -> usize {
+        0
+    }
     fn process(&mut self, buffers: &mut AudioBuffers) -> Result<()>;
     /// Query the current per-bus channel counts and activation state.
     fn audio_bus_layout(&self) -> Result<AudioBusLayout> {

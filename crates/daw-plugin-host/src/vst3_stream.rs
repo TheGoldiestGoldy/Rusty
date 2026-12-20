@@ -425,7 +425,7 @@ fn audio_loop(
     let mut key_audio = [0u8; BYTES];
     let mut notes = [0u8; LIVE_MIDI_PACKET_BYTES];
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
-    let mut held = [[0_u8; 128]; 16];
+    let mut held = [[0_u32; 128]; 16];
     let mut sustained = [false; 16];
     let mut reply = Vec::with_capacity(BYTES + 64);
     loop {
@@ -552,8 +552,16 @@ fn audio_loop(
             params.apply(processor)?;
             buffers.clear();
             if instrument {
-                // Validate the whole packet before queueing any event.
+                // Validate the whole packet and every panic expansion before
+                // queueing any event, so an oversized block fails explicitly
+                // rather than silently dropping releases or the trailing note.
                 let count = LiveMidiEvent::decode_packet_into(&notes, &mut midi_events)?;
+                check_midi_event_budget(
+                    &midi_events[..count],
+                    &held,
+                    &sustained,
+                    processor.remaining_input_event_capacity(),
+                )?;
                 for event in &midi_events[..count] {
                     deliver_midi(*event, &mut held, &mut sustained, |message, offset| {
                         processor
@@ -804,9 +812,96 @@ pub fn save_state_instrument(
     Ok(())
 }
 
+/// Count the exact events a block will queue, including panic releases from
+/// earlier held notes, without mutating the live accounting. A bounded queue
+/// must reject an oversized block before any release is dropped.
+fn required_midi_events(
+    events: &[LiveMidiEvent],
+    held: &[[u32; 128]; 16],
+    sustained: &[bool; 16],
+) -> Result<usize, String> {
+    let mut held = *held;
+    let mut sustained = *sustained;
+    let mut required = 0usize;
+    let mut add = |count: usize| -> Result<(), String> {
+        required = required
+            .checked_add(count)
+            .ok_or_else(|| "VST3 MIDI event count overflow".to_string())?;
+        Ok(())
+    };
+    for event in events {
+        let channel = usize::from(event.channel);
+        if channel >= 16 {
+            return Err("Invalid VST3 MIDI channel".into());
+        }
+        match event.message() {
+            LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
+                for (target, notes) in held.iter_mut().enumerate() {
+                    if event.message() == LiveMidiMessage::ChannelPanic && target != channel {
+                        continue;
+                    }
+                    if std::mem::take(&mut sustained[target]) {
+                        add(1)?;
+                    }
+                    for count in notes.iter_mut() {
+                        let taken = usize::try_from(std::mem::take(count))
+                            .map_err(|_| "VST3 held-note count overflow".to_string())?;
+                        add(taken)?;
+                    }
+                }
+            }
+            LiveMidiMessage::NoteOn(note, _) => {
+                add(1)?;
+                if usize::from(note) >= 128 {
+                    return Err("Invalid VST3 MIDI note".into());
+                }
+                let count = &mut held[channel][usize::from(note)];
+                *count = count.saturating_add(1);
+            }
+            LiveMidiMessage::NoteOff(note) => {
+                add(1)?;
+                if usize::from(note) >= 128 {
+                    return Err("Invalid VST3 MIDI note".into());
+                }
+                let count = &mut held[channel][usize::from(note)];
+                *count = count.saturating_sub(1);
+            }
+            LiveMidiMessage::Sustain(value) => {
+                add(1)?;
+                sustained[channel] = value >= 64;
+            }
+            LiveMidiMessage::ControlChange(controller, value) => {
+                add(1)?;
+                if controller == 64 {
+                    sustained[channel] = value >= 64;
+                }
+            }
+            LiveMidiMessage::PitchBend(_)
+            | LiveMidiMessage::ChannelPressure(_)
+            | LiveMidiMessage::PolyPressure(_, _) => add(1)?,
+        }
+    }
+    Ok(required)
+}
+
+fn check_midi_event_budget(
+    events: &[LiveMidiEvent],
+    held: &[[u32; 128]; 16],
+    sustained: &[bool; 16],
+    capacity: usize,
+) -> Result<(), String> {
+    let required = required_midi_events(events, held, sustained)?;
+    if required > capacity {
+        return Err(format!(
+            "VST3 instrument MIDI block expands to {required} events; input queue has {capacity} slots"
+        ));
+    }
+    Ok(())
+}
+
 fn deliver_midi(
     event: LiveMidiEvent,
-    held: &mut [[u8; 128]; 16],
+    held: &mut [[u32; 128]; 16],
     sustained: &mut [bool; 16],
     mut send: impl FnMut(MidiEvent, i32) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1018,6 +1113,238 @@ mod tests {
                     80
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn preflight_rejects_3984_held_note_overflow_before_clearing_accounting() {
+        let mut held = [[0_u32; 128]; 16];
+        let mut slots = 0;
+        'fill: for notes in held.iter_mut() {
+            for count in notes.iter_mut() {
+                if slots == 249 {
+                    break 'fill;
+                }
+                *count = 16;
+                slots += 1;
+            }
+        }
+        assert_eq!(slots, 249);
+        assert_eq!(
+            held.iter().flatten().copied().sum::<u32>(),
+            3984,
+            "fixture must hold 3984 note-ons"
+        );
+        let sustained = [false; 16];
+        let panic = LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        let note = LiveMidiEvent {
+            offset: 64,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+        for (pressures, before_panic, fits) in
+            [(111, false, true), (111, true, true), (112, false, false)]
+        {
+            let mut events = Vec::new();
+            let pressure = |index: usize| LiveMidiEvent {
+                offset: (1 + (index % 120)) as u8,
+                note: 60,
+                velocity: 100,
+                channel: 0,
+                kind: 8,
+            };
+            if before_panic {
+                events.extend((0..pressures).map(pressure));
+                events.push(panic);
+            } else {
+                events.push(panic);
+                events.extend((0..pressures).map(pressure));
+            }
+            events.push(note);
+            assert_eq!(
+                required_midi_events(&events, &held, &sustained).unwrap(),
+                3984 + pressures + 1
+            );
+            let checked = check_midi_event_budget(&events, &held, &sustained, 4096);
+            assert_eq!(
+                checked.is_ok(),
+                fits,
+                "pressures={pressures} before={before_panic}"
+            );
+            if !fits {
+                assert!(
+                    checked.unwrap_err().contains("expands to 4097 events"),
+                    "explicit bounded failure must name the expansion"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_count_matches_delivery_order_for_pressure_sustain_and_panic() {
+        let events = [
+            LiveMidiEvent {
+                offset: 1,
+                note: 60,
+                velocity: 100,
+                channel: 1,
+                kind: 1,
+            },
+            LiveMidiEvent {
+                offset: 2,
+                note: 60,
+                velocity: 101,
+                channel: 2,
+                kind: 1,
+            },
+            LiveMidiEvent {
+                offset: 3,
+                note: 60,
+                velocity: 90,
+                channel: 1,
+                kind: 8,
+            },
+            LiveMidiEvent {
+                offset: 4,
+                note: 0,
+                velocity: 127,
+                channel: 0,
+                kind: 3,
+            },
+            LiveMidiEvent {
+                offset: 10,
+                note: 0,
+                velocity: 0,
+                channel: 0,
+                kind: 2,
+            },
+            LiveMidiEvent {
+                offset: 20,
+                note: 64,
+                velocity: 77,
+                channel: 3,
+                kind: 1,
+            },
+        ];
+        let held = [[0_u32; 128]; 16];
+        let sustained = [false; 16];
+        let required = required_midi_events(&events, &held, &sustained).unwrap();
+        let mut live_held = held;
+        let mut live_sustained = sustained;
+        let mut delivered = Vec::new();
+        for event in events {
+            deliver_midi(
+                event,
+                &mut live_held,
+                &mut live_sustained,
+                |message, offset| {
+                    delivered.push((message, offset));
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(delivered.len(), required);
+        let ch1 = MidiChannel::from_index(1).unwrap();
+        let ch2 = MidiChannel::from_index(2).unwrap();
+        let ch3 = MidiChannel::from_index(3).unwrap();
+        let ch0 = MidiChannel::from_index(0).unwrap();
+        assert_eq!(
+            delivered[0],
+            (
+                MidiEvent::NoteOn {
+                    channel: ch1,
+                    note: 60,
+                    velocity: 100
+                },
+                1
+            )
+        );
+        assert_eq!(
+            delivered[1],
+            (
+                MidiEvent::NoteOn {
+                    channel: ch2,
+                    note: 60,
+                    velocity: 101
+                },
+                2
+            )
+        );
+        assert_eq!(
+            delivered[2],
+            (
+                MidiEvent::PolyAftertouch {
+                    channel: ch1,
+                    note: 60,
+                    pressure: 90
+                },
+                3
+            )
+        );
+        assert_eq!(
+            delivered[3],
+            (
+                MidiEvent::ControlChange {
+                    channel: ch0,
+                    controller: 64,
+                    value: 127
+                },
+                4
+            )
+        );
+        // The sustain release and both held-note releases precede the later note.
+        assert_eq!(
+            delivered[4],
+            (
+                MidiEvent::ControlChange {
+                    channel: ch0,
+                    controller: 64,
+                    value: 0
+                },
+                10
+            )
+        );
+        assert_eq!(
+            delivered[5],
+            (
+                MidiEvent::NoteOff {
+                    channel: ch1,
+                    note: 60,
+                    velocity: 0
+                },
+                10
+            )
+        );
+        assert_eq!(
+            delivered[6],
+            (
+                MidiEvent::NoteOff {
+                    channel: ch2,
+                    note: 60,
+                    velocity: 0
+                },
+                10
+            )
+        );
+        assert_eq!(
+            delivered[7],
+            (
+                MidiEvent::NoteOn {
+                    channel: ch3,
+                    note: 64,
+                    velocity: 77
+                },
+                20
+            )
         );
     }
 

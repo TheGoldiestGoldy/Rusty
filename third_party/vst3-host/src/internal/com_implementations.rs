@@ -2206,8 +2206,15 @@ impl HostEventList {
         let Ok(event) = (unsafe { raw_event_to_plugin_event(event) }) else {
             return false;
         };
-        self.add_event(event);
-        true
+        self.add_event(event)
+    }
+
+    /// Remaining event slots before this queue reaches its fixed cap.
+    pub fn remaining_capacity(&self) -> usize {
+        self.events
+            .lock()
+            .map(|events| MAX_QUEUED_EVENTS.saturating_sub(events.len()))
+            .unwrap_or(0)
     }
 }
 

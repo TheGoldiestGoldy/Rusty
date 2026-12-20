@@ -166,7 +166,7 @@ fn run_worker(
                 transport,
                 &midi_events[..midi_count],
                 &param_events,
-            );
+            )?;
             encode_audio(&out_left, &out_right, &mut encoded_audio);
             let refresh = opcode & OPCODE_REFRESH != 0;
             let changed = instance.changed_params();
