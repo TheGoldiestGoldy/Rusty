@@ -1142,7 +1142,10 @@ mod tests {
         let held = [[0_u32; 128]; 16];
         let sustained = [false; 16];
         let expected = usize::try_from(MAX_HELD_PER_NOTE).unwrap() * 2 + 1;
-        assert_eq!(required_midi_events(&events, &held, &sustained).unwrap(), expected);
+        assert_eq!(
+            required_midi_events(&events, &held, &sustained).unwrap(),
+            expected
+        );
         check_midi_event_budget(&events, &held, &sustained, expected).unwrap();
 
         let mut live_held = held;
