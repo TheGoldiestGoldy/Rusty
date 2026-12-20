@@ -283,6 +283,7 @@ struct PadLoadPending {
     intent_seq: u64,
     accepted_epoch: u64,
     from_drop: bool,
+    latest_from_drop: bool,
     started: Arc<PadAtomicBool>,
     pin_token: Option<PadPinToken>,
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
@@ -902,10 +903,12 @@ impl PadLoadManager {
         Ok(())
     }
 
-    fn pin_context_tokens(&mut self, context: &OsDropContext) {
+    fn pin_context_tokens(&mut self, context: &OsDropContext, pin_pad: bool) {
         let generation = context.generation;
         let mut tokens = ContextPinTokens::default();
-        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
+        if pin_pad
+            && let Some(PadDropIntent::Ready { target, .. }) = &context.pad
+        {
             tokens.pad = self.lineage.pin_pad_key(generation, target);
         }
         if let Some(sampler) = &context.sampler {
@@ -921,7 +924,9 @@ impl PadLoadManager {
                 .lineage
                 .pin_audio_key(generation, *track, snapshot.kind());
         }
-        self.context_pins.insert(context.drop_seq, tokens);
+        if tokens.pad.is_some() || tokens.audio.is_some() || tokens.sampler.is_some() {
+            self.context_pins.insert(context.drop_seq, tokens);
+        }
     }
 
     fn release_context_pins(&mut self, drop_seq: u64) {
@@ -952,20 +957,18 @@ impl PadLoadManager {
         self.active_pad_gestures.retain(|(seq, _)| *seq != drop_seq);
     }
 
+    fn retire_os_pad_gesture_key(&mut self, key: PadLineageKey) {
+        self.active_pad_gestures.retain(|(_, gesture)| *gesture != key);
+    }
+
     fn retain_active_pad_gestures(&mut self, generation: u64) {
         self.active_pad_gestures
             .retain(|(_, key)| key.generation == generation);
     }
 
     fn pending_superseded_by_newer_os_pad(&self, pending: &PadLoadPending) -> bool {
-        let key = PadLineageKey::from_state(pending.generation, &pending.target);
         self.active_pad_gestures.iter().any(|(seq, other)| {
-            *seq > pending.intent_seq
-                && other.generation == key.generation
-                && (other.track != key.track
-                    || other.bank != key.bank
-                    || other.pad != key.pad
-                    || other.instrument_uid != key.instrument_uid)
+            *seq > pending.intent_seq && other.generation == pending.generation
         })
     }
 
@@ -1003,6 +1006,9 @@ impl PadLoadManager {
             return Err("too many queued file drops; wait for the current drops".into());
         }
         let drop_seq = context.drop_seq;
+        let pad_route_eligible = paths
+            .iter()
+            .any(|path| !is_midi_path(path) && is_supported_audio_path(path));
         let pad_gesture = context.pad.as_ref().and_then(|intent| match intent {
             PadDropIntent::Ready { target, .. } => Some((
                 drop_seq,
@@ -1010,10 +1016,11 @@ impl PadLoadManager {
             )),
             PadDropIntent::Unavailable(_) => None,
         });
-        self.pin_context_tokens(&context);
+        let active_pad_gesture = pad_route_eligible.then_some(pad_gesture).flatten();
+        self.pin_context_tokens(&context, pad_route_eligible);
         match self.drop_classify.submit(paths, context) {
             Ok(()) => {
-                if let Some(gesture) = pad_gesture {
+                if let Some(gesture) = active_pad_gesture {
                     self.active_pad_gestures.push(gesture);
                 }
                 Ok(())
@@ -1938,6 +1945,7 @@ impl Studio {
         let mut job_select_pad = select_pad;
         let mut job_from_drop = from_drop;
         let mut job_intent_seq = intent_seq;
+        let job_latest_from_drop = from_drop;
         if let Some(pending) = self.library.pad_load.pending.as_ref().filter(|pending| {
             pending.generation == generation
                 && pending.rate == self.sample_rate
@@ -1954,6 +1962,7 @@ impl Studio {
                     pending.accepted_epoch = accepted_epoch;
                     pending.from_drop = merged_from_drop;
                     pending.select_pad = merged_select;
+                    pending.latest_from_drop = from_drop;
                 }
                 self.library
                     .pad_load
@@ -2015,6 +2024,7 @@ impl Studio {
             intent_seq: job_intent_seq,
             accepted_epoch,
             from_drop: job_from_drop,
+            latest_from_drop: job_latest_from_drop,
             started,
             pin_token: None,
             receiver,
@@ -2116,10 +2126,33 @@ impl Studio {
         self.prune_native_sample_cache();
     }
 
+    /// Retire unresolved OS pad gestures whose destination became invalid
+    /// (rack/track removed or replaced), without waiting for classifier IO.
+    fn retire_invalid_os_pad_gestures(&mut self) {
+        let generation = self.factory.previewer.clear_generation;
+        let stale: Vec<u64> = self
+            .library
+            .pad_load
+            .active_pad_gestures
+            .iter()
+            .filter(|(_, key)| {
+                key.generation != generation
+                    || self
+                        .pad_swap_target_state(key.track, key.bank(), key.pad)
+                        .is_none_or(|state| state.instrument_uid != key.instrument_uid)
+            })
+            .map(|(seq, _)| *seq)
+            .collect();
+        for seq in stale {
+            self.library.pad_load.finish_os_pad_gesture(seq);
+        }
+    }
+
     /// Called once per frame from `poll_factory`: resolve the one current pad
     /// load, discard stale results after project replacement, and prune old
     /// buffers. Decoding never runs on the UI or audio thread.
     fn poll_pad_swap(&mut self, ctx: &egui::Context) {
+        self.retire_invalid_os_pad_gestures();
         let had_pending = self.library.pad_load.pending.is_some();
         let stale = self.library.pad_load.pending.as_ref().is_some_and(|pending| {
             pending.generation != self.factory.previewer.clear_generation
@@ -2137,7 +2170,7 @@ impl Studio {
             .pending
             .as_ref()
             .is_some_and(|pending| {
-                !pending.from_drop
+                !pending.latest_from_drop
                     && self
                         .library
                         .pad_load
@@ -2485,6 +2518,7 @@ impl Studio {
                 None => {
                     self.library.pad_load.lineage.pads.remove(&key);
                     self.library.pad_load.lineage.pad_intents.remove(&key);
+                    self.library.pad_load.retire_os_pad_gesture_key(key);
                 }
             }
         }
@@ -2586,7 +2620,15 @@ impl Studio {
             return;
         }
         let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let pad_geometry = self.os_drop_pad_at(ctx);
+        let has_non_midi = paths.iter().any(|path| !is_midi_path(path));
+        // MIDI paths route before pad samples, so a MIDI-only drop must not
+        // capture or block the pad beneath the pointer. Non-MIDI drops still
+        // capture pad geometry so unsupported files are refused in place.
+        let pad_geometry = if has_non_midi {
+            self.os_drop_pad_at(ctx)
+        } else {
+            None
+        };
         self.prune_idle_lineage();
         self.sync_os_drop_lineage();
         let drop_seq = self.library.pad_load.next_intent_seq();
@@ -2606,8 +2648,16 @@ impl Studio {
                 None => PadDropIntent::Unavailable(self.pad_swap_unavailable_status(track)),
             }
         });
-        let sampler = self.os_drop_sampler_target(ctx);
-        let audio = self.os_drop_audio_intent();
+        let sampler = if has_non_midi {
+            self.os_drop_sampler_target(ctx)
+        } else {
+            None
+        };
+        let audio = if has_non_midi {
+            self.os_drop_audio_intent()
+        } else {
+            AudioDropIntent::NewTrack
+        };
         let midi_tempo_meter = paths
             .iter()
             .any(|path| is_midi_path(path))
@@ -3149,6 +3199,28 @@ mod library_dnd_tests {
         })
         .unwrap();
         (worker, entered_rx, release_tx)
+    }
+
+    fn barrier_pad_worker() -> (
+        PadLoadWorker,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let (worker, _stats) = PadLoadWorker::spawn_with(move |job| {
+            execute_pad_load_job_with(job, |sample, rate| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                let decoded = load_native_sample(sample, rate);
+                let _ = done_tx.send(());
+                decoded
+            });
+        })
+        .unwrap();
+        (worker, entered_rx, release_tx, done_rx)
     }
 
     fn inject_blocked_drop_classifier(
@@ -6478,8 +6550,9 @@ mod library_dnd_tests {
             let _ = fs::remove_dir_all(dir);
         }
 
-        // Order 2: OS drop A then identical direct Library load A coalesces;
-        // OS provenance is retained and later OS B wins after A commits.
+        // Order 2: OS drop A then identical direct Library load A coalesces
+        // with the newer direct intent; OS provenance is retained, but the
+        // newer direct source defers A behind a later OS B classifier.
         {
             let (mut studio, track, dir) = drum_rack_studio("coalesce-os-direct");
             let a = dir.join("coalesce-a.wav");
@@ -6487,7 +6560,8 @@ mod library_dnd_tests {
             write_test_wav(&a, 2_400, 48_000);
             write_test_wav(&b, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
             send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), a.clone());
@@ -6504,25 +6578,52 @@ mod library_dnd_tests {
             ));
             let pending = studio.library.pad_load.pending.as_ref().expect("coalesced pending");
             assert!(pending.from_drop, "earlier OS provenance must be preserved");
+            assert!(!pending.latest_from_drop, "coalesced latest source is Library");
             assert_eq!(pending.sample, a_ref);
 
             send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), b.clone());
             assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
             pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cancelled OS A decode finished");
             pad_entered_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("fresh OS/direct A decoder entered after cancelled OS decode");
             pad_release_tx.send(()).unwrap();
-            pump_pad_load(&mut studio, &ctx, |studio| {
-                pad_sample(studio, track, 3) == Some(a_ref.clone())
-                    && studio.library.pad_load.pending.is_none()
-            });
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fresh coalesced A decode finished while B classifier held");
+            studio.poll_factory(&ctx);
+            assert_eq!(
+                studio.library.pad_load.drop_classify.outstanding,
+                1,
+                "newer OS B classifier remains held"
+            );
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(a_ref.clone()),
+                "coalesced A stays deferred behind newer OS B"
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "deferred coalesced A must not commit before OS B classifies"
+            );
+            observe_swap(&mut studio);
+            assert_eq!(studio.history.undo_len(), 0);
+
             let b_ref = b_ref(&dir);
             release_tx.send(()).unwrap();
             wait_drop_classifier_idle(&mut studio, &ctx);
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(b_ref.clone()),
+                "newest OS B replaces deferred coalesced A pending"
+            );
             pad_entered_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("B decoder entered after OS/direct coalesced A commit");
+                .expect("B decoder entered after cancelled coalesced A");
             pad_release_tx.send(()).unwrap();
             pump_pad_load(&mut studio, &ctx, |studio| {
                 pad_sample(studio, track, 3) == Some(b_ref.clone())
@@ -6753,13 +6854,14 @@ mod library_dnd_tests {
     }
 
     #[test]
-    fn direct_pad_commit_before_os_classifiers_still_lets_newest_os_drop_win() {
+    fn deferred_direct_pad_load_behind_os_classifiers_lets_newest_os_drop_win() {
         let ctx = eg_test_context();
         let a_ref = |dir: &Path| SampleRef::File { path: dir.join("timing-a.wav") };
         let b_ref = |dir: &Path| SampleRef::File { path: dir.join("timing-b.wav") };
 
-        // Production poll order: poll_pad_swap commits the direct Library
-        // decode before poll_os_drop_route drains the queued OS classifiers.
+        // Production poll order: poll_pad_swap sees the completed direct
+        // Library decode, but newer admitted OS pad gestures defer its commit
+        // until classification resolves.
         {
             let (mut studio, track, dir) = drum_rack_studio("timing-commit-before-classify");
             let a = dir.join("timing-a.wav");
@@ -6767,7 +6869,8 @@ mod library_dnd_tests {
             write_test_wav(&a, 2_400, 48_000);
             write_test_wav(&b, 2_400, 48_000);
             prepare_pad_drop_ui(&mut studio, track);
-            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
             let a_ref = a_ref(&dir);
@@ -6796,12 +6899,21 @@ mod library_dnd_tests {
             );
             // Release only the direct decoder; classifiers remain blocked.
             pad_release_tx.send(()).unwrap();
-            pump_until(&mut studio, &ctx, "direct A commit before classifiers", |studio| {
-                pad_sample(studio, track, 3) == Some(a_ref.clone())
-                    && studio.library.pad_load.pending.is_none()
-                    && studio.library.pad_load.drop_classify.outstanding == 2
-            });
-            assert_eq!(pad_sample(&studio, track, 3), Some(a_ref.clone()));
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("direct A decode finished");
+            studio.poll_factory(&ctx);
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(a_ref.clone()),
+                "direct A stays pending while newer OS gestures classify"
+            );
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "direct A must not commit ahead of admitted newer OS gestures"
+            );
+            assert_eq!(studio.library.pad_load.drop_classify.outstanding, 2);
 
             // Release OS A classification; worker then blocks entering B.
             release_tx.send(()).unwrap();
@@ -6810,11 +6922,15 @@ mod library_dnd_tests {
             assert_eq!(
                 studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
                 Some(a_ref.clone()),
-                "OS A reconciles over direct A commit"
+                "OS A coalesces with deferred direct A pending"
+            );
+            assert!(
+                studio.library.pad_load.pending.as_ref().is_some_and(|p| p.latest_from_drop),
+                "OS A becomes the latest intent source"
             );
             pad_entered_rx
                 .recv_timeout(Duration::from_secs(2))
-                .expect("OS A decoder entered");
+                .expect("fresh OS A decoder entered");
             release_tx.send(()).unwrap();
             wait_drop_classifier_idle(&mut studio, &ctx);
             assert_eq!(
@@ -6894,8 +7010,8 @@ mod library_dnd_tests {
             let _ = fs::remove_dir_all(dir);
         }
 
-        // Independent manual edit after direct A commits rejects both older
-        // OS drops and preserves the manual state.
+        // Independent manual edit after an admitted OS drop rejects that
+        // drop even when its classifier was already in flight.
         {
             let (mut studio, track, dir) = drum_rack_studio("timing-manual-protection");
             let a = dir.join("timing-a.wav");
@@ -6922,14 +7038,15 @@ mod library_dnd_tests {
             pad_entered_rx
                 .recv_timeout(Duration::from_secs(2))
                 .expect("direct A decoder entered");
-            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), a.clone());
-            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
-            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), b.clone());
             pad_release_tx.send(()).unwrap();
-            pump_until(&mut studio, &ctx, "direct A commit before classifiers", |studio| {
+            pump_until(&mut studio, &ctx, "direct A commit", |studio| {
                 pad_sample(studio, track, 3) == Some(a_ref.clone())
                     && studio.library.pad_load.pending.is_none()
             });
+            // Admit two OS drops; their metadata stays blocked.
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), a.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), b.clone());
             let m_ref = SampleRef::File { path: m };
             studio.edit_drum_rack(track, true, |rack| {
                 if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
@@ -8416,7 +8533,8 @@ mod library_dnd_tests {
             studio.drum_ui.pad_rects[4] =
                 Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
             studio.drum_ui.selected_pad = 2;
-            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
             studio.library.pad_load.worker = Some(pad_worker);
             let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
             let a3_ref = SampleRef::File { path: a3.clone() };
@@ -8445,6 +8563,24 @@ mod library_dnd_tests {
             let a4_ref = SampleRef::File { path: a4.clone() };
             if release_library_decoder_first {
                 pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("older Library A3 decode finished while OS classifier remained held");
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.library.pad_load.drop_classify.outstanding,
+                    1,
+                    "OS A4 classifier remains held while A3 result is deferred"
+                );
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(a3_ref.clone()),
+                    "A3 result stays pending/uncommitted while A4 classifies"
+                );
+                assert_eq!(
+                    pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                    Some(SampleRef::File { path: dir.join("old-kick.wav") })
+                );
                 release_tx.send(()).unwrap();
                 wait_drop_classifier_idle(&mut studio, &ctx);
                 assert_eq!(
@@ -8486,6 +8622,472 @@ mod library_dnd_tests {
                 studio.drum_ui.selected_pad, 4,
                 "newer OS A4 selection applies in both schedules"
             );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn coalesced_os_library_request_defers_behind_newer_os_gesture() {
+        let ctx = eg_test_context();
+        for release_a3_first in [true, false] {
+            let tag = if release_a3_first {
+                "coalesced-order-decode-first"
+            } else {
+                "coalesced-order-classify-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let x = dir.join("order-x.wav");
+            let y = dir.join("order-y.wav");
+            write_test_wav(&x, 2_400, 48_000);
+            write_test_wav(&y, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.pad_rects[4] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.selected_pad = 2;
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            let y_ref = SampleRef::File { path: y.clone() };
+
+            // Older OS A3 X enters decoder; newer Library A3 X coalesces and
+            // replaces the active decode job with a fresh pending job.
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), x.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), x);
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older OS A3 decoder entered");
+            studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                track,
+                bank: daw_core::drum_rack::DrumBank::A,
+                pad: 3,
+            });
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(x.clone())));
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                Some(x_ref.clone())
+            );
+            // Newer OS A4 Y gesture admitted while metadata is held.
+            send_drop_at(&mut studio, &ctx, Pos2::new(100.0, 20.0), y.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), y);
+
+            // Release the cancelled old A3 decode; fresh coalesced A3 job is
+            // now active and blocked at its decoder barrier.
+            pad_release_tx.send(()).unwrap();
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("fresh coalesced A3 decoder entered");
+            while pad_done_rx.try_recv().is_ok() {}
+
+            if release_a3_first {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("coalesced A3 decode finished while OS A4 classifier held");
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.library.pad_load.drop_classify.outstanding,
+                    1,
+                    "OS A4 classifier remains held"
+                );
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(x_ref.clone()),
+                    "coalesced A3 stays deferred behind newer OS A4"
+                );
+                assert_eq!(
+                    pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                    Some(SampleRef::File { path: dir.join("old-kick.wav") })
+                );
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(y_ref.clone())
+                );
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS A4 Y decoder entered after deferred A3 cancelled");
+                pad_release_tx.send(()).unwrap();
+            } else {
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(y_ref.clone())
+                );
+                pad_release_tx.send(()).unwrap();
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS A4 Y decoder entered after cancelled coalesced A3");
+                pad_release_tx.send(()).unwrap();
+            }
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 4)
+                    == Some(y_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "coalesced Library A3 must not apply before newer OS A4 gesture"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 4),
+                Some(y_ref)
+            );
+            assert_eq!(studio.drum_ui.selected_pad, 4);
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn same_pad_newer_os_replacement_is_consistent_for_valid_failure_and_undo() {
+        let ctx = eg_test_context();
+
+        // Two valid distinct WAVs: newer OS Y replaces older pending Library
+        // X in both schedules, and one Undo returns to old-kick (not X).
+        for decoder_first in [true, false] {
+            let tag = if decoder_first {
+                "same-pad-valid-decode-first"
+            } else {
+                "same-pad-valid-classify-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let x = dir.join("same-x.wav");
+            let y = dir.join("same-y.wav");
+            write_test_wav(&x, 2_400, 48_000);
+            write_test_wav(&y, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            let y_ref = SampleRef::File { path: y.clone() };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    x_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library X decoder entered");
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), y.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), y);
+            if decoder_first {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Library X decode finished while OS classifier held");
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(x_ref.clone())
+                );
+                assert_eq!(
+                    pad_sample(&studio, track, 3),
+                    Some(SampleRef::File { path: dir.join("old-kick.wav") })
+                );
+                observe_swap(&mut studio);
+                assert_eq!(
+                    studio.history.undo_len(),
+                    0,
+                    "deferred Library X must not commit a history edit"
+                );
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(y_ref.clone())
+                );
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS Y decoder entered after deferred X");
+                pad_release_tx.send(()).unwrap();
+            } else {
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(y_ref.clone())
+                );
+                pad_release_tx.send(()).unwrap();
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS Y decoder entered after cancelled Library X");
+                pad_release_tx.send(()).unwrap();
+            }
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, 3) == Some(y_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(pad_sample(&studio, track, 3), Some(y_ref.clone()));
+            observe_swap(&mut studio);
+            assert_eq!(studio.history.undo_len(), 1);
+            studio.history_step(false);
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "Undo after newer OS Y restores old-kick, not superseded Library X"
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Corrupt newer OS Y: both schedules keep old-kick (failed decode)
+        // and create no history entry; Library X is not applied first.
+        for decoder_first in [true, false] {
+            let tag = if decoder_first {
+                "same-pad-corrupt-decode-first"
+            } else {
+                "same-pad-corrupt-classify-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let x = dir.join("corrupt-x.wav");
+            let corrupt = dir.join("corrupt-y.wav");
+            write_test_wav(&x, 2_400, 48_000);
+            fs::write(&corrupt, b"not a wave file").unwrap();
+            prepare_pad_drop_ui(&mut studio, track);
+            let before = studio.project.clone();
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    x_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library X decoder entered");
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), corrupt.clone());
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                corrupt
+            );
+            if decoder_first {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Library X decode finished");
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(x_ref.clone())
+                );
+                assert_eq!(pad_sample(&studio, track, 3), Some(SampleRef::File { path: dir.join("old-kick.wav") }));
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(SampleRef::File { path: corrupt.clone() })
+                );
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS corrupt Y decoder entered after deferred X");
+                pad_release_tx.send(()).unwrap();
+            } else {
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(SampleRef::File { path: corrupt.clone() })
+                );
+                pad_release_tx.send(()).unwrap();
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("OS corrupt Y decoder entered after cancelled X");
+                pad_release_tx.send(()).unwrap();
+            }
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(studio.project, before, "failed newer OS Y leaves project unchanged");
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") })
+            );
+            assert!(studio.status.contains("pad unchanged:"), "{}", studio.status);
+            observe_swap(&mut studio);
+            assert_eq!(studio.history.undo_len(), 0);
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn midi_only_and_invalidated_pad_blockers_do_not_stall_library_loads() {
+        let ctx = eg_test_context();
+        let midi_bytes = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap().0;
+
+        // MIDI-only OS drop over A4 does not register a pad blocker; an
+        // unrelated Library A3 decode commits while metadata is still held.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("blocker-midi-only");
+            let x = dir.join("blocker-x.wav");
+            let mid = dir.join("blocker.mid");
+            write_test_wav(&x, 2_400, 48_000);
+            fs::write(&mid, midi_bytes).unwrap();
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.pad_rects[4] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.selected_pad = 2;
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    x_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library X decoder entered");
+            send_drop_at(&mut studio, &ctx, Pos2::new(100.0, 20.0), mid.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), mid);
+            assert!(
+                studio.library.pad_load.active_pad_gestures.is_empty(),
+                "MIDI-only drop must not register a pad blocker"
+            );
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library X decode finished while MIDI metadata held");
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 3)
+                    == Some(x_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(
+                studio.library.pad_load.drop_classify.outstanding,
+                1,
+                "MIDI metadata still held while Library X committed"
+            );
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(x_ref)
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Audio candidate blocker on rack 1 A4 is retired when sync observes
+        // that rack removed, unblocking a pending Library A3 decode on rack 2
+        // while the classifier metadata remains held.
+        {
+            let (mut studio, track_one, dir) = drum_rack_studio("blocker-rack-retire");
+            let x = dir.join("retire-x.wav");
+            let audio = dir.join("retire-a4.wav");
+            write_test_wav(&x, 2_400, 48_000);
+            write_test_wav(&audio, 2_400, 48_000);
+            studio.add_midi_track();
+            let track_two = studio.selected_track.expect("second rack track");
+            studio.load_native_device(Some(track_two), DRUM_RACK_BANK);
+            studio.selected_track = Some(track_one);
+            prepare_pad_drop_ui(&mut studio, track_one);
+            studio.drum_ui.pad_rects[4] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            let rack_two_before =
+                pad_sample_in_bank(&studio, track_two, daw_core::drum_rack::DrumBank::A, 3);
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track_two,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    x_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("rack 2 Library X decoder entered");
+            send_drop_at(&mut studio, &ctx, Pos2::new(100.0, 20.0), audio.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), audio);
+            assert_eq!(
+                studio.library.pad_load.active_pad_gestures.len(),
+                1,
+                "eligible audio drop over live rack registers a pad blocker"
+            );
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("rack 2 Library X decode finished while audio metadata held");
+            studio.poll_factory(&ctx);
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                Some(x_ref.clone()),
+                "live rack 1 audio candidate blocks rack 2 Library load"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track_two, daw_core::drum_rack::DrumBank::A, 3),
+                rack_two_before,
+                "protected live target defers the older Library commit"
+            );
+            // Remove rack 1; poll_pad_swap retires the now-invalid blocker in
+            // the same frame, without waiting for classifier metadata.
+            studio.project.track_mut(track_one).unwrap().instrument = None;
+            studio.poll_factory(&ctx);
+            assert_eq!(
+                studio.library.pad_load.drop_classify.outstanding,
+                1,
+                "audio classifier stays held while invalidated blocker is retired"
+            );
+            assert!(
+                studio.library.pad_load.active_pad_gestures.is_empty(),
+                "invalidated target blocker is retired before metadata returns"
+            );
+            assert!(studio.library.pad_load.pending.is_none());
+            assert_eq!(
+                pad_sample_in_bank(&studio, track_two, daw_core::drum_rack::DrumBank::A, 3),
+                Some(x_ref)
+            );
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            assert!(
+                studio.status.contains("pad target changed while classifying"),
+                "{}",
+                studio.status
+            );
+            assert!(studio.library.pad_load.context_pins.is_empty());
+            assert!(studio.library.pad_load.active_pad_gestures.is_empty());
             drop(release_tx);
             drop(pad_release_tx);
             let _ = fs::remove_dir_all(dir);
