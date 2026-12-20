@@ -654,8 +654,12 @@ mod oled_tests {
         let ctx = eg_test_context();
         let creation = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut studio = Studio::new(&creation, None);
+        // The COUNT/AUTO row shortened the wide toolbar, so the smallest
+        // window that still has room for a 64 px scene is now 1864 px
+        // (measured). 1883/1884 were the old boundary and are rechecked at
+        // the new threshold.
         for width in [
-            1920, 980, 1100, 1180, 1280, 1366, 1499, 1500, 1540, 1883, 1884,
+            1920, 980, 1100, 1180, 1280, 1366, 1499, 1500, 1540, 1863, 1864, 1883, 1884,
         ] {
             let frame = studio.playhead_frame;
             let mut draw = || {
@@ -685,7 +689,7 @@ mod oled_tests {
                         && matches!(s.shape, egui::Shape::Mesh(_))
                 })
                 .collect();
-            assert_eq!(slots.len(), usize::from(width >= 1884), "width {width}");
+            assert_eq!(slots.len(), usize::from(width >= 1864), "width {width}");
             if let Some(slot) = slots.first() {
                 let help = studio.hover_help.slot.unwrap().1;
                 assert_eq!(help.width(), HOVER_HELP_MAX_W);

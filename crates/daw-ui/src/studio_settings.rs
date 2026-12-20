@@ -24,6 +24,7 @@ enum SettingsSection {
     #[default]
     Audio,
     Devices,
+    Midi,
     Plugins,
     Arrangement,
     General,
@@ -83,12 +84,13 @@ fn load_library_side(dir: Option<&Path>) -> LibrarySide {
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [Self::Audio, Self::Devices, Self::Plugins, Self::Arrangement, Self::General];
+    const ALL: [Self; 6] = [Self::Audio, Self::Devices, Self::Midi, Self::Plugins, Self::Arrangement, Self::General];
 
     fn label(self) -> &'static str {
         match self {
             Self::Audio => "AUDIO",
             Self::Devices => "DEVICES",
+            Self::Midi => "MIDI",
             Self::Plugins => "PLUG-INS",
             Self::Arrangement => "ARRANGEMENT",
             Self::General => "GENERAL",
@@ -99,6 +101,7 @@ impl SettingsSection {
         match self {
             Self::Audio => "driver, sample rate, buffer size and the live stream status.",
             Self::Devices => "recording input of the audio track and the midi keyboard.",
+            Self::Midi => "computer keyboard, midi learn and live midi input.",
             Self::Plugins => "folders rusty searches for plug-ins, your own folders and what the scan found.",
             Self::Arrangement => "where the library menu sits: left or right of the arrangement.",
             Self::General => "hover help and how many autosaves to keep.",
@@ -465,8 +468,12 @@ impl Studio {
         };
         let info = driver.info();
         let telemetry = driver.telemetry();
-        let buffer = info.requested_fixed_buffer_frames
-            .map_or("SERVER BUFFER".to_string(), |frames| format!("{frames} FRAMES"));
+        let buffer = buffer_report(
+            info,
+            Some(self.buffer_frames),
+            observed_callback_range(&telemetry.health),
+            self.audio_health.stream_stalled,
+        );
         let delay_us = telemetry.predicted_playback_delay_us.load(Ordering::Relaxed);
         let measured_frames = telemetry.health.last_buffer_frames.load(Ordering::Relaxed);
         let latency = if delay_us > 0 {
@@ -480,7 +487,7 @@ impl Studio {
             info.backend.to_uppercase(), info.sample_rate);
         if info.backend != "PipeWire" {
             let xruns = telemetry.health.xruns.load(Ordering::Relaxed);
-            line.push_str(&format!(" · XRUN {xruns}"));
+            line.push_str(&format!(" · TOTAL XRUN {xruns}"));
         }
         // The device may run at another rate than asked: ALSA opens what it
         // can, PulseAudio resamples to the server's rate.
@@ -551,6 +558,7 @@ impl Studio {
                             ui.vertical(|ui| match self.settings.section {
                                 SettingsSection::Audio => self.settings_audio(ui),
                                 SettingsSection::Devices => self.settings_devices(ui),
+                                SettingsSection::Midi => self.settings_midi(ui),
                                 SettingsSection::Plugins => self.settings_plugins(ui),
                                 SettingsSection::Arrangement => self.settings_arrangement(ui),
                                 SettingsSection::General => self.settings_general(ui),
@@ -742,13 +750,20 @@ impl Studio {
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);
         let (line, warning) = self.audio_status_line();
-        let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(200.0), 26.0), Sense::hover());
+        let color = if warning { EG_AMBER } else { EG_EMBER };
+        let width = (ui.available_width().max(200.0) - 20.0).max(120.0);
+        let mut job = egui::text::LayoutJob::simple(line, eg_mono(10.0), color, width);
+        job.wrap.max_rows = 3;
+        let galley = ui.painter().layout_job(job);
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width + 20.0, (galley.size().y + 8.0).max(26.0)),
+            Sense::hover(),
+        );
         let painter = ui.painter_at(rect);
         eg_lcd_backdrop(&painter, rect);
-        painter.text(rect.left_center() + Vec2::new(10.0, 0.0), egui::Align2::LEFT_CENTER, line,
-            eg_mono(10.0), if warning { EG_AMBER } else { EG_EMBER });
+        painter.galley(rect.left_top() + Vec2::new(10.0, 4.0), galley, color);
         eg_scanlines(&painter, rect);
-        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. xrun reports come from the backend. gaps counts inferred missed callback periods.");
+        response.help("STREAM STATUS", "current playback driver, rate, buffer and delay. the buffer line separates your setting, the request, the backend's period and the callbacks measured. xrun reports come from the backend; gaps counts inferred missed callback periods. callbacks running does not prove audible signal.");
         self.settings_anchor(ui, "stream status", rect);
         ui.add_space(8.0);
         self.settings_input_calibration(ui);
@@ -775,10 +790,11 @@ impl Studio {
 
     fn settings_plugins(&mut self, ui: &mut egui::Ui) {
         let mut counts = BTreeMap::<&str, usize>::new();
-        for path in &self.plugin_paths {
+        for path in self.visible_plugin_paths() {
             *counts.entry(plugin_format(path).unwrap_or("other")).or_default() += 1;
         }
         let formats = counts.iter().map(|(format, count)| format!("{count} {format}")).collect::<Vec<_>>();
+        let hidden = self.plugin_paths.len().saturating_sub(self.visible_plugin_paths().count());
         let (scan, add) = ui.horizontal(|ui| {
             let scan = eg_key(ui, "settings-scan", Vec2::new(104.0, 28.0), "SCAN NOW", false, EgKeyStyle::Toggle)
                 .help("SCAN NOW", "look again in every folder below for clap, vst3, vst2 and lv2 plug-ins.");
@@ -798,10 +814,11 @@ impl Studio {
         self.settings_anchor(ui, "scan now", scan);
         self.settings_anchor(ui, "add folder", add);
         ui.add_space(4.0);
-        let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}", self.plugin_paths.len(),
-            if formats.is_empty() { "" } else { ": " }, formats.join(", ")))
+        let report = ui.label(egui::RichText::new(format!("FOUND {} PLUG-INS{}{}{}", self.visible_plugin_paths().count(),
+            if formats.is_empty() { "" } else { ": " }, formats.join(", "),
+            if hidden == 0 { String::new() } else { format!(" · {hidden} hidden in plug-ins > manager") }))
             .font(eg_mono(10.0)).color(EG_BONE))
-            .help("SCAN REPORT", "what the last scan found, by format. lv2 bundles are listed but cannot be loaded yet.");
+            .help("SCAN REPORT", "what the last scan found, by format. hidden plug-ins stay usable by projects that already use them. lv2 bundles are listed but cannot be loaded yet.");
         self.settings_anchor(ui, "scan report", report.rect);
         ui.label(egui::RichText::new("lv2 bundles are listed but cannot be loaded yet.").font(eg_mono(9.5)).color(EG_ASH));
         ui.add_space(6.0);
@@ -810,7 +827,7 @@ impl Studio {
         let mut remove = None;
         let mut first_remove = None;
         for root in plugin_scan_roots(&self.settings.plugin_folders) {
-            let found = self.plugin_paths.iter().filter(|path| path.starts_with(&root.path)).count();
+            let found = self.visible_plugin_paths().filter(|path| path.starts_with(&root.path)).count();
             let exists = root.path.is_dir();
             ui.horizontal(|ui| {
                 let color = if root.user { EG_BONE } else if exists { EG_ASH } else { EG_SMOKE };
@@ -937,14 +954,14 @@ impl Studio {
             self.refresh_templates();
             self.settings.templates_loaded = true;
         }
-        let choices: Vec<(String, String)> = std::iter::once((String::new(), "starter".to_string()))
+        let choices: Vec<(String, String)> = std::iter::once((String::new(), "blank".to_string()))
             .chain(self.templates.iter().map(|t| (t.slug.clone(), t.name.clone())))
             .collect();
         let template_row = ui.horizontal_wrapped(|ui| {
             for (slug, name) in &choices {
                 if eg_key(ui, ("settings-template", slug.as_str()), Vec2::new(110.0, 28.0), name,
                     self.settings.default_template == *slug, EgKeyStyle::Toggle)
-                    .help("DEFAULT TEMPLATE", "The project a fresh launch opens. Starter is the built-in demo; a template starts from your saved setup. Command-line projects always win.")
+                    .help("DEFAULT TEMPLATE", "The project a fresh launch opens. Blank starts empty; a template starts from your saved setup. File > new project always starts empty. Command-line projects always win.")
                     .clicked()
                 {
                     self.set_default_template(slug);
@@ -1103,7 +1120,7 @@ mod settings_tests {
     fn plugin_roots_are_shared_and_deduplicated() {
         let home = Path::new("/home/test");
         let user = vec![PathBuf::from("/home/test/.clap"), PathBuf::from("/opt/plugins")];
-        let roots = plugin_scan_roots_from(home, Some("/x/clap".into()), &user);
+        let roots = plugin_scan_roots_from(Some(home), Some("/x/clap".into()), &user);
         assert_eq!(roots.iter().filter(|root| root.path == Path::new("/home/test/.clap")).count(), 1);
         assert!(roots.iter().any(|root| root.path == Path::new("/x/clap") && !root.user));
         let opt = roots.iter().find(|root| root.path == Path::new("/opt/plugins")).unwrap();

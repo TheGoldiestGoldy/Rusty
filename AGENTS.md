@@ -1,6 +1,14 @@
 # Publication snapshot — 22 November 2026
 
+**2026-12-18 UX18-02 first song.** With no chosen template, startup opens an empty Arrangement. File → New Project always starts empty. New, demo and template actions protect pending edits and active takes. Double-click empty space on an editable MIDI lane for a one-bar clip in Piano Roll. See the [first-song report](docs/agent-reports/2026-12-18-launch-ux18-02-first-song.md) for scoped checks. Physical listening and desktop cursor timing remain open.
+
+**2026-12-18 H02.** [AIR PulseAudio checks](docs/agent-reports/2026-12-18-h02-air-pulse.md) cover the 44.1 kHz output period and the limits of stream monitoring. Physical listening remains open.
+
 **2026-12-16 H09 toolbar candidate.** A passive 64 × 24 OLED uses the space left by the existing controls and help. See the [H09 report](docs/agent-reports/2026-12-16-h09-oled.md) for reproduction and limits.
+
+**2026-12-18 UX18-01 follow-up candidate.** Source commit `1316c43f201f` ranks unpinned outputs per backend while preserving explicit IDs and adds the opt-in `daw-audio-probe --lr-test` generated left/right stop test. Final local gates passed 1,834 workspace tests, strict Clippy, release `rt_no_alloc` 78, scripts, license, notices and diff. Private ALSA null passed generated L/R; private Pulse fixed-period mode stalled before the right half while server-managed mode carried both channels with larger nominal buffering. Physical AIR playback/listening remains open. See `docs/agent-reports/2026-12-18-ux18-01-audio-followup.md` and the UX18 evidence folder.
+
+**2026-12-18 UX18-01 Pulse follow-up candidate.** Source commits `31cf34ce9755` and `4caadef8315c` add allocation-free lifetime per-channel peak telemetry, reject mono outputs for `--lr-test`, and print route, requested/selection/backend buffer facts, callback range and the callback-only guarantee. Final local gates passed 1,835 workspace tests, strict Clippy, release `rt_no_alloc` 78, release UI build, scripts, license, notices and diff. Private ALSA passed both generated halves; fixed Pulse reproduced the right-half stall at 44.1/48 kHz; server-managed Pulse passed both halves with about 5.92 s nominal buffering. X11 Settings captures are in the UX18 evidence folder. Physical AIR playback/listening remains open. See `docs/agent-reports/2026-12-18-ux18-01-audio-pulse-followup.md`.
 
 **2026-12-16 H07 toolbar candidate.** Arrangement Loop sits next to Fit and Follow. The clock and menu legends have new alignment and the Arrangement and Session headers show generated track names in uppercase. See the [H07 report](docs/agent-reports/2026-12-16-h07-toolbar.md) for desktop verification and the measured toolbar geometry.
 

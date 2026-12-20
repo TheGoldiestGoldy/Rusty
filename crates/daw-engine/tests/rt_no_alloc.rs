@@ -2693,6 +2693,68 @@ fn multisampler_notes_pedal_and_release_triggers_are_allocation_free() {
 }
 
 #[test]
+fn multisampler_cc_conditions_and_modulation_are_allocation_free() {
+    use daw_engine::multisample::{
+        MultiSampleSet, MultiSamplerInstrument, MultiSamplerShared, ZoneSample,
+    };
+    use std::sync::Arc;
+    let parsed = daw_core::sfz::parse_sfz(
+        "<control> set_cc1=64\n\
+         <region> sample=a.wav lokey=0 hikey=127 locc1=32 hicc1=96 amplitude_oncc1=100 pan_oncc10=-100\n\
+         <region> sample=a.wav lokey=0 hikey=127 locc74=0 hicc74=127 amplitude_oncc74=50\n\
+         <region> sample=a.wav lokey=0 hikey=127 \
+         amplitude_oncc2=3.4028235e38 amplitude_oncc3=3.4028235e38 \
+         amplitude_oncc4=3.4028235e38 amplitude_oncc5=3.4028235e38 \
+         amplitude_oncc6=3.4028235e38 amplitude_oncc7=3.4028235e38 \
+         amplitude_oncc8=3.4028235e38 amplitude_oncc9=3.4028235e38 \
+         amplitude_oncc10=3.4028235e38 amplitude_oncc11=3.4028235e38 \
+         amplitude_oncc12=3.4028235e38 amplitude_oncc13=3.4028235e38",
+        &mut |_| None,
+    )
+    .unwrap();
+    let sample = ZoneSample {
+        path: "a.wav".into(),
+        data: vec![1000_i16; 2 * 48_000].into(),
+        channels: 2,
+        rate: 44_100,
+        frames: 48_000,
+        file_loop: None,
+    };
+    let mut set = MultiSampleSet::from_parts(
+        "t",
+        parsed.regions.into_iter().map(|r| (r, 0)).collect(),
+        vec![sample],
+    );
+    set.set_cc = parsed.set_cc;
+    let shared = MultiSamplerShared::new(&daw_core::MultiSamplerState::default());
+    let mut inst = MultiSamplerInstrument::new(48_000, Arc::new(set), shared);
+    let mut l = vec![0.0; 512];
+    let mut r = vec![0.0; 512];
+    assert_no_alloc(|| {
+        for controller in 2..=13 {
+            inst.control_change(controller, 127);
+        }
+        for round in 0..3 {
+            inst.control_change(1, [0, 64, 127][round]);
+            inst.control_change(10, [127, 64, 0][round]);
+            inst.control_change(74, 90);
+            for note in 50..60 {
+                inst.note_on(note, 100);
+            }
+            inst.render(&mut l, &mut r);
+            for note in 50..60 {
+                inst.note_off(note);
+            }
+            inst.render(&mut l, &mut r);
+        }
+        inst.all_notes_off();
+        inst.reset_performance();
+        inst.reset();
+    });
+    assert!(l.iter().chain(&r).all(|sample| sample.is_finite()));
+}
+
+#[test]
 fn wrapped_multisampler_stop_and_seek_restart_random_layers_without_allocating() {
     use daw_core::{BuiltinInstrument, MultiSamplerState};
     use daw_engine::instruments::AutomatedInstrument;

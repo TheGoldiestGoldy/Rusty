@@ -5,12 +5,43 @@
 //!   cargo run -p daw-engine --bin daw-audio-probe -- --silent 44100
 //!   cargo run -p daw-engine --bin daw-audio-probe -- --tone 48000 pulse
 //!   cargo run -p daw-engine --bin daw-audio-probe -- --silent 48000 alsa alsa:plughw:CARD=PCH,DEV=0 256
-use std::{env, sync::atomic::Ordering, thread, time::Duration};
+use std::{
+    env,
+    sync::{Arc, atomic::Ordering},
+    thread,
+    time::{Duration, Instant},
+};
 
 use daw_engine::{
-    AudioDriver, DriverConfig, EngineCommand, GraphBuilder, NodeSpec, Source, driver::Backend,
-    driver::enumerate_device_names,
+    AudioDriver, DriverConfig, EngineCommand, GraphBuilder, NodeSpec, Source, StereoFrame,
+    driver::{Backend, enumerate_device_names},
 };
+
+fn lr_test_frames(sample_rate: u32) -> Arc<[StereoFrame]> {
+    let frames = sample_rate as usize * 2;
+    (0..frames)
+        .map(|frame| {
+            let phase = std::f32::consts::TAU * 440.0 * frame as f32 / sample_rate as f32;
+            let sample = 0.3 * phase.sin();
+            if frame < frames / 2 {
+                StereoFrame {
+                    left: sample,
+                    right: 0.0,
+                }
+            } else {
+                StereoFrame {
+                    left: 0.0,
+                    right: sample,
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .into()
+}
+
+fn lr_test_has_stereo_output(channels: u16) -> bool {
+    channels >= 2
+}
 
 fn main() {
     let args = env::args().collect::<Vec<_>>();
@@ -24,11 +55,12 @@ fn main() {
         );
         return;
     }
+    let lr_test = args[1] == "--lr-test";
     let tone = match args[1].as_str() {
         "--silent" => false,
-        "--tone" => true,
+        "--tone" | "--lr-test" => true,
         other => {
-            eprintln!("Unknown mode {other}. Use --silent or --tone.");
+            eprintln!("Unknown mode {other}. Use --silent, --tone or --lr-test.");
             std::process::exit(2);
         }
     };
@@ -48,15 +80,20 @@ fn main() {
     };
     let mut builder = GraphBuilder::new(sample_rate);
     if tone {
+        let source = if lr_test {
+            Source::Samples {
+                frames: lr_test_frames(sample_rate),
+                start_frame: 0,
+            }
+        } else {
+            Source::Tone {
+                frequency_hz: 440.0,
+                phase: 0.0,
+            }
+        };
         builder
-            .add_node(NodeSpec::audio(
-                1,
-                Source::Tone {
-                    frequency_hz: 440.0,
-                    phase: 0.0,
-                },
-            ))
-            .route(1, 999, 0.3);
+            .add_node(NodeSpec::audio(1, source))
+            .route(1, 999, 1.0);
     }
     builder.add_node(NodeSpec::master(999));
     let graph = builder.build().expect("valid probe graph");
@@ -102,15 +139,40 @@ fn main() {
     println!("Channels: {}", driver.info().channels);
     println!("RT scheduling: {}", driver.info().rt_scheduling);
     println!(
-        "Fixed buffer request: {:?}",
-        driver.info().requested_fixed_buffer_frames
+        "Output route: backend={} device={} device_id={} channels={}",
+        driver.info().backend,
+        driver.info().device,
+        driver.info().device_id,
+        driver.info().channels,
     );
+    println!(
+        "Buffer facts: requested={:?} selection={:?} backend={:?}",
+        driver.info().requested_fixed_buffer_frames,
+        driver.info().buffer_selection,
+        driver.info().negotiated_buffer_frames,
+    );
+    if lr_test && !lr_test_has_stereo_output(driver.info().channels) {
+        eprintln!("FAIL: mono output; L/R output test unavailable");
+        driver.stop();
+        std::process::exit(1);
+    }
     let telemetry = driver.controller().telemetry().clone();
     driver
         .controller()
         .immediate(EngineCommand::Play)
         .expect("queue command");
-    thread::sleep(Duration::from_secs(2));
+    let mut generated_left = 0.0_f32;
+    let mut generated_right = 0.0_f32;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(2) {
+        generated_left = generated_left.max(f32::from_bits(
+            telemetry.output_peak_left_bits.load(Ordering::Relaxed),
+        ));
+        generated_right = generated_right.max(f32::from_bits(
+            telemetry.output_peak_right_bits.load(Ordering::Relaxed),
+        ));
+        thread::sleep(Duration::from_millis(10));
+    }
     driver.stop();
     let callbacks = telemetry.callbacks.load(Ordering::Relaxed);
     let rendered = telemetry.rendered_frames.load(Ordering::Relaxed);
@@ -128,6 +190,9 @@ fn main() {
             f32::NEG_INFINITY
         }
     );
+    let callback_min = telemetry.health.callback_frames_min.load(Ordering::Relaxed);
+    let callback_max = telemetry.health.callback_frames_max.load(Ordering::Relaxed);
+    println!("Callback frames: {}..={}", callback_min, callback_max,);
     println!("Output buffer time can exceed wall-clock time due to PulseAudio prebuffering.");
     println!("XRuns: not instrumented; callback count alone does not prove glitch-free audio.");
     if callbacks == 0 || rendered == 0 {
@@ -142,5 +207,44 @@ fn main() {
         println!("PASS: tone samples generated; audible speaker routing is not confirmed");
     } else {
         println!("PASS: native silent stream callback ran successfully");
+    }
+    if lr_test {
+        println!("L/R generated peaks: left {generated_left:.6}, right {generated_right:.6}");
+        println!(
+            "L/R guarantee: generated callback peaks only; this does not inspect \
+             speaker routing or a server monitor."
+        );
+        if generated_left <= 0.01 || generated_right <= 0.01 {
+            eprintln!("FAIL: low-level L/R test did not generate both separated channels");
+            std::process::exit(1);
+        }
+        println!(
+            "PASS: separated left then right test signal generated; stop completed; \
+             speaker routing is not confirmed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lr_test_signal_has_exclusive_left_and_right_halves() {
+        let frames = lr_test_frames(48_000);
+        assert!(frames[..48_000].iter().any(|frame| frame.left.abs() > 0.01));
+        assert!(frames[..48_000].iter().all(|frame| frame.right == 0.0));
+        assert!(
+            frames[48_000..]
+                .iter()
+                .any(|frame| frame.right.abs() > 0.01)
+        );
+        assert!(frames[48_000..].iter().all(|frame| frame.left == 0.0));
+    }
+
+    #[test]
+    fn lr_test_rejects_mono_output() {
+        assert!(!lr_test_has_stereo_output(1));
+        assert!(lr_test_has_stereo_output(2));
     }
 }

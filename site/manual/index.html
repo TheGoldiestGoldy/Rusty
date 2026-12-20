@@ -37,8 +37,8 @@
     <a class="key" href="#beats">jump to your first beat</a>
   </div>
   <figure>
-    <div class="frame"><img src="../media/arrangement.png" width="3080" height="1880" alt="Rusty's Arrangement view playing a six-track song, with the Library on the left, clips on the timeline and the editor underneath"></div>
-    <figcaption>Rusty playing <em style="font-style:normal;color:var(--bone)">Ember Night</em>, a song made only from its built-in instruments. A capture of the compiled app.</figcaption>
+    <div class="frame"><img src="../media/afterburn-session.jpg" width="1920" height="1176" alt="The eight tracks of Afterburn in Rusty’s Arrangement view"></div>
+    <figcaption><a href="../#listen">Watch Afterburn play in Rusty</a> and download the project to follow along.</figcaption>
   </figure>
 </section>
 
@@ -68,26 +68,28 @@
 <!-- 01 -->
 <section class="chap" id="start">
   <header class="chap-head"><span class="chap-no">01</span><h2>start here</h2></header>
-  <p class="lede">Rusty is a music workstation built for Linux from its first line of code. Install it, press Space, and you are already hearing a song.</p>
+  <p class="lede">Rusty is a music workstation built for Linux. Start with a blank project or open the built-in starter song to hear it play.</p>
 
   <h3>install it</h3>
-  <p>On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu.</p>
+  <p>On Debian or Ubuntu, or on an Arch-based system, the bootstrap script installs the build dependencies and Rust, builds Rusty, and adds it to your app menu. It uses <code>apt-get</code> or <code>pacman</code>.</p>
 <pre class="cmd"><code>git clone https://github.com/TheGoldiestGoldy/Rusty.git
 cd Rusty
 ./scripts/bootstrap-rusty.sh</code></pre>
-  <p>Prefer to do it yourself? You need Rust 1.89 or newer, a C toolchain, <code>pkg-config</code> and the ALSA, JACK, PulseAudio, X11 or Wayland, and OpenGL development packages. Then build and launch:</p>
+  <p>To build manually, including on other distributions, install the equivalent development packages. You need Rust 1.89 or newer, a C toolchain, <code>pkg-config</code> and the ALSA, JACK, PulseAudio, X11 or Wayland, and OpenGL development packages. Then build and launch:</p>
 <pre class="cmd"><code>cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui</code></pre>
 
   <div class="try">
     <p class="try-title">your first minute</p>
+    <p>Rusty opens an empty project unless you’ve chosen a default template.</p>
     <ol>
-      <li><strong>Press <kbd>Space</kbd>.</strong> The starter song plays through Rusty's own synths and the playhead starts to move.</li>
+      <li><strong>Choose File → open demo song, then press <kbd>Space</kbd>.</strong> The starter song plays through Rusty's own synths.</li>
       <li><strong>Press <kbd>Space</kbd> again</strong> to stop, and <kbd>Home</kbd> to jump back to the start.</li>
       <li><strong>Hover over anything.</strong> A readout in the top bar tells you what the control does. You will rarely need this manual to find out.</li>
       <li><strong>Press <kbd>F1</kbd>.</strong> Settings search finds a setting, an explanation, a shortcut or a line of this manual from one box.</li>
     </ol>
   </div>
+  <p>From the repository directory, you can also run <code>./target/release/daw-ui --demo</code> to open the built-in song. <a href="../#listen">Afterburn</a> is a separate downloadable project. Unzip it and open <code>Afterburn.rusty</code> in Rusty.</p>
 
   <h3>choose your audio</h3>
   <p>Open Settings with <kbd>Ctrl</kbd> <kbd>,</kbd> and pick a driver on the audio page. Rusty talks to ALSA, PulseAudio and JACK, and you can choose the sample rate and buffer size to trade latency against safety. Smaller buffers answer faster; larger buffers forgive a busy computer.</p>

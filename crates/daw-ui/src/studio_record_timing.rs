@@ -239,6 +239,8 @@ mod record_timing_tests {
             channels: 2,
             physical_output_channels: 2,
             requested_fixed_buffer_frames: None,
+            buffer_selection: daw_engine::driver::BufferSelection::ServerManaged,
+            negotiated_buffer_frames: None,
             jack_buffer_frames_at_open: Some(512),
             jack_route: None,
             rt_scheduling: daw_engine::realtime::PriorityStatus::Unavailable,

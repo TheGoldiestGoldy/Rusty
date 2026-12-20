@@ -26,6 +26,129 @@ enum MidiInputEvent {
 /// No MIDI track selected.
 const NO_MIDI_NODE: u32 = u32::MAX;
 
+/// One octave of computer-keyboard notes, C at index 0.
+const COMPUTER_KEY_NOTES: usize = 13;
+
+/// The familiar layout the owner asked to keep: white A S D F G H J K and
+/// black W E T Y U. The index is the semitone above the current octave's C.
+const DEFAULT_COMPUTER_KEY_MAP: [egui::Key; COMPUTER_KEY_NOTES] = [
+    egui::Key::A, // C
+    egui::Key::W, // C#
+    egui::Key::S, // D
+    egui::Key::E, // D#
+    egui::Key::D, // E
+    egui::Key::F, // F
+    egui::Key::T, // F#
+    egui::Key::G, // G
+    egui::Key::Y, // G#
+    egui::Key::H, // A
+    egui::Key::U, // A#
+    egui::Key::J, // B
+    egui::Key::K, // C, one octave up
+];
+
+const COMPUTER_KEYBOARD_FILE: &str = "computer-keyboard";
+
+/// One OS-visible MIDI input. The live name carries the current ALSA
+/// `client:port` address (e.g. `"UX18 virtual A:Keys 128:0"`) and is the
+/// runtime key for connections and held notes. The stable name without the
+/// address is the persistent identity the user's settings follow across
+/// reconnects.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MidiPortEntry {
+    live: String,
+    stable: String,
+}
+
+fn midi_port_entries(names: impl IntoIterator<Item = String>) -> Vec<MidiPortEntry> {
+    names.into_iter().map(|live| {
+        let stable = daw_core::midi_map::stable_midi_port_name(&live).to_owned();
+        MidiPortEntry { stable, live }
+    }).collect()
+}
+
+/// ALSA's standard software loopback. It is a known system port, not a guess
+/// at a device model.
+fn is_virtual_midi_loop(stable_name: &str) -> bool {
+    stable_name.to_ascii_lowercase().contains("midi through")
+}
+
+/// App-level computer keyboard state, persisted in ~/.config/rustie so the
+/// same keys, octave and velocity return after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ComputerKeyboardPrefs {
+    enabled: bool,
+    octave: i8,
+    velocity: u8,
+    layout: [egui::Key; COMPUTER_KEY_NOTES],
+}
+
+impl Default for ComputerKeyboardPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            octave: 0,
+            velocity: 100,
+            layout: DEFAULT_COMPUTER_KEY_MAP,
+        }
+    }
+}
+
+impl ComputerKeyboardPrefs {
+    fn load(dir: Option<&Path>) -> Self {
+        read_pref(dir, COMPUTER_KEYBOARD_FILE)
+            .map_or_else(Self::default, |text| Self::parse(&text))
+    }
+
+    /// Tolerant line parser: unknown lines, keys and out-of-range values are
+    /// ignored so a future version's file still loads.
+    fn parse(text: &str) -> Self {
+        let mut prefs = Self::default();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            match fields.next() {
+                Some("enabled") => prefs.enabled = fields.next() == Some("1"),
+                Some("octave") => {
+                    if let Some(value) = fields.next().and_then(|value| value.parse().ok()) {
+                        prefs.octave = i8::clamp(value, -2, 3);
+                    }
+                }
+                Some("velocity") => {
+                    if let Some(value) = fields.next().and_then(|value| value.parse().ok()) {
+                        prefs.velocity = u8::clamp(value, 1, 127);
+                    }
+                }
+                Some("map") => {
+                    let index = fields.next().and_then(|value| value.parse::<usize>().ok());
+                    let key = fields.next().and_then(egui::Key::from_name);
+                    if let (Some(index), Some(key)) = (index, key)
+                        && index < COMPUTER_KEY_NOTES
+                        && !matches!(key, egui::Key::Z | egui::Key::X | egui::Key::C | egui::Key::V)
+                        && !prefs.layout.contains(&key)
+                    {
+                        prefs.layout[index] = key;
+                    }
+                }
+                _ => {}
+            }
+        }
+        prefs
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!(
+            "enabled {}\noctave {}\nvelocity {}\n",
+            u8::from(self.enabled),
+            self.octave,
+            self.velocity
+        );
+        for (semitone, key) in self.layout.iter().enumerate() {
+            text.push_str(&format!("map {semitone} {}\n", key.name()));
+        }
+        text
+    }
+}
+
 /// What the input thread did with one message: the UI's copy, for held
 /// notes, hardware throw, mapping dispatch and recording.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,6 +173,21 @@ struct MidiCaptureInput {
 }
 
 impl MidiInputEvent {
+    /// Short line for the port activity display.
+    fn label(&self) -> String {
+        match *self {
+            Self::NoteOn { note, velocity, .. } => format!("note {} · {}", midi_note_name(note), velocity),
+            Self::NoteOff { note, .. } => format!("off {}", midi_note_name(note)),
+            Self::AllNotesOff { .. } => "panic".into(),
+            Self::Sustain { value, .. } => format!("sustain {value}"),
+            Self::PitchBend { value, .. } => format!("bend {value}"),
+            Self::ControlChange { controller, value, .. } => format!("cc{controller} {value}"),
+            Self::ProgramChange { program, .. } => format!("program {program}"),
+            Self::ChannelPressure { value, .. } => format!("pressure {value}"),
+            Self::PolyPressure { note, value, .. } => format!("{} pressure {value}", midi_note_name(note)),
+        }
+    }
+
     fn capture_message(self) -> Option<(u8, LiveMidiMessage)> {
         let message = match self {
             Self::NoteOn { channel, note, velocity } => (channel, LiveMidiMessage::NoteOn(note, velocity)),
@@ -318,15 +456,27 @@ fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
 }
 
 impl Studio {
-    fn midi_input_ports() -> Vec<String> {
+    fn midi_input_ports() -> Vec<MidiPortEntry> {
         MidiInput::new("Rusty MIDI port listing").ok().map_or_else(Vec::new, |input| {
-            input.ports().iter().filter_map(|port| input.port_name(port).ok()).collect()
+            midi_port_entries(input.ports().iter().filter_map(|port| input.port_name(port).ok()))
         })
     }
 
+    /// Stable identities of the OS-visible output ports. Settings and routes
+    /// save this name; the live ALSA address changes on reconnect. Two outputs
+    /// sharing a stable name are listed once and cannot be addressed safely.
     fn midi_output_ports() -> Vec<String> {
         midir::MidiOutput::new("Rusty MIDI output listing").ok().map_or_else(Vec::new, |output| {
-            output.ports().iter().filter_map(|port| output.port_name(port).ok()).collect()
+            let mut stable: Vec<String> = Vec::new();
+            for port in output.ports() {
+                if let Ok(raw) = output.port_name(&port) {
+                    let name = daw_core::midi_map::stable_midi_port_name(&raw).to_owned();
+                    if !name.is_empty() && !stable.contains(&name) {
+                        stable.push(name);
+                    }
+                }
+            }
+            stable
         })
     }
 
@@ -406,13 +556,20 @@ impl Studio {
     }
 
     fn midi_reset_routing(&mut self) {
-        self.midi_live.reset.fetch_add(1, Ordering::Release);
-        self.midi_held.clear();
-        self.keyboard_held.clear();
-        self.computer_keyboard_held.clear();
-        self.keyboard_mouse_note = None;
-        self.midi_sustain_node.fill(None);
         self.midi_pending_panics.clear();
+        self.midi_sustain_node.fill(None);
+        self.midi_held.clear();
+        self.midi_live.reset.fetch_add(1, Ordering::Release);
+        // Pair every held performance note on the node that received its
+        // note-on before the routing tables forget it.
+        self.computer_keyboard_release_all();
+        let rack = std::mem::take(&mut self.keyboard_held);
+        for (node, note) in rack.values() {
+            let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
+        }
+        if let Some((node, note)) = self.keyboard_mouse_note.take() {
+            let _ = self.midi_send(node, 0, LiveMidiMessage::NoteOff(note));
+        }
     }
 
     fn midi_send(&mut self, node: u32, channel: u8, message: LiveMidiMessage) -> bool {
@@ -441,7 +598,14 @@ impl Studio {
         self.midi_live.reset.fetch_add(1, Ordering::Release);
         self.midi_pending_panics.extend(self.midi_held.drain().map(|(_, node)| node));
         self.midi_pending_panics.extend(self.midi_sustain_node.iter_mut().filter_map(Option::take));
-        self.computer_keyboard_held.clear();
+        self.computer_keyboard_release_all();
+        let rack = std::mem::take(&mut self.keyboard_held);
+        for (node, note) in rack.values() {
+            let _ = self.midi_send(*node, 0, LiveMidiMessage::NoteOff(*note));
+        }
+        if let Some((node, note)) = self.keyboard_mouse_note.take() {
+            let _ = self.midi_send(node, 0, LiveMidiMessage::NoteOff(note));
+        }
         // An external instrument must not hang either: panic every channel of
         // every open MIDI output. The next live note reopens it on demand.
         self.midi_close_outputs();
@@ -449,6 +613,7 @@ impl Studio {
     }
 
     fn midi_disconnect_port(&mut self, port: &str, missing: bool) {
+        let label = daw_core::midi_map::stable_midi_port_name(port);
         self.clock_receivers.remove(port);
         if self.clock_flags.remove(port).is_some_and(|flag| flag.load(Ordering::Acquire)) {
             self.reset_incoming_clock();
@@ -456,30 +621,32 @@ impl Studio {
         self.midi_connections.remove(port);
         self.midi_receivers.retain(|(name, _)| name != port);
         self.midi_port_targets.remove(port);
+        self.midi_port_track_flags.remove(port);
         self.finish_midi_take();
         self.midi_release_held_notes();
         if !self.playing && self.midi_connections.is_empty() {
             self.park_driver();
         }
         self.status = if missing {
-            format!("midi input disconnected: {port}")
+            format!("midi input disconnected: {label}")
         } else {
-            format!("midi input off: {port}")
+            format!("midi input off: {label}")
         };
     }
 
-    /// Open one port for the flags currently set. The router reads the
-    /// per-port target table, so later track/selection changes need no
-    /// reconnect.
-    fn midi_connect_port(&mut self, port_name: &str) {
-        if self.midi_connections.contains_key(port_name) {
+    /// Open one live port for the flags currently set on its stable identity.
+    /// The router reads the per-port target table, so later track/selection
+    /// changes need no reconnect.
+    fn midi_connect_port(&mut self, entry: &MidiPortEntry) {
+        let live = entry.live.as_str();
+        if self.midi_connections.contains_key(live) {
             return;
         }
-        let setting = self.midi_port_setting(port_name);
+        let setting = self.midi_port_setting(&entry.stable);
         if !(setting.track || setting.remote || setting.sync) {
             return;
         }
-        let targets = self.midi_port_targets.entry(port_name.to_owned())
+        let targets = self.midi_port_targets.entry(live.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])))
             .clone();
         let track_enabled = Arc::new(AtomicBool::new(setting.track));
@@ -489,7 +656,7 @@ impl Studio {
         let (clock_tx, clock_rx) = std::sync::mpsc::sync_channel(256);
         let mut router = LiveMidiRouter::with_port(
             self.midi_live.clone(),
-            Arc::from(port_name),
+            Arc::from(live),
             Arc::clone(&targets),
             Arc::clone(&track_enabled),
         );
@@ -497,9 +664,11 @@ impl Studio {
             let mut input = MidiInput::new("Rusty input")
                 .map_err(|e| format!("initialize midi: {e}"))?;
             input.ignore(Ignore::None);
+            // Open exactly the live address that was listed. A same-name
+            // sibling has its own `client:port` and is never substituted.
             let port = input.ports().into_iter()
-                .find(|port| input.port_name(port).ok().as_deref() == Some(port_name))
-                .ok_or_else(|| format!("midi port no longer available: {port_name}"))?;
+                .find(|port| input.port_name(port).ok().as_deref() == Some(live))
+                .ok_or_else(|| format!("midi port no longer available: {live}"))?;
             let overflow = Arc::clone(&self.midi_overflow);
             input.connect(&port, "Rusty live keyboard", move |_at, bytes, _| {
                 // Stamp first: this is when the key reached the computer.
@@ -516,26 +685,32 @@ impl Studio {
         })();
         match result {
             Ok(connection) => {
-                self.clock_flags.insert(port_name.to_owned(), clock_flag);
-                self.clock_receivers.insert(port_name.to_owned(), clock_rx);
-                self.midi_connections.insert(port_name.to_owned(), connection);
-                self.midi_receivers.push((port_name.to_owned(), receiver));
-                self.midi_port_track_flags.insert(port_name.to_owned(), track_enabled);
-                self.status = format!("midi input connected: {port_name}");
+                self.midi_port_errors.remove(live);
+                self.clock_flags.insert(live.to_owned(), clock_flag);
+                self.clock_receivers.insert(live.to_owned(), clock_rx);
+                self.midi_connections.insert(live.to_owned(), connection);
+                self.midi_receivers.push((live.to_owned(), receiver));
+                self.midi_port_track_flags.insert(live.to_owned(), track_enabled);
+                self.status = format!("midi input connected: {live}");
                 self.error = None;
                 if !self.playing {
                     self.start_midi_monitor();
                 }
             }
             Err(error) => {
-                self.midi_port_targets.remove(port_name);
+                self.midi_port_targets.remove(live);
+                self.midi_port_errors.insert(live.to_owned(), error.clone());
                 self.error = Some(error);
             }
         }
     }
 
     /// Open newly enabled or reconnected ports and close ports that vanished.
-    /// Hotplug: runs at most once a second from the UI poll.
+    /// Hotplug: runs at most once a second from the UI poll. Settings follow
+    /// the stable port identity; live connections follow `client:port`
+    /// addresses. Two live ports sharing a stable identity are ambiguous and
+    /// stay quiet: no notes or remote actions are routed to either until one
+    /// remains, and a newly plugged duplicate never inherits held notes.
     fn midi_sync_connections(&mut self) {
         let now = Instant::now();
         if self.midi_last_scan.is_some_and(|last| now.duration_since(last) < Duration::from_secs(1)) {
@@ -553,25 +728,41 @@ impl Studio {
             });
         }
         let available = Self::midi_input_ports();
-        for port in &available {
-            let setting = self.midi_port_setting(port);
-            if (setting.track || setting.remote || setting.sync) && !self.midi_connections.contains_key(port) {
-                self.midi_connect_port(port);
+        let stable_count = |stable: &str| {
+            available.iter().filter(|entry| entry.stable == stable).count()
+        };
+        let ambiguous: Vec<String> = available.iter()
+            .filter(|entry| stable_count(&entry.stable) > 1)
+            .map(|entry| entry.live.clone())
+            .collect();
+        // Ambiguous duplicates come off the bus rather than double-routing.
+        for live in &ambiguous {
+            if self.midi_connections.contains_key(live) {
+                self.midi_disconnect_port(live, false);
+            }
+        }
+        // A vanished live address takes its stale error and activity with it.
+        self.midi_port_errors.retain(|live, _| available.iter().any(|entry| &entry.live == live));
+        self.midi_port_last.retain(|live, _| available.iter().any(|entry| &entry.live == live));
+        for entry in &available {
+            if ambiguous.contains(&entry.live) {
+                continue;
+            }
+            let setting = self.midi_port_setting(&entry.stable);
+            if (setting.track || setting.remote || setting.sync) && !self.midi_connections.contains_key(&entry.live) {
+                self.midi_connect_port(entry);
             }
         }
         let vanished: Vec<String> = self.midi_connections.keys()
-            .filter(|port| !available.contains(port))
+            .filter(|live| !available.iter().any(|entry| &entry.live == *live))
             .cloned()
             .collect();
-        for port in vanished {
-            self.midi_disconnect_port(&port, true);
+        for live in vanished {
+            self.midi_disconnect_port(&live, true);
         }
-        // Keep each port's Track flag in step with the toggles.
-        let ports: Vec<String> = self.midi_port_track_flags.keys().cloned().collect();
-        for port in ports {
-            if let Some(flag) = self.midi_port_track_flags.get(&port) {
-                flag.store(self.midi_port_setting(&port).track, Ordering::Release);
-            }
+        // Keep each live port's Track flag in step with its stable setting.
+        for (live, flag) in &self.midi_port_track_flags {
+            flag.store(self.midi_port_setting(live).track, Ordering::Release);
         }
     }
 
@@ -594,12 +785,82 @@ impl Studio {
     }
 
     /// The MIDI track that live notes should reach: the take's track while
-    /// recording, otherwise the selected track.
+    /// recording, otherwise the selected track. When the selection is not a
+    /// MIDI track, an explicitly armed MIDI track is the intended instrument.
     fn midi_selected_track_id(&self) -> Option<u64> {
-        let id = self.midi_take.as_ref().map(|take| take.track_id)
-            .or(self.selected_track)?;
-        self.project.tracks.iter().any(|track| track.id == id
-            && track.kind == TrackKind::Midi).then_some(id)
+        if let Some(id) = self.midi_take.as_ref().map(|take| take.track_id).or(self.selected_track)
+            && self.project.tracks.iter().any(|track| track.id == id && track.kind == TrackKind::Midi)
+        {
+            return Some(id);
+        }
+        self.project.tracks.iter()
+            .find(|track| track.kind == TrackKind::Midi && track.armed)
+            .map(|track| track.id)
+    }
+
+    /// Full reason for a listed input, including the conservative quiet state
+    /// for two live ports that share one stable identity.
+    fn midi_port_reason(&self, entry: &MidiPortEntry, ambiguous: bool) -> Option<String> {
+        if ambiguous {
+            return Some("same name as another port · quiet until one is unplugged".into());
+        }
+        self.midi_silence_reason_with(&entry.live, self.midi_connections.contains_key(&entry.live))
+    }
+
+    /// Why one live or saved port's notes cannot make sound right now, or
+    /// None when they can. Honest about interface ports: a DIN cable's device
+    /// is unknowable. `port` may be a live name or a stable identity.
+    fn midi_silence_reason_with(&self, port: &str, connected: bool) -> Option<String> {
+        let setting = self.midi_port_setting(port);
+        if !setting.track {
+            return Some(if setting.remote {
+                "remote only · controls drive mappings, notes do not sound".into()
+            } else {
+                "track off".into()
+            });
+        }
+        if !connected {
+            return self.midi_port_errors.get(port)
+                .map(|error| format!("not connected · {error}"))
+                .or_else(|| Some("not connected".into()));
+        }
+        let Some(track_id) = self.midi_selected_track_id() else {
+            return Some("no midi track selected".into());
+        };
+        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+            return Some("selected midi track is gone".into());
+        };
+        if track.frozen.is_some() {
+            return Some(format!("{} is frozen · unfreeze it to play live notes", track.name));
+        }
+        if self.audio_health.engine_failed {
+            return Some("audio output failed · open settings > audio and restart audio".into());
+        }
+        if let Some(lost) = &self.audio_health.lost_device {
+            return Some(format!("audio output unavailable · reconnect {}", lost.label));
+        }
+        if self.driver.is_none() && !self.playing {
+            return Some("no audio stream yet · the first key starts monitoring".into());
+        }
+        if self.driver.is_none() {
+            return Some("audio output not running".into());
+        }
+        None
+    }
+
+    fn midi_silence_reason_for_selection(&self) -> Option<String> {
+        let Some(track_id) = self.midi_selected_track_id() else {
+            return Some(if self.project.tracks.iter().any(|track| track.kind == TrackKind::Midi) {
+                "no midi track selected · select or arm a midi track to play notes".into()
+            } else {
+                "no midi track yet · add a midi track to play notes".into()
+            });
+        };
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        if track.frozen.is_some() {
+            return Some(format!("{} is frozen · unfreeze it to play live notes", track.name));
+        }
+        None
     }
 
     fn midi_track_for_node(&self, node: Option<u32>) -> Option<u64> {
@@ -635,7 +896,13 @@ impl Studio {
         use daw_engine::midi_clock::ClockMessage;
         let mut messages = Vec::new();
         for (name, receiver) in &self.clock_receivers {
-            if self.midi_port_setting(name).sync { messages.extend(receiver.try_iter().take(256)); }
+            if self.midi_port_setting(name).sync {
+                let received = receiver.try_iter().take(256).collect::<Vec<_>>();
+                if !received.is_empty() {
+                    self.midi_port_last.insert(name.clone(), (Instant::now(), "clock".into()));
+                }
+                messages.extend(received);
+            }
         }
         for (message, time) in messages {
             match message {
@@ -708,8 +975,394 @@ impl Studio {
         for routed in events {
             let port = routed.port.clone();
             let event = routed.event;
+            self.midi_port_last.insert(port.to_string(), (Instant::now(), event.label()));
             self.midi_remote_event(&port, event);
             self.apply_routed_midi(routed);
+        }
+    }
+
+    fn computer_keyboard_prefs(&self) -> ComputerKeyboardPrefs {
+        ComputerKeyboardPrefs {
+            enabled: self.computer_keyboard,
+            octave: self.keyboard_octave,
+            velocity: self.computer_velocity,
+            layout: self.computer_key_map,
+        }
+    }
+
+    fn save_computer_keyboard(&mut self) {
+        let text = self.computer_keyboard_prefs().text();
+        if let Err(error) = write_pref(
+            self.settings.config_dir.as_deref(),
+            COMPUTER_KEYBOARD_FILE,
+            &text,
+        ) {
+            self.error = Some(format!("save computer keyboard settings: {error}"));
+        }
+    }
+
+    /// Turn the computer keyboard on or off. Off always releases what it holds.
+    fn set_computer_keyboard(&mut self, enabled: bool) {
+        if self.computer_keyboard == enabled {
+            return;
+        }
+        self.computer_keyboard = enabled;
+        if !enabled {
+            self.computer_keyboard_release_all();
+        }
+        self.save_computer_keyboard();
+    }
+
+    /// True when the computer keyboard is using `key`, so an editor shortcut
+    /// must not also act on it. Z/X/C/V are octave and velocity controls.
+    fn computer_keyboard_owns_key(&self, key: egui::Key) -> bool {
+        self.computer_keyboard
+            && (self.computer_key_map.contains(&key)
+                || matches!(key, egui::Key::Z | egui::Key::X | egui::Key::C | egui::Key::V))
+    }
+
+    fn computer_keyboard_shift_octave(&mut self, delta: i8) {
+        self.keyboard_octave = (self.keyboard_octave + delta).clamp(-2, 3);
+        self.save_computer_keyboard();
+    }
+
+    fn computer_keyboard_set_velocity(&mut self, velocity: u8) {
+        self.computer_velocity = velocity.clamp(1, 127);
+        self.save_computer_keyboard();
+    }
+
+    /// Assign one printable key to a semitone. A key already playing another
+    /// note, an octave/velocity control or a non-printing key is rejected; the
+    /// choice is never remapped silently.
+    fn computer_keyboard_assign(&mut self, semitone: usize, key: egui::Key) -> Result<(), String> {
+        if semitone >= COMPUTER_KEY_NOTES {
+            return Err("no such note".into());
+        }
+        if matches!(key, egui::Key::Z | egui::Key::X | egui::Key::C | egui::Key::V) {
+            return Err(format!("{} changes octave or velocity", key.name()));
+        }
+        if key.name().chars().count() != 1 {
+            return Err(format!("{} is not a printable key", key.name()));
+        }
+        if let Some(existing) = self.computer_key_map.iter().position(|mapped| *mapped == key)
+            && existing != semitone
+        {
+            return Err(format!("{} already plays another note", key.name()));
+        }
+        self.computer_key_map[semitone] = key;
+        self.save_computer_keyboard();
+        Ok(())
+    }
+
+    fn computer_keyboard_reset_layout(&mut self) {
+        self.computer_key_map = DEFAULT_COMPUTER_KEY_MAP;
+        self.save_computer_keyboard();
+    }
+
+    /// Note name for one semitone above C, used by the layout editor.
+    fn computer_note_name(semitone: usize) -> &'static str {
+        const NAMES: [&str; COMPUTER_KEY_NOTES] = [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B", "C",
+        ];
+        NAMES.get(semitone).copied().unwrap_or("?")
+    }
+
+    /// One octave with the assigned key printed on every note, lit while held.
+    fn computer_keyboard_diagram(&self, ui: &mut egui::Ui) {
+        let width = ui.available_width().clamp(200.0, 520.0);
+        let height = 84.0;
+        let (area, _) = ui.allocate_exact_size(Vec2::new(width, height + 16.0), Sense::hover());
+        let painter = ui.painter_at(area);
+        let white = [0usize, 2, 4, 5, 7, 9, 11, 12];
+        let black = [(1usize, 0usize), (3, 1), (6, 3), (8, 4), (10, 5)];
+        let white_w = width / white.len() as f32;
+        for (index, semitone) in white.iter().enumerate() {
+            let rect = Rect::from_min_size(
+                Pos2::new(area.left() + index as f32 * white_w, area.top()),
+                Vec2::new(white_w - 1.0, height),
+            );
+            let key = self.computer_key_map[*semitone];
+            let held = self.computer_keyboard_held.contains_key(&key);
+            painter.rect_filled(rect, 3.0, if held { EG_EMBER } else { EG_BONE.gamma_multiply(0.85) });
+            painter.rect_stroke(rect, 3.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
+            painter.text(rect.center_bottom() - Vec2::new(0.0, 16.0), egui::Align2::CENTER_CENTER,
+                key.name(), eg_mono(10.0), EG_VOID);
+            if *semitone % 12 == 0 {
+                painter.text(rect.center_bottom() - Vec2::new(0.0, 4.0), egui::Align2::CENTER_BOTTOM,
+                    format!("C{}", 4 + self.keyboard_octave), eg_mono(8.0), EG_ASH);
+            }
+        }
+        let black_w = white_w * 0.62;
+        let black_h = height * 0.6;
+        for (semitone, before) in black {
+            let rect = Rect::from_min_size(
+                Pos2::new(area.left() + before as f32 * white_w + white_w - black_w / 2.0, area.top()),
+                Vec2::new(black_w, black_h),
+            );
+            let key = self.computer_key_map[semitone];
+            let held = self.computer_keyboard_held.contains_key(&key);
+            painter.rect_filled(rect, 2.0, if held { EG_EMBER } else { EG_CARBON });
+            painter.rect_stroke(rect, 2.0, Stroke::new(1.0_f32, EG_LINE2), egui::StrokeKind::Inside);
+            painter.text(rect.center(), egui::Align2::CENTER_CENTER, key.name(), eg_mono(9.0),
+                if held { EG_VOID } else { EG_BONE });
+        }
+    }
+
+    /// Settings > MIDI: the computer keyboard, learn arming and the live input
+    /// summary. Always available, whatever the toolbar width hides.
+    fn settings_midi(&mut self, ui: &mut egui::Ui) {
+        eg_group_row(ui, "computer keyboard", None);
+        ui.add_space(4.0);
+        let toggle = ui.horizontal_wrapped(|ui| {
+            if eg_key(ui, "settings-computer-keys", Vec2::new(90.0, 28.0), "KEYS",
+                self.computer_keyboard, EgKeyStyle::Toggle)
+                .help("COMPUTER KEYBOARD", "play the selected midi track from the computer keys. white a s d f g h j k, black w e t y u. z/x octave, c/v velocity. key: k.")
+                .clicked()
+            {
+                self.set_computer_keyboard(!self.computer_keyboard);
+            }
+            if self.computer_keyboard
+                && eg_key(ui, "settings-computer-keys-off", Vec2::new(116.0, 28.0), "ALL NOTES OFF",
+                    false, EgKeyStyle::Toggle)
+                    .help("ALL NOTES OFF", "release every held computer note and lift sustain.")
+                    .clicked()
+            {
+                self.computer_keyboard_release_all();
+            }
+            ui.label(if self.computer_keyboard {
+                egui::RichText::new("on · k plays the top c while on").font(eg_mono(9.5)).color(EG_EMBER)
+            } else {
+                egui::RichText::new("off · k turns it on").font(eg_mono(9.5)).color(EG_ASH)
+            });
+        });
+        self.settings_anchor(ui, "computer keyboard", toggle.response.rect);
+        let octave_row = ui.horizontal_wrapped(|ui| {
+            ui.label("octave");
+            if ui.small_button("−").help("OCTAVE DOWN", "z on the computer keyboard.").clicked() {
+                self.computer_keyboard_shift_octave(-1);
+            }
+            ui.monospace(format!("C{}", 4 + self.keyboard_octave));
+            if ui.small_button("+").help("OCTAVE UP", "x on the computer keyboard.").clicked() {
+                self.computer_keyboard_shift_octave(1);
+            }
+            ui.separator();
+            ui.label("velocity");
+            if ui.small_button("−").help("SOFTER", "c on the computer keyboard.").clicked() {
+                self.computer_keyboard_set_velocity(self.computer_velocity.saturating_sub(10).max(1));
+            }
+            let mut velocity = self.computer_velocity;
+            if ui.add(egui::DragValue::new(&mut velocity).range(1..=127).speed(1.0))
+                .help("VELOCITY", "note strength for new computer-key notes.")
+                .changed()
+            {
+                self.computer_keyboard_set_velocity(velocity);
+            }
+            if ui.small_button("+").help("LOUDER", "v on the computer keyboard.").clicked() {
+                self.computer_keyboard_set_velocity(self.computer_velocity.saturating_add(10).min(127));
+            }
+        });
+        self.settings_anchor(ui, "octave", octave_row.response.rect);
+        self.settings_anchor(ui, "velocity", octave_row.response.rect);
+        self.computer_keyboard_diagram(ui);
+        ui.add_space(6.0);
+        let layout_top = ui.cursor().top();
+        eg_group_row(ui, "key layout", None);
+        ui.small("click a note, then press the key that should play it. z x c v stay on octave and velocity.");
+        ui.horizontal_wrapped(|ui| {
+            for semitone in 0..COMPUTER_KEY_NOTES {
+                let key = self.computer_key_map[semitone];
+                let label = format!("{} {}", Self::computer_note_name(semitone), key.name());
+                let armed = self.computer_key_remap == Some(semitone);
+                if eg_key(ui, ("computer-remap", semitone), Vec2::new(58.0, 24.0), &label, armed,
+                    EgKeyStyle::Toggle)
+                    .help("REMAP", "press this to choose another key for the note.")
+                    .clicked()
+                {
+                    self.computer_key_remap = if armed { None } else { Some(semitone) };
+                }
+            }
+        });
+        if let Some(semitone) = self.computer_key_remap {
+            ui.colored_label(EG_AMBER,
+                format!("press a key for {} · escape cancels", Self::computer_note_name(semitone)));
+            let mut pressed = None;
+            ui.input_mut(|input| {
+                if let Some(index) = input.events.iter().position(|event| matches!(
+                    event,
+                    egui::Event::Key { pressed: true, repeat: false, modifiers, .. }
+                        if !modifiers.any()
+                )) && let egui::Event::Key { key, .. } = input.events.remove(index)
+                {
+                    pressed = Some(key);
+                }
+            });
+            if pressed == Some(egui::Key::Escape) {
+                self.computer_key_remap = None;
+            } else if let Some(key) = pressed {
+                match self.computer_keyboard_assign(semitone, key) {
+                    Ok(()) => {
+                        self.computer_key_remap = None;
+                        self.status = format!("{} now plays {}", key.name(), Self::computer_note_name(semitone));
+                    }
+                    Err(error) => self.error = Some(error),
+                }
+            }
+        }
+        if ui.button("reset layout").help("RESET", "restore a s d f g h j k and w e t y u.")
+            .clicked()
+        {
+            self.computer_keyboard_reset_layout();
+            self.computer_key_remap = None;
+        }
+        self.settings_anchor(ui, "key layout", Rect::from_min_max(
+            Pos2::new(ui.min_rect().left(), layout_top),
+            Pos2::new(ui.min_rect().right(), ui.min_rect().bottom()),
+        ));
+        ui.add_space(8.0);
+        let learn_top = ui.cursor().top();
+        eg_group_row(ui, "midi learn", None);
+        ui.small("ctrl+m opens the mappings panel. arm a target here or there, then move a control on a remote-enabled port. armed targets save into this project; global transport mappings live in the mappings panel.");
+        ui.horizontal_wrapped(|ui| {
+            if eg_key(ui, "settings-midi-map", Vec2::new(104.0, 28.0), "MAPPINGS",
+                self.midi_mappings_panel, EgKeyStyle::Toggle)
+                .help("MAPPINGS", "show the mapping list and the learn targets.")
+                .clicked()
+            {
+                self.midi_mappings_panel = !self.midi_mappings_panel;
+            }
+            if eg_key(ui, "settings-midi-arm-mixer", Vec2::new(104.0, 28.0), "+ MIXER", false, EgKeyStyle::Toggle)
+                .help("MAP MIXER", "arm the selected track's volume for the next hardware control.")
+                .clicked()
+            {
+                self.midi_arm_target(MidiLearnArm {
+                    target: MidiTarget::Param(AutomationTarget::Volume),
+                    edit: None,
+                    global: false,
+                });
+                self.status = "move a control on a remote port to map the selected track's volume".into();
+            }
+            if eg_key(ui, "settings-midi-arm-device", Vec2::new(104.0, 28.0), "+ DEVICE", false, EgKeyStyle::Toggle)
+                .help("MAP DEVICE", "arm the selected track's first device parameter.")
+                .clicked()
+            {
+                if let Some(target) = self.selected_track.and_then(|id| self.midi_first_device_target(id)) {
+                    self.midi_arm_target(MidiLearnArm {
+                        target: MidiTarget::Param(target),
+                        edit: None,
+                        global: false,
+                    });
+                    self.status = "move a control on a remote port to map the device parameter".into();
+                } else {
+                    self.error = Some("the selected track has no mappable device".into());
+                }
+            }
+            ui.menu_button(eg_legend("+ TRANSPORT"), |ui| { eg_menu_body(ui);
+                for action in TransportAction::TRANSPORT {
+                    if ui.button(action.label()).clicked() {
+                        self.midi_arm_target(MidiLearnArm {
+                            target: MidiTarget::Transport(action),
+                            edit: None,
+                            global: false,
+                        });
+                        self.status = format!("move a control to map {}", action.label());
+                        ui.close();
+                    }
+                }
+            }).response.help("TRANSPORT", "arm a transport action for the next hardware control. saved in this project.");
+        });
+        let mut resolved = None;
+        if let Some(conflict) = &self.midi_learn_conflict {
+            ui.colored_label(EG_AMBER, format!(
+                "conflict · {} · CH {} · {} is already mapped",
+                conflict.port, conflict.channel + 1, conflict.control.label()
+            ));
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("replace existing").help("REPLACE", "unlearn the existing mapping(s) and use this control for the new target.").clicked() {
+                    resolved = Some(MidiConflictChoice::Replace);
+                }
+                if ui.small_button("add alongside").help("ADD ALONGSIDE", "keep the existing mapping(s) and add this one too.").clicked() {
+                    resolved = Some(MidiConflictChoice::AddAlongside);
+                }
+                if ui.small_button("cancel").help("CANCEL", "leave every mapping as it was.").clicked() {
+                    resolved = Some(MidiConflictChoice::Cancel);
+                }
+            });
+        }
+        if let Some(choice) = resolved {
+            self.midi_resolve_conflict(choice);
+        } else if let Some(confirmed) = &self.midi_learn_confirmed
+            && self.midi_learn.is_none()
+        {
+            ui.label(egui::RichText::new(format!("learned · {confirmed}")).font(eg_mono(9.5)).color(EG_EMBER));
+        }
+        if let Some(arm) = self.midi_learn.clone() {
+            ui.horizontal_wrapped(|ui| {
+                let label = match arm.target {
+                    MidiTarget::Transport(action) => action.label(),
+                    MidiTarget::Param(target) => target.label().to_owned(),
+                };
+                ui.colored_label(EG_EMBER, format!("waiting for control · {label}"));
+                if ui.small_button("cancel").help("CANCEL", "stop waiting for a control.").clicked() {
+                    self.midi_learn = None;
+                }
+            });
+        }
+        self.settings_anchor(ui, "midi learn", Rect::from_min_max(
+            Pos2::new(ui.min_rect().left(), learn_top),
+            Pos2::new(ui.min_rect().right(), ui.min_rect().bottom()),
+        ));
+        ui.add_space(8.0);
+        self.midi_input_status(ui);
+    }
+
+    /// Live input summary shared by Settings > MIDI and the mapping panel:
+    /// what is connected, where notes go and why they may stay silent.
+    fn midi_input_status(&mut self, ui: &mut egui::Ui) {
+        eg_group_row(ui, "midi inputs", None);
+        let ports = Self::midi_input_ports();
+        let connected = self.midi_connections.len();
+        ui.small(format!("{} port(s) visible · {connected} connected", ports.len()));
+        if ports.is_empty() {
+            ui.weak("no alsa midi inputs found. plug a controller in, or check its driver.");
+        }
+        for entry in &ports {
+            let port = &entry.live;
+            let setting = self.midi_port_setting(&entry.stable);
+            let open = self.midi_connections.contains_key(port);
+            let ambiguous = ports.iter().filter(|other| other.stable == entry.stable).count() > 1;
+            let flags = match (setting.track, setting.remote, setting.sync) {
+                (false, false, false) => "off".to_owned(),
+                (track, remote, sync) => {
+                    let mut flags = Vec::new();
+                    if track { flags.push("track"); }
+                    if remote { flags.push("remote"); }
+                    if sync { flags.push("clock"); }
+                    flags.join(" · ")
+                }
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.monospace(format!("{port} · {} · {flags}", if open { "open" } else { "closed" }));
+                if let Some((at, last)) = self.midi_port_last.get(port)
+                    && at.elapsed() < Duration::from_secs(2)
+                {
+                    ui.label(egui::RichText::new(format!("last {last}")).font(eg_mono(9.5)).color(EG_EMBER));
+                    ui.ctx().request_repaint_after(Duration::from_millis(120));
+                } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
+                    ui.label(egui::RichText::new(reason).font(eg_mono(9.5)).color(EG_ASH));
+                } else if let Some(track) = self.midi_selected_track_id()
+                    .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
+                {
+                    ui.label(egui::RichText::new(format!("notes → {}", track.name)).font(eg_mono(9.5)).color(EG_ASH));
+                }
+            });
+        }
+        if let Some(reason) = self.midi_silence_reason_for_selection() {
+            ui.colored_label(EG_AMBER, reason);
+        }
+        if ui.button("open devices for hardware ports").help("DEVICES", "enable track, remote or clock per port.")
+            .clicked()
+        {
+            self.open_settings(SettingsSection::Devices);
         }
     }
 
@@ -719,57 +1372,66 @@ impl Studio {
     /// hardware port.
     fn computer_keyboard_input(&mut self, ctx: &egui::Context) {
         let typing = ctx.wants_keyboard_input();
+        let focused = ctx.input(|input| input.focused);
         if !self.computer_keyboard {
-            if !typing && ctx.input(|input| input.focused && input.key_pressed(egui::Key::K))
+            if !typing
+                && focused
+                && !self.settings.open
+                && self.computer_key_remap.is_none()
+                && self.piano_tool_dialog.is_none()
+                && self.new_project_prompt.is_none()
+                && ctx.input(|input| input.key_pressed(egui::Key::K))
                 && !ctx.input(|input| input.modifiers.any())
             {
-                self.computer_keyboard = true;
+                self.set_computer_keyboard(true);
                 self.status = "computer keyboard midi on: a-k plays, z/x octave, c/v velocity".into();
             }
             return;
         }
-        if typing {
+        // Losing focus, typing into a field, a modal window or remap mode ends
+        // every held note; the instrument must never be left ringing after the
+        // keys go away.
+        let blocked = typing
+            || !focused
+            || self.settings.open
+            || self.computer_key_remap.is_some()
+            || self.piano_tool_dialog.is_some()
+            || self.new_project_prompt.is_some();
+        if blocked {
             self.computer_keyboard_release_all();
             return;
         }
+        // A track change moves the destination. Release the notes that went
+        // to the previous node before any new note can use the new one.
+        let target = self.midi_selected_node();
+        if self.computer_keyboard_held.values().any(|held| Some(held.2) != target) {
+            self.computer_keyboard_release_all();
+        }
+        let command = ctx.input(|input| input.modifiers.command);
         if ctx.input(|input| input.key_pressed(egui::Key::Z) && !input.modifiers.command) {
-            self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
+            self.computer_keyboard_shift_octave(-1);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::X) && !input.modifiers.command) {
-            self.keyboard_octave = (self.keyboard_octave + 1).clamp(-2, 3);
+            self.computer_keyboard_shift_octave(1);
         }
         if ctx.input(|input| input.key_pressed(egui::Key::C) && !input.modifiers.command) {
-            self.computer_velocity = self.computer_velocity.saturating_sub(10).max(1);
+            self.computer_keyboard_set_velocity(self.computer_velocity.saturating_sub(10).max(1));
         }
         if ctx.input(|input| input.key_pressed(egui::Key::V) && !input.modifiers.command) {
-            self.computer_velocity = self.computer_velocity.saturating_add(10).min(127);
+            self.computer_keyboard_set_velocity(self.computer_velocity.saturating_add(10).min(127));
         }
-        const WHITE: [(egui::Key, u8); 8] = [
-            (egui::Key::A, 0),
-            (egui::Key::S, 2),
-            (egui::Key::D, 4),
-            (egui::Key::F, 5),
-            (egui::Key::G, 7),
-            (egui::Key::H, 9),
-            (egui::Key::J, 11),
-            (egui::Key::K, 12),
-        ];
-        const BLACK: [(egui::Key, u8); 5] = [
-            (egui::Key::W, 1),
-            (egui::Key::E, 3),
-            (egui::Key::T, 6),
-            (egui::Key::Y, 8),
-            (egui::Key::U, 10),
-        ];
+        // A modifier means a menu or editor shortcut, not a performance.
+        let performance = !command && !ctx.input(|input| input.modifiers.ctrl || input.modifiers.alt);
         let base = 60 + i32::from(self.keyboard_octave) * 12;
-        for (key, semitone) in WHITE.into_iter().chain(BLACK) {
-            let note = (base + i32::from(semitone)).clamp(0, 127) as u8;
+        for semitone in 0..COMPUTER_KEY_NOTES {
+            let key = self.computer_key_map[semitone];
+            let note = (base + semitone as i32).clamp(0, 127) as u8;
             let pressed = ctx.input(|input| input.key_pressed(key));
             let down = ctx.input(|input| input.key_down(key));
             let held = self.computer_keyboard_held.get(&key).copied();
-            if pressed && held.is_none() && down {
+            if pressed && held.is_none() && down && performance {
                 let velocity = self.computer_velocity;
-                if let Some(node) = self.midi_selected_node() {
+                if let Some(node) = target {
                     self.computer_keyboard_note(node, note, velocity, true);
                     self.computer_keyboard_held.insert(key, (note, velocity, node));
                 }
@@ -781,6 +1443,11 @@ impl Studio {
     }
 
     fn computer_keyboard_note(&mut self, node: u32, note: u8, velocity: u8, on: bool) {
+        if on {
+            // Auditioning while stopped must open the monitoring stream before
+            // the first note, or the first chord stays silent until Play.
+            self.start_monitor_driver();
+        }
         let time_ns = live_clock_ns();
         let event = if on {
             MidiInputEvent::NoteOn { channel: 0, note, velocity }
@@ -802,11 +1469,35 @@ impl Studio {
         });
     }
 
+    /// Release every held computer note through the normal routed release
+    /// path, so hardware throw, MIDI take recording and held-node ownership
+    /// all see the release. After the notes, lift sustain once per node.
     fn computer_keyboard_release_all(&mut self) {
         let held = std::mem::take(&mut self.computer_keyboard_held);
-        for (_, (note, _, node)) in held {
+        let mut nodes: Vec<u32> = Vec::new();
+        for &(note, _, node) in held.values() {
             self.computer_keyboard_note(node, note, 0, false);
+            if !nodes.contains(&node) {
+                nodes.push(node);
+            }
         }
+        for node in nodes {
+            self.computer_keyboard_sustain_release(node);
+        }
+    }
+
+    /// Sustain-off for one node through the same mirror the input thread
+    /// updates, so an external instrument and a MIDI take see it too.
+    fn computer_keyboard_sustain_release(&mut self, node: u32) {
+        let time_ns = live_clock_ns();
+        let delivered = self.midi_send(node, 0, LiveMidiMessage::Sustain(0));
+        self.apply_routed_midi(RoutedMidi {
+            port: "Computer keyboard".into(),
+            event: MidiInputEvent::Sustain { channel: 0, value: 0 },
+            time_ns,
+            node: Some(node),
+            delivered,
+        });
     }
 
     /// Mirror what the input thread did with one message: held notes,
@@ -972,26 +1663,58 @@ impl Studio {
     fn midi_device_editor(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         ui.separator();
         eg_group_row(ui, "hardware midi", None);
-        ui.weak("enable track for notes to the selected track and remote for midi learn. ports reconnect when plugged back in.");
+        ui.weak("track sends notes to the selected or armed midi track; remote feeds midi learn; clock follows tempo. ports reconnect when plugged back in.");
         let ports = Self::midi_input_ports();
         let mut change: Option<(String, bool, bool, bool)> = None;
-        for name in &ports {
-            let setting = self.midi_port_setting(name);
+        let selected = self.midi_selected_track_id()
+            .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
+            .map(|track| track.name.clone());
+        for entry in &ports {
+            let name = &entry.live;
+            let stable = &entry.stable;
+            let setting = self.midi_port_setting(stable);
             let connected = self.midi_connections.contains_key(name);
+            let ambiguous = ports.iter().filter(|other| other.stable == *stable).count() > 1;
             ui.horizontal(|ui| {
                 let label = if connected { format!("{name} · on") } else { format!("{name} · off") };
                 ui.add_sized(Vec2::new(260.0, 18.0), egui::Label::new(egui::RichText::new(label).font(eg_mono(10.0))))
-                    .help("MIDI PORT", "stable alsa port name. settings follow the name across reconnects.");
+                    .help("MIDI PORT", "alsa client:port name plus the live client:port address. the part after the colon is a port, not a device model: a din interface port does not reveal which synth is plugged into it. your settings are saved under the stable name without the trailing address and follow it across reconnects. two connected ports sharing that name stay quiet until one is unplugged.");
                 let mut track = setting.track;
                 let mut remote = setting.remote;
                 let mut sync = setting.sync;
-                if ui.checkbox(&mut track, eg_legend("TRACK")).help("TRACK", "play this port's notes on the selected midi track, honouring its port and channel filter.").changed()
+                if ui.checkbox(&mut track, eg_legend("TRACK")).help("TRACK", "play this port's notes on the selected or armed midi track, honouring its port and channel filter.").changed()
                     | ui.checkbox(&mut remote, eg_legend("REMOTE")).help("REMOTE", "send this port to midi learn and the saved mappings.").changed()
                     | ui.checkbox(&mut sync, eg_legend("CLOCK IN")).help("CLOCK IN", "follow this port’s tempo and transport.").changed()
                 {
-                    change = Some((name.clone(), track, remote, sync));
+                    change = Some((stable.clone(), track, remote, sync));
                 }
             });
+            let mut line = if ambiguous {
+                "same name as another connected port · quiet until one is unplugged".to_owned()
+            } else if is_virtual_midi_loop(stable) {
+                "virtual loop · enabling track can double notes".to_owned()
+            } else {
+                String::new()
+            };
+            if let Some((at, last)) = self.midi_port_last.get(name)
+                && at.elapsed() < Duration::from_secs(2)
+            {
+                if !line.is_empty() { line.push_str(" · "); }
+                line.push_str(&format!("last {last}"));
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            } else if let Some(reason) = self.midi_port_reason(entry, ambiguous) {
+                if !line.is_empty() { line.push_str(" · "); }
+                line.push_str(&reason);
+            } else if let Some(selected) = &selected {
+                if !line.is_empty() { line.push_str(" · "); }
+                line.push_str(&format!("notes → {selected}"));
+            }
+            if let Some(error) = self.midi_port_errors.get(name) {
+                ui.colored_label(EG_REC, format!("{}: {error}", stable))
+                    .help("MIDI ERROR", "the port could not be opened. check the driver or close the other app using it.");
+            } else if !line.is_empty() {
+                ui.small(line);
+            }
         }
         if let Some((name, track, remote, sync)) = change {
             self.midi_set_port_flag(&name, track, remote, sync);
@@ -1053,11 +1776,15 @@ impl Studio {
             return;
         };
         eg_group_row(ui, "track midi input", None);
-        let ports = Self::midi_input_ports();
-        let current = self.project.tracks.iter()
+        let ports: Vec<String> = Self::midi_input_ports().into_iter().map(|entry| entry.stable).collect();
+        let mut current = self.project.tracks.iter()
             .find(|track| track.id == track_id)
             .and_then(|track| track.midi_input.clone())
             .unwrap_or_default();
+        // A project saved with an old live address is shown by its stable name.
+        if let Some(saved) = current.port.take() {
+            current.port = Some(daw_core::midi_map::stable_midi_port_name(&saved).to_owned());
+        }
         let mut next = current.clone();
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("rustie_track_midi_port")
@@ -1110,7 +1837,10 @@ impl Studio {
         let current = self.project.tracks.iter()
             .find(|track| track.id == track_id)
             .and_then(|track| track.midi_out.clone());
-        let mut next = current.clone().unwrap_or(MidiOutRoute {
+        let mut next = current.clone().map(|route| MidiOutRoute {
+            port: daw_core::midi_map::stable_midi_port_name(&route.port).to_owned(),
+            ..route
+        }).unwrap_or(MidiOutRoute {
             port: String::new(),
             channel: 0,
             return_input: None,
@@ -1187,7 +1917,9 @@ impl Studio {
                     .find(|track| track.id == track_id)
                     .and_then(|track| track.midi_out.as_ref())
                     .is_none_or(|route| {
-                        route.port != previous.port || route.channel != previous.channel
+                        daw_core::midi_map::stable_midi_port_name(&route.port)
+                            != daw_core::midi_map::stable_midi_port_name(&previous.port)
+                            || route.channel != previous.channel
                     })
             {
                 self.midi_panic_output(&previous.port);
@@ -1268,6 +2000,698 @@ mod midi_input_tests {
         assert_eq!(decode_midi_message(&[0xc3, 5]), Some(
             MidiInputEvent::ProgramChange { channel: 3, program: 5 }));
         assert_eq!(decode_midi_message(&[0xc3, 128]), None);
+    }
+}
+
+#[cfg(test)]
+mod computer_keyboard_tests {
+    use super::*;
+
+    fn focused_context() -> egui::Context {
+        let ctx = eg_test_context();
+        let _ = ctx.run(egui::RawInput { focused: true, ..Default::default() }, |_| {});
+        ctx
+    }
+
+    #[test]
+    fn default_layout_keeps_the_owner_keys() {
+        let white = [0, 2, 4, 5, 7, 9, 11, 12];
+        let black = [1, 3, 6, 8, 10];
+        assert_eq!(
+            white.map(|semitone| DEFAULT_COMPUTER_KEY_MAP[semitone]),
+            [
+                egui::Key::A,
+                egui::Key::S,
+                egui::Key::D,
+                egui::Key::F,
+                egui::Key::G,
+                egui::Key::H,
+                egui::Key::J,
+                egui::Key::K,
+            ]
+        );
+        assert_eq!(
+            black.map(|semitone| DEFAULT_COMPUTER_KEY_MAP[semitone]),
+            [
+                egui::Key::W,
+                egui::Key::E,
+                egui::Key::T,
+                egui::Key::Y,
+                egui::Key::U,
+            ]
+        );
+    }
+
+    #[test]
+    fn prefs_round_trip_and_ignore_bad_lines() {
+        let text = "enabled 1\noctave -2\nvelocity 90\nmap 0 Q\nmap 1 W\nmap 1 E\nmap 99 A\nnonsense\n";
+        let prefs = ComputerKeyboardPrefs::parse(text);
+        assert!(prefs.enabled);
+        assert_eq!(prefs.octave, -2);
+        assert_eq!(prefs.velocity, 90);
+        assert_eq!(prefs.layout[0], egui::Key::Q);
+        assert_eq!(prefs.layout[1], egui::Key::W, "the second map for one note is ignored");
+        assert_eq!(ComputerKeyboardPrefs::parse(&prefs.text()), prefs);
+        // A missing or damaged file keeps the defaults.
+        assert_eq!(ComputerKeyboardPrefs::parse(""), ComputerKeyboardPrefs::default());
+    }
+
+    #[test]
+    fn assign_rejects_conflicts_and_reserved_keys_then_reset_restores() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        assert_eq!(studio.computer_key_map, DEFAULT_COMPUTER_KEY_MAP);
+        assert!(studio.computer_keyboard_assign(0, egui::Key::K).is_err(), "K already plays the top C");
+        assert!(studio.computer_keyboard_assign(0, egui::Key::Z).is_err(), "Z is octave down");
+        assert!(studio.computer_keyboard_assign(0, egui::Key::Space).is_err(), "not a note key");
+        studio.computer_keyboard_assign(0, egui::Key::Q).unwrap();
+        assert_eq!(studio.computer_key_map[0], egui::Key::Q);
+        studio.computer_keyboard_reset_layout();
+        assert_eq!(studio.computer_key_map, DEFAULT_COMPUTER_KEY_MAP);
+    }
+
+    #[test]
+    fn release_all_routes_note_offs_to_hardware_throw_and_midi_take_and_lifts_sustain() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.selected_track.unwrap();
+        let node_a = Studio::track_midi_node(track_id).unwrap();
+        let node_b = node_a + 1;
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, node_a));
+        studio.computer_keyboard_held.insert(egui::Key::S, (62, 90, node_a));
+        studio.computer_keyboard_held.insert(egui::Key::D, (64, 80, node_b));
+        studio.midi_held.insert((0, 60), node_a);
+        studio.midi_held.insert((0, 62), node_a);
+        studio.midi_held.insert((0, 64), node_b);
+        studio.midi_sustain_node[0] = Some(node_a);
+        for note in [60u8, 62, 64] {
+            studio.midi_external_held.insert(
+                (Arc::from("Computer keyboard"), 0, note),
+                (format!("UX18 missing output {}-{note}", std::process::id()), 0),
+            );
+        }
+        let mut take = MidiTake::new(track_id, 0, 48_000, studio.project.tempo_map.clone());
+        take.note_on(0, 60, 100, 0);
+        take.note_on(0, 62, 90, 0);
+        take.note_on(0, 64, 80, 0);
+        studio.midi_take = Some(take);
+        studio.computer_keyboard_release_all();
+        assert!(studio.computer_keyboard_held.is_empty());
+        assert!(studio.midi_held.is_empty(), "all routed held notes are released");
+        assert!(studio.midi_external_held.is_empty(), "hardware throw receives its NoteOffs");
+        assert_eq!(studio.midi_sustain_node[0], None, "sustain is lifted on the held node");
+        let take = studio.midi_take.as_ref().unwrap();
+        assert!(take.held.is_empty(), "the MIDI take records NoteOff for every released computer note");
+        let mut pitches: Vec<u8> = take.notes.iter().map(|note| note.pitch).collect();
+        pitches.sort_unstable();
+        assert_eq!(pitches, [60, 62, 64]);
+    }
+
+    #[test]
+    fn a_track_change_releases_notes_held_on_the_old_node() {
+        let ctx = focused_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        // The demo's selected MIDI track owns a live node; a held note on a
+        // different node belongs to the old target and must be released.
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, 999));
+        studio.computer_keyboard_input(&ctx);
+        assert!(studio.computer_keyboard_held.is_empty());
+    }
+
+    #[test]
+    fn text_focus_releases_and_does_not_start_notes() {
+        let ctx = focused_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, 500001));
+        let field = egui::Id::new("computer-keys-text");
+        let mut text = String::new();
+        // Two frames: the first hands focus to the field, the second is the
+        // key event the computer keyboard must leave alone.
+        let _ = ctx.run(egui::RawInput { focused: true, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(field)).request_focus();
+            });
+        });
+        let mut input = egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        input.modifiers = egui::Modifiers::NONE;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add(egui::TextEdit::singleline(&mut text).id(field));
+            });
+        });
+        studio.computer_keyboard_input(&ctx);
+        assert!(studio.computer_keyboard_held.is_empty());
+    }
+
+    #[test]
+    fn a_modifier_shortcut_is_not_a_performance() {
+        let ctx = ctx_with_keys(vec![egui::Key::S], egui::Modifiers { command: true, ctrl: true, ..Default::default() });
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        studio.computer_keyboard_input(&ctx);
+        assert!(studio.computer_keyboard_held.is_empty(), "ctrl+s must not start a note");
+    }
+
+    fn ctx_with_keys(keys: Vec<egui::Key>, modifiers: egui::Modifiers) -> egui::Context {
+        let ctx = eg_test_context();
+        let events = keys.into_iter().map(|key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }).collect();
+        let _ = ctx.run(egui::RawInput { focused: true, modifiers, events, ..Default::default() }, |_| {});
+        ctx
+    }
+
+    #[test]
+    fn owns_only_its_keys_and_only_while_enabled() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        assert!(!studio.computer_keyboard_owns_key(egui::Key::S));
+        studio.computer_keyboard = true;
+        assert!(studio.computer_keyboard_owns_key(egui::Key::S));
+        assert!(studio.computer_keyboard_owns_key(egui::Key::Z), "octave control");
+        assert!(!studio.computer_keyboard_owns_key(egui::Key::Q), "not mapped by default");
+    }
+
+    #[test]
+    fn disabling_releases_the_held_notes() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, 500001));
+        studio.set_computer_keyboard(false);
+        assert!(!studio.computer_keyboard);
+        assert!(studio.computer_keyboard_held.is_empty());
+    }
+
+    #[test]
+    fn settings_midi_controls_persist_and_reload() {
+        let dir = std::env::temp_dir().join(format!("rusty-computer-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.settings.config_dir = Some(dir.clone());
+        studio.set_computer_keyboard(true);
+        studio.computer_keyboard_shift_octave(1);
+        studio.computer_keyboard_set_velocity(64);
+        studio.computer_keyboard_assign(0, egui::Key::Q).unwrap();
+        let saved = ComputerKeyboardPrefs::load(Some(&dir));
+        assert!(saved.enabled);
+        assert_eq!(saved.octave, 1);
+        assert_eq!(saved.velocity, 64);
+        assert_eq!(saved.layout[0], egui::Key::Q);
+        // A restart reads the same file back.
+        assert_eq!(ComputerKeyboardPrefs::load(Some(&dir)), saved);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_live_addresses_share_a_stable_identity() {
+        let entries = midi_port_entries([
+            "UX18 virtual A:Keys 128:0".to_owned(),
+            "UX18 virtual A:Keys 129:0".to_owned(),
+            "UX18 virtual B:Keys 130:0".to_owned(),
+        ]);
+        assert_eq!(entries[0].stable, "UX18 virtual A:Keys");
+        assert_eq!(entries[1].stable, "UX18 virtual A:Keys", "two devices named A");
+        assert_eq!(entries[2].stable, "UX18 virtual B:Keys");
+        assert_eq!(entries[0].live, "UX18 virtual A:Keys 128:0");
+        assert_eq!(entries[1].live, "UX18 virtual A:Keys 129:0");
+        assert_ne!(entries[0].live, entries[1].live, "live connections stay distinct");
+        assert!(is_virtual_midi_loop("Midi Through:Midi Through Port-0"));
+        assert!(!is_virtual_midi_loop("AIR 192 6:MIDI 1"));
+    }
+
+    #[test]
+    fn midi_settings_page_renders_at_compact_width() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        studio.open_settings(SettingsSection::Midi);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 700.0))),
+                ..Default::default()
+            },
+            |ctx| studio.settings_window(ctx),
+        );
+        assert!(studio.settings.open);
+        assert_eq!(studio.settings.section, SettingsSection::Midi);
+    }
+
+    #[test]
+    fn key_repeat_holds_one_note_and_focus_loss_releases_it() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.computer_keyboard = true;
+        studio.computer_keyboard_held.insert(egui::Key::A, (60, 100, 500001));
+        let ctx = eg_test_context();
+        let _ = ctx.run(egui::RawInput { focused: true, ..Default::default() }, |_| {});
+        let modifiers = egui::Modifiers::NONE;
+        let _ = ctx.run(egui::RawInput {
+            focused: true,
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: true,
+                modifiers,
+            }],
+            ..Default::default()
+        }, |_| {});
+        studio.computer_keyboard_input(&ctx);
+        assert_eq!(studio.computer_keyboard_held.get(&egui::Key::A), Some(&(60, 100, 500001)));
+        assert_eq!(studio.computer_keyboard_held.len(), 1, "a repeat never adds another note");
+        // Losing focus while a key is down releases it.
+        let _ = ctx.run(egui::RawInput { focused: false, ..Default::default() }, |_| {});
+        studio.computer_keyboard_input(&ctx);
+        assert!(studio.computer_keyboard_held.is_empty());
+    }
+
+    #[test]
+    fn layout_remap_follows_another_layout_and_resets() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        // A non-QWERTY layout (for example AZERTY): reassign the home row.
+        studio.computer_keyboard_assign(0, egui::Key::Q).unwrap();
+        assert!(studio.computer_keyboard_assign(2, egui::Key::Z).is_err());
+        assert_eq!(studio.computer_key_map[0], egui::Key::Q);
+        assert!(!studio.computer_keyboard_owns_key(egui::Key::Q), "disabled still owns nothing");
+        studio.computer_keyboard = true;
+        assert!(studio.computer_keyboard_owns_key(egui::Key::Q), "S editor shortcut must not fire");
+        assert!(!studio.computer_keyboard_owns_key(egui::Key::A), "replaced key is free");
+        assert!(studio.computer_keyboard_owns_key(egui::Key::S));
+        studio.computer_keyboard_reset_layout();
+        assert_eq!(studio.computer_key_map, DEFAULT_COMPUTER_KEY_MAP);
+        assert!(studio.computer_keyboard_owns_key(egui::Key::A));
+    }
+
+    #[test]
+    fn default_note_keys_are_letters_shared_by_us_and_portuguese_layouts() {
+        for key in DEFAULT_COMPUTER_KEY_MAP {
+            let name = key.name();
+            assert_eq!(name.chars().count(), 1, "{name} is one logical letter");
+            assert!(name.chars().all(|c| c.is_ascii_uppercase()), "{name}");
+        }
+        // All five black-key letters and the eight white-key letters are
+        // ordinary letters on US and Portuguese ABNT2 layouts.
+        assert_eq!(DEFAULT_COMPUTER_KEY_MAP[0].name(), "A");
+        assert_eq!(DEFAULT_COMPUTER_KEY_MAP[12].name(), "K");
+    }
+
+    #[test]
+    fn a_performance_letter_does_not_split_the_selected_arrangement_clip() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let clip_id = studio.project.tracks[0].clips[0].id;
+        studio.selected_clip = Some(clip_id);
+        studio.playhead_frame = 24_000; // one beat at 120 BPM / 48 kHz, inside the 4-bar clip
+        let before = studio.project.clone();
+        studio.computer_keyboard = true;
+        let modifiers = egui::Modifiers::NONE;
+        let _ = ctx.run(egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }, |ctx| studio.editor_shortcuts(ctx));
+        assert_eq!(studio.project, before, "S plays D instead of splitting the arrangement clip");
+        // Turning the keys off gives the arrangement shortcut back.
+        studio.computer_keyboard = false;
+        let _ = ctx.run(egui::RawInput {
+            modifiers,
+            events: vec![egui::Event::Key {
+                key: egui::Key::S,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }, |ctx| studio.editor_shortcuts(ctx));
+        assert_ne!(studio.project, before, "S splits when computer keys are off");
+    }
+
+    #[test]
+    fn parsed_layout_deduplicates_keys() {
+        let prefs = ComputerKeyboardPrefs::parse("map 0 Q\nmap 1 Q\nmap 2 S\nmap 3 Z\n");
+        assert_eq!(prefs.layout[0], egui::Key::Q);
+        assert_eq!(prefs.layout[1], egui::Key::W, "duplicate assignment rejected");
+        assert_eq!(prefs.layout[2], egui::Key::S);
+        assert_eq!(prefs.layout[3], egui::Key::E, "reserved octave key rejected");
+    }
+
+    #[test]
+    fn an_armed_midi_track_is_the_target_when_another_kind_of_track_is_selected() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let midi_id = studio.project.tracks.iter()
+            .find(|track| track.kind == TrackKind::Midi).unwrap().id;
+        let audio_id = studio.add_audio_track_named("Audio 1");
+        studio.selected_track = Some(audio_id);
+        assert_eq!(studio.midi_selected_track_id(), None, "an unarmed project has no target");
+        studio.project.track_mut(midi_id).unwrap().armed = true;
+        assert_eq!(studio.midi_selected_track_id(), Some(midi_id), "armed MIDI track receives notes");
+        studio.selected_track = Some(midi_id);
+        studio.project.track_mut(midi_id).unwrap().armed = false;
+        assert_eq!(studio.midi_selected_track_id(), Some(midi_id), "selected MIDI track wins");
+    }
+
+    #[test]
+    fn silence_reasons_distinguish_opt_out_from_missing_target() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting::default());
+        assert_eq!(studio.midi_silence_reason_with("Keys", false).as_deref(), Some("track off"));
+        // A busy/failed port keeps its exact connection error visible.
+        studio.midi_port_errors.insert("Keys 12:0".into(), "connect midi: resource busy".into());
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting { track: true, ..Default::default() });
+        assert_eq!(
+            studio.midi_silence_reason_with("Keys 12:0", false).as_deref(),
+            Some("not connected · connect midi: resource busy")
+        );
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        assert!(studio.midi_silence_reason_with("Keys", false).unwrap().starts_with("remote only"));
+        studio.midi_ports.insert("Keys".into(), MidiPortSetting { track: true, ..Default::default() });
+        assert_eq!(studio.midi_silence_reason_with("Keys", false).as_deref(), Some("not connected"));
+        studio.selected_track = None;
+        assert_eq!(studio.midi_silence_reason_with("Keys", true).as_deref(), Some("no midi track selected"));
+        studio.project.tracks.push(Track::new(99, "Empty Keys", TrackKind::Midi));
+        studio.selected_track = Some(99);
+        // A MIDI track with no assigned instrument plays the built-in sine.
+        assert!(studio.midi_silence_reason_with("Keys", true).unwrap().contains("no audio stream yet"));
+        let audio_id = studio.add_audio_track_named("Audio 1");
+        studio.selected_track = Some(audio_id);
+        assert_eq!(
+            studio.midi_silence_reason_for_selection().as_deref(),
+            Some("no midi track selected · select or arm a midi track to play notes")
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod virtual_midi_input_tests {
+    use super::*;
+    use midir::os::unix::VirtualOutput;
+
+    /// A private ALSA virtual controller: a source port with no hardware
+    /// connection whose events travel only to ports that subscribe to it.
+    struct VirtualController {
+        client: String,
+        connection: midir::MidiOutputConnection,
+    }
+
+    impl VirtualController {
+        fn new(client: &str) -> Option<Self> {
+            let output = midir::MidiOutput::new(client).ok()?;
+            let connection = output.create_virtual("Keys").ok()?;
+            Some(Self { client: client.to_owned(), connection })
+        }
+
+        fn stable(&self) -> String {
+            format!("{}:Keys", self.client)
+        }
+
+        fn send(&mut self, bytes: &[u8]) -> bool {
+            self.connection.send(bytes).is_ok()
+        }
+    }
+
+    fn listed(stable: &str) -> Vec<MidiPortEntry> {
+        Studio::midi_input_ports().into_iter().filter(|entry| entry.stable == stable).collect()
+    }
+
+    /// Pump the UI input poll until `done` holds. Rescans are allowed each
+    /// pass so a test does not wait out the one-second hotplug interval.
+    fn pump_until(studio: &mut Studio, done: impl Fn(&Studio) -> bool) -> bool {
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1200) {
+            studio.midi_last_scan = None;
+            studio.poll_midi_events();
+            if done(studio) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        done(studio)
+    }
+
+    #[test]
+    fn virtual_controller_connects_by_live_address_reports_activity_and_routes_to_the_selected_track() {
+        let client = format!("UX18 test {} selected", std::process::id());
+        let Some(mut controller) = VirtualController::new(&client) else {
+            return; // No ALSA sequencer in this environment.
+        };
+        let stable = controller.stable();
+        let entries = listed(&stable);
+        assert_eq!(entries.len(), 1, "virtual controller is OS-visible: {entries:?}");
+        let entry = entries[0].clone();
+        assert!(entry.live.starts_with(&stable));
+        assert_ne!(entry.live, stable, "midir appended the transient client:port address");
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true; // keep this input test away from audio devices
+        studio.midi_ports.insert(stable.clone(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.contains_key(&entry.live), "opened by live address");
+        assert_eq!(
+            studio.midi_port_setting(&entry.live),
+            MidiPortSetting { track: true, remote: false, sync: false }
+        );
+
+        // The selected MIDI track's node is this live port's only target.
+        studio.sync_live_midi();
+        let target = studio.midi_port_targets.get(&entry.live).unwrap().lock().unwrap()[0];
+        let selected = studio.selected_track.expect("demo selects a MIDI track");
+        assert_eq!(target.0, Studio::track_midi_node(selected).unwrap());
+
+        assert!(controller.send(&[0x90, 60, 100]), "note-on C4 reaches the input subscription");
+        assert!(pump_until(&mut studio, |studio| {
+            studio.midi_port_last.get(&entry.live)
+                .is_some_and(|(_, last)| last == "note C4 · 100")
+        }), "activity is reported for the live port");
+        // Without a remote flag the control does not touch mappings.
+        assert!(studio.midi_global_mappings.is_empty());
+        assert!(studio.project.midi_mappings.is_empty());
+    }
+
+    #[test]
+    fn appearing_or_reconnecting_controller_never_enables_remote_sync_or_recording_by_itself() {
+        let client = format!("UX18 test {} optin", std::process::id());
+        let Some(mut controller) = VirtualController::new(&client) else {
+            return;
+        };
+        let stable = controller.stable();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true;
+        // A device appeared; nobody enabled it. No connection, no clock, no recording.
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.is_empty(), "appearance alone never connects");
+        assert!(!studio.midi_ports.contains_key(&stable));
+        assert!(studio.midi_take.is_none());
+        assert!(controller.send(&[0xfa]));
+        let _ = controller.send(&[0xf8]);
+        let _ = controller.send(&[0x90, 60, 100]);
+        let _ = pump_until(&mut studio, |studio| {
+            studio.midi_take.is_some() || studio.clock_transport_running || studio.recorder.is_some()
+        });
+        assert!(studio.midi_take.is_none());
+        assert!(!studio.clock_transport_running);
+        assert!(studio.midi_port_last.is_empty());
+
+        // An explicit opt-out stays saved and keeps the port closed across reconnect.
+        studio.midi_set_port_flag(&stable, false, false, false);
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.is_empty());
+        drop(controller);
+        let Some(_again) = VirtualController::new(&client) else { return; };
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.is_empty(), "saved opt-out survives reconnection");
+        assert_eq!(studio.midi_port_setting(&stable), MidiPortSetting::default());
+    }
+
+    #[test]
+    fn duplicate_connected_names_stay_quiet_until_one_remains_and_reconnect_keeps_only_saved_track() {
+        let client = format!("UX18 test {} dup", std::process::id());
+        let Some(_first) = VirtualController::new(&client) else { return; };
+        let Some(second) = VirtualController::new(&client) else { return; };
+        let stable = format!("{client}:Keys");
+        let entries = listed(&stable);
+        assert_eq!(entries.len(), 2, "two live ports share one stable identity: {entries:?}");
+        assert_ne!(entries[0].live, entries[1].live);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true;
+        studio.midi_ports.insert(stable.clone(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.is_empty(), "ambiguous duplicates stay quiet");
+        assert!(studio.midi_port_reason(&entries[0], true).unwrap().contains("same name"));
+
+        // One identical device disappears: the remaining live address opens
+        // with only the saved Track flag, never Remote or Sync.
+        drop(second);
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        let remaining = listed(&stable);
+        assert_eq!(remaining.len(), 1);
+        assert!(studio.midi_connections.contains_key(&remaining[0].live));
+        assert_eq!(
+            studio.midi_port_setting(&remaining[0].live),
+            MidiPortSetting { track: true, remote: false, sync: false }
+        );
+        let track_flag = studio.midi_port_track_flags.get(&remaining[0].live).unwrap();
+        assert!(track_flag.load(Ordering::Acquire));
+        let clock_flag = studio.clock_flags.get(&remaining[0].live).unwrap();
+        assert!(!clock_flag.load(Ordering::Acquire), "no clock follow without opt-in");
+
+        // The last port vanishes and the name comes back with a new address.
+        drop(_first);
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.is_empty(), "disconnect closes the live connection");
+        let Some(mut again) = VirtualController::new(&client) else { return; };
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        let back = listed(&stable);
+        assert_eq!(back.len(), 1, "reconnected port is visible");
+        assert!(studio.midi_connections.contains_key(&back[0].live));
+        assert_eq!(
+            studio.midi_port_setting(&back[0].live),
+            MidiPortSetting { track: true, remote: false, sync: false }
+        );
+        // The fresh router has no held notes; a lone NoteOff cannot reach the engine.
+        let mut fresh = LiveMidiRouter::with_port(
+            studio.midi_live.clone(),
+            Arc::from(back[0].live.as_str()),
+            studio.midi_port_targets.get(&back[0].live).unwrap().clone(),
+            studio.midi_port_track_flags.get(&back[0].live).unwrap().clone(),
+        );
+        let off = fresh.route(MidiInputEvent::NoteOff { channel: 0, note: 60 }, 1);
+        assert_eq!(off.node, None, "held state does not transfer across identities");
+        // The reconnected port is live and reaches the activity display.
+        assert!(again.send(&[0x90, 64, 77]));
+        assert!(pump_until(&mut studio, |studio| {
+            studio.midi_port_last.get(&back[0].live)
+                .is_some_and(|(_, last)| last == "note E4 · 77")
+        }));
+    }
+
+    #[test]
+    fn two_named_controllers_keep_independent_opt_ins_and_port_channel_filters() {
+        let client_a = format!("UX18 test {} A", std::process::id());
+        let client_b = format!("UX18 test {} B", std::process::id());
+        let Some(mut first) = VirtualController::new(&client_a) else { return; };
+        let Some(mut second) = VirtualController::new(&client_b) else { return; };
+        let stable_a = first.stable();
+        let stable_b = second.stable();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true;
+        studio.midi_ports.insert(stable_a.clone(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        let entry_a = listed(&stable_a).into_iter().next().unwrap();
+        let entry_b = listed(&stable_b).into_iter().next().unwrap();
+        assert!(studio.midi_connections.contains_key(&entry_a.live), "opted-in controller opens");
+        assert!(!studio.midi_connections.contains_key(&entry_b.live), "other controller stays closed");
+
+        // The track's input filter follows stable identities and channels.
+        let track_id = studio.midi_selected_track_id().unwrap();
+        studio.project.track_mut(track_id).unwrap().midi_input = Some(daw_core::midi_map::TrackMidiInput {
+            port: Some(stable_a.clone()),
+            channel: Some(0),
+        });
+        studio.sync_live_midi();
+        let targets_a = studio.midi_port_targets.get(&entry_a.live).unwrap();
+        let targets_a = targets_a.lock().unwrap();
+        assert_ne!(targets_a[0].0, NO_MIDI_NODE, "channel 1 passes the filter");
+        assert_eq!(targets_a[1].0, NO_MIDI_NODE, "channel 2 is filtered out");
+        drop(targets_a);
+
+        assert!(first.send(&[0x90, 60, 100]));
+        assert!(pump_until(&mut studio, |studio| {
+            studio.midi_port_last.get(&entry_a.live)
+                .is_some_and(|(_, last)| last == "note C4 · 100")
+        }));
+        // The other controller's identical note is not connected and leaves no activity.
+        let _ = second.send(&[0x90, 60, 100]);
+        studio.midi_last_scan = None;
+        studio.poll_midi_events();
+        std::thread::sleep(Duration::from_millis(20));
+        studio.midi_last_scan = None;
+        studio.poll_midi_events();
+        assert!(!studio.midi_port_last.contains_key(&entry_b.live));
+        // Opting it in now opens its own live connection without touching A.
+        studio.midi_ports.insert(stable_b.clone(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.contains_key(&entry_b.live));
+        assert!(studio.midi_connections.contains_key(&entry_a.live));
+        studio.sync_live_midi();
+        assert!(second.send(&[0x90, 67, 90]));
+        assert!(pump_until(&mut studio, |studio| {
+            studio.midi_port_last.get(&entry_b.live)
+                .is_some_and(|(_, last)| last == "note G4 · 90")
+        }));
+    }
+
+    #[test]
+    fn virtual_clock_messages_are_ignored_without_sync_and_follow_with_sync() {
+        let client = format!("UX18 test {} clock", std::process::id());
+        let Some(mut controller) = VirtualController::new(&client) else { return; };
+        let stable = controller.stable();
+        let entry = listed(&stable).into_iter().next().unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true; // keep the test off audio devices
+        studio.midi_ports.insert(stable.clone(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_last_scan = None;
+        studio.midi_sync_connections();
+        assert!(studio.midi_connections.contains_key(&entry.live));
+        assert!(controller.send(&[0xfa]));
+        for _ in 0..3 {
+            let _ = controller.send(&[0xf8]);
+        }
+        studio.midi_last_scan = None;
+        studio.poll_midi_events();
+        assert!(studio.clock_input_bpm.is_none(), "clock bytes are ignored without sync");
+        assert!(!studio.clock_transport_running);
+        assert!(!studio.midi_port_last.contains_key(&entry.live), "clock bytes are not note activity");
+
+        studio.midi_set_port_flag(&stable, false, false, true);
+        studio.midi_last_scan = None;
+        studio.poll_midi_events();
+        let live = listed(&stable).into_iter().next().unwrap().live;
+        assert!(studio.midi_connections.contains_key(&live), "clock-only port opens when sync is on");
+        for _ in 0..26 {
+            let _ = controller.send(&[0xf8]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = controller.send(&[0xfa]);
+        studio.midi_last_scan = None;
+        studio.poll_midi_events();
+        assert!(studio.clock_input_bpm.is_some(), "pulses follow into a tempo estimate");
+        assert!(studio.clock_transport_running);
+        // Turning clock off resets the follow state and does not enable track notes.
+        studio.midi_set_port_flag(&stable, false, false, false);
+        assert!(studio.clock_input_bpm.is_none());
+        assert_eq!(studio.midi_port_setting(&stable), MidiPortSetting::default());
     }
 }
 

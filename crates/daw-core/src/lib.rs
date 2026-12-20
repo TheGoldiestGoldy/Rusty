@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod beat_fx;
+pub mod chord_dictionary;
 pub mod commands;
 pub mod content;
 pub mod controllers;

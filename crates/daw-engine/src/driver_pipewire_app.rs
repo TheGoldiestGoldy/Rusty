@@ -31,7 +31,7 @@ use pipewire::{
 use super::{MAX_DUPLEX_FRAMES, NativeDuplex, native::connect_remote};
 use crate::{
     AudioGraph, Controller, GraphBuilder, NodeSpec, StereoFrame,
-    driver::{DriverConfig, DriverInfo, StartupTiming},
+    driver::{BufferSelection, DriverConfig, DriverInfo, StartupTiming},
     health::monotonic_ns,
     monitor::RecordingMonitor,
     realtime::PriorityStatus,
@@ -719,6 +719,15 @@ fn run_stream(
         channels: 2,
         physical_output_channels: 0,
         requested_fixed_buffer_frames: config.fixed_quantum.then_some(frames),
+        buffer_selection: if config.fixed_quantum {
+            BufferSelection::Fixed
+        } else {
+            BufferSelection::ServerManaged
+        },
+        // The validated graph quantum, not the requested setting.
+        negotiated_buffer_frames: u32::try_from(filter.quantum())
+            .ok()
+            .filter(|quantum| *quantum > 0),
         jack_buffer_frames_at_open: None,
         jack_route: None,
         rt_scheduling: PriorityStatus::Unavailable,

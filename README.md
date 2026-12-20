@@ -17,9 +17,9 @@ True black, ember orange for what is live, lamp-red keys you can see are pressab
 
 <br>
 
-<img src="site/media/rusty-playing.gif" width="100%" alt="Rusty playing a six-track song: the playhead moves across the arrangement while meters and the output scope react">
+<a href="https://thegoldiestgoldy.github.io/Rusty/"><img src="site/media/afterburn-film.jpg" width="100%" alt="Watch the one-minute Rusty film"></a>
 
-<sub>The desktop app playing the earlier six-track arrangement of <i>Ember Night</i>. Captured from the running program by <a href="scripts/showcase">a script in this repo</a>, not mocked up.</sub>
+<sub><a href="https://thegoldiestgoldy.github.io/Rusty/">Watch the film</a> · <a href="https://thegoldiestgoldy.github.io/Rusty/#listen">Explore the eight tracks behind <i>Afterburn</i></a></sub>
 
 </div>
 
@@ -39,8 +39,9 @@ Rusty began on 16 November 2026 with a native audio engine and a musical time mo
 
 Rusty is a free digital audio workstation written in Rust for Linux. It is available as a development preview. The [release decision](docs/BETA1_RELEASE_DECISION.md) tracks the physical recording and listening checks for Beta 1.
 
-- **Hear the workstation.** In *Ember Night*, the brushed drums drop out for a solo before the synth arpeggio enters. [Listen from either section](https://thegoldiestgoldy.github.io/Rusty/#listen), [watch the arrangement play](https://thegoldiestgoldy.github.io/Rusty/media/rusty-playing.mp4?v=4) or [download the eight-track project with its drum recordings](https://thegoldiestgoldy.github.io/Rusty/media/ember-night.zip?v=4). Unzip the folder and open `Ember Night.rusty` in the Linux development preview.
+- **Hear the workstation.** [Watch *Afterburn* play in Rusty](https://thegoldiestgoldy.github.io/Rusty/#listen), [listen to the film soundtrack](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.m4a) or [download the eight-track project](https://thegoldiestgoldy.github.io/Rusty/media/afterburn.zip). Unzip the folder and open `Afterburn.rusty` in the Linux development preview.
 - **Play the drum sounds.** Pick a kit, press Play and switch steps on or off to build a beat in the [browser drum sequencer](https://thegoldiestgoldy.github.io/Rusty/#play).
+- **Test a Linux audio trade-off.** On an AIR 192|6 at 44.1 kHz with 32 frames selected, raising the output request to 256 frames brought the first 100 ms of playback from zero exact matches in six starts to six in six. Median time from pressing Play to signal on the PulseAudio stream monitor rose from 16.95 to 22.27 ms. [Repeat the test on another interface](https://github.com/TheGoldiestGoldy/Rusty/pull/202). The measurement ends at the stream monitor. Physical output latency remains unmeasured.
 - **See the desktop app.** The [arrangement](site/media/arrangement.png), [mixer](site/media/mixer.png) and [drum rack](site/media/closeup-drumrack.png) screenshots were captured from Rusty. [Instrument and asset credits](THIRD_PARTY_NOTICES.md).
 
 ## A closer look
@@ -151,7 +152,7 @@ Rusty has no price, no tiers and no subscription, and it never will. The licence
 <br>
 
 Development is funded by people who choose to support it. Donations pay for development time, test hardware and, one day, a small team. Contributions of code, sounds, testing and honest feedback matter just as much.
-- **Sponsor:** _GitHub Sponsors link coming soon_
+- **Sponsor:** [GitHub Sponsors](https://github.com/sponsors/TheGoldiestGoldy)
 - **One-off tip:** [Support Rusty on Ko-fi](https://ko-fi.com/rustydaw)
 - **Contribute:** read the [contributing guide](CONTRIBUTING.md), then pick an issue or open one
 - **Spread the word:** a star helps more people find Rusty
@@ -171,7 +172,7 @@ Rusty is a **development preview**. These are the current compatibility and rele
 
 ## Build and run
 
-On a recent Ubuntu, Debian, Fedora or Arch system, one script installs the build packages and Rust, builds Rusty and adds it to your app menu:
+On Debian or Ubuntu, or on an Arch-based system, the bootstrap script installs the build dependencies and Rust, builds Rusty, and adds it to your app menu. It uses `apt-get` or `pacman`:
 
 ```bash
 git clone https://github.com/TheGoldiestGoldy/Rusty.git
@@ -179,14 +180,16 @@ cd Rusty
 ./scripts/bootstrap-rusty.sh
 ```
 
-Or build it yourself. You need Rust 1.89 or newer, a C toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development packages ([full list](docs/DEVELOPMENT.md)).
+To build manually, including on other distributions, install the equivalent development packages. You need Rust 1.89 or newer, a C toolchain, `pkg-config`, and the ALSA, JACK, PulseAudio, X11/Wayland and OpenGL development packages ([full list](docs/DEVELOPMENT.md)).
 
 ```bash
 cargo build --locked --release -p daw-ui -p daw-plugin-host
 ./target/release/daw-ui
 ```
 
-Then press <kbd>Space</kbd>. The starter song plays through the built-in synth. [First session guide](docs/GETTING_STARTED.md) · [Desktop install](docs/RUSTY_DESKTOP_INSTALL.md)
+Rusty opens an empty project unless you’ve chosen a default template. To hear the built-in starter song, choose **File → open demo song**, then press <kbd>Space</kbd>. From the repository directory, you can also launch it with `./target/release/daw-ui --demo`.
+
+*Afterburn* is a separate downloadable project. Unzip it and open `Afterburn.rusty` in Rusty. [First session guide](docs/GETTING_STARTED.md) · [Desktop install](docs/RUSTY_DESKTOP_INSTALL.md)
 
 <details>
 <summary><b>Run the checks</b></summary>

@@ -2,11 +2,11 @@
 
 ## One sentence
 
-Rusty is a native Linux music workstation exploring a faster, clearer path from a real performance to a saved song—with vocal expression as a research priority and verification as part of the product's public record.
+Rusty is a native Linux music workstation exploring a faster, clearer path from a real performance to a saved song, with verification as part of the product's public record.
 
 ## Thirty seconds
 
-We are building a DAW in Rust because we want a music-making environment we can understand, inspect and shape around actual recording sessions on Linux. Rusty already combines an Arrangement, an independent Session grid, MIDI editing, audio capture, native effects and tested external instruments in a native desktop application. Alongside it, the Autonatural Lab explores tuning a vocal note's center while keeping the singer's movement and expression. We are publishing the code, working UI and evidence as we go, including the failures that still prevent a production release.
+We are building a DAW in Rust because we want a music-making environment we can understand, inspect and shape around actual recording sessions on Linux. Rusty already combines an Arrangement, an independent Session grid, MIDI editing, audio capture, native effects and tested external instruments in a native desktop application. We are publishing the code, working UI and evidence as we go, including the failures that still prevent a production release.
 
 ## Why try this?
 
@@ -20,13 +20,12 @@ Linux is the starting environment, with native audio and no Wine requirement for
 
 A singer should be able to record, see that capture is working, hear a centered take, correct pitch with restraint, compare against the original and keep the version they prefer without losing the performance or managing a chain of disconnected experiments.
 
-The main DAW supplies the foundation. Autonatural currently explores the vocal part in a separate offline alpha. This is a hypothesis to test, not a claim that the integrated experience already exists or outperforms established tools.
+Pitch correction is a hypothesis to test, not a claim that the experience already exists or outperforms established tools.
 
 ## What makes the experiment worth watching
 
 - A native Rust desktop implementation with real render/capture paths.
 - Musician feedback that directly changes the interface and audio workflow.
-- A separate, reversible research lane for expressive vocal correction.
 - AI-assisted implementation accompanied by source review, regression checks, runtime evidence and honest release gates.
 - An inspectable development history that separates plans from delivered behavior.
 

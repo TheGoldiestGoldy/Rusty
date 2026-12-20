@@ -14,6 +14,33 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::AutomationTarget;
 
+/// Split an ALSA port name returned by `midir` into the persistent identity
+/// and, when present, its transient `client:port` address. `midir 0.11`'s
+/// ALSA backend appends the current sequencer address to every port name
+/// (`"UX18 virtual A:Keys 128:0"`). The address changes on reconnection, so
+/// settings and mappings are saved without it; live connections keep it.
+pub fn split_midi_port_address(name: &str) -> (&str, Option<&str>) {
+    let trimmed = name.trim_end();
+    if let Some((head, tail)) = trimmed.rsplit_once(' ')
+        && let Some((client, port)) = tail.split_once(':')
+        && !client.is_empty()
+        && !port.is_empty()
+        && client.bytes().all(|byte| byte.is_ascii_digit())
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && !head.trim_end().is_empty()
+    {
+        return (head.trim_end(), Some(tail));
+    }
+    (trimmed, None)
+}
+
+/// The persistent identity of a MIDI port: its name without the transient
+/// ALSA `client:port` address suffix. Old projects and saved port files that
+/// already contain an address keep matching after the device renumbers.
+pub fn stable_midi_port_name(name: &str) -> &str {
+    split_midi_port_address(name).0
+}
+
 /// Which physical control a mapping listens to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -218,8 +245,10 @@ pub struct MidiMappingState {
 
 impl MidiMapping {
     /// Does this mapping listen to `control` on `port`/`channel`?
+    /// The live port may carry a transient ALSA address; the saved mapping
+    /// is compared by its stable identity.
     pub fn matches(&self, port: &str, channel: u8, control: MidiControl) -> bool {
-        (self.port.is_empty() || self.port == port)
+        (self.port.is_empty() || stable_midi_port_name(&self.port) == stable_midi_port_name(port))
             && self.channel.is_none_or(|mapped| mapped == channel)
             && self.control == control
     }
@@ -343,7 +372,7 @@ impl MidiMapping {
         let port = if self.port.is_empty() {
             "ANY PORT"
         } else {
-            self.port.as_str()
+            stable_midi_port_name(&self.port)
         };
         format!(
             "{port} · {channel} · {} · {} · {}",
@@ -374,7 +403,9 @@ pub struct TrackMidiInput {
 
 impl TrackMidiInput {
     pub fn accepts(&self, port: &str, channel: u8) -> bool {
-        self.port.as_deref().is_none_or(|mapped| mapped == port)
+        self.port
+            .as_deref()
+            .is_none_or(|mapped| stable_midi_port_name(mapped) == stable_midi_port_name(port))
             && self.channel.is_none_or(|mapped| mapped == channel)
     }
 }
@@ -629,6 +660,58 @@ mod tests {
         assert_eq!(minimal.mode, MidiLearnMode::Absolute);
         assert!(minimal.port.is_empty());
         assert_eq!(minimal.channel, None);
+    }
+
+    #[test]
+    fn realistic_alsa_names_split_stable_identity_from_live_address() {
+        for (raw, stable, address) in [
+            (
+                "Midi Through:Midi Through Port-0 14:0",
+                "Midi Through:Midi Through Port-0",
+                Some("14:0"),
+            ),
+            (
+                "UX18 virtual A:Keys 128:0",
+                "UX18 virtual A:Keys",
+                Some("128:0"),
+            ),
+            ("AIR 192 6:MIDI 1 24:0", "AIR 192 6:MIDI 1", Some("24:0")),
+            ("Plain Port", "Plain Port", None),
+            ("Spaced Name 12:34", "Spaced Name", Some("12:34")),
+            ("not an address a:b", "not an address a:b", None),
+            ("Trailing 1:", "Trailing 1:", None),
+        ] {
+            assert_eq!(split_midi_port_address(raw), (stable, address), "{raw}");
+            assert_eq!(stable_midi_port_name(raw), stable);
+        }
+    }
+
+    #[test]
+    fn mappings_match_after_reconnection_renumbering_and_old_saved_addresses() {
+        let mut saved = mapping(MidiLearnMode::Absolute, MidiTakeover::Jump);
+        saved.port = "UX18 virtual A:Keys".into();
+        // The live controller renumbered from 128:0 to 133:1.
+        assert!(saved.matches("UX18 virtual A:Keys 133:1", 2, MidiControl::Cc(7)));
+        assert!(!saved.matches("UX18 virtual B:Keys 133:1", 2, MidiControl::Cc(7)));
+        // A project saved by older code carried the live address.
+        saved.port = "UX18 virtual A:Keys 128:0".into();
+        assert!(saved.matches("UX18 virtual A:Keys 133:1", 2, MidiControl::Cc(7)));
+        assert!(
+            saved.describe().starts_with("UX18 virtual A:Keys · CH 3"),
+            "{}",
+            saved.describe()
+        );
+    }
+
+    #[test]
+    fn track_port_filter_follows_the_renumbered_port_but_not_another() {
+        let filter = TrackMidiInput {
+            port: Some("UX18 virtual A:Keys 128:0".into()),
+            channel: Some(1),
+        };
+        assert!(filter.accepts("UX18 virtual A:Keys 140:0", 1));
+        assert!(!filter.accepts("UX18 virtual A:Keys 140:0", 2));
+        assert!(!filter.accepts("UX18 virtual B:Keys 140:0", 1));
     }
 
     #[test]

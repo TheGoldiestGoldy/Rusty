@@ -32,8 +32,7 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (Audio, "sample rate", "choose auto or a fixed rate: 44100, 48000, 88200 or 96000 Hz. jack sets its own rate."),
         (Audio, "buffer size", "choose the audio buffer in frames. smaller buffers lower latency but may cause dropouts (xruns)."),
         (Audio, "restart audio", "close and reopen the audio device. your project is unchanged."),
-        (Audio, "disk streaming", "stream long clips from disk or keep their decoded audio in ram."),
-        (Audio, "media budget", "choose the limit for resident audio and prepared heads."),
+        (Audio, "media budget", "choose the limit for resident audio and prepared heads. long clips use automatic streaming; short clips stay in ram."),
         (Audio, "audio ram", "read the amount of shared resident audio and streaming heads."),
         (Audio, "stream status", "check the live backend, sample rate, buffer, output delay and dropouts (xruns)."),
         (Audio, "measure latency", "measure a recording loopback or set a manual input offset for the selected route."),
@@ -42,6 +41,11 @@ pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
         (Devices, "midi input", "choose or disconnect the midi keyboard used for live input."),
         (Devices, "all notes off", "release every held midi note."),
         (Devices, "open device window", "open the instrument editors, including soundfont and LNF-1."),
+        (Midi, "computer keyboard", "play the selected midi track from the computer keys: white a s d f g h j k, black w e t y u. z/x octave, c/v velocity. k turns it on, and plays the top c while it is on."),
+        (Midi, "octave", "shift the computer keyboard one octave with z and x, or the buttons on the midi page."),
+        (Midi, "velocity", "set the strength of new computer-key notes with c and v, or the control on the midi page."),
+        (Midi, "key layout", "reassign which computer key plays each note for a non-us layout, or reset it."),
+        (Midi, "midi learn", "arm a target, move a hardware control on a remote-enabled port, then unlearn or change it in the mapping list."),
         (Plugins, "scan now", "rescan configured folders for clap, vst3, vst2 and lv2 plug-ins."),
         (Plugins, "add folder", "add your own folder to the plug-in scan."),
         (Plugins, "scan report", "check the number of plug-ins found, by format."),
@@ -75,6 +79,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("piano roll 1–9", "set the selected notes to 10–90% of maximum midi velocity."),
     ("piano roll ctrl+a / delete", "select all visible editable notes / delete selected notes."),
     ("[ / ]", "change the octave of the instrument rack's typing keyboard."),
+    ("k / z x / c v", "computer midi keyboard: turn it on (k) / octave / velocity while it is on."),
     ("escape", "close the startup page or cancel an open editor dialog."),
 ];
 
@@ -323,6 +328,30 @@ mod tests {
                 entry.title == title && entry.body == expected
             }), "missing concrete help for {query}");
         }
+    }
+
+    #[test]
+    fn streaming_is_described_without_the_removed_switch() {
+        assert!(!SEARCH.entries.iter().any(|entry| entry.title == "disk streaming"));
+        assert!(SEARCH.find("streaming").iter().any(|&i| {
+            let entry = SEARCH.entries[i];
+            entry.title == "media budget"
+                && entry.destination == Destination::Setting(SettingsSection::Audio, Some("media budget"))
+        }));
+    }
+
+    #[test]
+    fn settings_search_finds_the_midi_computer_keyboard_page() {
+        let entry = SEARCH.entries[SEARCH.find("computer keyboard")[0]];
+        assert_eq!(
+            entry.destination,
+            Destination::Setting(SettingsSection::Midi, Some("computer keyboard"))
+        );
+        let layout = SEARCH.entries[SEARCH.find("key layout")[0]];
+        assert_eq!(
+            layout.destination,
+            Destination::Setting(SettingsSection::Midi, Some("key layout"))
+        );
     }
 
     #[test]

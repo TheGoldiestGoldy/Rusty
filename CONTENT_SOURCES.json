@@ -109,6 +109,23 @@
       "notes": "Sixteen original acoustic recordings selected for the website. Gain adjusted, long tails faded and encoded as stereo MP3. See the attribution file for exact source paths and processing."
     },
     {
+      "id": "afterburn-showcase",
+      "name": "Afterburn film, session playback and project",
+      "author": "Rusty contributors",
+      "source": "site/media/afterburn.zip",
+      "license": "GPL-3.0-or-later",
+      "status": "ships",
+      "files": [
+        "site/media/afterburn.m4a",
+        "site/media/afterburn.zip",
+        "site/media/afterburn-film.mp4",
+        "site/media/afterburn-film.jpg",
+        "site/media/afterburn-session.mp4",
+        "site/media/afterburn-session.jpg"
+      ],
+      "notes": "Original composition, synthesized audio and Rusty screen recordings. The project includes the MIDI, stems and processed drum hits, with CC0 credits and licences for Big Rusty Drums and Virtuosity Drums in Credits. The piano port is credited in THIRD_PARTY_NOTICES.md."
+    },
+    {
       "id": "original-showcase-audio",
       "name": "Ember Night and built-in instrument previews",
       "author": "Rusty contributors",

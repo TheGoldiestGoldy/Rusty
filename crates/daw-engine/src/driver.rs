@@ -44,6 +44,20 @@ pub enum Backend {
     PipeWire,
 }
 
+/// Why the opened stream did or did not receive a fixed buffer period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BufferSelection {
+    /// The fixed period was submitted in the stream request.
+    Fixed,
+    /// No fixed period by design: JACK's server quantum, the sound server's
+    /// own default, or the documented diagnostic default.
+    ServerManaged,
+    /// The saved period is outside the range this backend offers.
+    Unsupported { requested: u32, min: u32, max: u32 },
+    /// The backend does not say which periods it supports.
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct DriverConfig {
     pub backend_preference: Backend,
@@ -86,6 +100,13 @@ pub struct DriverInfo {
     pub physical_output_channels: u16,
     /// None = server/driver selects quantum.
     pub requested_fixed_buffer_frames: Option<u32>,
+    /// Why a fixed period was or was not submitted.
+    pub buffer_selection: BufferSelection,
+    /// The period the opened backend reports. It can differ from the request
+    /// (PulseAudio rounds, ALSA adjusts); for PulseAudio this is CPAL's
+    /// minimum request length, not a hardware period. Captured at stream open:
+    /// JACK's quantum can change later and this value would then be stale.
+    pub negotiated_buffer_frames: Option<u32>,
     /// JACK's quantum reported by the selected server before callbacks start.
     pub jack_buffer_frames_at_open: Option<u32>,
     pub jack_route: Option<JackRoute>,
@@ -275,8 +296,7 @@ impl AudioDriver {
             .as_ref()
             .and_then(|graph| graph.system_ports(false));
         let mut selected = None;
-        let mut requested_error = None;
-        let mut last_error = String::new();
+        let mut attempts: Vec<(Backend, String)> = Vec::new();
         for backend in order {
             match select_device(backend, desired, minimum_channels, jack_ports.as_deref()) {
                 Ok(value) => {
@@ -286,14 +306,17 @@ impl AudioDriver {
                 Err(error) if desired.device_id.is_some() || minimum_channels > 1 => {
                     return Err(error);
                 }
-                Err(error) => {
-                    last_error = error.to_string();
-                    if backend == desired.backend_preference {
-                        requested_error = Some(last_error.clone());
-                    }
-                }
+                Err(error) => attempts.push((backend, error.to_string())),
             }
         }
+        let requested_error = attempts
+            .iter()
+            .find(|(backend, _)| *backend == desired.backend_preference)
+            .map(|(_, error)| error.clone());
+        let native_reason = fallback_reason.clone();
+        // A selected fallback keeps the requested route's cause on the driver,
+        // so the UI can show the fallback and refuse to reuse it as if it were
+        // the requested route.
         let fallback_reason = fallback_reason.or(requested_error);
         let failure = |message: String| match &fallback_reason {
             Some(reason) => format!(
@@ -303,7 +326,11 @@ impl AudioDriver {
             None => message,
         };
         let (device, stream_config, mut info, card) = selected.ok_or_else(|| {
-            DriverError::NoDevice(failure(format!("no supported audio output: {last_error}")))
+            DriverError::NoDevice(route_failure_message(
+                desired.backend_preference,
+                native_reason.as_deref(),
+                &attempts,
+            ))
         })?;
         let workload = graph.spatial_workload_frames();
         let opened_id = device.id().ok();
@@ -361,7 +388,6 @@ impl AudioDriver {
                     }
                     let frames = (data.len() / channels.max(1)) as u32;
                     let health = &audio_telemetry.health;
-                    health.last_buffer_frames.store(frames, Ordering::Relaxed);
                     let now_ns = crate::health::monotonic_ns();
                     startup_in_callback.on_callback(&mut first_callback, now_ns);
                     if let Some(period) = &pulse_period_in_callback {
@@ -396,11 +422,8 @@ impl AudioDriver {
                     info.backend, info.device_id, info.sample_rate
                 )))
             })?;
-        let negotiated_period = if pulse_period.is_some() || workload > 0 {
-            stream.buffer_size().ok().filter(|frames| *frames > 0)
-        } else {
-            None
-        };
+        let negotiated_period = stream.buffer_size().ok().filter(|frames| *frames > 0);
+        info.negotiated_buffer_frames = negotiated_period;
         if let (Some(period), Some(frames)) = (&pulse_period, negotiated_period) {
             period.store(frames, Ordering::Relaxed);
         }
@@ -600,6 +623,42 @@ fn alsa_busy(id: &str) -> String {
     format!("ALSA output {id} is busy. Free it in the other app, then retry.")
 }
 
+/// The detail of one backend attempt without repeating the backend name.
+fn attempt_detail(backend: Backend, error: &str) -> &str {
+    error
+        .strip_prefix(&format!("{backend:?}: "))
+        .unwrap_or(error)
+}
+
+/// Why the requested backend did not open, in its own words. Other backends
+/// are labelled attempts so their remedies can never be mistaken for the
+/// requested route's.
+fn route_failure_message(
+    requested: Backend,
+    fallback_reason: Option<&str>,
+    attempts: &[(Backend, String)],
+) -> String {
+    let requested_attempt = attempts.iter().find(|(backend, _)| *backend == requested);
+    let mut message = format!("{requested:?} output unavailable");
+    match (fallback_reason, requested_attempt) {
+        (Some(reason), Some((backend, error))) => {
+            message.push_str(&format!(": {reason} ({})", attempt_detail(*backend, error)))
+        }
+        (Some(reason), None) => message.push_str(&format!(": {reason}")),
+        (None, Some((backend, error))) => {
+            message.push_str(&format!(": {}", attempt_detail(*backend, error)))
+        }
+        (None, None) => message.push_str(": no route was attempted"),
+    }
+    for (backend, error) in attempts.iter().filter(|(backend, _)| *backend != requested) {
+        message.push_str(&format!(
+            ". fallback {backend:?}: {}",
+            attempt_detail(*backend, error)
+        ));
+    }
+    message
+}
+
 /// An opened route's settings, plus the card held for direct ALSA.
 type Selected = (
     Device,
@@ -652,6 +711,7 @@ fn select_device(
                     .map_err(|e| DriverError::Cpal(format!("enumerate devices: {e}")))?,
             );
         }
+        devices::sort_output_devices(host_id, &mut devices);
         devices
     };
 
@@ -768,6 +828,23 @@ fn select_device(
             }
             _ => None,
         };
+        let buffer_selection = match (backend, selected.buffer_size(), fixed) {
+            (_, _, Some(_)) => BufferSelection::Fixed,
+            // JACK, the server default and the diagnostic override are
+            // deliberately server-managed.
+            (Backend::Jack, _, _) => BufferSelection::ServerManaged,
+            (Backend::PulseAudio, _, _)
+                if std::env::var_os("RUSTIE_PULSE_DEFAULT_BUFFER").is_some() =>
+            {
+                BufferSelection::ServerManaged
+            }
+            (_, SupportedBufferSize::Range { min, max }, _) => BufferSelection::Unsupported {
+                requested: buffer_frames,
+                min: *min,
+                max: *max,
+            },
+            (_, SupportedBufferSize::Unknown, _) => BufferSelection::Unknown,
+        };
         let mut config = selected.with_sample_rate(desired.sample_rate).config();
         if let Some(frames) = fixed {
             config.buffer_size = cpal::BufferSize::Fixed(frames);
@@ -790,6 +867,8 @@ fn select_device(
                 0
             },
             requested_fixed_buffer_frames: fixed,
+            buffer_selection,
+            negotiated_buffer_frames: None,
             jack_buffer_frames_at_open,
             jack_route: None,
             rt_scheduling: PriorityStatus::Unavailable,
@@ -800,15 +879,12 @@ fn select_device(
     Err(DriverError::UnsupportedConfig(last_error))
 }
 
-/// Lengthen very short playback requests at 48 kHz: CPAL negotiates a
-/// two-period PulseAudio queue, and shorter periods underflowed during edits
-/// and seeks. A callback longer than a sandboxed plug-in's bridge delay asks
-/// for the reply in the same callback that sent the input, so the plug-in is
-/// missed. On PipeWire's Pulse server a 256-frame request at 48 kHz is
-/// delivered as 256-frame callbacks. At other rates the server rounds requests
-/// up further, so they are passed through unchanged.
+/// CPAL targets a two-period PulseAudio queue. At 44.1 kHz, a 32-frame
+/// request leaves just 1.45 ms in total. AIR playback also lost samples
+/// intermittently at 128 frames. Use the existing 48 kHz floor here too.
+/// Larger user requests and untested high rates keep their original periods.
 fn pulse_output_period(requested: u32, rate: u32) -> u32 {
-    if rate == 48_000 {
+    if matches!(rate, 44_100 | 48_000) {
         requested.max(PULSE_MINIMUM_PERIOD)
     } else {
         requested
@@ -831,13 +907,16 @@ fn host_id(backend: Backend) -> cpal::HostId {
 }
 
 pub fn output_devices(backend: Backend) -> Vec<DeviceChoice> {
-    let Ok(host) = cpal::host_from_id(host_id(backend)) else {
+    let host_id = host_id(backend);
+    let Ok(host) = cpal::host_from_id(host_id) else {
         return Vec::new();
     };
-    devices_for_direction(&host, false)
+    let mut choices: Vec<_> = devices_for_direction(&host, false)
         .into_iter()
         .map(|(choice, _)| choice)
-        .collect()
+        .collect();
+    devices::sort_output_choices(host_id, &mut choices);
+    choices
 }
 
 pub fn enumerate_device_names() -> Vec<(String, String)> {
@@ -902,12 +981,157 @@ mod tests {
         assert!(error.contains("Alsa"), "{error}");
     }
 
+    /// UX18-01: a failed request must lead with the requested backend's own
+    /// reason. Another backend's remedy ("Check the JACK server…") can only
+    /// appear as a labelled fallback attempt, never as the headline.
     #[test]
-    fn pulse_output_period_raises_short_requests_only_at_48_khz() {
+    #[ignore = "requires isolated unavailable JACK and Pulse servers and ALSA null"]
+    fn ux18_total_failure_keeps_the_requested_backend_message_first() {
+        let config_path = std::env::var("ALSA_CONFIG_PATH").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path).unwrap().trim(),
+            "pcm.!default { type null }"
+        );
+        assert!(
+            std::env::var("JACK_DEFAULT_SERVER")
+                .unwrap()
+                .starts_with("ux18-no-live-")
+        );
+        assert!(
+            std::env::var("PULSE_SERVER")
+                .unwrap()
+                .contains("ux18-no-pulse")
+        );
+        let graph = || {
+            let mut builder = crate::graph::GraphBuilder::new(48_000);
+            builder.add_node(crate::graph::NodeSpec::master(1));
+            builder.build().unwrap()
+        };
+        for requested in [Backend::Alsa, Backend::Jack, Backend::PulseAudio] {
+            let config = DriverConfig {
+                backend_preference: requested,
+                device_name_contains: Some("absent-output-ux18".into()),
+                promote_realtime: false,
+                ..DriverConfig::default()
+            };
+            let error = AudioDriver::start(graph(), &config)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(
+                error.starts_with(&format!("{requested:?} output unavailable")),
+                "the requested route must lead for {requested:?}: {error}"
+            );
+            assert!(
+                !error.contains("no supported audio output: Check the JACK server"),
+                "JACK's remedy must not stand in for another backend: {error}"
+            );
+            for fallback in [Backend::Alsa, Backend::Jack, Backend::PulseAudio] {
+                if fallback != requested && !error.contains(&format!("fallback {fallback:?}")) {
+                    panic!("{fallback:?} must be labelled as a fallback in: {error}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ux18_route_failure_names_the_requested_backend_and_labels_the_others() {
+        let attempts = vec![
+            (
+                Backend::Alsa,
+                "Alsa: no matching f32 output at 48000 Hz".to_string(),
+            ),
+            (
+                Backend::PulseAudio,
+                "PulseAudio: connection refused".to_string(),
+            ),
+            (
+                Backend::Jack,
+                "Check the JACK server and restart audio.".to_string(),
+            ),
+        ];
+        let alsa = route_failure_message(Backend::Alsa, None, &attempts);
+        assert_eq!(
+            alsa,
+            "Alsa output unavailable: no matching f32 output at 48000 Hz. \
+             fallback PulseAudio: connection refused. \
+             fallback Jack: Check the JACK server and restart audio."
+        );
+        let jack = route_failure_message(Backend::Jack, None, &attempts);
+        assert!(jack.starts_with("Jack output unavailable: Check the JACK server"));
+        assert!(jack.contains("fallback Alsa: no matching f32 output"));
+        // The native PipeWire reason leads when that backend never ran.
+        let pipewire = route_failure_message(
+            Backend::PipeWire,
+            Some("this build has no native PipeWire support"),
+            &attempts,
+        );
+        assert!(
+            pipewire.starts_with(
+                "PipeWire output unavailable: this build has no native PipeWire support"
+            )
+        );
+        assert!(pipewire.contains("fallback Jack: Check the JACK server"));
+        // A missing requested attempt is said plainly, never replaced by the
+        // last backend's message.
+        let missing = route_failure_message(Backend::PulseAudio, None, &attempts[..1]);
+        assert_eq!(
+            missing,
+            "PulseAudio output unavailable: no route was attempted. \
+             fallback Alsa: no matching f32 output at 48000 Hz"
+        );
+    }
+
+    /// UX18-01: a fallback that opens must keep the requested route's cause,
+    /// so the UI can show it and refuse to reuse the fallback as if it were
+    /// the requested route.
+    #[test]
+    #[ignore = "requires isolated unavailable JACK and Pulse servers and ALSA null"]
+    fn ux18_open_fallback_keeps_the_requested_reason() {
+        let config_path = std::env::var("ALSA_CONFIG_PATH").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_path).unwrap().trim(),
+            "pcm.!default { type null }"
+        );
+        assert!(
+            std::env::var("JACK_DEFAULT_SERVER")
+                .unwrap()
+                .starts_with("ux18-no-live-")
+        );
+        assert!(
+            std::env::var("PULSE_SERVER")
+                .unwrap()
+                .contains("ux18-no-pulse")
+        );
+        let mut builder = crate::graph::GraphBuilder::new(48_000);
+        builder.add_node(crate::graph::NodeSpec::master(1));
+        let config = DriverConfig {
+            backend_preference: Backend::PulseAudio,
+            promote_realtime: false,
+            ..DriverConfig::default()
+        };
+        let driver = AudioDriver::start(builder.build().unwrap(), &config)
+            .expect("the private ALSA null fallback must open");
+        assert_eq!(driver.info().backend, "Alsa");
+        let reason = driver
+            .fallback_reason()
+            .expect("a selected fallback keeps the requested reason");
+        assert!(reason.contains("PulseAudio"), "{reason}");
+    }
+
+    #[test]
+    fn pulse_output_period_protects_short_air_requests_at_44k1() {
+        for requested in [32, 64, 128, 256, 512, 1024, 2048] {
+            assert_eq!(pulse_output_period(requested, 44_100), requested.max(256));
+        }
+    }
+
+    #[test]
+    fn pulse_output_period_preserves_48_khz_and_high_rate_policy() {
         assert_eq!(pulse_output_period(32, 48_000), 256);
         assert_eq!(pulse_output_period(128, 48_000), 256);
         assert_eq!(pulse_output_period(1024, 48_000), 1024);
-        for rate in [44_100, 88_200, 96_000] {
+        for rate in [88_200, 96_000] {
             assert_eq!(pulse_output_period(128, rate), 128);
         }
     }
@@ -922,6 +1146,8 @@ mod tests {
             channels: 2,
             physical_output_channels: 2,
             requested_fixed_buffer_frames: None,
+            buffer_selection: BufferSelection::ServerManaged,
+            negotiated_buffer_frames: None,
             jack_buffer_frames_at_open: Some(32),
             jack_route: None,
             rt_scheduling: PriorityStatus::Unavailable,

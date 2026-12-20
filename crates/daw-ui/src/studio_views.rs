@@ -15,6 +15,10 @@ const BG_HEADER: Color32 = INK_0;
 const SUNSET: Color32 = ACCENT_BRIGHT;
 const RECORDING_RED: Color32 = Color32::from_rgb(255, 132, 121);
 const RECORDING_FILL: Color32 = Color32::from_rgb(74, 28, 31);
+/// Match egui's default double-click window so a single MIDI-lane click can
+/// be delayed without changing when egui recognizes the second click.
+const MIDI_LANE_DOUBLE_CLICK_DELAY: f64 = 0.3;
+const MIDI_LANE_DOUBLE_CLICK_DISTANCE: f32 = 6.0;
 
 #[derive(Clone, Copy)]
 enum TempoLaneEdit {
@@ -346,7 +350,11 @@ struct TopBarMetrics {
     transport_key: f32,
     play_key: f32,
     click_key: f32,
-    /// Global automation ARM key (190); the RE-ENABLE key appears beside it.
+    /// COUNT-IN key: wide enough for the longest COUNT value at the 11 px
+    /// legend without clipping or running under its LED.
+    count_key: f32,
+    /// Global automation ARM key (190). The RE-ENABLE key reuses the width
+    /// on the row below.
     automation_key: f32,
     position_lcd: f32,
     position_lcd_height: f32,
@@ -401,7 +409,7 @@ impl TopBarMetrics {
         if row_width >= TOP_BAR_COMPACT_BELOW {
             Self {
                 mode_key: 44.0, transport_key: 40.0, play_key: 48.0, click_key: 52.0,
-                automation_key: 44.0,
+                count_key: 68.0, automation_key: 44.0,
                 position_lcd: 268.0, position_lcd_height: 46.0, position_pitch: 3.2, clock_pitch: 2.4,
                 tempo_lcd: 108.0, tempo_pitch: 3.0, signature_pitch: 1.8, signature_block: 142.0,
                 scope: 112.0, meter: 112.0, spacing: 5.0, group_gap: EG_GRID,
@@ -409,7 +417,7 @@ impl TopBarMetrics {
         } else if row_width >= TOP_BAR_NARROW_BELOW {
             Self {
                 mode_key: 38.0, transport_key: 34.0, play_key: 42.0, click_key: 46.0,
-                automation_key: 40.0,
+                count_key: 68.0, automation_key: 40.0,
                 position_lcd: 216.0, position_lcd_height: 38.0, position_pitch: 2.6, clock_pitch: 2.0,
                 tempo_lcd: 92.0, tempo_pitch: 2.6, signature_pitch: 1.6, signature_block: 130.0,
                 scope: 84.0, meter: 96.0, spacing: 3.0, group_gap: 5.0,
@@ -417,7 +425,7 @@ impl TopBarMetrics {
         } else {
             Self {
                 mode_key: 30.0, transport_key: 28.0, play_key: 38.0, click_key: 42.0,
-                automation_key: 30.0,
+                count_key: 68.0, automation_key: 30.0,
                 position_lcd: 180.0, position_lcd_height: 32.0, position_pitch: 2.2, clock_pitch: 1.65,
                 tempo_lcd: 84.0, tempo_pitch: 2.4, signature_pitch: 1.4, signature_block: 124.0,
                 scope: 40.0, meter: 80.0, spacing: 3.0, group_gap: 4.0,
@@ -586,6 +594,41 @@ fn paint_recording_waveform(painter: &egui::Painter, rect: Rect, take: &Recordin
     }
 }
 
+/// Hover may retarget the channel only when no edit owns the pointer or
+/// keyboard: no drag, take, text entry, pop-up, floating window or modal.
+fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool {
+    if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
+        return false;
+    }
+    if ctx.input(|input| input.pointer.any_down()) {
+        return false;
+    }
+    if studio.recorder.is_some()
+        || studio.midi_take.is_some()
+        || studio.session_performance.is_some()
+        || studio.settings.open
+        || studio.show_devices
+        || studio.piano_tool_dialog.is_some()
+        || studio.template_ui.is_some()
+        || studio.new_project_prompt.is_some()
+        || studio.show_sessions
+        || studio.recover_list.is_some()
+        || studio.show_missing_media
+        || studio.track_rename.is_some()
+        || studio.marker_rename.is_some()
+    {
+        return false;
+    }
+    !(studio.arrange_gesture.is_some()
+        || studio.ruler_gesture.is_some()
+        || studio.clip_drag_preview.is_some()
+        || studio.clip_resize_drag.is_some()
+        || studio.clip_gesture_snap.is_some()
+        || studio.piano_note_drag.is_some()
+        || studio.automation_drag.is_some()
+        || studio.crossfade_drag.is_some())
+}
+
 /// Maps a click in an arrangement lane or ruler to an absolute project frame.
 /// The track-control column is excluded by the caller.
 fn timeline_seek_frame(
@@ -736,36 +779,50 @@ impl Studio {
                         } else {
                             "record the mic into the selected audio track."
                         }).clicked() { action = Some("record"); }
-                    ui.add_enabled_ui(!recording, |ui| ui.vertical(|ui| {
+                    // COUNT, AUTO and PUNCH share one block. AUTO always sits
+                    // immediately beside COUNT: in Arrangement that is the
+                    // square the Session Loop key uses, so AUTO and Loop swap
+                    // places by view and every other key keeps its cell.
+                    ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        let bars = self.count_in_bars();
-                        let label = if bars == 0 { "CNT".into() } else { format!("CNT {bars}") };
-                        if eg_key(ui, "record_count_in", Vec2::new(44.0, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
-                            .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
-                        {
-                            self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
-                            self.dirty = true;
-                        }
-                        let punch = self.project.punch_range.is_some_and(|range| range.active());
-                        if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
-                            .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
-                        {
-                            let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                                || self.playhead_bar_range(1),
-                                |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                            );
-                            self.project.punch_range = Some(range);
-                            self.dirty = true;
-                        }
-                    }));
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = metrics.spacing;
+                            ui.add_enabled_ui(!recording, |ui| {
+                                let bars = self.count_in_bars();
+                                let label = if bars == 0 { "COUNT".into() } else { format!("COUNT {bars}") };
+                                if eg_key(ui, "record_count_in", Vec2::new(metrics.count_key, 19.0), &label, bars != 0, EgKeyStyle::Toggle)
+                                    .help("COUNT-IN", "cycle off, one, two or four bars before recording.").clicked()
+                                {
+                                    self.project.count_in_bars = if bars == 0 { 1 } else if bars == 4 { 0 } else { bars * 2 };
+                                    self.dirty = true;
+                                }
+                            });
+                            if self.view == View::Session {
+                                self.automation_arm_key(ui, metrics.automation_key);
+                            }
+                        });
+                        ui.add_enabled_ui(!recording, |ui| {
+                            let punch = self.project.punch_range.is_some_and(|range| range.active());
+                            if eg_key(ui, "record_punch", Vec2::new(44.0, 19.0), "PUNCH", punch, EgKeyStyle::Toggle)
+                                .help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.").clicked()
+                            {
+                                let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
+                                    || self.playhead_bar_range(1),
+                                    |range| ArrangementLoop { enabled: !range.enabled, ..range },
+                                );
+                                self.project.punch_range = Some(range);
+                                self.dirty = true;
+                            }
+                        });
+                    });
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let key = Vec2::new(metrics.click_key, 19.0);
                         if self.view == View::Session {
                             self.arrangement_loop_key(ui, key, "⟲");
                         } else {
-                            // Keep CLICK on the same row when LOOP moves to the ruler.
-                            ui.allocate_space(key);
+                            // Beside COUNT while LOOP lives in the Session transport.
+                            self.automation_arm_key(ui, metrics.automation_key);
                         }
                         let click_on = self.project.metronome_enabled;
                         let click = ui.add_enabled_ui(!self.waiting_for_record_start(), |ui| {
@@ -786,24 +843,16 @@ impl Studio {
                     });
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
-                        // Automation ARM (190): knob moves write into their
-                        // lanes while armed and playing; RE-EN restores lanes
-                        // bypassed by a manual touch while disarmed.
-                        let armed = self.automation_armed;
-                        if eg_key(ui, "automation_arm", Vec2::new(metrics.automation_key, 19.0), "AUTO", armed,
-                            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
-                            .help("AUTOMATION ARM", if armed {
-                                "armed: while playing, knob moves write into their automation lanes."
-                            } else {
-                                "arm to record knob moves into automation lanes while playing."
-                            }).clicked() {
-                            self.toggle_automation_arm();
+                        // RE-EN restores lanes bypassed by a manual touch while
+                        // disarmed. It keeps the second row, right of CLICK.
+                        if self.automation_reenable.is_empty() {
+                            return;
                         }
-                        if !self.automation_reenable.is_empty()
-                            && eg_key(ui, "automation_reenable", Vec2::new(metrics.automation_key, 19.0),
-                                "RE-EN", false, EgKeyStyle::Record)
-                                .help("RE-ENABLE AUTOMATION", "restore the automation lane(s) bypassed by a manual touch.")
-                                .clicked()
+                        ui.allocate_space(Vec2::new(metrics.automation_key, 19.0));
+                        if eg_key(ui, "automation_reenable", Vec2::new(metrics.automation_key, 19.0),
+                            "RE-EN", false, EgKeyStyle::Record)
+                            .help("RE-ENABLE AUTOMATION", "restore the automation lane(s) bypassed by a manual touch.")
+                            .clicked()
                         {
                             self.reenable_automation();
                         }
@@ -875,16 +924,16 @@ impl Studio {
                     // MIDI learn and computer keyboard, beside TAP. Hidden in
                     // the narrowest bar so the scope keeps its place.
                     if ui.available_width() >= 1200.0 {
-                    if eg_key(ui, "midi_map", Vec2::new(metrics.click_key, 40.0), "MIDI", self.midi_mappings_panel, EgKeyStyle::Toggle)
+                    let midi_active = self.midi_mappings_panel
+                        || self.midi_learn.is_some()
+                        || self.midi_learn_conflict.is_some();
+                    if eg_key(ui, "midi_map", Vec2::new(metrics.click_key, 40.0), "MIDI", midi_active, EgKeyStyle::Toggle)
                         .help("MIDI LEARN", "map a hardware control to a parameter or transport action. key: ctrl+m.").clicked() {
                         self.midi_mappings_panel = !self.midi_mappings_panel;
                     }
                     if eg_key(ui, "computer_keys", Vec2::new(metrics.click_key, 40.0), "KEYS", self.computer_keyboard, EgKeyStyle::Toggle)
                         .help("COMPUTER KEYS", "play the selected midi track from the a-k row. z/x octave, c/v velocity. key: k.").clicked() {
-                        self.computer_keyboard = !self.computer_keyboard;
-                        if !self.computer_keyboard {
-                            self.computer_keyboard_release_all();
-                        }
+                        self.set_computer_keyboard(!self.computer_keyboard);
                     }
                     }
                     // Time signature: BEATS/BAR over BEAT VALUE.
@@ -966,6 +1015,11 @@ impl Studio {
                     // cobalt under the pointer (owner, 13 Dec 2026).
                     let menu_bar_visuals = ui.visuals().clone();
                     ui.menu_button(eg_toolbar_legend("FILE"), |ui| { eg_menu_body(ui);
+                        if ui.add(egui::Button::new("new project").shortcut_text("ctrl+n"))
+                            .help("NEW PROJECT", "start an empty project. unsaved work is saved, discarded or kept first.")
+                            .clicked() {
+                            action = Some("new_project"); ui.close();
+                        }
                         if ui.add(egui::Button::new("open…").shortcut_text("ctrl+o")).help("OPEN", "open a saved rusty project.").clicked() {
                             action = Some("open"); ui.close();
                         }
@@ -987,6 +1041,9 @@ impl Studio {
                         if ui.button("new from template…")
                             .help("NEW FROM TEMPLATE", "start an unsaved project from a template.")
                             .clicked() { action = Some("new_template"); ui.close(); }
+                        if ui.button("open demo song")
+                            .help("DEMO SONG", "open the built-in example song as an unsaved project.")
+                            .clicked() { action = Some("demo_song"); ui.close(); }
                         if ui.button("export…")
                             .help("EXPORT", "render the arrangement mix, tracks, stems or midi.").clicked() {
                             action = Some("export"); ui.close();
@@ -1164,6 +1221,8 @@ impl Studio {
     /// through the same piano commands as the keyboard.
     fn menu_action(&mut self, action: Option<&str>) {
         match action {
+            Some("new_project") => self.new_project_request(NewProjectTarget::Blank),
+            Some("demo_song") => self.new_project_request(NewProjectTarget::Demo),
             Some("back_to_arrangement") => self.back_to_arrangement(),
             Some("play") => self.start_playback(),
             Some("pause") => self.pause_playback(),
@@ -1179,7 +1238,7 @@ impl Studio {
             Some("audio") => {
                 if let Some(path) = Self::pick_path(false, true) { self.import_audio(path); }
             }
-            Some("midi") => self.add_midi_track(),
+            Some("midi") => self.add_midi_track_from_ui(),
             Some("import_midi") => {
                 if let Some(path) = Self::pick_midi_path(false, "") { self.import_midi_file(&path, None); }
             }
@@ -1498,6 +1557,22 @@ impl Studio {
         }
     }
 
+    /// Automation ARM (190): knob moves write into their lanes while armed
+    /// and playing.
+    fn automation_arm_key(&mut self, ui: &mut egui::Ui, width: f32) {
+        let armed = self.automation_armed;
+        if eg_key(ui, "automation_arm", Vec2::new(width, 19.0), "AUTO", armed,
+            if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle })
+            .help("AUTOMATION ARM", if armed {
+                "armed: while playing, knob moves write into their automation lanes."
+            } else {
+                "arm to record knob moves into automation lanes while playing."
+            }).clicked()
+        {
+            self.toggle_automation_arm();
+        }
+    }
+
     fn arrangement_loop_key(&mut self, ui: &mut egui::Ui, size: Vec2, legend: &str) {
         let looping = self.project.arrangement_loop.is_some_and(|range| range.active());
         let (style, help) = if self.view == View::Arrangement {
@@ -1543,7 +1618,7 @@ impl Studio {
             self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
         });
         ui.add_space(4.0);
-        let recording = self.recorder.is_some() || self.midi_take.is_some();
+        let recording = self.audio_take_active();
         if recording {
             ui.colored_label(RECORDING_RED,
                 "seeking is disabled during a take. stop recording before moving the playhead.");
@@ -1590,6 +1665,8 @@ impl Studio {
         let mut clip_click = None;
         let mut drag_selection = None;
         let mut clicked_empty_lane = false;
+        // Double-click on empty MIDI lane space: (track, x in the lane).
+        let mut midi_clip_request: Option<(u64, f32)> = None;
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
@@ -1707,6 +1784,7 @@ impl Studio {
                     Vec2::new(width, height), Sense::click_and_drag()
                 );
                 if canvas_response.drag_started_by(egui::PointerButton::Primary) {
+                    self.pending_empty_lane_seek = None;
                     band_start = ui.input(|input| input.pointer.press_origin());
                 }
                 // Whole-project zoom: Ctrl+scroll here, or Ctrl+= / Ctrl+-.
@@ -1824,6 +1902,7 @@ impl Studio {
                         open_channel = Some(track.id);
                     }
                     if head_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         header_drag = Some(track.id);
                     }
                     painter.line_segment(
@@ -1846,6 +1925,7 @@ impl Studio {
                     let lane_response = ui.interact(lane,
                         egui::Id::new(("arrangement_track_lane", track.id)), Sense::click_and_drag());
                     if lane_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
                         band_start = ui.input(|input| input.pointer.press_origin());
                     }
                     let id = track.id;
@@ -1886,11 +1966,49 @@ impl Studio {
                             });
                             if !over_clip {
                                 clicked_empty_lane = true;
-                                if plain_click {
-                                    seek_to = Some(timeline_seek_frame(
+                                let now = ui.ctx().input(|input| input.time);
+                                // egui counts releases globally. The first
+                                // click must also belong to this same lane
+                                // and be near the second click.
+                                let create_clip = kind == TrackKind::Midi
+                                    && lane_response.double_clicked()
+                                    && self.pending_empty_lane_seek.is_some_and(|pending| {
+                                        pending.track == id && now <= pending.deadline
+                                            && pending.position.distance(pos)
+                                                <= MIDI_LANE_DOUBLE_CLICK_DISTANCE
+                                    });
+                                if !plain_click {
+                                    self.pending_empty_lane_seek = None;
+                                } else if create_clip {
+                                    self.pending_empty_lane_seek = None;
+                                    if recording {
+                                        self.error = Some(
+                                            "stop the current take before adding a midi clip.".into(),
+                                        );
+                                    } else {
+                                        midi_clip_request = Some((
+                                            id,
+                                            pos.x - (canvas.left() + TRACK_HEADER_W),
+                                        ));
+                                    }
+                                } else if kind == TrackKind::Midi || !lane_response.double_clicked() {
+                                    let frame = timeline_seek_frame(
                                         pos.x, canvas.left(), self.zoom,
                                         tempo_map, self.sample_rate,
-                                    ));
+                                    );
+                                    if kind == TrackKind::Midi {
+                                        self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
+                                            frame,
+                                            deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
+                                            track: id,
+                                            position: pos,
+                                        });
+                                        ui.ctx().request_repaint_after(
+                                            Duration::from_secs_f64(MIDI_LANE_DOUBLE_CLICK_DELAY),
+                                        );
+                                    } else {
+                                        seek_to = Some(frame);
+                                    }
                                 }
                             }
                         }
@@ -2930,9 +3048,31 @@ impl Studio {
             self.selected_tracks.retain(|track| *track == id);
             self.edit_focus = EditFocus::Clips;
         }
-        if let Some((track, clip, toggle)) = clip_click {
+        // Moving onto a lane selects that channel, but never while a gesture,
+        // take, menu, text field or floating window owns the pointer. The row
+        // (not each control) is the target, so crossing its widgets cannot
+        // flicker the selection.
+        if let Some(pointer) = ui.ctx().input(|input| input.pointer.hover_pos())
+            && ui.max_rect().contains(pointer)
+            && hover_channel_selection_allowed(self, ui.ctx())
+            && ui.ctx().layer_id_at(pointer)
+                .is_none_or(|layer| layer.order == egui::Order::Background)
+            && let Some((track_id, _, _)) = row_spans
+                .iter()
+                .find(|(_, top, bottom)| pointer.y >= *top && pointer.y < *bottom)
+                .copied()
+            && self.selected_track != Some(track_id)
+        {
+            self.selected_track = Some(track_id);
+            ui.ctx().request_repaint();
+        }
+        if let Some((track, x)) = midi_clip_request {
+            self.create_empty_midi_clip_at(track, x);
+        } else if let Some((track, clip, toggle)) = clip_click {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, toggle, false);
         } else if let Some((track, clip, keep_group)) = drag_selection {
+            self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, false, keep_group);
         } else if clicked_empty_lane {
             self.clear_arrangement_selection();
@@ -2966,6 +3106,7 @@ impl Studio {
             ui.ctx().request_repaint();
         }
         if let Some((id, add)) = header_click {
+            self.pending_empty_lane_seek = None;
             self.click_track_header(id, add);
         }
         if let Some(id) = open_channel {
@@ -3052,7 +3193,10 @@ impl Studio {
         if gesture_done {
             self.clip_gesture_snap = None;
         }
-        if let Some(frame) = seek_to { self.seek_to_frame(frame); ui.ctx().request_repaint(); }
+        if let Some(frame) = seek_to {
+            self.seek_to_frame(frame);
+            ui.ctx().request_repaint();
+        }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some((track, take, start, end)) = take_comp
             && let Err(error) = self.comp_select(track, take, start, end)
@@ -3060,6 +3204,25 @@ impl Studio {
             self.error = Some(error);
         }
         if let Some(action) = clip_action { self.apply_clip_action(action); }
+        // Resolve an expired click only after this frame's other gestures
+        // have had a chance to cancel it. A held press may still become a
+        // competing click or drag on a later frame.
+        if self.audio_take_active()
+            || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
+        {
+            self.pending_empty_lane_seek = None;
+        }
+        if let Some(PendingEmptyLaneSeek { frame, deadline, .. }) = self.pending_empty_lane_seek {
+            let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
+            if now < deadline {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(deadline - now));
+            } else if !primary_down {
+                self.seek_to_frame(frame);
+                ui.ctx().request_repaint();
+            }
+        }
     }
 }
 
@@ -3377,26 +3540,208 @@ mod track_lane_context_tests {
     fn count_in_cycles_four_states_and_punch_creates_its_own_bracket() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
-        let output = ctx.run(egui::RawInput {
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
             ..Default::default()
         }, |ctx| studio.studio_transport(ctx));
-        let center = |label| output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.visual_bounding_rect().center()),
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            // A key paints its label before its click handler runs, so one
+            // more frame shows the new state.
+            run(studio, vec![])
+        };
+        let center = |output: &egui::FullOutput, find: &dyn Fn(&str) -> bool| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if find(text.galley.text()) => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("no label matched. labels: {:?}", output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        }).collect::<Vec<_>>()));
+        let count = |output: &egui::FullOutput| center(output, &|label| label.starts_with("COUNT"));
+        let first = run(&mut studio, vec![]);
+        // The count key always spells COUNT in full: no abbreviation.
+        let count_label = |output: &egui::FullOutput| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text().starts_with("COUNT") => Some(text.galley.text().to_owned()),
             _ => None,
         }).unwrap();
-        let (count, punch) = (center("CNT"), center("PUNCH"));
+        assert_eq!(count_label(&first), "COUNT");
+        assert!(!first.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text().starts_with("CNT"))));
+        let mut output = first;
         for bars in [1, 2, 4, 0] {
-            top_bar_click(&ctx, &mut studio, count);
+            output = click(&mut studio, count(&output));
             assert_eq!(studio.project.count_in_bars, bars);
+            let expected = if bars == 0 { "COUNT".to_owned() } else { format!("COUNT {bars}") };
+            assert_eq!(count_label(&output), expected);
         }
-        top_bar_click(&ctx, &mut studio, punch);
+        let punch = center(&output, &|label| label == "PUNCH");
+        let punch_output = click(&mut studio, punch);
         let range = studio.project.punch_range.unwrap();
         assert!(range.active());
         assert_eq!(range.end.ticks() - range.start.ticks(), studio.bar_ticks());
         assert!(studio.project.arrangement_loop.is_none());
-        top_bar_click(&ctx, &mut studio, punch);
+        assert!(punch_output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::epaint::Shape::Text(text) if text.galley.text() == "PUNCH")));
+        click(&mut studio, punch);
         assert!(!studio.project.punch_range.unwrap().enabled);
+    }
+
+    #[test]
+    fn count_and_auto_are_adjacent_with_full_labels_at_every_width() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        for width in [980.0_f32, 1280.0, 1459.0, 1460.0, 1499.0, 1500.0, 1639.0, 1640.0, 1920.0] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project.count_in_bars = 4;
+            let input = || egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 900.0))),
+                ..Default::default()
+            };
+            // TopBottomPanel learns the toolbar height on the first frame.
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let output = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let label = |name: &str| labels.iter().find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{width}: missing {name}: {labels:?}")).1;
+            let count = label("COUNT 4");
+            let auto = label("AUTO");
+            let metrics = TopBarMetrics::for_width(width);
+            // The full label sits inside its key, clear of the LED corner,
+            // and AUTO starts after it on the same row.
+            assert!(count.width() + 12.0 <= metrics.count_key,
+                "{width}: COUNT 4 {count:?} does not fit a {} px key", metrics.count_key);
+            assert!(count.right() < auto.left(), "{width}: COUNT runs into AUTO");
+            assert!((count.center().y - auto.center().y).abs() < 0.5, "{width}: AUTO is not beside COUNT");
+            let punch = label("PUNCH");
+            let click = label("CLICK");
+            assert!(punch.top() > count.bottom(), "{width}: PUNCH is not below COUNT");
+            assert!((punch.center().y - click.center().y).abs() < 0.5, "{width}: PUNCH and CLICK rows differ");
+            assert!(punch.right() < click.left(), "{width}: PUNCH runs into CLICK");
+            // Session keeps the Loop key on the same row, after AUTO.
+            studio.view = View::Session;
+            let _ = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let session = ctx.run(input(), |ctx| studio.studio_transport(ctx));
+            let names: Vec<_> = session.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+                _ => None,
+            }).collect();
+            let find = |name: &str| names.iter().find(|(text, _)| text == name)
+                .unwrap_or_else(|| panic!("{width}: Session missing {name}: {names:?}")).1;
+            let (session_count, session_auto, session_loop) = (find("COUNT 4"), find("AUTO"), find("⟲"));
+            assert!(session_count.right() < session_auto.left()
+                && session_auto.right() < session_loop.left(),
+                "{width}: Session COUNT/AUTO/Loop overlap");
+            // The loop glyph uses the interface face, so compare the rows by
+            // vertical overlap rather than an identical text-box center.
+            assert!(session_count.top() < session_loop.bottom() && session_loop.top() < session_count.bottom(),
+                "{width}: Session Loop left the COUNT row: count {session_count:?} loop {session_loop:?}");
+        }
+    }
+
+    #[test]
+    fn toolbar_neighbours_keep_their_hit_regions() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(48_000);
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1540.0, 900.0))),
+            events,
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            run(studio, vec![])
+        };
+        let center = |output: &egui::FullOutput, name: &str| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == name => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        }).unwrap_or_else(|| panic!("missing {name}"));
+        // The first frame only sizes the toolbar panel.
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        // Transport keys keep their own hit regions to the left of COUNT.
+        let play = center(&output, "▶");
+        let stop = center(&output, "■");
+        let count = center(&output, "COUNT");
+        assert!(stop.x < play.x && play.x < count.x);
+        assert!((play.y - stop.y).abs() < 0.5);
+        // Metronome and automation keys still toggle.
+        let metronome = studio.project.metronome_enabled;
+        let output = click(&mut studio, center(&output, "CLICK"));
+        assert_ne!(studio.project.metronome_enabled, metronome);
+        let armed = studio.automation_armed;
+        let _ = click(&mut studio, center(&output, "AUTO"));
+        assert_ne!(studio.automation_armed, armed);
+        // The Session Loop key still sets and clears the bracket.
+        studio.view = View::Session;
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        let output = click(&mut studio, center(&output, "⟲"));
+        assert!(studio.project.arrangement_loop.is_some_and(|range| range.active()));
+        let _ = click(&mut studio, center(&output, "⟲"));
+        assert!(!studio.project.arrangement_loop.unwrap().active());
+    }
+
+    #[test]
+    fn count_stays_full_at_high_dpi_and_auto_works_while_recording() {
+        let ctx = eg_test_context();
+        install_midnight_ember_theme(&ctx);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.count_in_bars = 4;
+        ctx.set_pixels_per_point(2.0);
+        let run = |studio: &mut Studio, events: Vec<egui::Event>| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(980.0, 900.0))),
+            events,
+            ..Default::default()
+        }, |ctx| studio.studio_transport(ctx));
+        let click = |studio: &mut Studio, at: Pos2| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            run(studio, vec![egui::Event::PointerMoved(at), button(true)]);
+            run(studio, vec![button(false)]);
+            // A key paints its label before its click handler runs, so one
+            // more frame shows the new state.
+            run(studio, vec![])
+        };
+        let _ = run(&mut studio, vec![]);
+        let output = run(&mut studio, vec![]);
+        let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) => Some((text.galley.text().to_owned(), text.visual_bounding_rect())),
+            _ => None,
+        }).collect();
+        let label = |name: &str| labels.iter().find(|(text, _)| text == name)
+            .unwrap_or_else(|| panic!("2x: missing {name}: {labels:?}")).1;
+        let count = label("COUNT 4");
+        assert!(count.width() + 12.0 <= TopBarMetrics::for_width(980.0).count_key);
+        // While a take records COUNT is disabled but AUTO stays usable.
+        studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+        studio.automation_armed = false;
+        let output = run(&mut studio, vec![]);
+        let find = |output: &egui::FullOutput, find: &dyn Fn(&str) -> bool| output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if find(text.galley.text()) => Some(text.visual_bounding_rect().center()),
+            _ => None,
+        });
+        let auto = find(&output, &|label| label == "AUTO").expect("AUTO stays visible during a take");
+        let count_before = studio.project.count_in_bars;
+        click(&mut studio, auto);
+        assert!(studio.automation_armed, "AUTO is still actionable during a take");
+        let output = run(&mut studio, vec![]);
+        let count = find(&output, &|label| label.starts_with("COUNT")).unwrap();
+        click(&mut studio, count);
+        assert_eq!(studio.project.count_in_bars, count_before, "COUNT is disabled during a take");
     }
 
     #[test]
@@ -3596,9 +3941,14 @@ mod track_lane_context_tests {
     fn arrangement_shift_click_and_drag_outside_moves_selection_without_seeking() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(44_100);
+        // A real clock keeps separate clicks from reading as one double
+        // click (egui counts clicks under 300 ms apart as a double click).
+        let frame_time = std::cell::Cell::new(0.0_f64);
         let render = |studio: &mut Studio, events, modifiers| {
+            frame_time.set(frame_time.get() + 0.5);
             let _ = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 480.0))),
+                time: Some(frame_time.get()),
                 modifiers,
                 events,
                 ..Default::default()
@@ -3640,6 +3990,9 @@ mod track_lane_context_tests {
         render(&mut studio, vec![egui::Event::PointerMoved(empty)], plain);
         render(&mut studio, vec![click(empty, true, plain)], plain);
         render(&mut studio, vec![click(empty, false, plain)], plain);
+        // Empty MIDI lanes wait through egui's double-click window before
+        // committing their single-click seek.
+        render(&mut studio, vec![], plain);
         assert!(studio.selected_clip.is_none());
         assert!(studio.playhead_frame > 0);
     }

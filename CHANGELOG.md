@@ -1,5 +1,41 @@
 # Rusty changelog
 
+## 19 December 2026 · CC-driven SFZ conditions and modulation
+
+- The SFZ sampler now reads MIDI CC conditions (`loccN`/`hiccN`) for every controller, `set_ccN` starting values, and `amplitude_onccN`/`pan_onccN` modulation. A region with a controller condition plays only while that controller is in range, and its amplitude and pan follow the controllers as they move.
+- Transport Stop and Seek restore the `set_ccN` controller defaults, while arrangement controller lanes still chase and override a controller they move. Repeated or inherited `amplitude_onccN`/`pan_onccN` declarations replace the earlier amount for the same controller, and extended amounts above 100 (such as 200) are played rather than clamped.
+- The catalogue is unchanged at 290 playable candidates. Three patches that were previously played with their controller conditions ignored now correctly render silent until those controllers are moved, so the accepted catalogue keeps them out.
+
+## 19 December 2026 · COUNT beside AUTO and automatic streaming
+
+- The transport now spells COUNT in full, with its value (COUNT 1, 2 or 4), and AUTO sits immediately beside it. PUNCH, CLICK, Loop and RE-EN keep their places and hit regions.
+- Auto Natural is not part of Rusty's offering. Its locally installed CLAP bundle stays out of the Library and the plug-in pickers by default; show or hide it again in Plug-ins → manager, and projects that already use it still open.
+- Long audio streams from disk automatically. The Disk Streaming switch is gone from Settings → Audio; the media budget stays. An older saved resident preference is still honoured, and `RUSTIE_STREAMING=1` or removing that preference returns to automatic streaming.
+
+## 18 December 2026 · Recover Session
+
+- Select an interrupted session to see its project, path, age and available actions. If the newest autosave is damaged, Rusty identifies the earlier valid copy before you recover.
+- Tab moves between rows and actions. Enter selects the focused row or activates the focused key. Escape closes the list for this run.
+- Recover & Save As requires a fresh project destination. Cancelling leaves the selected session available. Opening a copy returns to the editor and leaves other sessions recoverable.
+
+## 18 December 2026 · A first song from an empty start
+
+- Without a configured default template, launch opens an empty project: no demo tracks, clips or notes, with Master ready. The demo song is an explicit choice (File → open demo song, or `--demo`), and a default template selected in Settings → General still opens at launch.
+- File → New Project is the first File entry and has Ctrl+N, including while the computer MIDI keyboard is on. It always starts empty. Unsaved work gets Save / Discard / Cancel; a failed or cancelled save keeps everything, and a running take blocks the switch.
+- Double-clicking empty space on a MIDI lane creates one empty one-bar MIDI clip in the local meter, selects it and opens the Piano Roll. It never overlaps existing clips: when a clip blocks the gesture, Rusty checks the next 256 bars and suggests the first available one if found. One undo removes it.
+- The loading window offers SETTINGS next to RETRY and CONTINUE when the audio device will not open, and records startup timings in `~/.cache/rusty/startup.log`.
+- Moving the pointer over an Arrangement lane selects that channel, but never during a drag, resize, take, menu, text entry or floating window.
+
+## 18 December 2026 · PulseAudio playback at 44.1 kHz
+
+- Rusty requests at least 256 frames for PulseAudio playback at 44.1 kHz to reduce dropouts during playback and seeks. If you selected 32, 64 or 128 frames, your preference stays saved and the larger request can add a few milliseconds of latency. If you calibrated recording at one of these smaller sizes, measure or set the offset again for the new period. Your earlier offset remains stored.
+
+## 18 December 2026 · Audio routes and buffer sizes report the truth
+
+- A failed audio start now leads with the reason from the driver you chose. The other drivers are listed as fallbacks, so an ALSA request no longer ends with a JACK remedy.
+- Audio Settings and Devices show the saved buffer size, what was asked, the period the backend accepted and the callback sizes actually measured. A server that rounds or overrides the request is now visible instead of looking like your setting.
+- The xrun log names the last callback size instead of calling it the buffer.
+
 ## 17 December 2026 · The Library indexes your folders and searches them
 
 - Samples and MIDI files are indexed in the background, with no 2,400-file limit. Files you add, rename or delete show up without a restart, folders you add are remembered, and `~/Music/Rusty/User Library/` is created for you.

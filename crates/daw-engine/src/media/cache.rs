@@ -20,6 +20,16 @@ use super::{AssetId, FinalizedRecording, PeakFile, ResidentAsset, peaks};
 
 const HEAD_SECONDS: u64 = 2;
 const RESIDENT_SECONDS: u32 = 30;
+
+/// One-run override of the saved streaming preference: unset follows the
+/// saved setting, `0` keeps everything resident and `1` forces streaming.
+fn streaming_choice(setting_enabled: bool, override_value: Option<&std::ffi::OsStr>) -> bool {
+    match override_value {
+        Some(value) if value == "0" => false,
+        Some(value) if value == "1" => true,
+        _ => setting_enabled,
+    }
+}
 pub(super) const IO_BYTES: usize = 64 * 1024;
 const MANIFEST_MAGIC: &[u8; 4] = b"RMC3";
 const MANIFEST_BYTES: usize = 112;
@@ -279,10 +289,15 @@ impl MediaLoader {
         }
     }
 
-    /// Capture the process kill switch and configured setting at construction.
+    /// Capture the process override and configured setting at construction.
+    /// RUSTIE_STREAMING=0 keeps everything resident and =1 forces streaming
+    /// for one run, which is the documented way back from an older saved
+    /// resident preference.
     pub fn for_session(setting_enabled: bool) -> io::Result<Self> {
-        let streaming = setting_enabled
-            && std::env::var_os("RUSTIE_STREAMING").as_deref() != Some("0".as_ref());
+        let streaming = streaming_choice(
+            setting_enabled,
+            std::env::var_os("RUSTIE_STREAMING").as_deref(),
+        );
         if !streaming {
             return Ok(Self::new(PathBuf::new(), false));
         }
@@ -815,6 +830,21 @@ pub(super) fn invalid_cache(message: &'static str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_follows_the_saved_setting_unless_a_run_override_is_set() {
+        use std::ffi::OsStr;
+        // A saved automatic setting is the default.
+        assert!(streaming_choice(true, None));
+        // An older saved resident preference stays respected.
+        assert!(!streaming_choice(false, None));
+        // Troubleshooting overrides apply for one run in either direction.
+        assert!(!streaming_choice(true, Some(OsStr::new("0"))));
+        assert!(streaming_choice(false, Some(OsStr::new("1"))));
+        // Unrelated values are ignored rather than guessed at.
+        assert!(streaming_choice(true, Some(OsStr::new("yes"))));
+        assert!(!streaming_choice(false, Some(OsStr::new(""))));
+    }
 
     #[test]
     fn media_source_replacement_prevents_cache_publication_and_cleans_temps() {

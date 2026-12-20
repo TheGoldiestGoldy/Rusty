@@ -119,6 +119,9 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
 }
 
 fn main() -> eframe::Result {
+    // Startup timings are measured from here, before argument parsing, and
+    // logged by StartupTrace when the loading window hands over.
+    let process_start = std::time::Instant::now();
     let args = std::env::args().collect::<Vec<_>>();
     if let [_, operation, request] = args.as_slice()
         && operation == daw_engine::driver::JACK_CONTROL_ARG
@@ -381,8 +384,25 @@ fn main() -> eframe::Result {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(1000)
             .clamp(200, 10_000);
+        let probe_backend = match std::env::var("RUSTIE_PROBE_BACKEND")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "alsa" => Backend::Alsa,
+            "jack" => Backend::Jack,
+            _ => Backend::PulseAudio,
+        };
+        let probe_host = match probe_backend {
+            Backend::Alsa => cpal::HostId::Alsa,
+            Backend::Jack => cpal::HostId::Jack,
+            _ => cpal::HostId::PulseAudio,
+        };
         let config = DriverConfig {
-            backend_preference: Backend::PulseAudio,
+            backend_preference: probe_backend,
+            device_id: std::env::var("RUSTIE_PROBE_DEVICE")
+                .ok()
+                .map(|id| cpal::DeviceId::new(probe_host, id)),
             buffer_frames: requested,
             sample_rate,
             promote_realtime: false,
@@ -422,10 +442,13 @@ fn main() -> eframe::Result {
         let callbacks = t.callbacks.load(Ordering::Relaxed);
         let rendered = t.rendered_frames.load(Ordering::Relaxed);
         println!(
-            "Transport probe: device={}; callbacks={callbacks}; generated_frame={generated}; rendered_frames={rendered}; playback_delay_ms={:.2}; fixed_buffer={:?}",
+            "Transport probe: device={}; callbacks={callbacks}; generated_frame={generated}; rendered_frames={rendered}; playback_delay_ms={:.2}; fixed_buffer={:?}; negotiated_buffer={:?}; callback_frames={}..={}",
             driver.info().device,
             delay as f64 / 1000.0,
-            driver.info().requested_fixed_buffer_frames
+            driver.info().requested_fixed_buffer_frames,
+            driver.info().negotiated_buffer_frames,
+            t.health.callback_frames_min.load(Ordering::Relaxed),
+            t.health.callback_frames_max.load(Ordering::Relaxed),
         );
         println!(
             "Transport displayed frame after delay compensation: {}",
@@ -626,13 +649,15 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    // A review launcher can supply a saved project while the ordinary app
-    // still opens with the built-in starter session. --session is independent.
+    // A review launcher can supply a saved project; the ordinary app opens
+    // an empty project. --demo is the explicit example song and --session is
+    // independent.
     let args = std::env::args_os().collect::<Vec<_>>();
     let initial_project = args
         .windows(2)
         .find(|pair| pair[0] == "--project")
         .map(|pair| std::path::PathBuf::from(&pair[1]));
+    let initial_demo = initial_project.is_none() && args.iter().any(|arg| arg == "--demo");
     if let Some(index) = args.iter().position(|arg| arg == "--check-project") {
         let Some(path) = args.get(index + 1) else {
             eprintln!("Usage: daw-ui --check-project PATH");
@@ -655,6 +680,13 @@ fn main() -> eframe::Result {
     eframe::run_native(
         &title,
         native,
-        Box::new(move |cc| Ok(Box::new(studio::RustyApp::new(cc, initial_project)))),
+        Box::new(move |cc| {
+            Ok(Box::new(studio::RustyApp::new(
+                cc,
+                initial_project,
+                initial_demo,
+                process_start,
+            )))
+        }),
     )
 }

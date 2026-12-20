@@ -1,36 +1,76 @@
 (() => {
-  // Hero sound toggle
-  const v = document.getElementById("heroVideo");
-  const t = document.getElementById("soundToggle");
-  let current = null;
-  function setSound(on) {
-    if (!v || !t) return;
-    v.muted = !on;
-    t.textContent = on ? "SOUND ON" : "SOUND OFF";
-    t.setAttribute("aria-pressed", String(on));
+  const menu = document.querySelector(".menu");
+  const nav = document.getElementById("primary");
+  menu.hidden = false;
+  function setMenu(open) {
+    menu.setAttribute("aria-expanded", String(open));
   }
-  function playPreview(media) {
-    document.dispatchEvent(new Event("rusty-preview-start"));
-    if (media !== v) setSound(false);
-    if (current && current !== media && current !== v) current.pause();
-    current = media;
-    media.play().catch(() => {
-      if (media === v) setSound(false);
-    });
-  }
-  document.addEventListener("rusty-sequencer-start", () => {
-    setSound(false);
-    if (current && current !== v) current.pause();
+  menu.addEventListener("click", () => setMenu(menu.getAttribute("aria-expanded") !== "true"));
+  nav.addEventListener("click", () => setMenu(false));
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && menu.getAttribute("aria-expanded") === "true") {
+      setMenu(false);
+      menu.focus();
+    }
   });
-  if (v && t) {
-    t.addEventListener("click", () => {
-      if (!v.muted) { setSound(false); return; }
-      v.currentTime = 0;
-      setSound(true);
-      playPreview(v);
+
+  // Native controls, chapter buttons, instrument previews and the sequencer
+  // all go through the same playback events, including keyboard starts.
+  const players = [];
+  function pauseOthers(active) {
+    for (const player of players) {
+      if (player !== active && !player.paused) player.pause();
+    }
+  }
+  function register(media) {
+    players.push(media);
+    media.addEventListener("play", () => {
+      if (media.paused) return;
+      pauseOthers(media);
+      document.dispatchEvent(new Event("rusty-preview-start"));
     });
   }
-  // Instrument previews and the full arrangement share one transport.
+  document.addEventListener("rusty-sequencer-start", () => pauseOthers());
+  // Keep the native controls as the no-script fallback. With scripting, the
+  // poster is a large play target until the first play or chapter selection.
+  document.querySelectorAll(".watch").forEach(watch => {
+    const video = document.getElementById(watch.getAttribute("aria-controls"));
+    register(video);
+    function reveal() {
+      watch.hidden = true;
+      video.controls = true;
+    }
+    video.controls = false;
+    watch.hidden = false;
+    watch.addEventListener("click", () => {
+      reveal();
+      video.focus({preventScroll: true});
+      video.play().catch(reveal);
+    });
+    video.addEventListener("play", reveal);
+    video.addEventListener("error", reveal);
+  });
+
+  const session = document.getElementById("sessionVideo");
+  const cues = document.querySelector(".song-cues");
+  const chapters = [...cues.querySelectorAll("button")];
+  const seconds = chapters.map(cue => (Number(cue.dataset.bar) - 1) * 4 * 60 / 176);
+  function markChapter() {
+    const index = seconds.findLastIndex(time => session.currentTime >= time);
+    chapters.forEach((cue, i) => {
+      if (i === index && !session.ended && session.currentTime > 0) cue.setAttribute("aria-current", "time");
+      else cue.removeAttribute("aria-current");
+    });
+  }
+  for (const event of ["timeupdate", "seeked", "ended"]) session.addEventListener(event, markChapter);
+  chapters.forEach((cue, i) => {
+    cue.addEventListener("click", () => {
+      session.currentTime = seconds[i];
+      session.play().catch(() => session.focus());
+      session.scrollIntoView({block: "nearest"});
+    });
+  });
+  cues.hidden = false;
   document.querySelectorAll(".card[data-src]").forEach((card) => {
     const btn = card.querySelector(".play");
     const bar = document.createElement("div");
@@ -38,6 +78,7 @@
     bar.innerHTML = "<i></i>";
     card.appendChild(bar);
     const audio = new Audio();
+    register(audio);
     audio.preload = "none";
     audio.src = card.dataset.src;
     const fill = bar.firstChild;
@@ -56,14 +97,8 @@
     audio.addEventListener("pause", () => showPlaying(false));
     audio.addEventListener("error", () => showPlaying(false));
     btn.addEventListener("click", () => {
-      if (audio.paused) playPreview(audio);
+      if (audio.paused) audio.play().catch(() => showPlaying(false));
       else audio.pause();
-    });
-    card.querySelectorAll("[data-bar]").forEach((cue) => {
-      cue.addEventListener("click", () => {
-        audio.currentTime = (Number(cue.dataset.bar) - 1) * 4 * 60 / 112;
-        playPreview(audio);
-      });
     });
   });
   // Donation links are filled in from one place.

@@ -218,7 +218,7 @@ impl Studio {
                     self.dirty = true;
                 }
             }
-            TrackAction::AddMidi => self.add_midi_track(),
+            TrackAction::AddMidi => self.add_midi_track_from_ui(),
             TrackAction::AddReturn => self.add_return_track(),
             TrackAction::SetColor(id, color) => {
                 if let Some(track) = self.project.tracks.iter_mut().find(|track| track.id == id) {
@@ -236,8 +236,11 @@ impl Studio {
             }
             TrackAction::AddMidiToGroup(group) => {
                 if self.project.tracks.iter().any(|t| t.id == group && t.kind == TrackKind::Group) {
-                    self.add_midi_track();
-                    if let Some(id) = self.selected_track { self.assign_group(id, Some(group)); }
+                    let before = self.project.tracks.len();
+                    self.add_midi_track_from_ui();
+                    if self.project.tracks.len() > before && let Some(id) = self.selected_track {
+                        self.assign_group(id, Some(group));
+                    }
                 }
             }
             TrackAction::AddAudioToGroup(group) => {
