@@ -1748,6 +1748,21 @@ mod tests {
         );
     }
 
+    fn expected_scenario_release_pitches() -> Vec<(i16, i16)> {
+        let mut counts = [0u16; 16 * 128];
+        for index in 0..3000usize {
+            let key = (index % 16) * 128 + (index / 16) % 128;
+            counts[key] += 1;
+        }
+        let mut expected = Vec::with_capacity(3000);
+        for (index, count) in counts.into_iter().enumerate() {
+            for _ in 0..count {
+                expected.push(((index / 128) as i16, (index % 128) as i16));
+            }
+        }
+        expected
+    }
+
     fn assert_old_releases_and_state(state: &CallbackPanicState) {
         assert_eq!(state.panic_commands, 1);
         assert_eq!(state.priority_flush_attempts, 1);
@@ -1757,7 +1772,9 @@ mod tests {
         assert!(state.pending_release_counts.iter().all(|&count| count == 0));
         assert!(state.active_notes.is_empty());
         assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
-        assert_eq!(state.observed.len(), 3000 + 2 + 2048);
+        // Repeated same-pitch ordinary note-ons represent distinct voices, so all 3000
+        // ordinary holds plus the two exact-id notes are released.
+        assert_eq!(state.observed.len(), 3000 + 2 + 3000);
 
         let first_block = &state.observed[..3000];
         assert!(first_block
@@ -1792,12 +1809,11 @@ mod tests {
             (77, 1, 64),
             "second per-voice panic release keeps its exact note id"
         );
-        for (index, event) in second_block[2..].iter().enumerate() {
+        let expected_pitches = expected_scenario_release_pitches();
+        assert_eq!(second_block[2..].len(), expected_pitches.len());
+        for (event, expected) in second_block[2..].iter().zip(expected_pitches) {
             assert_eq!(event.note_id, -1);
-            assert_eq!(
-                (event.channel, event.pitch),
-                ((index / 128) as i16, (index % 128) as i16)
-            );
+            assert_eq!((event.channel, event.pitch), expected);
         }
     }
 
@@ -2106,7 +2122,7 @@ mod tests {
         assert!(state.pending_release_counts.iter().all(|&count| count == 0));
         assert!(state.active_notes.is_empty());
         assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
-        assert_eq!(state.observed.len(), 3000 + 2 + 2048 + 2);
+        assert_eq!(state.observed.len(), 3000 + 2 + 3000 + 2);
 
         let first_block = &state.observed[..3000];
         assert!(first_block
@@ -2131,18 +2147,17 @@ mod tests {
             ),
             (77, 1, 64)
         );
-        for (index, event) in second_block[2..2050].iter().enumerate() {
+        let expected_pitches = expected_scenario_release_pitches();
+        assert_eq!(second_block[2..3002].len(), expected_pitches.len());
+        for (event, expected) in second_block[2..3002].iter().zip(expected_pitches) {
             assert_eq!(event.block, 1);
             assert_eq!(event.kind, 1);
             assert_eq!(event.note_id, -1);
-            assert_eq!(
-                (event.channel, event.pitch),
-                ((index / 128) as i16, (index % 128) as i16)
-            );
+            assert_eq!((event.channel, event.pitch), expected);
         }
-        assert!(second_block[2..2050].iter().all(|event| event.kind == 1));
-        let new_note_on = second_block[2050];
-        let new_note_off = second_block[2051];
+        assert!(second_block[2..3002].iter().all(|event| event.kind == 1));
+        let new_note_on = second_block[3002];
+        let new_note_off = second_block[3003];
         assert_eq!(
             (
                 new_note_on.block,
@@ -2224,8 +2239,8 @@ mod tests {
         run_new_note_after_panic(true);
     }
 
-    fn queue_poly_pressure_block(handle: &AudioHandle) {
-        for index in 0..3000usize {
+    fn queue_poly_pressure_block(handle: &AudioHandle, count: usize) {
+        for index in 0..count {
             let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
             let note = ((index / 16) % 128) as u8;
             assert!(handle.send_midi(MidiEvent::PolyAftertouch {
@@ -2252,10 +2267,10 @@ mod tests {
         } else {
             None
         };
-        let results = drive_callback_blocks(output, input, 3, |index| {
-            if index > 0 {
-                queue_poly_pressure_block(&handle);
-            }
+        let results = drive_callback_blocks(output, input, 3, |index| match index {
+            1 => queue_poly_pressure_block(&handle, 3000),
+            2 => queue_poly_pressure_block(&handle, 2000),
+            _ => {}
         });
         assert_callback_results_silent(&results);
 
@@ -2274,7 +2289,7 @@ mod tests {
             .iter()
             .filter(|event| event.kind == 1)
             .count();
-        assert_eq!(release_count, 2050);
+        assert_eq!(release_count, 3002);
         assert!(guard
             .observed
             .iter()
@@ -2286,16 +2301,16 @@ mod tests {
             .filter(|event| event.block == 1)
             .copied()
             .collect();
-        assert_eq!(block_one.len(), 2050 + 2046);
-        assert!(block_one[..2050].iter().all(|event| event.kind == 1));
-        assert!(block_one[2050..].iter().all(|event| event.kind == 2));
+        assert_eq!(block_one.len(), 3002 + 1094);
+        assert!(block_one[..3002].iter().all(|event| event.kind == 1));
+        assert!(block_one[3002..].iter().all(|event| event.kind == 2));
         assert_eq!(
             guard
                 .observed
                 .iter()
                 .filter(|event| event.kind == 2)
                 .count(),
-            6000,
+            5000,
             "all repeated saturation pressure events survive via bounded sibling stashing"
         );
         assert!(guard
@@ -3274,12 +3289,12 @@ mod tests {
 
         let guard = state.lock().unwrap();
         assert!(!guard.panic_pending);
-        assert_eq!(guard.observed.len(), 3000 + 2050 + 2);
+        assert_eq!(guard.observed.len(), 3000 + 3002 + 2);
         assert!(guard.observed[..3000]
             .iter()
             .all(|event| event.block == 0 && event.kind == 0 && event.note_id == -1));
         let second = &guard.observed[3000..];
-        assert!(second[..2050]
+        assert!(second[..3002]
             .iter()
             .all(|event| event.block == 1 && event.kind == 1));
         assert_eq!(
@@ -3290,31 +3305,30 @@ mod tests {
             (second[1].note_id, second[1].channel, second[1].pitch),
             (77, 1, 64)
         );
-        for (index, event) in second[2..2050].iter().enumerate() {
+        let expected_pitches = expected_scenario_release_pitches();
+        assert_eq!(second[2..3002].len(), expected_pitches.len());
+        for (event, expected) in second[2..3002].iter().zip(expected_pitches) {
             assert_eq!(event.note_id, -1);
-            assert_eq!(
-                (event.channel, event.pitch),
-                ((index / 128) as i16, (index % 128) as i16)
-            );
+            assert_eq!((event.channel, event.pitch), expected);
         }
         assert_eq!(
             (
-                second[2050].block,
-                second[2050].kind,
-                second[2050].channel,
-                second[2050].pitch,
-                second[2050].note_id
+                second[3002].block,
+                second[3002].kind,
+                second[3002].channel,
+                second[3002].pitch,
+                second[3002].note_id
             ),
             (1, 0, 0, 60, -1),
             "younger same-pitch note-on waits until after all old panic releases"
         );
         assert_eq!(
             (
-                second[2051].block,
-                second[2051].kind,
-                second[2051].channel,
-                second[2051].pitch,
-                second[2051].note_id
+                second[3003].block,
+                second[3003].kind,
+                second[3003].channel,
+                second[3003].pitch,
+                second[3003].note_id
             ),
             (1, 1, 0, 60, -1),
             "younger note keeps its own note-off after the panic releases"
@@ -3525,10 +3539,10 @@ mod tests {
                 pressure: 64,
             }));
         }
-        // Block 1: flush queues the 2050 releases first and drains pressure until the fixed
-        // event list fills; one rejected pressure is stashed and 953 remain in the ring.
+        // Block 1: flush queues the 3002 releases first and drains pressure until the fixed
+        // event list fills; one rejected pressure is stashed and 1905 remain in the ring.
         assert!(runner.process(&mut buffers).is_ok());
-        for index in 0..3000usize {
+        for index in 0..2000usize {
             let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
             let note = ((index / 16) % 128) as u8;
             assert!(control.send_midi(MidiEvent::PolyAftertouch {
@@ -3557,7 +3571,7 @@ mod tests {
                 .iter()
                 .filter(|event| event.kind == 1 && event.block == 1)
                 .count(),
-            2050
+            3002
         );
         assert!(guard
             .observed
@@ -3570,16 +3584,16 @@ mod tests {
             .filter(|event| event.block == 1)
             .copied()
             .collect();
-        assert_eq!(block_one.len(), 2050 + 2046);
-        assert!(block_one[..2050].iter().all(|event| event.kind == 1));
-        assert!(block_one[2050..].iter().all(|event| event.kind == 2));
+        assert_eq!(block_one.len(), 3002 + 1094);
+        assert!(block_one[..3002].iter().all(|event| event.kind == 1));
+        assert!(block_one[3002..].iter().all(|event| event.kind == 2));
         assert_eq!(
             guard
                 .observed
                 .iter()
                 .filter(|event| event.kind == 2)
                 .count(),
-            6000,
+            5000,
             "all pressure commands survive bounded deferred retry"
         );
         let tail = &guard.observed[guard.observed.len() - 2..];
@@ -3807,6 +3821,85 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "4096 populated panics took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn real_playback_ring_full_mapping_controller_dispatch_is_bounded_and_alloc_free() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin_tracked;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let mut mappings = Vec::with_capacity(16_384);
+        for bus in 0..8i32 {
+            for channel_index in 0..16u8 {
+                let channel = MidiChannel::from_index(channel_index).expect("channel");
+                for controller in 0..128u16 {
+                    if bus == 0 && channel_index == 0 && controller == 2 {
+                        continue; // absent controller key
+                    }
+                    let parameter_id = if bus == 0 && channel_index == 0 && controller == 1 {
+                        1
+                    } else {
+                        10_000 + mappings.len() as u32
+                    };
+                    mappings.push(MidiControllerAssignment {
+                        bus,
+                        channel,
+                        controller: MidiController::Midi1(controller),
+                        parameter_id,
+                    });
+                }
+            }
+        }
+        // Restore the full 16384-entry table with one extra distinct key outside bus 0..8.
+        mappings.push(MidiControllerAssignment {
+            bus: 8,
+            channel: MidiChannel::Ch1,
+            controller: MidiController::Midi1(0),
+            parameter_id: 20_000,
+        });
+        assert_eq!(mappings.len(), 16_384);
+        let (mut plugin, observation, visits) = callback_test_plugin_tracked(mappings);
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::ControlChange {
+                    channel: MidiChannel::Ch1,
+                    controller: 1,
+                    value: 127,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::ControlChange {
+                    channel: MidiChannel::Ch1,
+                    controller: 2,
+                    value: 127,
+                },
+                offset: 0,
+            }
+        ));
+        visits.store(0, Ordering::Relaxed);
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                side.apply_control(&mut plugin)
+                    .expect("drain present and absent mapped controllers");
+                plugin
+                    .process_audio(&mut buffers)
+                    .expect("process mapped controller block");
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(observation.recorded_param1(), vec![(0, 1.0)]);
+        let visits = visits.load(Ordering::Relaxed);
+        assert!(
+            visits > 0 && visits <= 32,
+            "two full-table lookups visited {visits} keys"
         );
     }
 
@@ -4548,6 +4641,72 @@ mod tests {
     }
 
     #[test]
+    fn real_playback_ring_repeated_pitch_voice_limit_drops_and_drains_younger() {
+        use crate::internal::plugin_impl::real_processor_tests::callback_test_plugin;
+        let (mut plugin, observation) = callback_test_plugin(Vec::new());
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        for _ in 0..4096 {
+            plugin
+                .send_midi_event_at(
+                    MidiEvent::NoteOn {
+                        channel: MidiChannel::Ch1,
+                        note: 60,
+                        velocity: 100,
+                    },
+                    0,
+                )
+                .expect("repeated same-pitch prefill within budget");
+        }
+        plugin
+            .process_audio(&mut buffers)
+            .expect("drain repeated prefill block");
+        assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 4096);
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 100,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOff {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 0,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                let error = side
+                    .apply_control(&mut plugin)
+                    .expect_err("4097th repeated-pitch voice rejects permanently");
+                assert!(matches!(error, Error::MidiVoiceLimitExceeded));
+                assert!(side.deferred_command.is_none());
+                plugin
+                    .process_audio(&mut buffers)
+                    .expect("younger note-off still processes");
+                assert_eq!(observation.ordinary_stack_count(MidiChannel::Ch1, 60), 4095);
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(
+            observation.event_count(),
+            1,
+            "only the younger note-off was queued; rejected repeated note-on was not mutated in"
+        );
+    }
+
+    #[test]
     #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
     fn actual_fixture_imidi_mapping2_full_cache_discovery_and_dsp() {
         use crate::audio::BusDirection;
@@ -4671,6 +4830,136 @@ mod tests {
         drop(plugin);
         drop(host);
         let _ = std::fs::remove_dir_all(&wrapper_dir);
+    }
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
+    fn actual_fixture_imidi_mapping2_fallback_modes_use_differentiated_legacy_maps() {
+        use crate::audio::BusDirection;
+        use crate::midi::{MidiController, MidiControllerAssignment};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let bundle = std::env::var_os("VST3_HOST_TEST_PLUGIN_BUNDLE")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_TEST_PLUGIN_BUNDLE");
+        let expected_input = vec![
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(1),
+                parameter_id: 11,
+            },
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(64),
+                parameter_id: 12,
+            },
+            MidiControllerAssignment {
+                bus: 0,
+                channel: MidiChannel::Ch1,
+                controller: MidiController::Midi1(123),
+                parameter_id: 0,
+            },
+        ];
+        for mode in [
+            "input-invalid",
+            "output-invalid",
+            "input-overbound",
+            "output-overbound",
+        ] {
+            let wrapper_dir = std::env::temp_dir().join(format!(
+                "vst3_fallback_fixture_helper_{}_{mode}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&wrapper_dir);
+            std::fs::create_dir_all(&wrapper_dir).expect("wrapper dir");
+            let wrapper = wrapper_dir.join("helper");
+            let script = format!(
+                "#!/bin/sh\nexport RUSTY_VST3_TEST_MIDI2_FALLBACK={mode}\nexport RUSTY_VST3_TEST_INSTRUMENT=1\nexec '{}' \"$@\"\n",
+                helper.display()
+            );
+            std::fs::write(&wrapper, script).expect("write wrapper");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod wrapper");
+
+            let mut host = crate::Vst3Host::builder()
+                .sample_rate(48_000.0)
+                .block_size(64)
+                .input_channels(0)
+                .output_channels(2)
+                .with_process_isolation(true)
+                .helper_path(wrapper)
+                .response_timeout(Duration::from_secs(10))
+                .build()
+                .expect("build fallback fixture host");
+            let mut plugin = host
+                .load_plugin(&bundle)
+                .unwrap_or_else(|error| panic!("load fallback fixture mode {mode}: {error}"));
+            let input = plugin
+                .midi_controller_assignments(BusDirection::Input)
+                .expect("fallback input discovery");
+            let output = plugin
+                .midi_controller_assignments(BusDirection::Output)
+                .expect("fallback output discovery");
+            assert_eq!(
+                input, expected_input,
+                "mode {mode}: legacy discovery must replace both IMidiMapping2 directions without retaining partial ids"
+            );
+            assert!(
+                output.is_empty(),
+                "mode {mode}: legacy fallback must not retain a successful Mapping2 output cache"
+            );
+            assert_eq!(plugin.midi_cc_to_parameter(0, 0, 1), Some(11));
+            assert_eq!(plugin.midi_cc_to_parameter(0, 0, 64), Some(12));
+            assert_eq!(
+                plugin.midi_cc_to_parameter(0, 0, 123),
+                Some(0),
+                "mode {mode}: panic lookup uses legacy panic parameter id"
+            );
+            assert_eq!(plugin.midi_cc_to_parameter(0, 0, 7), None);
+            plugin
+                .start_processing()
+                .unwrap_or_else(|error| panic!("start fallback fixture mode {mode}: {error}"));
+            plugin
+                .send_plugin_event(PluginEvent::from(MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 100,
+                }))
+                .expect("queue untracked instrument note-on");
+            let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+            plugin
+                .process_audio(&mut buffers)
+                .unwrap_or_else(|error| panic!("initial fallback block mode {mode}: {error}"));
+            assert!(
+                buffers
+                    .outputs
+                    .iter()
+                    .all(|channel| channel.iter().all(|value| (*value - 0.125).abs() < 1e-6)),
+                "mode {mode}: initial gain should output 0.125, got {:?}",
+                buffers.outputs
+            );
+            plugin
+                .midi_panic()
+                .unwrap_or_else(|error| panic!("fallback panic mode {mode}: {error}"));
+            plugin
+                .process_audio(&mut buffers)
+                .unwrap_or_else(|error| panic!("fallback panic block mode {mode}: {error}"));
+            assert!(
+                buffers
+                    .outputs
+                    .iter()
+                    .all(|channel| channel.iter().all(|value| *value == 0.0)),
+                "mode {mode}: legacy panic assignment must reset gain parameter 0 to silence"
+            );
+            plugin.stop_processing().expect("stop fallback fixture");
+            drop(plugin);
+            drop(host);
+            let _ = std::fs::remove_dir_all(&wrapper_dir);
+        }
     }
 
     #[test]

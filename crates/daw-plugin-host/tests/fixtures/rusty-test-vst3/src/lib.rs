@@ -38,6 +38,22 @@ unsafe fn fixture_midi_mapping(
     midi_controller_number: CtrlNumber,
     id: *mut ParamID,
 ) -> tresult {
+    if fixture_midi2_fallback_mode().is_some() {
+        if bus_index != 0 || channel != 0 {
+            return kResultFalse;
+        }
+        // Differentiated legacy fallback IDs (parameter 0 is the audible gain reset).
+        let mapped = match midi_controller_number as u32 {
+            1 => 11u32,
+            64 => 12u32,
+            123 => 0u32,
+            _ => return kResultFalse,
+        };
+        if !id.is_null() {
+            unsafe { *id = mapped };
+        }
+        return kResultOk;
+    }
     if !fixture_observe_enabled() || bus_index != 0 || !(0..16).contains(&channel) {
         return kResultFalse;
     }
@@ -59,10 +75,39 @@ fn fixture_midi2_full() -> bool {
 const MIDI2_FULL_COUNT: usize = 4097;
 const MIDI2_FULL_LATE: usize = 4096;
 
+fn fixture_midi2_fallback_mode() -> Option<String> {
+    std::env::var("RUSTY_VST3_TEST_MIDI2_FALLBACK").ok()
+}
+
+fn fixture_midi2_fallback_failed(mode: &str, direction: BusDirections) -> bool {
+    let input = direction == BusDirections_::kInput as BusDirections;
+    match mode {
+        "input-invalid" | "input-overbound" => input,
+        "output-invalid" | "output-overbound" => !input,
+        _ => false,
+    }
+}
+
+fn fixture_midi2_fallback_overbound(mode: &str, direction: BusDirections) -> bool {
+    let input = direction == BusDirections_::kInput as BusDirections;
+    (mode == "input-overbound" && input) || (mode == "output-overbound" && !input)
+}
+
 fn fixture_midi_mapping2_count(direction: BusDirections) -> u32 {
     if fixture_midi2_full() {
-        MIDI2_FULL_COUNT as u32
-    } else if direction == BusDirections_::kInput as BusDirections && fixture_observe_enabled() {
+        return MIDI2_FULL_COUNT as u32;
+    }
+    if let Some(mode) = fixture_midi2_fallback_mode() {
+        if fixture_midi2_fallback_overbound(&mode, direction) {
+            return 16_385;
+        }
+        return if fixture_midi2_fallback_failed(&mode, direction) {
+            1
+        } else {
+            2
+        };
+    }
+    if direction == BusDirections_::kInput as BusDirections && fixture_observe_enabled() {
         32
     } else {
         0
@@ -73,7 +118,10 @@ fn fixture_midi_mapping2_count(direction: BusDirections) -> u32 {
 /// retain entries beyond the old 4096 truncation point; the late input entry is a panic CC123
 /// reset targeting gain parameter 0 (audible DSP result), and the late output entry is a
 /// distinct mapping discoverable through the output API. Default mode returns the same CC1/CC64
-/// assignments as the legacy IMidiMapping fixture when observation is enabled.
+/// assignments as the legacy IMidiMapping fixture when observation is enabled. Fallback modes
+/// fail either input or output independently with an invalid list status or an over-SDK-bound
+/// count while the other direction returns differentiated IMidiMapping2 ids; the legacy
+/// IMidiMapping fixture then exposes distinct IDs for discovery, lookup and panic DSP checks.
 unsafe fn fixture_midi_mapping2(
     direction: BusDirections,
     list: *const Midi1ControllerParamIDAssignmentList,
@@ -127,6 +175,39 @@ unsafe fn fixture_midi_mapping2(
                     }
                 };
             }
+        }
+        return kResultOk;
+    }
+    if let Some(mode) = fixture_midi2_fallback_mode() {
+        if fixture_midi2_fallback_failed(&mode, direction) {
+            return kInvalidArgument;
+        }
+        if direction == BusDirections_::kInput as BusDirections {
+            out[0] = Midi1ControllerParamIDAssignment {
+                pId: 9001,
+                busIndex: 0,
+                channel: 0,
+                controller: 1,
+            };
+            out[1] = Midi1ControllerParamIDAssignment {
+                pId: 9003,
+                busIndex: 0,
+                channel: 0,
+                controller: 123,
+            };
+        } else {
+            out[0] = Midi1ControllerParamIDAssignment {
+                pId: 9101,
+                busIndex: 0,
+                channel: 0,
+                controller: 64,
+            };
+            out[1] = Midi1ControllerParamIDAssignment {
+                pId: 9102,
+                busIndex: 0,
+                channel: 15,
+                controller: 64,
+            };
         }
         return kResultOk;
     }
