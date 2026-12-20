@@ -17,8 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const LV2_BLOCK: usize = LIVE_BLOCK;
-/// One atom port's storage. Large enough for 64 MIDI events plus a transport
-/// object, and bounded so a plug-in cannot make the host allocate per block.
+/// One atom port's storage. Large enough for a full 255-event MIDI packet
+/// plus a transport object, and bounded so a plug-in cannot make the host
+/// allocate per block.
 pub const ATOM_BYTES: usize = 64 * 1024;
 const WORK_QUEUE: usize = 64;
 const WORK_MESSAGE_BYTES: usize = 8 * 1024;
@@ -1455,11 +1456,11 @@ impl Lv2Instance {
                 }
                 continue;
             }
-            let bytes = midi_bytes(*message);
-            if bytes.is_empty() {
+            let (bytes, len) = midi_bytes(*message);
+            if len == 0 {
                 continue;
             }
-            let _ = atom.push_event(i64::from(message.offset), uris.midi, &bytes);
+            let _ = atom.push_event(i64::from(message.offset), uris.midi, &bytes[..len]);
         }
     }
 
@@ -1603,18 +1604,27 @@ impl Drop for Lv2Instance {
     }
 }
 
-fn midi_bytes(message: LiveMidiEvent) -> Vec<u8> {
+fn midi_bytes(message: LiveMidiEvent) -> ([u8; 3], usize) {
     let channel = message.channel & 0x0F;
     match message.kind {
-        0 => vec![0x80 | channel, message.note & 0x7F, 0],
-        1 => vec![0x90 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        3 => vec![0xB0 | channel, 64, message.velocity & 0x7F],
-        4 => vec![0xE0 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        6 => vec![0xB0 | channel, message.note & 0x7F, message.velocity & 0x7F],
-        7 => vec![0xD0 | channel, message.velocity & 0x7F],
+        0 => ([0x80 | channel, message.note & 0x7F, 0], 3),
+        1 => (
+            [0x90 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        3 => ([0xB0 | channel, 64, message.velocity & 0x7F], 3),
+        4 => (
+            [0xE0 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        6 => (
+            [0xB0 | channel, message.note & 0x7F, message.velocity & 0x7F],
+            3,
+        ),
+        7 => ([0xD0 | channel, message.velocity & 0x7F, 0], 2),
         // Channel panic: all notes off. Global panic is expanded by the caller.
-        2 | 5 => vec![0xB0 | channel, 123, 0],
-        _ => Vec::new(),
+        2 | 5 => ([0xB0 | channel, 123, 0], 3),
+        _ => ([0; 3], 0),
     }
 }
 

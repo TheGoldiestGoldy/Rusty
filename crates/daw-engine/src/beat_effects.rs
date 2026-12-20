@@ -9,8 +9,8 @@
 //! `retarget`, like the EQ/COMP/reverb units in `effects.rs`.
 
 use daw_core::{
-    DelaySync, EFFECT_PARAM_COUNT, EffectParam as P, FilterMode, LfoShape, LfoSync, SatCurve,
-    choice_at,
+    AutoPanMode, BuiltinEffectKind, DelaySync, EFFECT_PARAM_COUNT, EffectParam as P, FilterMode,
+    LfoShape, LfoSync, ModShape, SatCurve, choice_at,
 };
 
 use crate::graph::StereoFrame;
@@ -271,6 +271,541 @@ impl Chorus {
         self.left.copy_from_slice(&other.left);
         self.right.copy_from_slice(&other.right);
         self.write = other.write;
+        self.phase = other.phase;
+        true
+    }
+}
+
+// ------------------------------------------------- FLANGER, PHASER, AUTO PAN
+
+/// A modulation device's knob value from the bank, clamped to its metadata.
+fn metadata_value(kind: BuiltinEffectKind, slot: P, values: &Values) -> f32 {
+    let info = daw_core::params::effect_param_info(kind, slot as u16)
+        .expect("every modulation control has effect metadata");
+    finite_or(values[slot.index()], info.default).clamp(info.min, info.max)
+}
+
+fn metadata_knobs<const N: usize>(
+    kind: BuiltinEffectKind,
+    slots: [P; N],
+    values: &Values,
+) -> [AutomatedLinear; N] {
+    slots.map(|slot| AutomatedLinear::new(metadata_value(kind, slot, values)))
+}
+
+/// Discrete controls switch at once; continuous ones glide.
+fn is_discrete(slot: P) -> bool {
+    matches!(slot, P::LfoSync | P::ModShape | P::AutoPanMode)
+}
+
+fn retarget_knobs(
+    kind: BuiltinEffectKind,
+    knobs: &mut [AutomatedLinear],
+    slots: &[P],
+    values: &Values,
+    glide: u32,
+) {
+    for (knob, slot) in knobs.iter_mut().zip(slots) {
+        let frames = if is_discrete(*slot) { 0 } else { glide };
+        knob.set_manual(metadata_value(kind, *slot, values), frames);
+    }
+}
+
+fn automate_knob(knobs: &mut [AutomatedLinear], slots: &[P], param: u16, value: f32, frames: u32) {
+    if let Some(index) = slots.iter().position(|slot| *slot as u16 == param) {
+        knobs[index].automate(value, frames);
+    }
+}
+
+fn clear_knobs(knobs: &mut [AutomatedLinear], slots: &[P], glide: u32) {
+    for (knob, slot) in knobs.iter_mut().zip(slots) {
+        knob.clear(if is_discrete(*slot) { 0 } else { glide });
+    }
+}
+
+/// LFO phase (0..1) of this frame. Synced rates follow the song position so
+/// block size, seeking and export cannot move the cycle; free rates advance
+/// one sample per frame. Rate is converted to a per-frame step here, using
+/// the prepared sample rate.
+fn lfo_phase(
+    free_phase: &mut f32,
+    sync: f32,
+    hz: f32,
+    tempo: RackTempo,
+    rate: f32,
+    position: u64,
+) -> f32 {
+    let sync = choice_at(&LfoSync::ALL, sync);
+    let phase = if let Some(quarters) = sync.quarters(tempo.quarters_per_bar()) {
+        (position as f64 / f64::from(tempo.frames(quarters, rate))).fract() as f32
+    } else {
+        *free_phase
+    };
+    *free_phase = (phase + hz / rate).fract();
+    phase
+}
+
+fn store_sample(sample: f32) -> f32 {
+    if sample.is_finite() && sample.abs() >= 1e-20 {
+        sample
+    } else {
+        0.0
+    }
+}
+
+/// Through-zero reference delay of the dry path (ms). The wet sweep is
+/// centred on it, so the reported latency is exactly this many frames.
+pub const FLANGER_REFERENCE_MS: f32 = 5.05;
+
+/// Whole frames the through-zero dry reference is delayed by at `rate`.
+pub fn flanger_reference_frames(rate: u32) -> usize {
+    (FLANGER_REFERENCE_MS * 0.001 * rate.max(1) as f32).round() as usize
+}
+
+/// Swept short delay with bipolar feedback. Normal mode sweeps the wet
+/// delay between `delay·(1−depth)` and `delay` against the undelayed dry
+/// signal. Through-zero mode delays the dry path by
+/// [`FLANGER_REFERENCE_MS`] and sweeps the wet delay `±delay/2·depth`
+/// around it, so the two cross; that reference is the reported latency.
+#[derive(Debug)]
+pub(crate) struct Flanger {
+    left: Vec<f32>,
+    right: Vec<f32>,
+    dry_left: Vec<f32>,
+    dry_right: Vec<f32>,
+    write: usize,
+    phase: f32,
+    rate: f32,
+    tempo: RackTempo,
+    through_zero: bool,
+    reference: usize,
+    knobs: [AutomatedLinear; 6],
+    glide: u32,
+}
+
+impl Flanger {
+    const KIND: BuiltinEffectKind = BuiltinEffectKind::Flanger;
+    const SLOTS: [P; 6] = [
+        P::LfoHz,
+        P::LfoSync,
+        P::LfoDepth,
+        P::FlangerDelay,
+        P::FlangerFeedback,
+        P::Wet,
+    ];
+
+    pub fn new(values: &Values, sample_rate: u32, tempo: RackTempo) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        let reference = flanger_reference_frames(sample_rate);
+        // Longest read: reference + 5 ms in through-zero mode, 10 ms otherwise.
+        let len = ((0.0102 * rate).ceil() as usize + reference.max(1) + 4).next_power_of_two();
+        Self {
+            left: vec![0.0; len],
+            right: vec![0.0; len],
+            dry_left: vec![0.0; len],
+            dry_right: vec![0.0; len],
+            write: 0,
+            phase: 0.0,
+            rate,
+            tempo,
+            through_zero: finite_or(values[P::FlangerThroughZero.index()], 0.0) >= 0.5,
+            reference,
+            knobs: metadata_knobs(Self::KIND, Self::SLOTS, values),
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+
+    /// Frames of delay on the dry path (and so on the whole unit).
+    pub fn latency(&self) -> usize {
+        if self.through_zero { self.reference } else { 0 }
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        automate_knob(&mut self.knobs, &Self::SLOTS, param, value, frames);
+    }
+
+    pub fn clear_automation(&mut self) {
+        clear_knobs(&mut self.knobs, &Self::SLOTS, self.glide);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
+    }
+
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        let [hz, sync, depth, delay_ms, feedback, mix] =
+            self.knobs.each_mut().map(AutomatedLinear::next);
+        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let lfo = (std::f32::consts::TAU * phase).sin();
+        let delay = delay_ms * (0.001 * self.rate);
+        let longest = (self.left.len() - 2) as f32;
+        let frames = if self.through_zero {
+            self.reference as f32 + 0.5 * delay * depth * lfo
+        } else {
+            delay * (1.0 - depth * 0.5 * (1.0 + lfo))
+        }
+        .clamp(1.0, longest);
+        let wet_l = read_masked(&self.left, self.write, frames);
+        let wet_r = read_masked(&self.right, self.write, frames);
+        let (dry_l, dry_r) = if self.through_zero {
+            let at = self.write.wrapping_sub(self.reference) & (self.left.len() - 1);
+            (self.dry_left[at], self.dry_right[at])
+        } else {
+            (frame.left, frame.right)
+        };
+        self.left[self.write] = store_sample(frame.left + wet_l * feedback);
+        self.right[self.write] = store_sample(frame.right + wet_r * feedback);
+        self.dry_left[self.write] = frame.left;
+        self.dry_right[self.write] = frame.right;
+        self.write = (self.write + 1) & (self.left.len() - 1);
+        if mix == 0.0 {
+            return StereoFrame {
+                left: dry_l,
+                right: dry_r,
+            };
+        }
+        StereoFrame {
+            left: dry_l * (1.0 - mix) + wet_l * mix,
+            right: dry_r * (1.0 - mix) + wet_r * mix,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.left.fill(0.0);
+        self.right.fill(0.0);
+        self.dry_left.fill(0.0);
+        self.dry_right.fill(0.0);
+        self.write = 0;
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.left.len() != other.left.len()
+            || self.rate != other.rate
+            || self.through_zero != other.through_zero
+        {
+            return false;
+        }
+        self.left.copy_from_slice(&other.left);
+        self.right.copy_from_slice(&other.right);
+        self.dry_left.copy_from_slice(&other.dry_left);
+        self.dry_right.copy_from_slice(&other.dry_right);
+        self.write = other.write;
+        self.phase = other.phase;
+        true
+    }
+}
+
+/// Linear-interpolated read `frames` behind `write` in a power-of-two ring
+/// (the masked fractional delay qualified for the chorus and flanger).
+#[inline]
+fn read_masked(samples: &[f32], write: usize, frames: f32) -> f32 {
+    let mask = samples.len() - 1;
+    let whole = frames as usize;
+    let fraction = frames - whole as f32;
+    let a = write.wrapping_sub(whole) & mask;
+    let b = a.wrapping_sub(1) & mask;
+    samples[a] + (samples[b] - samples[a]) * fraction
+}
+
+/// Most phaser stages; every stage always runs so stage changes stay smooth.
+pub const PHASER_MAX_STAGES: usize = 12;
+
+/// First-order all-pass coefficient whose phase passes −90° at `hz`.
+#[inline]
+fn allpass_coefficient(hz: f32, rate: f32) -> f32 {
+    let t = (std::f32::consts::PI * hz / rate).tan();
+    (t - 1.0) / (t + 1.0)
+}
+
+/// Swept chain of first-order all-pass stages with feedback around the
+/// chain. Equal-mix output has `stages / 2` notches.
+#[derive(Debug)]
+pub(crate) struct Phaser {
+    /// All-pass state per stage, per channel.
+    state: [[f32; PHASER_MAX_STAGES]; 2],
+    /// Last chain output, fed back into its input.
+    last: [f32; 2],
+    phase: f32,
+    rate: f32,
+    nyquist_guard: f32,
+    tempo: RackTempo,
+    knobs: [AutomatedLinear; 8],
+    glide: u32,
+}
+
+impl Phaser {
+    const KIND: BuiltinEffectKind = BuiltinEffectKind::Phaser;
+    const SLOTS: [P; 8] = [
+        P::LfoHz,
+        P::LfoSync,
+        P::LfoDepth,
+        P::PhaserCentre,
+        P::PhaserFeedback,
+        P::PhaserStages,
+        P::PhaserStereo,
+        P::Wet,
+    ];
+    /// Sweep span at full depth, in octaves either side of the centre.
+    const OCTAVES: f32 = 3.0;
+
+    pub fn new(values: &Values, sample_rate: u32, tempo: RackTempo) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        Self {
+            state: [[0.0; PHASER_MAX_STAGES]; 2],
+            last: [0.0; 2],
+            phase: 0.0,
+            rate,
+            nyquist_guard: 0.45 * rate,
+            tempo,
+            knobs: metadata_knobs(Self::KIND, Self::SLOTS, values),
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        automate_knob(&mut self.knobs, &Self::SLOTS, param, value, frames);
+    }
+
+    pub fn clear_automation(&mut self) {
+        clear_knobs(&mut self.knobs, &Self::SLOTS, self.glide);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
+    }
+
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        let [hz, sync, depth, centre, feedback, stages, stereo, mix] =
+            self.knobs.each_mut().map(AutomatedLinear::next);
+        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let stages = stages.clamp(2.0, PHASER_MAX_STAGES as f32);
+        let whole = stages as usize;
+        let fraction = stages - whole as f32;
+        let input = [frame.left, frame.right];
+        let mut out = [0.0; 2];
+        for channel in 0..2 {
+            let offset = if channel == 1 { stereo / 360.0 } else { 0.0 };
+            let lfo = (std::f32::consts::TAU * (phase + offset)).sin();
+            let hz =
+                (centre * (Self::OCTAVES * depth * lfo).exp2()).clamp(20.0, self.nyquist_guard);
+            let a = allpass_coefficient(hz, self.rate);
+            let mut x = input[channel] + feedback * self.last[channel];
+            let mut at_whole = 0.0;
+            let mut after = 0.0;
+            for (stage, state) in self.state[channel].iter_mut().enumerate() {
+                let y = a * x + *state;
+                *state = store_sample(x - a * y);
+                x = y;
+                if stage + 1 == whole {
+                    at_whole = y;
+                } else if stage == whole {
+                    after = y;
+                }
+            }
+            // Fractional stage counts during a glide crossfade one stage.
+            let tapped = if whole >= PHASER_MAX_STAGES {
+                at_whole
+            } else {
+                at_whole + (after - at_whole) * fraction
+            };
+            self.last[channel] = store_sample(tapped);
+            out[channel] = tapped;
+        }
+        if mix == 0.0 {
+            return frame;
+        }
+        StereoFrame {
+            left: frame.left * (1.0 - mix) + out[0] * mix,
+            right: frame.right * (1.0 - mix) + out[1] * mix,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.state = [[0.0; PHASER_MAX_STAGES]; 2];
+        self.last = [0.0; 2];
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.rate != other.rate {
+            return false;
+        }
+        self.state = other.state;
+        self.last = other.last;
+        self.phase = other.phase;
+        true
+    }
+}
+
+/// One cycle of `shape` at `phase` (0..1), in −1..=1. Every shape starts at
+/// zero and rises, so the phase control means the same for all of them.
+fn mod_shape(shape: ModShape, phase: f32) -> f32 {
+    let p = phase.rem_euclid(1.0);
+    match shape {
+        ModShape::Sine => (std::f32::consts::TAU * p).sin(),
+        ModShape::Triangle => {
+            if p < 0.25 {
+                4.0 * p
+            } else if p < 0.75 {
+                2.0 - 4.0 * p
+            } else {
+                4.0 * p - 4.0
+            }
+        }
+        ModShape::Square => {
+            if p < 0.5 {
+                1.0
+            } else {
+                -1.0
+            }
+        }
+        ModShape::Saw => 2.0 * (p + 0.5).fract() - 1.0,
+    }
+}
+
+/// AUTO PAN / TREMOLO edge smoothing, so square and saw steps do not click.
+const AUTO_PAN_SMOOTH_S: f32 = 0.002;
+
+/// Level (tremolo) or balance (pan) modulation by sine, triangle, square or
+/// saw. Depth 0 passes the input through unchanged. Pan uses a balance law:
+/// the centre is unity and one side only ever turns down.
+#[derive(Debug)]
+pub(crate) struct AutoPan {
+    gains: [f32; 2],
+    smooth: f32,
+    phase: f32,
+    rate: f32,
+    tempo: RackTempo,
+    knobs: [AutomatedLinear; 6],
+    glide: u32,
+}
+
+impl AutoPan {
+    const KIND: BuiltinEffectKind = BuiltinEffectKind::AutoPan;
+    const SLOTS: [P; 6] = [
+        P::LfoHz,
+        P::LfoSync,
+        P::LfoDepth,
+        P::ModShape,
+        P::ModPhase,
+        P::AutoPanMode,
+    ];
+
+    pub fn new(values: &Values, sample_rate: u32, tempo: RackTempo) -> Self {
+        let rate = sample_rate.max(1) as f32;
+        Self {
+            gains: [1.0; 2],
+            smooth: 1.0 - (-1.0 / (AUTO_PAN_SMOOTH_S * rate)).exp(),
+            phase: 0.0,
+            rate,
+            tempo,
+            knobs: metadata_knobs(Self::KIND, Self::SLOTS, values),
+            glide: glide_frames(GLIDE_S, rate),
+        }
+    }
+
+    pub fn retarget(&mut self, values: &Values) {
+        retarget_knobs(
+            Self::KIND,
+            &mut self.knobs,
+            &Self::SLOTS,
+            values,
+            self.glide,
+        );
+    }
+
+    pub fn automate(&mut self, param: u16, value: f32, frames: u32) {
+        automate_knob(&mut self.knobs, &Self::SLOTS, param, value, frames);
+    }
+
+    pub fn clear_automation(&mut self) {
+        clear_knobs(&mut self.knobs, &Self::SLOTS, self.glide);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn automation_value(&self, param: u16) -> f32 {
+        self.knobs[Self::SLOTS
+            .iter()
+            .position(|slot| *slot as u16 == param)
+            .unwrap()]
+        .current()
+    }
+
+    /// Target gains for one LFO value.
+    fn targets(mode: AutoPanMode, depth: f32, lfo: f32) -> [f32; 2] {
+        match mode {
+            AutoPanMode::Tremolo => {
+                let gain = 1.0 - depth * 0.5 * (1.0 - lfo);
+                [gain, gain]
+            }
+            AutoPanMode::Pan => {
+                let pan = depth * lfo;
+                [(1.0 - pan).min(1.0), (1.0 + pan).min(1.0)]
+            }
+        }
+    }
+
+    pub fn process(&mut self, frame: StereoFrame, position: u64) -> StereoFrame {
+        let [hz, sync, depth, shape, phase_deg, mode] =
+            self.knobs.each_mut().map(AutomatedLinear::next);
+        let phase = lfo_phase(&mut self.phase, sync, hz, self.tempo, self.rate, position);
+        let lfo = mod_shape(choice_at(&ModShape::ALL, shape), phase + phase_deg / 360.0);
+        let targets = Self::targets(choice_at(&AutoPanMode::ALL, mode), depth, lfo);
+        for (gain, target) in self.gains.iter_mut().zip(targets) {
+            let step = (target - *gain) * self.smooth;
+            *gain = if step.abs() < 1e-7 {
+                target
+            } else {
+                *gain + step
+            };
+        }
+        StereoFrame {
+            left: frame.left * self.gains[0],
+            right: frame.right * self.gains[1],
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.gains = [1.0; 2];
+        self.phase = 0.0;
+    }
+
+    pub fn copy_state_from(&mut self, other: &Self) -> bool {
+        if self.rate != other.rate {
+            return false;
+        }
+        self.gains = other.gains;
         self.phase = other.phase;
         true
     }
@@ -1978,5 +2513,749 @@ mod chorus_tests {
             separated |= (first.left - first.right).abs() > 0.01;
         }
         assert!(separated, "chorus spread must separate a mono source");
+    }
+}
+
+#[cfg(test)]
+mod modulation_tests {
+    use super::*;
+    use crate::effects::EffectRack;
+    use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+
+    const RATES: [u32; 3] = [44_100, 48_000, 96_000];
+
+    fn impulse(n: u64) -> StereoFrame {
+        let x = if n == 0 { 0.5 } else { 0.0 };
+        StereoFrame { left: x, right: -x }
+    }
+
+    /// Magnitude of a unit's impulse response at `hz` (direct DFT).
+    fn magnitude(response: &[f32], hz: f32, rate: u32) -> f32 {
+        let w = std::f64::consts::TAU * f64::from(hz) / f64::from(rate);
+        let (mut re, mut im) = (0.0_f64, 0.0_f64);
+        for (n, x) in response.iter().enumerate() {
+            re += f64::from(*x) * (w * n as f64).cos();
+            im -= f64::from(*x) * (w * n as f64).sin();
+        }
+        (re.hypot(im)) as f32
+    }
+
+    /// Local minima at least 20 dB below the response's peak, 20 Hz..0.45·rate.
+    fn notches(response: &[f32], rate: u32) -> Vec<f32> {
+        let points = 1200;
+        let (lo, hi) = (20.0_f32, 0.45 * rate as f32);
+        let freqs: Vec<f32> = (0..points)
+            .map(|i| lo * (hi / lo).powf(i as f32 / (points - 1) as f32))
+            .collect();
+        let mags: Vec<f32> = freqs
+            .iter()
+            .map(|&f| magnitude(response, f, rate))
+            .collect();
+        let peak = mags.iter().copied().fold(0.0, f32::max);
+        (1..points - 1)
+            .filter(|&i| mags[i] < mags[i - 1] && mags[i] <= mags[i + 1] && mags[i] < 0.1 * peak)
+            .map(|i| freqs[i])
+            .collect()
+    }
+
+    #[test]
+    fn modfx_zero_mix_dry_unity() {
+        for rate in RATES {
+            for kind in [BuiltinEffectKind::Flanger, BuiltinEffectKind::Phaser] {
+                for through_zero in [false, true] {
+                    let mut effect = BuiltinEffect::new(kind);
+                    effect.wet = 0.0;
+                    effect.beat.flanger.through_zero = through_zero;
+                    effect.beat.flanger.depth = 1.0;
+                    effect.beat.flanger.feedback = 0.95;
+                    effect.beat.phaser.feedback = -0.95;
+                    let mut rack = EffectRack::prepare(&[effect], rate);
+                    let latency = rack.latency_samples();
+                    let expected = if kind == BuiltinEffectKind::Flanger && through_zero {
+                        flanger_reference_frames(rate)
+                    } else {
+                        0
+                    };
+                    assert_eq!(latency, expected, "{kind:?} {rate}");
+                    let input: Vec<f32> = (0..rate / 10)
+                        .map(|n| ((n as f32) * 0.031).sin() * 0.4)
+                        .collect();
+                    for (n, x) in input.iter().enumerate() {
+                        let y = rack.process(StereoFrame {
+                            left: *x,
+                            right: -0.5 * x,
+                        });
+                        let delayed = n.checked_sub(latency).map_or(0.0, |at| input[at]);
+                        assert_eq!(
+                            [y.left, y.right],
+                            [delayed, -0.5 * delayed],
+                            "{kind:?} {rate}"
+                        );
+                    }
+                }
+            }
+            let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+            for mode in daw_core::AutoPanMode::ALL {
+                for shape in daw_core::ModShape::ALL {
+                    pan.beat.auto_pan.depth = 0.0;
+                    pan.beat.auto_pan.mode = mode;
+                    pan.beat.auto_pan.shape = shape;
+                    pan.beat.auto_pan.sync = LfoSync::Free;
+                    pan.beat.auto_pan.rate_hz = 20.0;
+                    let mut rack = EffectRack::prepare(std::slice::from_ref(&pan), rate);
+                    assert_eq!(rack.latency_samples(), 0);
+                    for n in 0..rate / 10 {
+                        let x = (n as f32 * 0.017).sin() * 0.7;
+                        let y = rack.process(StereoFrame {
+                            left: x,
+                            right: 0.25 * x,
+                        });
+                        assert_eq!([y.left, y.right], [x, 0.25 * x], "{mode:?} {shape:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flanger_through_zero_latency_matches_impulse() {
+        for rate in RATES {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            effect.beat.flanger.through_zero = true;
+            effect.beat.flanger.depth = 0.0;
+            effect.beat.flanger.feedback = 0.0;
+            for mix in [0.0, 0.5, 1.0] {
+                effect.wet = mix;
+                let mut rack = EffectRack::prepare(std::slice::from_ref(&effect), rate);
+                let reported = rack.latency_samples();
+                assert_eq!(reported, flanger_reference_frames(rate));
+                let out: Vec<StereoFrame> = (0..reported as u64 * 3)
+                    .map(|n| rack.process(impulse(n)))
+                    .collect();
+                let (peak_at, peak) = out
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1.left.abs().total_cmp(&b.1.left.abs()))
+                    .unwrap();
+                assert_eq!(
+                    peak_at, reported,
+                    "measured impulse delay, rate {rate} mix {mix}"
+                );
+                // At the reference, wet and dry coincide: one clean impulse.
+                assert!((peak.left - 0.5).abs() < 1e-6 && (peak.right + 0.5).abs() < 1e-6);
+                let energy: f32 = out.iter().map(|f| f.left * f.left).sum();
+                assert!((energy - 0.25).abs() < 1e-6, "no second arrival, mix {mix}");
+            }
+            // The sweep crosses the reference: the wet delay goes both sides.
+            effect.wet = 1.0;
+            effect.beat.flanger.depth = 1.0;
+            effect.beat.flanger.delay_ms = 10.0;
+            let mut flanger = Flanger::new(&effect.param_values(), rate, RackTempo::default());
+            let reference = flanger.reference as f32;
+            let (mut below, mut above) = (false, false);
+            for n in 0..u64::from(rate) * 4 {
+                flanger.process(StereoFrame::default(), n);
+                let lfo = (std::f32::consts::TAU * flanger.phase).sin();
+                let frames = reference + 0.5 * 0.01 * rate as f32 * lfo;
+                below |= frames < reference - 1.0;
+                above |= frames > reference + 1.0;
+            }
+            assert!(below && above);
+            // Without through-zero nothing is delayed and nothing reported.
+            effect.beat.flanger.through_zero = false;
+            assert_eq!(EffectRack::prepare(&[effect], rate).latency_samples(), 0);
+        }
+    }
+
+    #[test]
+    fn flanger_delay_range_comb_notches_and_bounded_feedback() {
+        for rate in RATES {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            effect.beat.flanger.depth = 0.0;
+            effect.beat.flanger.feedback = 0.0;
+            effect.wet = 1.0;
+            for delay_ms in [0.1, 1.0, 10.0] {
+                effect.beat.flanger.delay_ms = delay_ms;
+                let mut unit = Flanger::new(&effect.param_values(), rate, RackTempo::default());
+                let out: Vec<f32> = (0..u64::from(rate / 50))
+                    .map(|n| unit.process(impulse(n), n).left)
+                    .collect();
+                let centroid: f32 = out
+                    .iter()
+                    .enumerate()
+                    .map(|(n, x)| n as f32 * x)
+                    .sum::<f32>()
+                    / out.iter().sum::<f32>();
+                let expected = (delay_ms * 0.001 * rate as f32).max(1.0);
+                assert!(
+                    (centroid - expected).abs() < 0.01,
+                    "{delay_ms} ms at {rate}: {centroid}"
+                );
+            }
+            // Equal mix: a comb with notches at odd multiples of 1/(2·delay).
+            effect.wet = 0.5;
+            effect.beat.flanger.delay_ms = 2.0;
+            let mut unit = Flanger::new(&effect.param_values(), rate, RackTempo::default());
+            let response: Vec<f32> = (0..4096)
+                .map(|n| unit.process(impulse(n), n).left * 2.0)
+                .collect();
+            let delay = 0.002 * rate as f32;
+            for k in 0..3 {
+                let notch = (k as f32 + 0.5) * rate as f32 / delay;
+                let peak = k as f32 * rate as f32 / delay + 1.0;
+                assert!(magnitude(&response, notch, rate) < 0.02, "notch {k}");
+                assert!(magnitude(&response, peak, rate) > 0.9, "peak {k}");
+            }
+            // ±95% feedback at the extremes stays finite and bounded.
+            for feedback in [-0.95, 0.95] {
+                for delay_ms in [0.1, 10.0] {
+                    for through_zero in [false, true] {
+                        effect.wet = 1.0;
+                        effect.beat.flanger.depth = 1.0;
+                        effect.beat.flanger.rate_hz = 20.0;
+                        effect.beat.flanger.feedback = feedback;
+                        effect.beat.flanger.delay_ms = delay_ms;
+                        effect.beat.flanger.through_zero = through_zero;
+                        let mut unit =
+                            Flanger::new(&effect.param_values(), rate, RackTempo::default());
+                        let mut peak = 0.0_f32;
+                        for n in 0..u64::from(rate) * 2 {
+                            let x = (n as f32 * 0.05).sin() * 0.5;
+                            let y = unit.process(StereoFrame { left: x, right: x }, n);
+                            assert!(y.left.is_finite() && y.right.is_finite());
+                            peak = peak.max(y.left.abs()).max(y.right.abs());
+                        }
+                        assert!(peak < 12.0, "{feedback} {delay_ms} {through_zero}: {peak}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn phaser_response(stages: u8, centre: f32, feedback: f32, rate: u32) -> Vec<f32> {
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        effect.beat.phaser.stages = stages;
+        effect.beat.phaser.centre_hz = centre;
+        effect.beat.phaser.depth = 0.0;
+        effect.beat.phaser.feedback = feedback;
+        effect.wet = 0.5;
+        let mut unit = Phaser::new(&effect.param_values(), rate, RackTempo::default());
+        (0..16_384)
+            .map(|n| unit.process(impulse(n), n).left * 2.0)
+            .collect()
+    }
+
+    #[test]
+    fn phaser_stage_notches_and_sync_survive_block_splits() {
+        for rate in RATES {
+            for stages in [2_u8, 4, 6, 8, 10, 12] {
+                let found = notches(&phaser_response(stages, 800.0, 0.0, rate), rate);
+                assert_eq!(
+                    found.len(),
+                    usize::from(stages / 2),
+                    "{stages} stages at {rate}: {found:?}"
+                );
+            }
+            // Two stages place their single notch exactly at the centre.
+            let response = phaser_response(2, 1000.0, 0.0, rate);
+            let found = notches(&response, rate);
+            assert!((found[0] / 1000.0 - 1.0).abs() < 0.02, "{found:?}");
+            assert!(magnitude(&response, 1000.0, rate) < 0.01);
+            assert!(magnitude(&response, 30.0, rate) > 0.95);
+        }
+        // A synced phaser, through the rack, is identical whatever the block
+        // size: the cycle follows the song position.
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        effect.beat.phaser.sync = LfoSync::L4;
+        effect.beat.phaser.depth = 1.0;
+        effect.beat.phaser.feedback = 0.7;
+        effect.beat.phaser.stages = 12;
+        let render = |block: usize| {
+            let mut rack = EffectRack::prepare_with_tempo(
+                std::slice::from_ref(&effect),
+                48_000,
+                RackTempo::default(),
+            );
+            let mut out = Vec::with_capacity(96_000);
+            let mut position = 12_345_u64;
+            while out.len() < 96_000 {
+                rack.begin_block_at(position);
+                let block = block.min(96_000 - out.len());
+                for _ in 0..block {
+                    let n = out.len() as f32;
+                    let x = (n * 0.13).sin() * 0.3 + (n * 0.0071).sin() * 0.2;
+                    out.push(rack.process(StereoFrame { left: x, right: x }));
+                }
+                position += block as u64;
+            }
+            out
+        };
+        let whole = render(96_000);
+        for block in [1, 63, 512] {
+            let split = render(block);
+            assert_eq!(split.len(), whole.len());
+            let first = split.iter().zip(&whole).position(|(a, b)| a != b);
+            assert_eq!(first, None, "{block}-frame blocks differ");
+        }
+        // The same song position gives the same sweep a beat later.
+        let quarter = 24_000;
+        let mut a = Phaser::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut b = Phaser::new(&effect.param_values(), 48_000, RackTempo::default());
+        for n in 0..10_000 {
+            let x = (n as f32 * 0.21).sin() * 0.3;
+            let first = a.process(StereoFrame { left: x, right: x }, n);
+            let second = b.process(StereoFrame { left: x, right: x }, n + 4 * quarter);
+            assert!((first.left - second.left).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn phaser_stereo_offset_feedback_bounds_and_stage_glides() {
+        for rate in RATES {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+            effect.wet = 1.0;
+            for (stereo, split) in [(0.0, false), (180.0, true)] {
+                effect.beat.phaser.stereo_deg = stereo;
+                let mut unit = Phaser::new(&effect.param_values(), rate, RackTempo::default());
+                let mut separated = false;
+                for n in 0..u64::from(rate) {
+                    let x = (n as f32 * 0.07).sin() * 0.3;
+                    let y = unit.process(StereoFrame { left: x, right: x }, n);
+                    separated |= (y.left - y.right).abs() > 1e-3;
+                }
+                assert_eq!(separated, split, "stereo {stereo}");
+            }
+            for feedback in [-0.95, 0.95] {
+                effect.beat.phaser.feedback = feedback;
+                effect.beat.phaser.depth = 1.0;
+                effect.beat.phaser.rate_hz = 20.0;
+                effect.beat.phaser.stages = 12;
+                let mut unit = Phaser::new(&effect.param_values(), rate, RackTempo::default());
+                let mut peak = 0.0_f32;
+                for n in 0..u64::from(rate) * 2 {
+                    let x = if n % 4_800 < 2_400 { 0.5 } else { -0.5 };
+                    let y = unit.process(StereoFrame { left: x, right: x }, n);
+                    assert!(y.left.is_finite() && y.right.is_finite());
+                    peak = peak.max(y.left.abs());
+                }
+                assert!(peak < 25.0, "{feedback} at {rate}: {peak}");
+            }
+        }
+        // Changing the stage count glides instead of jumping.
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        effect.wet = 1.0;
+        effect.beat.phaser.depth = 0.0;
+        effect.beat.phaser.feedback = 0.0;
+        let mut unit = Phaser::new(&effect.param_values(), 48_000, RackTempo::default());
+        let tone = |n: u64| (n as f32 * 0.02).sin() * 0.5;
+        let mut previous = 0.0;
+        for n in 0..9_600 {
+            if n == 4_800 {
+                effect.beat.phaser.stages = 12;
+                unit.retarget(&effect.param_values());
+            }
+            let y = unit
+                .process(
+                    StereoFrame {
+                        left: tone(n),
+                        right: tone(n),
+                    },
+                    n,
+                )
+                .left;
+            if n > 10 {
+                assert!((y - previous).abs() < 0.05, "step at {n}");
+            }
+            previous = y;
+        }
+    }
+
+    #[test]
+    fn auto_pan_shapes_modes_phase_and_sync() {
+        // Every shape starts at zero and rises, peaks at a quarter cycle.
+        for shape in daw_core::ModShape::ALL {
+            assert!(mod_shape(shape, 0.0).abs() < 1e-6 || shape == ModShape::Square);
+            assert!(mod_shape(shape, 0.2) > 0.0, "{shape:?}");
+            assert!(mod_shape(shape, 0.7) < 0.0, "{shape:?}");
+            for i in 0..1000 {
+                let v = mod_shape(shape, i as f32 / 1000.0);
+                assert!((-1.0..=1.0).contains(&v));
+            }
+        }
+        assert!((mod_shape(ModShape::Triangle, 0.25) - 1.0).abs() < 1e-6);
+        assert!((mod_shape(ModShape::Saw, 0.499) - 0.998).abs() < 1e-3);
+        assert_eq!(AutoPan::targets(AutoPanMode::Pan, 1.0, 1.0), [0.0, 1.0]);
+        assert_eq!(AutoPan::targets(AutoPanMode::Pan, 1.0, -1.0), [1.0, 0.0]);
+        assert_eq!(AutoPan::targets(AutoPanMode::Pan, 0.5, 0.0), [1.0, 1.0]);
+        assert_eq!(
+            AutoPan::targets(AutoPanMode::Tremolo, 1.0, -1.0),
+            [0.0, 0.0]
+        );
+        assert_eq!(AutoPan::targets(AutoPanMode::Tremolo, 0.5, 1.0), [1.0, 1.0]);
+
+        // Synced to quarters at 120 BPM: a quarter is 24 000 frames at 48 kHz.
+        let gains_at = |mode: AutoPanMode, shape: ModShape, phase_deg: f32, frame: u64| {
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+            effect.beat.auto_pan.mode = mode;
+            effect.beat.auto_pan.shape = shape;
+            effect.beat.auto_pan.sync = LfoSync::L4;
+            effect.beat.auto_pan.depth = 1.0;
+            effect.beat.auto_pan.phase_deg = phase_deg;
+            let mut unit = AutoPan::new(&effect.param_values(), 48_000, RackTempo::default());
+            let start = frame.saturating_sub(2_000);
+            let mut last = StereoFrame::default();
+            for n in start..=frame {
+                last = unit.process(
+                    StereoFrame {
+                        left: 1.0,
+                        right: 1.0,
+                    },
+                    n,
+                );
+            }
+            [last.left, last.right]
+        };
+        // A quarter of the way into the beat a sine pans fully right.
+        let [l, r] = gains_at(AutoPanMode::Pan, ModShape::Sine, 0.0, 24_000 * 3 + 6_000);
+        assert!(l < 0.01 && (r - 1.0).abs() < 1e-3, "{l} {r}");
+        // 180° of phase moves the same moment fully left.
+        let [l, r] = gains_at(AutoPanMode::Pan, ModShape::Sine, 180.0, 24_000 * 3 + 6_000);
+        assert!((l - 1.0).abs() < 1e-3 && r < 0.01, "{l} {r}");
+        // Tremolo keeps both channels equal and dips at three quarters.
+        let [l, r] = gains_at(
+            AutoPanMode::Tremolo,
+            ModShape::Triangle,
+            0.0,
+            24_000 + 18_000,
+        );
+        assert!(l < 0.01 && (l - r).abs() < 1e-6, "{l} {r}");
+        // A square chop is smoothed: no output step above 0.1 on a DC input.
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        effect.beat.auto_pan.mode = AutoPanMode::Tremolo;
+        effect.beat.auto_pan.shape = ModShape::Square;
+        effect.beat.auto_pan.depth = 1.0;
+        effect.beat.auto_pan.sync = LfoSync::L16;
+        let mut unit = AutoPan::new(&effect.param_values(), 48_000, RackTempo::default());
+        let mut previous = 1.0;
+        let (mut low, mut high) = (1.0_f32, 0.0_f32);
+        for n in 0..48_000 {
+            let y = unit
+                .process(
+                    StereoFrame {
+                        left: 1.0,
+                        right: 1.0,
+                    },
+                    n,
+                )
+                .left;
+            assert!((y - previous).abs() < 0.02, "click at {n}");
+            low = low.min(y);
+            high = high.max(y);
+            previous = y;
+        }
+        assert!(low < 0.01 && high > 0.99);
+    }
+
+    #[test]
+    fn modulation_rate_changes_stay_continuous() {
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let mut effect = BuiltinEffect::new(kind);
+            effect.beat.flanger.sync = LfoSync::Free;
+            effect.beat.phaser.sync = LfoSync::Free;
+            effect.beat.auto_pan.sync = LfoSync::Free;
+            effect.beat.flanger.feedback = 0.0;
+            effect.beat.phaser.feedback = 0.0;
+            let bank = std::sync::Arc::new(crate::params::EffectParams::from_effect(&effect));
+            let mut rack =
+                EffectRack::prepare_shared(std::slice::from_ref(&effect), 48_000, |_, _| {
+                    bank.clone()
+                });
+            let mut free = [0.0_f32; 2];
+            let tone = |n: usize| (n as f32 * 0.01).sin() * 0.5;
+            let mut previous = StereoFrame::default();
+            for n in 0..48_000 {
+                if n == 24_000 {
+                    bank.set(P::LfoHz.index(), 20.0);
+                }
+                if n % 256 == 0 {
+                    rack.begin_block_at(n as u64);
+                }
+                let y = rack.process(StereoFrame {
+                    left: tone(n),
+                    right: tone(n),
+                });
+                if n > 0 {
+                    free[0] = free[0].max((y.left - previous.left).abs());
+                    free[1] = free[1].max((y.right - previous.right).abs());
+                }
+                previous = y;
+            }
+            assert!(free[0] < 0.08 && free[1] < 0.08, "{kind:?}: {free:?}");
+        }
+    }
+
+    #[test]
+    fn phaser_odd_stage_counts_place_the_expected_number_of_notches() {
+        // Every integer stage count 2..=12 is selectable. Even orders place
+        // N/2 notches in the sweep; odd orders place (N-1)/2 below Nyquist
+        // and their final cancellation at Nyquist itself.
+        for stages in [3_u8, 5, 7, 9, 11] {
+            let found = notches(&phaser_response(stages, 800.0, 0.0, 48_000), 48_000);
+            assert_eq!(
+                found.len(),
+                usize::from(stages / 2),
+                "{stages} stages: {found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_synced_timing_survives_block_splits_for_every_device() {
+        fn render(
+            effect: &BuiltinEffect,
+            block: usize,
+            frames: usize,
+            start: u64,
+        ) -> Vec<StereoFrame> {
+            let mut rack = EffectRack::prepare_with_tempo(
+                std::slice::from_ref(effect),
+                48_000,
+                RackTempo::default(),
+            );
+            let mut out = Vec::with_capacity(frames);
+            let mut done = 0;
+            while done < frames {
+                rack.begin_block_at(start + done as u64);
+                let count = block.min(frames - done);
+                for i in 0..count {
+                    let k = (done + i) as f32;
+                    let left = (k * 0.11).sin() * 0.3 + (k * 0.013).cos() * 0.2;
+                    let right = -0.6 * left + (k * 0.05).sin() * 0.1;
+                    out.push(rack.process(StereoFrame { left, right }));
+                }
+                done += count;
+            }
+            out
+        }
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.sync = LfoSync::L4;
+        flanger.beat.flanger.depth = 0.8;
+        flanger.beat.flanger.delay_ms = 3.0;
+        flanger.beat.flanger.feedback = 0.6;
+        flanger.wet = 0.7;
+        let mut through_zero = flanger.clone();
+        through_zero.beat.flanger.through_zero = true;
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.sync = LfoSync::L4;
+        phaser.beat.phaser.stages = 9;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.beat.phaser.feedback = 0.5;
+        phaser.beat.phaser.stereo_deg = 120.0;
+        phaser.wet = 0.6;
+        let mut auto_pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        auto_pan.beat.auto_pan.sync = LfoSync::L4;
+        auto_pan.beat.auto_pan.mode = AutoPanMode::Pan;
+        auto_pan.beat.auto_pan.shape = ModShape::Triangle;
+        auto_pan.beat.auto_pan.depth = 0.8;
+        auto_pan.beat.auto_pan.phase_deg = 45.0;
+
+        for (name, effect) in [
+            ("flanger", flanger),
+            ("flanger through-zero", through_zero),
+            ("phaser", phaser),
+            ("auto pan", auto_pan),
+        ] {
+            let start = 12_345_u64;
+            let base = render(&effect, 4_000, 4_000, start);
+            for block in [1, 63, 512] {
+                assert_eq!(
+                    render(&effect, block, 4_000, start),
+                    base,
+                    "{name}: {block}-frame blocks changed the render"
+                );
+            }
+            // One quarter note at 120 BPM / 48 kHz is 24 000 frames: a
+            // fresh rack at the next quarter must play the same sweep.
+            let later = render(&effect, 512, 600, start + 24_000);
+            let max_diff = base[..600]
+                .iter()
+                .zip(&later)
+                .map(|(a, b)| (a.left - b.left).abs().max((a.right - b.right).abs()))
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "{name}: phase periodicity drift {max_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_out_of_range_and_non_finite_saved_values_clamp() {
+        fn run(effect: &BuiltinEffect, frames: usize) -> Vec<StereoFrame> {
+            let mut rack = EffectRack::prepare(std::slice::from_ref(effect), 48_000);
+            (0..frames)
+                .map(|n| {
+                    let k = n as f32;
+                    let x = (k * 0.09).sin() * 0.4;
+                    rack.process(StereoFrame {
+                        left: x,
+                        right: -0.7 * x + (k * 0.031).cos() * 0.1,
+                    })
+                })
+                .collect()
+        }
+        let frames = 4_800;
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.delay_ms = 1_000.0;
+        flanger.beat.flanger.feedback = 12.0;
+        flanger.beat.flanger.depth = 9.0;
+        flanger.beat.flanger.rate_hz = -4.0;
+        flanger.beat.flanger.through_zero = true;
+        flanger.wet = 4.0;
+        let mut flanger_clamped = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger_clamped.beat.flanger.delay_ms = 10.0;
+        flanger_clamped.beat.flanger.feedback = 0.95;
+        flanger_clamped.beat.flanger.depth = 1.0;
+        flanger_clamped.beat.flanger.rate_hz = 0.05;
+        flanger_clamped.beat.flanger.through_zero = true;
+        flanger_clamped.wet = 1.0;
+        let bad = run(&flanger, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&flanger_clamped, frames), "flanger bounds");
+
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stages = 255;
+        phaser.beat.phaser.centre_hz = -900.0;
+        phaser.beat.phaser.feedback = 40.0;
+        phaser.beat.phaser.stereo_deg = 999.0;
+        phaser.beat.phaser.depth = 50.0;
+        phaser.beat.phaser.rate_hz = 0.0;
+        phaser.wet = 2.0;
+        let mut phaser_clamped = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser_clamped.beat.phaser.stages = 12;
+        phaser_clamped.beat.phaser.centre_hz = 100.0;
+        phaser_clamped.beat.phaser.feedback = 0.95;
+        phaser_clamped.beat.phaser.stereo_deg = 180.0;
+        phaser_clamped.beat.phaser.depth = 1.0;
+        phaser_clamped.beat.phaser.rate_hz = 0.05;
+        phaser_clamped.wet = 1.0;
+        let bad = run(&phaser, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&phaser_clamped, frames), "phaser bounds");
+
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan.beat.auto_pan.mode = AutoPanMode::Pan;
+        pan.beat.auto_pan.shape = ModShape::Saw;
+        pan.beat.auto_pan.depth = 99.0;
+        pan.beat.auto_pan.phase_deg = 999.0;
+        pan.beat.auto_pan.rate_hz = 0.0;
+        let mut pan_clamped = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        pan_clamped.beat.auto_pan.mode = AutoPanMode::Pan;
+        pan_clamped.beat.auto_pan.shape = ModShape::Saw;
+        pan_clamped.beat.auto_pan.depth = 1.0;
+        pan_clamped.beat.auto_pan.phase_deg = 360.0;
+        pan_clamped.beat.auto_pan.rate_hz = 0.05;
+        let bad = run(&pan, frames);
+        assert!(
+            bad.iter()
+                .all(|f| f.left.is_finite() && f.right.is_finite())
+        );
+        assert_eq!(bad, run(&pan_clamped, frames), "auto pan bounds");
+
+        // Non-finite stored controls fall back to metadata defaults.
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let mut broken = BuiltinEffect::new(kind);
+            broken.beat.flanger.delay_ms = f32::NAN;
+            broken.beat.flanger.feedback = f32::INFINITY;
+            broken.beat.flanger.depth = f32::NEG_INFINITY;
+            broken.beat.flanger.rate_hz = f32::NAN;
+            broken.beat.phaser.centre_hz = f32::NAN;
+            broken.beat.phaser.feedback = f32::INFINITY;
+            broken.beat.phaser.stereo_deg = f32::NAN;
+            broken.beat.phaser.depth = f32::NAN;
+            broken.beat.auto_pan.phase_deg = f32::NAN;
+            broken.beat.auto_pan.depth = f32::INFINITY;
+            broken.beat.auto_pan.rate_hz = f32::NAN;
+            broken.wet = f32::NAN;
+            let bad = run(&broken, 1_200);
+            assert!(
+                bad.iter()
+                    .all(|f| f.left.is_finite() && f.right.is_finite()),
+                "{kind:?}"
+            );
+            assert_eq!(
+                bad,
+                run(&BuiltinEffect::new(kind), 1_200),
+                "{kind:?} non-finite values should match defaults"
+            );
+        }
+    }
+
+    #[test]
+    fn modulation_channels_stay_independent_and_phaser_stereo_offsets_only_the_right() {
+        let check = |mut effect: BuiltinEffect, name: &str| {
+            effect.wet = 0.7;
+            let mut rack = EffectRack::prepare(std::slice::from_ref(&effect), 48_000);
+            let mut nonzero = false;
+            for n in 0..4_800 {
+                let x = ((n as f32) * 0.13).sin() * 0.35;
+                let y = rack.process(StereoFrame {
+                    left: x,
+                    right: -0.5 * x,
+                });
+                nonzero |= y.left.abs() > 1e-5;
+                assert!(
+                    (y.right + 0.5 * y.left).abs() < 1e-5,
+                    "{name}: channel bleed at {n}: {} {}",
+                    y.left,
+                    y.right
+                );
+            }
+            assert!(nonzero, "{name}");
+        };
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.beat.flanger.depth = 0.8;
+        flanger.beat.flanger.feedback = 0.6;
+        flanger.wet = 0.7;
+        check(flanger, "flanger");
+        let mut through_zero = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        through_zero.beat.flanger.depth = 0.8;
+        through_zero.beat.flanger.feedback = 0.6;
+        through_zero.beat.flanger.through_zero = true;
+        check(through_zero, "flanger through-zero");
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stereo_deg = 0.0;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.beat.phaser.feedback = 0.4;
+        phaser.wet = 0.5;
+        check(phaser, "phaser stereo 0");
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        phaser.beat.phaser.stereo_deg = 180.0;
+        phaser.beat.phaser.depth = 0.7;
+        phaser.wet = 0.8;
+        let mut rack = EffectRack::prepare(&[phaser], 48_000);
+        let mut separated = false;
+        for n in 0..4_800 {
+            let x = ((n as f32) * 0.07).sin() * 0.3;
+            let y = rack.process(StereoFrame { left: x, right: x });
+            separated |= (y.left - y.right).abs() > 1e-3;
+        }
+        assert!(separated, "phaser 180 degrees must separate a mono source");
     }
 }

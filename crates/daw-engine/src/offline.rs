@@ -95,7 +95,7 @@ fn render_offline_with_clamp<E>(
         let len = left.min(OFFLINE_BLOCK as u64) as usize;
         let chunk = &mut buffer[..len * 2];
         if clamp {
-            engine.process_interleaved(chunk, 2);
+            engine.process_offline_interleaved(chunk, 2);
         } else {
             engine.process_interleaved_unclamped(chunk, 2);
         }
@@ -327,6 +327,73 @@ mod tests {
             "{:?}",
             first.map(|i| (i, exported[i], played[i]))
         );
+    }
+
+    #[test]
+    fn public_offline_helpers_ignore_audition_commands() {
+        use crate::graph::StereoFrame;
+        use daw_core::model::{BuiltinEffect, BuiltinEffectKind};
+        use std::sync::Arc;
+
+        let graph = || {
+            let frames: Arc<[StereoFrame]> = vec![
+                StereoFrame {
+                    left: 0.6,
+                    right: -0.2
+                };
+                8_192
+            ]
+            .into();
+            let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+            gain.utility.gain_db = -6.0;
+            let mut master = NodeSpec::master(9);
+            master.effects = crate::effects::EffectRack::prepare(&[gain], 48_000);
+            let mut builder = GraphBuilder::new(48_000);
+            builder.add_node(NodeSpec::audio(
+                1,
+                Source::Samples {
+                    frames,
+                    start_frame: 0,
+                },
+            ));
+            builder.add_node(master).route(1, 9, 1.0);
+            builder.build().unwrap()
+        };
+        let monitor = [EngineCommand::SetMasterMonitor {
+            before: true,
+            gain_db: -24.0,
+            mono: true,
+        }];
+        let render = |setup: &[EngineCommand], path: u8| {
+            let mut pcm = Vec::new();
+            let mut collect = |chunk: &[f32]| {
+                pcm.extend_from_slice(chunk);
+                Ok::<(), ()>(())
+            };
+            match path {
+                0 => {
+                    render_offline_checked(graph(), 4_096, setup, &mut collect).unwrap();
+                }
+                1 => {
+                    render_offline_unclamped(graph(), 4_096, setup, &mut collect).unwrap();
+                }
+                _ => {
+                    render_offline_aligned(graph(), 0..4_096, setup, true, &mut collect).unwrap();
+                }
+            }
+            pcm
+        };
+        for path in 0..3 {
+            let expected = render(&[], path);
+            assert!(expected.chunks_exact(2).any(|s| (s[0] - s[1]).abs() > 0.05));
+            let actual = render(&monitor, path);
+            assert_eq!(actual.len(), expected.len());
+            let first = actual.iter().zip(&expected).position(|(a, b)| a != b);
+            assert_eq!(
+                first, None,
+                "audition controls must not affect offline path {path}"
+            );
+        }
     }
 
     #[test]

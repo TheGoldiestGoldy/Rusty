@@ -519,6 +519,100 @@ fn draw_beat_fx(
                 );
             });
         }
+        BuiltinEffectKind::Flanger => {
+            let flanger = &mut effect.beat.flanger;
+            let df = &d.flanger;
+            ui.horizontal(|ui| {
+                let mode = if flanger.through_zero { "TZ" } else { "FLANGE" };
+                beat_fx_lcd(ui, &format!("{:.1}MS", flanger.delay_ms),
+                    &format!("{mode} FB {:+.0}", flanger.feedback * 100.0));
+                ui.add_space(4.0);
+                changed |= eg_flag_key(ui, key("flg-tz"), "THRU ZERO", &mut flanger.through_zero,
+                    "THROUGH ZERO",
+                    "delays the dry sound by 5 ms so the sweep passes through it. adds reported latency.");
+            });
+            let flanger = &mut effect.beat.flanger;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("flg-sync"), "SYNC", &LfoSync::ALL,
+                    &mut flanger.sync, df.sync, LfoSync::label,
+                    "sweep cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(flanger.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("flg-rate"), "RATE", &mut flanger.rate_hz,
+                        0.05, 20.0, df.rate_hz, "sweep speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("flg-depth"), "DEPTH", &mut flanger.depth,
+                    0.0..=1.0, df.depth, percent, "how far the delay sweeps. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-delay"), "DELAY", &mut flanger.delay_ms,
+                    0.1..=10.0, df.delay_ms, |v| format!("{v:.2} ms"),
+                    "longest delay of the sweep. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-fb"), "FEEDBACK", &mut flanger.feedback,
+                    -0.95..=0.95, df.feedback, |v| format!("{:+.0}%", v * 100.0),
+                    "resonance. negative is hollow, positive is ringing. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-wet"), "MIX", &mut effect.wet,
+                    0.0..=1.0, defaults.wet, percent,
+                    "blend of original and swept sound. 50% is deepest. double-click resets.");
+            });
+        }
+        BuiltinEffectKind::Phaser => {
+            let phaser = &mut effect.beat.phaser;
+            let dp = &d.phaser;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("phs-sync"), "SYNC", &LfoSync::ALL,
+                    &mut phaser.sync, dp.sync, LfoSync::label,
+                    "sweep cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(phaser.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("phs-rate"), "RATE", &mut phaser.rate_hz,
+                        0.05, 20.0, dp.rate_hz, "sweep speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("phs-depth"), "DEPTH", &mut phaser.depth,
+                    0.0..=1.0, dp.depth, |v| format!("±{:.1} oct", v * 3.0),
+                    "how far the notches sweep. double-click resets.");
+                changed |= eg_hz_knob(ui, key("phs-centre"), "CENTRE", &mut phaser.centre_hz,
+                    100.0, 8000.0, dp.centre_hz, "middle of the sweep. double-click resets.");
+                changed |= eg_device_knob(ui, key("phs-fb"), "FEEDBACK", &mut phaser.feedback,
+                    -0.95..=0.95, dp.feedback, |v| format!("{:+.0}%", v * 100.0),
+                    "sharpens the notches. double-click resets.");
+                changed |= eg_choice_knob(ui, key("phs-stages"), "STAGES",
+                    &[2_u8, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &mut phaser.stages, dp.stages,
+                    |v| ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
+                        [usize::from(v.clamp(2, 12) - 2)],
+                    "all-pass stages. every two make one notch.");
+                changed |= eg_device_knob(ui, key("phs-stereo"), "STEREO", &mut phaser.stereo_deg,
+                    0.0..=180.0, dp.stereo_deg, |v| format!("{v:.0}°"),
+                    "offsets the right channel's sweep. 0 is mono. double-click resets.");
+                changed |= eg_device_knob(ui, key("phs-wet"), "MIX", &mut effect.wet,
+                    0.0..=1.0, defaults.wet, percent,
+                    "blend of original and phased sound. 50% is deepest. double-click resets.");
+            });
+        }
+        BuiltinEffectKind::AutoPan => {
+            use daw_core::{AutoPanMode, ModShape};
+            let pan = &mut effect.beat.auto_pan;
+            let da = &d.auto_pan;
+            ui.horizontal(|ui| {
+                changed |= eg_choice_keys(ui, key("pan-mode"), &AutoPanMode::ALL, &mut pan.mode,
+                    AutoPanMode::label, "MODE",
+                    "tremolo moves the level. pan moves the sound between left and right.");
+                ui.add_space(6.0);
+                changed |= eg_choice_keys(ui, key("pan-shape"), &ModShape::ALL, &mut pan.shape,
+                    ModShape::label, "SHAPE", "waveform of the movement.");
+            });
+            let pan = &mut effect.beat.auto_pan;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("pan-sync"), "SYNC", &LfoSync::ALL,
+                    &mut pan.sync, da.sync, LfoSync::label,
+                    "cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(pan.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("pan-rate"), "RATE", &mut pan.rate_hz,
+                        0.05, 20.0, da.rate_hz, "speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("pan-depth"), "DEPTH", &mut pan.depth,
+                    0.0..=1.0, da.depth, percent, "how much it moves. 0 is off. double-click resets.");
+                changed |= eg_device_knob(ui, key("pan-phase"), "PHASE", &mut pan.phase_deg,
+                    0.0..=360.0, da.phase_deg, |v| format!("{v:.0}°"),
+                    "shifts the cycle against the beat. double-click resets.");
+            });
+        }
         BuiltinEffectKind::Bitcrusher => {
             let beat = &mut effect.beat;
             ui.horizontal(|ui| {
@@ -550,6 +644,9 @@ mod beat_fx_panel_tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
         ] {
             assert!(BUILTIN_EFFECTS.contains(&kind), "{kind:?} missing from the Library");
             assert!(!effect_description(kind).is_empty());
@@ -569,6 +666,194 @@ mod beat_fx_panel_tests {
             });
             assert_eq!(effect, before, "drawing alone changes nothing");
         }
+    }
+
+    fn panel_frame(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, bool) {
+        let mut changed = false;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed = draw_beat_fx(ui, effect, 1, 0, 0.0, 48_000);
+                });
+            },
+        );
+        (output, changed)
+    }
+
+    fn text_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing panel text {label:?}"))
+    }
+
+    fn has_text(output: &egui::FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
+        })
+    }
+
+    fn click_text(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        events_source: impl Fn(&egui::FullOutput) -> Pos2,
+    ) -> (egui::FullOutput, bool) {
+        let (output, _) = panel_frame(ctx, effect, Vec::new());
+        let pos = events_source(&output);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = panel_frame(
+            ctx,
+            effect,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        panel_frame(
+            ctx,
+            effect,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        )
+    }
+
+    #[test]
+    fn modulation_panels_expose_controls_and_their_keys_edit_the_saved_device() {
+        let ctx = eg_test_context();
+
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        let (output, changed) = panel_frame(&ctx, &mut flanger, Vec::new());
+        assert!(!changed);
+        for label in ["THRU ZERO", "SYNC", "RATE", "DEPTH", "DELAY", "FEEDBACK", "MIX"] {
+            assert!(has_text(&output, label), "flanger panel lacks {label}");
+        }
+        assert!(!flanger.beat.flanger.through_zero);
+        let (_, changed) = click_text(&ctx, &mut flanger, |output| text_center(output, "THRU ZERO"));
+        assert!(changed, "clicking THRU ZERO reports an edit");
+        assert!(flanger.beat.flanger.through_zero);
+
+        let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
+        let (output, changed) = panel_frame(&ctx, &mut phaser, Vec::new());
+        assert!(!changed);
+        for label in [
+            "SYNC", "RATE", "DEPTH", "CENTRE", "FEEDBACK", "STAGES", "STEREO", "MIX",
+        ] {
+            assert!(has_text(&output, label), "phaser panel lacks {label}");
+        }
+
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        let (output, changed) = panel_frame(&ctx, &mut pan, Vec::new());
+        assert!(!changed);
+        for label in [
+            "TREMOLO", "PAN", "SINE", "TRI", "SQR", "SAW", "SYNC", "RATE", "DEPTH", "PHASE",
+        ] {
+            assert!(has_text(&output, label), "auto pan panel lacks {label}");
+        }
+        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Pan);
+        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "TREMOLO"));
+        assert!(changed, "clicking TREMOLO reports an edit");
+        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Tremolo);
+        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "SAW"));
+        assert!(changed, "clicking SAW reports an edit");
+        assert_eq!(pan.beat.auto_pan.shape, daw_core::ModShape::Saw);
+    }
+
+    fn chain_frame(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1_600.0, 900.0))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+            },
+        )
+    }
+
+    #[test]
+    fn modulation_device_cards_click_through_and_mode_stays_live() {
+        let ctx = eg_test_context();
+        let mut studio = Studio::with_sample_rate(48_000);
+        let id = studio.project.tracks[0].id;
+        studio.selected_track = Some(id);
+        studio.project.track_mut(id).unwrap().effects = vec![
+            BuiltinEffect::new(BuiltinEffectKind::Flanger),
+            BuiltinEffect::new(BuiltinEffectKind::AutoPan),
+        ];
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let pos = text_center(&output, "THRU ZERO");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+        assert!(
+            studio.project.tracks[0].effects[0].beat.flanger.through_zero,
+            "the card click edits the saved device"
+        );
+        assert!(
+            studio.fx_rebuild_pending,
+            "through-zero from the card requests a latency rebuild"
+        );
+        studio.fx_rebuild_pending = false;
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let pos = text_center(&output, "TREMOLO");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+        assert_eq!(
+            studio.project.tracks[0].effects[1].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Tremolo
+        );
+        assert!(
+            !studio.fx_rebuild_pending,
+            "mode keys are live and never request a graph rebuild"
+        );
     }
 
     #[test]

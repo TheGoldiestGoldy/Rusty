@@ -389,6 +389,173 @@ mod live_param_tests {
     }
 
     #[test]
+    fn modulation_knobs_are_live_and_through_zero_rebuilds_with_reported_latency() {
+        let (mut studio, track) = studio_with_fx();
+        let fx = &mut studio.project.track_mut(track).unwrap().effects;
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            fx.push(BuiltinEffect::new(kind));
+        }
+        studio.compiled_graph().expect("graph compiles");
+        let compiles = studio.graph_compiles;
+        for step in 0..60 {
+            let t = step as f32 / 60.0;
+            turn(&mut studio, track, 2, |fx| {
+                fx.beat.flanger.delay_ms = 0.1 + 9.9 * t;
+                fx.beat.flanger.feedback = 1.9 * t - 0.95;
+                fx.beat.flanger.sync = daw_core::LfoSync::ALL[step % 8];
+            });
+            turn(&mut studio, track, 3, |fx| {
+                fx.beat.phaser.stages = 2 + (step % 11) as u8;
+                fx.beat.phaser.centre_hz = 100.0 + 7_900.0 * t;
+            });
+            turn(&mut studio, track, 4, |fx| {
+                fx.beat.auto_pan.shape = daw_core::ModShape::ALL[step % 4];
+                fx.beat.auto_pan.mode = daw_core::AutoPanMode::ALL[step % 2];
+                fx.beat.auto_pan.depth = t;
+            });
+        }
+        assert!(!studio.fx_rebuild_pending, "modulation knobs are live");
+        assert_eq!(studio.graph_compiles, compiles, "no compile during the drag");
+        use daw_core::EffectParam as P;
+        assert!((bank(&studio, track, 2).get(P::FlangerDelay.index()) - 9.835).abs() < 1e-4);
+        assert_eq!(bank(&studio, track, 3).get(P::PhaserStages.index()), (2 + 59 % 11) as f32);
+        assert_eq!(bank(&studio, track, 4).get(P::ModShape.index()), (59 % 4) as f32);
+        assert_eq!(bank(&studio, track, 4).get(P::AutoPanMode.index()), 1.0);
+
+        let latency = |studio: &mut Studio| {
+            studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID)
+        };
+        let before = latency(&mut studio).unwrap_or(0);
+        turn(&mut studio, track, 2, |fx| fx.beat.flanger.through_zero = true);
+        assert!(studio.fx_rebuild_pending, "through-zero changes latency: structural");
+        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
+        assert_eq!(latency(&mut studio).unwrap_or(0), before + reference);
+        studio.fx_rebuild_pending = false;
+        turn(&mut studio, track, 2, |fx| fx.beat.flanger.through_zero = false);
+        assert!(studio.fx_rebuild_pending);
+        assert_eq!(latency(&mut studio).unwrap_or(0), before);
+    }
+
+    #[test]
+    fn modulation_knob_undo_and_redo_restore_project_and_live_banks() {
+        use daw_core::EffectParam as P;
+        let (mut studio, track) = studio_with_fx();
+        let fx = &mut studio.project.track_mut(track).unwrap().effects;
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            fx.push(BuiltinEffect::new(kind));
+        }
+        studio.compiled_graph().expect("graph compiles");
+        let flanger = bank(&studio, track, 2);
+        let phaser = bank(&studio, track, 3);
+        let pan = bank(&studio, track, 4);
+        let original = (
+            flanger.get(P::FlangerDelay.index()),
+            flanger.get(P::FlangerFeedback.index()),
+            phaser.get(P::PhaserStages.index()),
+            phaser.get(P::PhaserCentre.index()),
+            phaser.get(P::PhaserStereo.index()),
+            pan.get(P::ModShape.index()),
+            pan.get(P::AutoPanMode.index()),
+            pan.get(P::LfoDepth.index()),
+        );
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        for step in 1..=3 {
+            let t = step as f32 / 3.0;
+            turn(&mut studio, track, 2, |fx| {
+                fx.beat.flanger.delay_ms = 1.0 + 7.0 * t;
+                fx.beat.flanger.feedback = -0.8 * t;
+                fx.beat.flanger.sync = daw_core::LfoSync::L8;
+            });
+            turn(&mut studio, track, 3, |fx| {
+                fx.beat.phaser.stages = 2 + step as u8 * 3;
+                fx.beat.phaser.centre_hz = 500.0 + 3_000.0 * t;
+                fx.beat.phaser.stereo_deg = 45.0 * step as f32;
+            });
+            turn(&mut studio, track, 4, |fx| {
+                fx.beat.auto_pan.shape = daw_core::ModShape::ALL[step % 4];
+                fx.beat.auto_pan.mode = daw_core::AutoPanMode::Tremolo;
+                fx.beat.auto_pan.depth = t;
+            });
+            studio.history.observe(&mut studio.project, selection.clone(), true);
+        }
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_ne!(flanger.get(P::FlangerDelay.index()), original.0);
+        assert_eq!(pan.get(P::ModShape.index()), 3.0);
+        let compiles = studio.graph_compiles;
+        studio.history_step(false);
+        assert_eq!(
+            (
+                flanger.get(P::FlangerDelay.index()),
+                flanger.get(P::FlangerFeedback.index()),
+                phaser.get(P::PhaserStages.index()),
+                phaser.get(P::PhaserCentre.index()),
+                phaser.get(P::PhaserStereo.index()),
+                pan.get(P::ModShape.index()),
+                pan.get(P::AutoPanMode.index()),
+                pan.get(P::LfoDepth.index()),
+            ),
+            original,
+            "undo restores both the project and the running banks"
+        );
+        assert_eq!(studio.graph_compiles, compiles, "knob undo stays live");
+        studio.history_step(true);
+        assert_eq!(pan.get(P::ModShape.index()), 3.0);
+        assert_eq!(pan.get(P::AutoPanMode.index()), 0.0);
+        assert_eq!(studio.graph_compiles, compiles, "knob redo stays live");
+    }
+
+    #[test]
+    fn through_zero_structural_undo_and_redo_restore_reported_latency() {
+        let (mut studio, track) = studio_with_fx();
+        let fx = &mut studio.project.track_mut(track).unwrap().effects;
+        fx.push(BuiltinEffect::new(BuiltinEffectKind::Flanger));
+        studio.compiled_graph().expect("graph compiles");
+        let reference = daw_engine::beat_effects::flanger_reference_frames(48_000) as u64;
+        let latency = |studio: &mut Studio| {
+            studio
+                .compiled_graph_with_live(true)
+                .unwrap()
+                .node_output_latency(MASTER_ID)
+        };
+        assert_eq!(latency(&mut studio), Some(0));
+        let selection = studio.editor_selection();
+        studio.history.observe(&mut studio.project, selection.clone(), false);
+        turn(&mut studio, track, 2, |fx| fx.beat.flanger.through_zero = true);
+        studio.history.observe(&mut studio.project, selection.clone(), true);
+        studio.history.observe(&mut studio.project, selection, false);
+        let through_zero = |studio: &Studio| {
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|candidate| candidate.id == track)
+                .unwrap()
+                .effects[2]
+                .beat
+                .flanger
+                .through_zero
+        };
+        assert!(through_zero(&studio));
+        assert!(studio.fx_rebuild_pending);
+        assert_eq!(latency(&mut studio), Some(reference));
+        studio.history_step(false);
+        assert!(!through_zero(&studio));
+        assert_eq!(latency(&mut studio), Some(0));
+        studio.history_step(true);
+        assert!(through_zero(&studio));
+        assert_eq!(latency(&mut studio), Some(reference));
+    }
+
+    #[test]
     fn structural_edits_still_rebuild() {
         let (mut studio, track) = studio_with_fx();
         turn(&mut studio, track, 0, |fx| fx.enabled = false);

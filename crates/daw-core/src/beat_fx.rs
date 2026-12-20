@@ -269,6 +269,12 @@ pub struct BeatFxParams {
     pub downsample: f32,
     #[serde(skip_serializing_if = "ChorusParams::is_default")]
     pub chorus: ChorusParams,
+    #[serde(skip_serializing_if = "FlangerParams::is_default")]
+    pub flanger: FlangerParams,
+    #[serde(skip_serializing_if = "PhaserParams::is_default")]
+    pub phaser: PhaserParams,
+    #[serde(skip_serializing_if = "AutoPanParams::is_default")]
+    pub auto_pan: AutoPanParams,
 }
 
 impl Default for BeatFxParams {
@@ -298,6 +304,9 @@ impl Default for BeatFxParams {
             bits: 8.0,
             downsample: 1.0,
             chorus: ChorusParams::default(),
+            flanger: FlangerParams::default(),
+            phaser: PhaserParams::default(),
+            auto_pan: AutoPanParams::default(),
         }
     }
 }
@@ -340,5 +349,197 @@ impl Default for ChorusParams {
 impl ChorusParams {
     fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+}
+
+/// Saved controls for the native flanger. Missing settings load as defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlangerParams {
+    pub sync: LfoSync,
+    pub rate_hz: f32,
+    /// How far the sweep moves, 0..=1.
+    pub depth: f32,
+    /// Longest delay of the sweep, in milliseconds (0.1..=10). In
+    /// through-zero mode it is the full width of the sweep around the
+    /// delayed dry reference.
+    pub delay_ms: f32,
+    /// Bipolar feedback (-0.95..=0.95).
+    pub feedback: f32,
+    /// Delay the dry path by a fixed reference so the wet sweep can pass
+    /// through it. Adds reported, compensated latency; changing it
+    /// rebuilds the graph.
+    pub through_zero: bool,
+}
+
+impl Default for FlangerParams {
+    fn default() -> Self {
+        Self {
+            sync: LfoSync::Free,
+            rate_hz: 0.25,
+            depth: 0.5,
+            delay_ms: 5.05,
+            feedback: 0.5,
+            through_zero: false,
+        }
+    }
+}
+
+impl FlangerParams {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Saved controls for the native phaser. Missing settings load as defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PhaserParams {
+    /// First-order all-pass stages, 2..=12.
+    pub stages: u8,
+    pub sync: LfoSync,
+    pub rate_hz: f32,
+    /// Sweep width, 0..=1 of ±3 octaves around the centre.
+    pub depth: f32,
+    /// Centre of the sweep, 100..=8000 Hz.
+    pub centre_hz: f32,
+    /// Bipolar feedback (-0.95..=0.95).
+    pub feedback: f32,
+    /// Right-channel modulation offset, 0..=180 degrees.
+    pub stereo_deg: f32,
+}
+
+impl Default for PhaserParams {
+    fn default() -> Self {
+        Self {
+            stages: 4,
+            sync: LfoSync::Free,
+            rate_hz: 0.5,
+            depth: 0.6,
+            centre_hz: 800.0,
+            feedback: 0.3,
+            stereo_deg: 90.0,
+        }
+    }
+}
+
+impl PhaserParams {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// AUTO PAN / TREMOLO modulation waveform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModShape {
+    #[default]
+    Sine,
+    Triangle,
+    Square,
+    Saw,
+}
+
+impl ModShape {
+    pub const ALL: [Self; 4] = [Self::Sine, Self::Triangle, Self::Square, Self::Saw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sine => "SINE",
+            Self::Triangle => "TRI",
+            Self::Square => "SQR",
+            Self::Saw => "SAW",
+        }
+    }
+}
+
+/// AUTO PAN / TREMOLO: move the level of both channels, or the balance.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AutoPanMode {
+    Tremolo,
+    #[default]
+    Pan,
+}
+
+impl AutoPanMode {
+    pub const ALL: [Self; 2] = [Self::Tremolo, Self::Pan];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tremolo => "TREMOLO",
+            Self::Pan => "PAN",
+        }
+    }
+}
+
+/// Saved controls for AUTO PAN / TREMOLO. Missing settings load as defaults.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoPanParams {
+    pub mode: AutoPanMode,
+    pub shape: ModShape,
+    pub sync: LfoSync,
+    pub rate_hz: f32,
+    /// 0..=1. Zero leaves the signal untouched.
+    pub depth: f32,
+    /// Offset of the cycle against the beat, 0..=360 degrees.
+    pub phase_deg: f32,
+}
+
+impl Default for AutoPanParams {
+    fn default() -> Self {
+        Self {
+            mode: AutoPanMode::Pan,
+            shape: ModShape::Sine,
+            sync: LfoSync::L4,
+            rate_hz: 1.0,
+            depth: 0.5,
+            phase_deg: 0.0,
+        }
+    }
+}
+
+impl AutoPanParams {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[cfg(test)]
+mod modulation_settings_tests {
+    use super::*;
+
+    #[test]
+    fn flanger_settings_default_omission_and_round_trip() {
+        let legacy = serde_json::to_value(BeatFxParams::default()).unwrap();
+        assert!(legacy.get("flanger").is_none());
+        let mut settings: BeatFxParams = serde_json::from_value(legacy).unwrap();
+        assert_eq!(settings.flanger, FlangerParams::default());
+        settings.flanger.delay_ms = 0.1;
+        settings.flanger.feedback = -0.95;
+        settings.flanger.through_zero = true;
+        let serialized = serde_json::to_string(&settings).unwrap();
+        let restored: BeatFxParams = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored, settings);
+    }
+
+    #[test]
+    fn phaser_and_auto_pan_settings_default_omission_and_round_trip() {
+        let legacy = serde_json::to_value(BeatFxParams::default()).unwrap();
+        assert!(legacy.get("phaser").is_none());
+        assert!(legacy.get("auto_pan").is_none());
+        let mut settings: BeatFxParams = serde_json::from_value(legacy).unwrap();
+        assert_eq!(settings.phaser, PhaserParams::default());
+        assert_eq!(settings.auto_pan, AutoPanParams::default());
+        settings.phaser.stages = 12;
+        settings.phaser.stereo_deg = 180.0;
+        settings.auto_pan.mode = AutoPanMode::Tremolo;
+        settings.auto_pan.shape = ModShape::Saw;
+        let serialized = serde_json::to_string(&settings).unwrap();
+        let restored: BeatFxParams = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(restored, settings);
+        // A partial block (an older or hand-edited file) fills the rest.
+        let partial: PhaserParams = serde_json::from_str(r#"{"stages":6}"#).unwrap();
+        assert_eq!(partial.stages, 6);
+        assert_eq!(partial.centre_hz, PhaserParams::default().centre_hz);
     }
 }

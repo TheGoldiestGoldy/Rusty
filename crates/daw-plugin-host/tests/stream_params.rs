@@ -2,7 +2,10 @@
 //! Launch 02: the stream worker's parameter protocol, end to end against the
 //! in-tree test CLAP (`tests/fixtures/rusty-test-clap`), whose output is its
 //! Level parameter as DC.
-use daw_engine::live_plugin::{LiveAudioBlock, PluginTransport};
+use daw_engine::live_plugin::{
+    LIVE_MIDI_PACKET_BYTES, LIVE_WORKER_READY_BYTES, LiveAudioBlock, LiveMidiEvent,
+    PluginTransport, decode_worker_ready,
+};
 use daw_engine::live_shm::{
     FLAG_EDITOR_NOTICES, FLAG_PARAMS_REPORT, FLAG_STATE_REPLY, FLAG_WANT_STATE, HostShm,
     STATE_SAVED_MARKER,
@@ -16,6 +19,7 @@ use daw_engine::plugin_params::{
     decode_param_list, decode_param_report, encode_param_events, flags,
 };
 use std::io::{Read, Write};
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -106,9 +110,9 @@ fn spawn_transport(
         .unwrap();
     let input = child.stdin.take().unwrap();
     let mut output = child.stdout.take().unwrap();
-    let mut ready = [0_u8; 9];
+    let mut ready = [0_u8; LIVE_WORKER_READY_BYTES];
     output.read_exact(&mut ready).unwrap();
-    assert_eq!(ready[0], b'R');
+    decode_worker_ready(&ready).expect("versioned worker handshake");
     let list = read_sized(&mut output);
     let list = decode_param_list(&list)
         .unwrap()
@@ -668,4 +672,165 @@ fn rejected_processor_start_never_announces_readiness() {
         .unwrap();
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "worker announced readiness");
+}
+
+fn mpe_setup_burst_with_notes() -> Vec<LiveMidiEvent> {
+    let setup = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
+    let mut events = Vec::new();
+    for channel in 0..16u8 {
+        for (controller, value) in setup {
+            events.push(LiveMidiEvent {
+                offset: 0,
+                note: controller,
+                velocity: value,
+                channel,
+                kind: 6,
+            });
+        }
+    }
+    events.push(LiveMidiEvent {
+        offset: 40,
+        note: 60,
+        velocity: 101,
+        channel: 1,
+        kind: 1,
+    });
+    events.push(LiveMidiEvent {
+        offset: 40,
+        note: 60,
+        velocity: 102,
+        channel: 2,
+        kind: 1,
+    });
+    assert_eq!(events.len(), 98);
+    events
+}
+
+fn encode_midi_packet(events: &[LiveMidiEvent]) -> [u8; LIVE_MIDI_PACKET_BYTES] {
+    let mut packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
+    packet[0] = events.len() as u8;
+    for (index, event) in events.iter().enumerate() {
+        let at = 1 + index * 4;
+        packet[at..at + 4].copy_from_slice(&event.to_wire());
+    }
+    packet
+}
+
+#[test]
+fn full_mpe_burst_and_note_survive_both_clap_transports() {
+    let events = mpe_setup_burst_with_notes();
+    let midi = encode_midi_packet(&events);
+    // Pipe transport.
+    let (mut worker, _) = spawn("stream-clap-instrument", None);
+    let mut packet = vec![OPCODE_PARAMS];
+    packet.extend_from_slice(&PluginTransport::default().encode());
+    packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
+    packet.extend_from_slice(&midi);
+    let param = LiveParamEvent {
+        offset: 0,
+        id: 7,
+        value: 0.75,
+    };
+    let mut param_bytes = vec![0_u8; daw_engine::plugin_params::LIVE_PARAM_PACKET_BYTES];
+    let used = encode_param_events(&[param], &mut param_bytes);
+    packet.extend_from_slice(&param_bytes[..used]);
+    worker.input.write_all(&packet).unwrap();
+    worker.input.flush().unwrap();
+    let mut status = [0_u8; 1];
+    let mut audio = [0_u8; AUDIO_BYTES];
+    worker.output.read_exact(&mut status).unwrap();
+    worker.output.read_exact(&mut audio).unwrap();
+    assert_eq!(status[0] & 2, 0, "pipe worker refused the full MPE burst");
+    for (index, frame) in audio.chunks_exact(8).enumerate() {
+        let left = f32::from_le_bytes(frame[..4].try_into().unwrap());
+        assert!((left - 0.5).abs() < 1e-6, "pipe frame {index}: {left}");
+    }
+
+    // Shared-memory transport.
+    let (mut ring, _) = HostShm::create(48_000).unwrap();
+    let (_worker, _) =
+        spawn_transport("stream-clap-shm-instrument", None, Some(&ring), None, false);
+    let mut block = LiveAudioBlock::new(0);
+    for (index, event) in events.iter().enumerate() {
+        block.midi[index] = *event;
+    }
+    block.midi_count = events.len() as u8;
+    block.params[0] = param;
+    block.param_count = 1;
+    let sequence = ring.publish(&block, 0).unwrap();
+    let output = ring
+        .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+        .expect("shared worker answered the full MPE burst");
+    assert!(
+        output
+            .frames
+            .iter()
+            .all(|frame| (frame.left - 0.5).abs() < 1e-6),
+        "shared worker refused or mangled the full MPE burst"
+    );
+}
+
+#[test]
+fn malformed_trailing_midi_event_rejects_the_whole_shared_block() {
+    let (mut ring, _) = HostShm::create(48_000).unwrap();
+    let (_worker, _) =
+        spawn_transport("stream-clap-shm-instrument", None, Some(&ring), None, false);
+    let events = mpe_setup_burst_with_notes();
+    let mut broken = LiveAudioBlock::new(0);
+    for (index, event) in events.iter().enumerate() {
+        broken.midi[index] = *event;
+    }
+    broken.midi[events.len() - 1].note = 200;
+    broken.midi_count = events.len() as u8;
+    let sequence = ring.publish(&broken, 0).unwrap();
+    assert!(
+        ring.wait_done(sequence, Instant::now() + Duration::from_millis(150))
+            .is_none(),
+        "a block with a malformed trailing event must not be processed"
+    );
+    let mut valid = LiveAudioBlock::new(1);
+    valid.params[0] = LiveParamEvent {
+        offset: 0,
+        id: 7,
+        value: 0.75,
+    };
+    valid.param_count = 1;
+    let sequence = ring.publish(&valid, 0).unwrap();
+    let output = ring
+        .wait_done(sequence, Instant::now() + Duration::from_secs(2))
+        .expect("the next valid block still flows");
+    assert!(
+        output
+            .frames
+            .iter()
+            .all(|frame| (frame.left - 0.5).abs() < 1e-6)
+    );
+}
+
+#[test]
+fn pipe_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
+    let (mut worker, _) = spawn("stream-clap-instrument", None);
+    let mut events = mpe_setup_burst_with_notes();
+    events.last_mut().unwrap().note = 200;
+    let mut packet = vec![0_u8];
+    packet.extend_from_slice(&PluginTransport::default().encode());
+    packet.extend_from_slice(&[0_u8; AUDIO_BYTES]);
+    packet.extend_from_slice(&encode_midi_packet(&events));
+    worker.input.write_all(&packet).unwrap();
+    worker.input.flush().unwrap();
+    let mut descriptor = libc::pollfd {
+        fd: worker.output.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: polls our own child stdout descriptor.
+    let ready = unsafe { libc::poll(&mut descriptor, 1, 2_000) };
+    assert_eq!(ready, 1, "worker neither replied nor exited");
+    let mut status = [0_u8; 1];
+    let read = worker.output.read(&mut status);
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "worker must not process a malformed packet: {read:?}"
+    );
+    assert!(!worker.child.wait().unwrap().success());
 }

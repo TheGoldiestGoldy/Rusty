@@ -626,7 +626,8 @@ fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool
         || studio.clip_gesture_snap.is_some()
         || studio.piano_note_drag.is_some()
         || studio.automation_drag.is_some()
-        || studio.crossfade_drag.is_some())
+        || studio.crossfade_drag.is_some()
+        || midi_lane_drag_active(ctx))
 }
 
 /// Maps a click in an arrangement lane or ruler to an absolute project frame.
@@ -1618,6 +1619,7 @@ impl Studio {
             self.arrangement_loop_key(ui, Vec2::new(52.0, 18.0), "LOOP");
         });
         ui.add_space(4.0);
+        let keyboard_clip_request = self.midi_lane_keyboard_request(ui.ctx());
         let recording = self.audio_take_active();
         if recording {
             ui.colored_label(RECORDING_RED,
@@ -1667,6 +1669,24 @@ impl Studio {
         let mut clicked_empty_lane = false;
         // Double-click on empty MIDI lane space: (track, x in the lane).
         let mut midi_clip_request: Option<(u64, f32)> = None;
+        // Deliberate empty-lane drag: (track, snapped start, snapped end).
+        let mut midi_clip_span_request: Option<(u64, i64, i64)> = None;
+        let midi_drag_identity = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (self as *const Studio as usize).hash(&mut hasher);
+            self.project_path.hash(&mut hasher);
+            hasher.finish()
+        };
+        let midi_drag_prefix = midi_lane_project_prefix(
+            midi_drag_identity,
+            &self.project.name,
+            self.project.tracks.len(),
+            self.project.time_signature,
+            &self.project.meter_changes,
+            self.next_id,
+            self.history.revision(),
+        );
         let mut selected_track = None;
         let mut changed_tracks = Vec::new();
         let mut automation_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
@@ -1767,6 +1787,9 @@ impl Studio {
         let mut run_add_marker = false;
         let mut run_loop_markers = false;
         let pending_scroll = self.pending_arrange_scroll.take();
+        if !ui.input(|input| input.pointer.primary_down() || input.pointer.primary_released()) {
+            clear_midi_lane_drag_state(ui.ctx());
+        }
 
         let surface = egui::ScrollArea::both();
         let surface = match pending_scroll {
@@ -1924,19 +1947,111 @@ impl Studio {
                     );
                     let lane_response = ui.interact(lane,
                         egui::Id::new(("arrangement_track_lane", track.id)), Sense::click_and_drag());
-                    if lane_response.drag_started_by(egui::PointerButton::Primary) {
-                        self.pending_empty_lane_seek = None;
-                        band_start = ui.input(|input| input.pointer.press_origin());
-                    }
                     let id = track.id;
                     let kind = track.kind;
                     let parent = track.group_id;
+                    if lane_response.drag_started_by(egui::PointerButton::Primary) {
+                        self.pending_empty_lane_seek = None;
+                        let press = ui.input(|input| input.pointer.press_origin());
+                        let plain_drag = self.arrangement_plain_press
+                            && ui.input(|input| {
+                                !input.modifiers.shift && !input.modifiers.command && !input.modifiers.alt
+                            });
+                        let over_clip_at_press = press.is_some_and(|press| {
+                            lane_pointer_over_clip(
+                                track,
+                                press,
+                                canvas.left(),
+                                row_y,
+                                row_h,
+                                self.zoom,
+                                self.selected_clip,
+                                &self.arrangement_selection,
+                                move_preview,
+                                self.clip_resize_preview,
+                                self.clip_resize_drag,
+                            )
+                        });
+                        if kind == TrackKind::Midi
+                            && plain_drag
+                            && !over_clip_at_press
+                            && let Some(press) = press
+                        {
+                            let zoom = self.zoom.max(f32::EPSILON);
+                            let origin_raw_tick = ((press.x
+                                - (canvas.left() + TRACK_HEADER_W))
+                                / zoom
+                                * PPQ as f32)
+                                .round()
+                                .max(0.0) as i64;
+                            let drag = MidiLaneClipDrag {
+                                track: id,
+                                origin: press,
+                                origin_raw_tick,
+                                lane_top: row_y,
+                                lane_bottom: row_y + row_h,
+                                snap: EditGestureSnap {
+                                    grid: effective_grid,
+                                    enabled: self.snap,
+                                    px_per_quarter: self.zoom,
+                                    scroll_x: viewport.min.x,
+                                    time_origin_x: canvas.left() + TRACK_HEADER_W,
+                                },
+                                signature: initial_meter,
+                                meters: meter_changes.clone(),
+                                project_token: midi_lane_track_token(midi_drag_prefix, track),
+                                band_fallback: false,
+                            };
+                            store_midi_lane_drag_state(ui.ctx(), drag);
+                        } else {
+                            band_start = press;
+                        }
+                    }
                     help_at(ui, lane, "LANE", if recording {
                         "drag to select clips. no seeking while recording."
+                    } else if kind == TrackKind::Midi {
+                        "click seeks. double-click or drag creates a midi clip; shift-drag selects; right-click opens lane actions. ctrl+i creates one at the playhead."
                     } else {
                         "click to seek, drag to select. right-click: actions."
                     });
+                    if lane_response.secondary_clicked() {
+                        self.pending_empty_lane_seek = None;
+                        if let Some(pos) = lane_response.interact_pointer_pos() {
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    midi_lane_menu_x_id(id),
+                                    pos.x - (canvas.left() + TRACK_HEADER_W),
+                                );
+                            });
+                        }
+                    }
                     lane_response.context_menu(|ui| { eg_menu_body(ui);
+                        if kind == TrackKind::Midi {
+                            let remembered = ui.ctx().data(|data| {
+                                data.get_temp::<f32>(midi_lane_menu_x_id(id))
+                            });
+                            if let Some(x_offset) = remembered.or_else(|| {
+                                ui.ctx().input(|input| input.pointer.latest_pos()).map(|pos| {
+                                    pos.x - (canvas.left() + TRACK_HEADER_W)
+                                })
+                            }) {
+                                if ui
+                                    .add(
+                                        egui::Button::new("create midi clip here")
+                                            .shortcut_text("ctrl+i"),
+                                    )
+                                    .help(
+                                        "CREATE MIDI CLIP",
+                                        "add one empty bar at this spot on this midi track. ctrl+i does the same at the playhead.",
+                                    )
+                                    .clicked()
+                                {
+                                    midi_clip_request = Some((id, x_offset));
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
+                        }
                         track_context_menu(ui, id, kind, parent, &groups, can_paste, &mut track_action);
                         grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                     });
@@ -1945,25 +2060,19 @@ impl Studio {
                         if let Some(pos) = lane_response.interact_pointer_pos() {
                             // The clip owns selection and seeking inside its body.
                             // Keep the lane fallback out of clip and trim hit targets.
-                            let over_clip = track.clips.iter().any(|clip| {
-                                let start = clip.start.ticks() as f32 / PPQ as f32;
-                                let duration = clip.duration.ticks() as f32 / PPQ as f32;
-                                let start_x = canvas.left() + TRACK_HEADER_W + start * self.zoom;
-                                let full_width = (duration * self.zoom).max(14.0);
-                                let preview_x = if is_clip_selected(clip.id) {
-                                    move_preview
-                                } else { 0.0 };
-                                let trim_preview = self.clip_resize_preview
-                                    .filter(|(clip_id, _)| *clip_id == clip.id)
-                                    .zip(self.clip_resize_drag)
-                                    .map(|((_, delta), edge)| (edge, delta));
-                                let (preview_left, preview_width) = clip_preview_bounds(
-                                    start_x, full_width, preview_x, trim_preview, 14.0);
-                                let x = preview_left.max(canvas.left() + TRACK_HEADER_W);
-                                pos.x >= x && pos.x <= x + preview_width
-                                    && pos.y >= row_y + 6.0
-                                    && pos.y <= row_y + row_h - 6.0
-                            });
+                            let over_clip = lane_pointer_over_clip(
+                                track,
+                                pos,
+                                canvas.left(),
+                                row_y,
+                                row_h,
+                                self.zoom,
+                                self.selected_clip,
+                                &self.arrangement_selection,
+                                move_preview,
+                                self.clip_resize_preview,
+                                self.clip_resize_drag,
+                            );
                             if !over_clip {
                                 clicked_empty_lane = true;
                                 let now = ui.ctx().input(|input| input.time);
@@ -2489,6 +2598,25 @@ impl Studio {
                             grid_menu(ui, grid_now, snap_now, &mut grid_choice);
                         });
                     }
+                    if kind == TrackKind::Midi
+                        && track.clips.is_empty()
+                        && !recording
+                    {
+                        let lane_clip = Rect::from_min_max(
+                            Pos2::new(canvas.left() + TRACK_HEADER_W, row_y),
+                            Pos2::new(canvas.right(), row_y + row_h),
+                        )
+                        .intersect(painter.clip_rect());
+                        if lane_clip.width() > 220.0 {
+                            painter.with_clip_rect(lane_clip).text(
+                                Pos2::new(lane_clip.left() + 10.0, row_y + row_h * 0.5),
+                                egui::Align2::LEFT_CENTER,
+                                "double-click, drag or right-click to add a midi clip",
+                                eg_mono(9.0),
+                                EG_ASH,
+                            );
+                        }
+                    }
                     if let Some(take) = active_take {
                         let pixels_per_frame = self.zoom / (seconds_per_beat * f64::from(self.sample_rate)) as f32;
                         let x = lane.left() + take.start_frame as f32 * pixels_per_frame;
@@ -2700,6 +2828,112 @@ impl Studio {
                         }
                     }
                     _ => {}
+                }
+                // Empty MIDI lane drag: create a custom-length clip, or fall
+                // back to the marquee once the pointer leaves the origin row.
+                if let Some(mut drag) = midi_lane_drag_state(ui.ctx()) {
+                    let pointer_now = ui.input(|input| input.pointer.latest_pos());
+                    let primary_down = ui.input(|input| input.pointer.primary_down());
+                    let escape_now = ui.input(|input| input.key_pressed(egui::Key::Escape));
+                    let stale = midi_lane_drag_token(
+                        midi_drag_identity,
+                        &self.project.name,
+                        self.project.time_signature,
+                        meter_changes,
+                        self.next_id,
+                        self.history.revision(),
+                        &self.project.tracks,
+                        drag.track,
+                    ) != drag.project_token;
+                    if stale
+                        || escape_now
+                        || pointer_now.is_none()
+                        || (!primary_down && !released)
+                    {
+                        clear_midi_lane_drag_state(ui.ctx());
+                        if escape_now {
+                            ui.ctx().stop_dragging();
+                            self.status = "clip creation canceled".into();
+                        }
+                    } else if let Some(pointer_now) = pointer_now {
+                        let stored_h = (drag.lane_bottom - drag.lane_top).max(1.0);
+                        let (row_top, row_h) = row_spans
+                            .iter()
+                            .find(|(id, _, _)| *id == drag.track)
+                            .map(|(_, top, _)| (*top, stored_h))
+                            .unwrap_or((drag.lane_top, stored_h));
+                        if drag.band_fallback
+                            || pointer_now.y < row_top
+                            || pointer_now.y > row_top + row_h
+                        {
+                            drag.band_fallback = true;
+                            let band = Rect::from_two_pos(drag.origin, pointer_now);
+                            painter.rect_filled(band, 0.0, EG_EMBER.gamma_multiply(0.08));
+                            painter.rect_stroke(
+                                band,
+                                0.0,
+                                Stroke::new(1.0_f32, EG_EMBER),
+                                egui::StrokeKind::Inside,
+                            );
+                            if released {
+                                let clips = clip_rects
+                                    .iter()
+                                    .filter(|(_, _, rect)| rect.intersects(band))
+                                    .map(|(track, clip, _)| (*track, *clip))
+                                    .collect();
+                                gesture_done = Some(GestureDone::Band(
+                                    tracks_in_band(&row_spans, band.top(), band.bottom()),
+                                    clips,
+                                ));
+                                clear_midi_lane_drag_state(ui.ctx());
+                            } else {
+                                store_midi_lane_drag_state(ui.ctx(), drag);
+                            }
+                        } else {
+                            let (start, end) = midi_lane_drag_range(&drag, pointer_now.x);
+                            let problem = midi_lane_span_problem_for(
+                                &self.project.tracks,
+                                self.project.time_signature,
+                                meter_changes,
+                                self.read_only.is_some(),
+                                recording,
+                                self.next_id,
+                                drag.track,
+                                start,
+                                end,
+                            );
+                            let label = midi_clip_range_label(
+                                &drag.meters,
+                                drag.signature,
+                                start,
+                                end,
+                            );
+                            let lanes_left = canvas.left() + TRACK_HEADER_W;
+                            let lane_clip = Rect::from_min_max(
+                                Pos2::new(lanes_left, canvas.top() + timeline_height),
+                                Pos2::new(canvas.right(), canvas.bottom()),
+                            )
+                            .intersect(ui.clip_rect());
+                            paint_midi_lane_drag_preview(
+                                &painter,
+                                lanes_left,
+                                row_top,
+                                row_h,
+                                drag.snap.px_per_quarter,
+                                lane_clip,
+                                start,
+                                end,
+                                &label,
+                                problem.is_none(),
+                            );
+                            if released {
+                                midi_clip_span_request = Some((drag.track, start, end));
+                                clear_midi_lane_drag_state(ui.ctx());
+                            } else {
+                                store_midi_lane_drag_state(ui.ctx(), drag);
+                            }
+                        }
+                    }
                 }
                 // Empty space below the tracks: an instrument or sample dropped
                 // here gets a new track of the right kind.
@@ -3066,8 +3300,14 @@ impl Studio {
             self.selected_track = Some(track_id);
             ui.ctx().request_repaint();
         }
-        if let Some((track, x)) = midi_clip_request {
-            self.create_empty_midi_clip_at(track, x);
+        if let Some((track, start, end)) = midi_clip_span_request {
+            self.pending_empty_lane_seek = None;
+            self.create_midi_clip_span(track, start, end);
+        } else if let Some((track, x)) = keyboard_clip_request {
+            self.create_midi_clip_from_lane(track, x);
+        } else if let Some((track, x)) = midi_clip_request {
+            self.pending_empty_lane_seek = None;
+            self.create_midi_clip_from_lane(track, x);
         } else if let Some((track, clip, toggle)) = clip_click {
             self.pending_empty_lane_seek = None;
             self.select_arrangement_clip(track, clip, toggle, false);
@@ -3082,7 +3322,11 @@ impl Studio {
         }
         // A zoom that arrives during a clip drag waits until the drag ends.
         let tempo_dragging = ui.ctx().data(|data| data.get_temp::<EditGestureSnap<ArrangeGrid>>(egui::Id::new(TEMPO_DRAG_FROZEN)).is_some());
-        let zoom_result = if self.clip_gesture_snap.is_some() || self.ruler_gesture.is_some() || tempo_dragging {
+        let zoom_result = if self.clip_gesture_snap.is_some()
+            || self.ruler_gesture.is_some()
+            || tempo_dragging
+            || midi_lane_drag_active(ui.ctx())
+        {
             if zoom_result.is_some() {
                 self.queued_arrange_zoom = zoom_result;
             }
@@ -3213,6 +3457,15 @@ impl Studio {
             || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
         {
             self.pending_empty_lane_seek = None;
+        }
+        if egui::Popup::is_any_open(ui.ctx())
+            || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
+        {
+            clear_midi_lane_drag_state(ui.ctx());
+        }
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.pending_empty_lane_seek = None;
+            clear_midi_lane_drag_state(ui.ctx());
         }
         if let Some(PendingEmptyLaneSeek { frame, deadline, .. }) = self.pending_empty_lane_seek {
             let (now, primary_down) = ui.input(|input| (input.time, input.pointer.primary_down()));
@@ -4387,10 +4640,14 @@ mod track_lane_context_tests {
         for (kind, param, label, value) in [
             (BuiltinEffectKind::Filter, daw_core::EffectParam::Resonance, "show resonance automation", 0.37),
             (BuiltinEffectKind::Bitcrusher, daw_core::EffectParam::Wet, "show wet automation", 0.63),
+            (BuiltinEffectKind::Flanger, daw_core::EffectParam::Wet, "show mix automation", 0.41),
+            (BuiltinEffectKind::Phaser, daw_core::EffectParam::Wet, "show mix automation", 0.29),
+            (BuiltinEffectKind::AutoPan, daw_core::EffectParam::LfoDepth, "show depth automation", 0.77),
         ] {
             let mut effect = BuiltinEffect::new(kind);
             effect.beat.resonance = value;
             effect.wet = value;
+            effect.beat.auto_pan.depth = value;
             let uid = effect.uid;
             studio.effect_chain_mut(track).unwrap().clear();
             studio.effect_chain_mut(track).unwrap().push(effect);
@@ -4826,3 +5083,6 @@ mod marker_navigation_tests {
         assert!(studio.pending_arrange_scroll.is_some());
     }
 }
+
+include!("studio_midi_lane_clips.rs");
+include!("studio_midi_lane_clip_tests.rs");
