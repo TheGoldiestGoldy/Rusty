@@ -519,99 +519,10 @@ fn draw_beat_fx(
                 );
             });
         }
-        BuiltinEffectKind::Flanger => {
-            let flanger = &mut effect.beat.flanger;
-            let df = &d.flanger;
-            ui.horizontal(|ui| {
-                let mode = if flanger.through_zero { "TZ" } else { "FLANGE" };
-                beat_fx_lcd(ui, &format!("{:.1}MS", flanger.delay_ms),
-                    &format!("{mode} FB {:+.0}", flanger.feedback * 100.0));
-                ui.add_space(4.0);
-                changed |= eg_flag_key(ui, key("flg-tz"), "THRU ZERO", &mut flanger.through_zero,
-                    "THROUGH ZERO",
-                    "delays the dry sound by 5 ms so the sweep passes through it. adds reported latency.");
-            });
-            let flanger = &mut effect.beat.flanger;
-            ui.horizontal_wrapped(|ui| {
-                changed |= eg_choice_knob(ui, key("flg-sync"), "SYNC", &LfoSync::ALL,
-                    &mut flanger.sync, df.sync, LfoSync::label,
-                    "sweep cycle in notes, locked to the song, or free for Hz.");
-                ui.add_enabled_ui(flanger.sync == LfoSync::Free, |ui| {
-                    changed |= eg_hz_knob(ui, key("flg-rate"), "RATE", &mut flanger.rate_hz,
-                        0.05, 20.0, df.rate_hz, "sweep speed when sync is free. double-click resets.");
-                });
-                changed |= eg_device_knob(ui, key("flg-depth"), "DEPTH", &mut flanger.depth,
-                    0.0..=1.0, df.depth, percent, "how far the delay sweeps. double-click resets.");
-                changed |= eg_device_knob(ui, key("flg-delay"), "DELAY", &mut flanger.delay_ms,
-                    0.1..=10.0, df.delay_ms, |v| format!("{v:.2} ms"),
-                    "longest delay of the sweep. double-click resets.");
-                changed |= eg_device_knob(ui, key("flg-fb"), "FEEDBACK", &mut flanger.feedback,
-                    -0.95..=0.95, df.feedback, |v| format!("{:+.0}%", v * 100.0),
-                    "resonance. negative is hollow, positive is ringing. double-click resets.");
-                changed |= eg_device_knob(ui, key("flg-wet"), "MIX", &mut effect.wet,
-                    0.0..=1.0, defaults.wet, percent,
-                    "blend of original and swept sound. 50% is deepest. double-click resets.");
-            });
-        }
-        BuiltinEffectKind::Phaser => {
-            let phaser = &mut effect.beat.phaser;
-            let dp = &d.phaser;
-            ui.horizontal_wrapped(|ui| {
-                changed |= eg_choice_knob(ui, key("phs-sync"), "SYNC", &LfoSync::ALL,
-                    &mut phaser.sync, dp.sync, LfoSync::label,
-                    "sweep cycle in notes, locked to the song, or free for Hz.");
-                ui.add_enabled_ui(phaser.sync == LfoSync::Free, |ui| {
-                    changed |= eg_hz_knob(ui, key("phs-rate"), "RATE", &mut phaser.rate_hz,
-                        0.05, 20.0, dp.rate_hz, "sweep speed when sync is free. double-click resets.");
-                });
-                changed |= eg_device_knob(ui, key("phs-depth"), "DEPTH", &mut phaser.depth,
-                    0.0..=1.0, dp.depth, |v| format!("±{:.1} oct", v * 3.0),
-                    "how far the notches sweep. double-click resets.");
-                changed |= eg_hz_knob(ui, key("phs-centre"), "CENTRE", &mut phaser.centre_hz,
-                    100.0, 8000.0, dp.centre_hz, "middle of the sweep. double-click resets.");
-                changed |= eg_device_knob(ui, key("phs-fb"), "FEEDBACK", &mut phaser.feedback,
-                    -0.95..=0.95, dp.feedback, |v| format!("{:+.0}%", v * 100.0),
-                    "sharpens the notches. double-click resets.");
-                changed |= eg_choice_knob(ui, key("phs-stages"), "STAGES",
-                    &[2_u8, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &mut phaser.stages, dp.stages,
-                    |v| ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
-                        [usize::from(v.clamp(2, 12) - 2)],
-                    "all-pass stages. every two make one notch.");
-                changed |= eg_device_knob(ui, key("phs-stereo"), "STEREO", &mut phaser.stereo_deg,
-                    0.0..=180.0, dp.stereo_deg, |v| format!("{v:.0}°"),
-                    "offsets the right channel's sweep. 0 is mono. double-click resets.");
-                changed |= eg_device_knob(ui, key("phs-wet"), "MIX", &mut effect.wet,
-                    0.0..=1.0, defaults.wet, percent,
-                    "blend of original and phased sound. 50% is deepest. double-click resets.");
-            });
-        }
-        BuiltinEffectKind::AutoPan => {
-            use daw_core::{AutoPanMode, ModShape};
-            let pan = &mut effect.beat.auto_pan;
-            let da = &d.auto_pan;
-            ui.horizontal(|ui| {
-                changed |= eg_choice_keys(ui, key("pan-mode"), &AutoPanMode::ALL, &mut pan.mode,
-                    AutoPanMode::label, "MODE",
-                    "tremolo moves the level. pan moves the sound between left and right.");
-                ui.add_space(6.0);
-                changed |= eg_choice_keys(ui, key("pan-shape"), &ModShape::ALL, &mut pan.shape,
-                    ModShape::label, "SHAPE", "waveform of the movement.");
-            });
-            let pan = &mut effect.beat.auto_pan;
-            ui.horizontal_wrapped(|ui| {
-                changed |= eg_choice_knob(ui, key("pan-sync"), "SYNC", &LfoSync::ALL,
-                    &mut pan.sync, da.sync, LfoSync::label,
-                    "cycle in notes, locked to the song, or free for Hz.");
-                ui.add_enabled_ui(pan.sync == LfoSync::Free, |ui| {
-                    changed |= eg_hz_knob(ui, key("pan-rate"), "RATE", &mut pan.rate_hz,
-                        0.05, 20.0, da.rate_hz, "speed when sync is free. double-click resets.");
-                });
-                changed |= eg_device_knob(ui, key("pan-depth"), "DEPTH", &mut pan.depth,
-                    0.0..=1.0, da.depth, percent, "how much it moves. 0 is off. double-click resets.");
-                changed |= eg_device_knob(ui, key("pan-phase"), "PHASE", &mut pan.phase_deg,
-                    0.0..=360.0, da.phase_deg, |v| format!("{v:.0}°"),
-                    "shifts the cycle against the beat. double-click resets.");
-            });
+        BuiltinEffectKind::Flanger
+        | BuiltinEffectKind::Phaser
+        | BuiltinEffectKind::AutoPan => {
+            changed |= modulation_face::draw(ui, effect);
         }
         BuiltinEffectKind::Bitcrusher => {
             let beat = &mut effect.beat;
@@ -629,6 +540,1045 @@ fn draw_beat_fx(
         _ => {}
     }
     changed
+}
+
+mod modulation_face {
+    use super::*;
+    use daw_core::{AutoPanMode, EffectParam as P, LfoSync, ModShape};
+    use egui::Align2;
+    use std::time::Duration;
+
+    pub(super) struct Page {
+        pub name: &'static str,
+        pub params: &'static [u16],
+    }
+
+    static FLANGER_PAGES: [Page; 2] = [
+        Page {
+            name: "sweep",
+            params: &[
+                P::LfoDepth as u16,
+                P::FlangerDelay as u16,
+                P::FlangerFeedback as u16,
+                P::Wet as u16,
+            ],
+        },
+        Page {
+            name: "motion",
+            params: &[
+                P::LfoSync as u16,
+                P::LfoHz as u16,
+                P::FlangerThroughZero as u16,
+            ],
+        },
+    ];
+    static PHASER_PAGES: [Page; 2] = [
+        Page {
+            name: "notch",
+            params: &[
+                P::LfoDepth as u16,
+                P::PhaserCentre as u16,
+                P::PhaserStages as u16,
+                P::PhaserFeedback as u16,
+            ],
+        },
+        Page {
+            name: "motion",
+            params: &[
+                P::LfoSync as u16,
+                P::LfoHz as u16,
+                P::PhaserStereo as u16,
+                P::Wet as u16,
+            ],
+        },
+    ];
+    static AUTOPAN_PAGES: [Page; 2] = [
+        Page {
+            name: "swing",
+            params: &[
+                P::ModShape as u16,
+                P::LfoDepth as u16,
+                daw_core::EffectParam::ModPhase as u16,
+                P::AutoPanMode as u16,
+            ],
+        },
+        Page {
+            name: "clock",
+            params: &[P::LfoSync as u16, P::LfoHz as u16],
+        },
+    ];
+
+    pub(super) fn pages(kind: BuiltinEffectKind) -> &'static [Page] {
+        match kind {
+            BuiltinEffectKind::Flanger => &FLANGER_PAGES,
+            BuiltinEffectKind::Phaser => &PHASER_PAGES,
+            BuiltinEffectKind::AutoPan => &AUTOPAN_PAGES,
+            _ => &FLANGER_PAGES[..0],
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct FaceState {
+        page: usize,
+        last_input: f64,
+    }
+
+    pub(super) fn draw(ui: &mut egui::Ui, effect: &mut BuiltinEffect) -> bool {
+        let now = ui.input(|input| input.time);
+        let state_id = egui::Id::new(("mod-face-state", effect.uid));
+        let mut state = ui.data_mut(|data| {
+            *data.get_temp_mut_or_insert_with(state_id, || FaceState {
+                page: 0,
+                last_input: now,
+            })
+        });
+        let pages = pages(effect.kind);
+        state.page = state.page.min(pages.len().saturating_sub(1));
+        let mut page = state.page;
+        let mut changed = false;
+        let mut interacted = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (index, spec) in pages.iter().enumerate() {
+                let label = format!("{} {}", index + 1, spec.name);
+                let response = ui.selectable_label(page == index, label).on_hover_text(
+                    if index == 0 {
+                        "show the main controls."
+                    } else {
+                        "show the motion controls."
+                    },
+                );
+                if response.clicked() && page != index {
+                    page = index;
+                    interacted = true;
+                }
+                interacted |= response.hovered();
+            }
+        });
+        state.page = page;
+        let spec = &pages[page];
+        let width = ui.available_width().clamp(120.0, 328.0);
+        let (stage, _) = ui.allocate_exact_size(Vec2::new(width, 108.0), Sense::hover());
+        let stage_response = ui
+            .interact(stage, ui.id().with(("mod-stage", effect.uid)), Sense::hover())
+            .on_hover_text(stage_help(effect.kind, page));
+        interacted |= stage_response.hovered();
+        let gap = 4.0;
+        let count = spec.params.len().max(1);
+        let col_w = ((ui.available_width().min(336.0) - gap * (count - 1) as f32) / count as f32)
+            .clamp(54.0, 78.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (slot, &param) in spec.params.iter().enumerate() {
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 84.0),
+                    egui::Layout::top_down(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(col_w);
+                        let (edit, touch) = param_control(ui, effect, param, slot, col_w);
+                        changed |= edit;
+                        interacted |= touch;
+                    },
+                );
+            }
+        });
+        let values = effect.param_values();
+        let reduced_motion = ui.ctx().style().animation_time <= 0.0;
+        if interacted {
+            state.last_input = now;
+        }
+        let age = (now - state.last_input).max(0.0);
+        let idle_active = effect.enabled && !reduced_motion && !interacted && age < 60.0;
+        let idle_phase = if idle_active {
+            (now * std::f64::consts::TAU / 3.0).sin() as f32
+        } else {
+            0.0
+        };
+        paint_stage(
+            &ui.painter_at(stage),
+            stage,
+            effect.kind,
+            &values,
+            page,
+            effect.enabled,
+            idle_active,
+            idle_phase,
+        );
+        if idle_active {
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        ui.data_mut(|data| data.insert_temp(state_id, state));
+        changed
+    }
+
+    fn pid(param: P) -> u16 {
+        param as u16
+    }
+
+    fn value(values: &[f32], param: P) -> f32 {
+        values[usize::from(pid(param))]
+    }
+
+    fn normal(kind: BuiltinEffectKind, values: &[f32], param: P) -> f32 {
+        let info = daw_core::params::effect_param_info(kind, pid(param))
+            .expect("modulation parameter metadata");
+        info.normalize(value(values, param))
+    }
+
+    fn param_label(param: u16) -> &'static str {
+        if param == pid(P::LfoDepth) {
+            "depth"
+        } else if param == pid(P::LfoSync) {
+            "sync"
+        } else if param == pid(P::LfoHz) {
+            "rate"
+        } else if param == pid(P::Wet) {
+            "mix"
+        } else if param == pid(P::FlangerDelay) {
+            "delay"
+        } else if param == pid(P::FlangerFeedback) || param == pid(P::PhaserFeedback) {
+            "feedback"
+        } else if param == pid(P::FlangerThroughZero) {
+            "through zero"
+        } else if param == pid(P::PhaserCentre) {
+            "centre"
+        } else if param == pid(P::PhaserStages) {
+            "stages"
+        } else if param == pid(P::PhaserStereo) {
+            "stereo"
+        } else if param == pid(P::ModShape) {
+            "shape"
+        } else if param == pid(P::ModPhase) {
+            "phase"
+        } else if param == pid(P::AutoPanMode) {
+            "mode"
+        } else {
+            "control"
+        }
+    }
+
+    fn param_help(kind: BuiltinEffectKind, param: u16) -> &'static str {
+        if param == pid(P::LfoSync) {
+            "grid the sweep follows"
+        } else if param == pid(P::LfoHz) {
+            "sweep speed when free"
+        } else if param == pid(P::LfoDepth) {
+            match kind {
+                BuiltinEffectKind::AutoPan => "how far the beam tilts",
+                BuiltinEffectKind::Phaser => "span of the notch sweep",
+                _ => "span of the comb sweep",
+            }
+        } else if param == pid(P::Wet) {
+            "dry and wet blend"
+        } else if param == pid(P::FlangerDelay) {
+            "spacing of the comb teeth"
+        } else if param == pid(P::FlangerFeedback) {
+            "echoes behind the comb"
+        } else if param == pid(P::FlangerThroughZero) {
+            "sweep crosses the dry line; adds 5.05 ms latency"
+        } else if param == pid(P::PhaserCentre) {
+            "middle of the notch band"
+        } else if param == pid(P::PhaserStages) {
+            "all-pass posts on the track"
+        } else if param == pid(P::PhaserFeedback) {
+            "sharpness of each notch"
+        } else if param == pid(P::PhaserStereo) {
+            "left and right offset"
+        } else if param == pid(P::ModShape) {
+            "waveform of the swing"
+        } else if param == pid(P::ModPhase) {
+            "where the swing starts"
+        } else if param == pid(P::AutoPanMode) {
+            "pan balances sides, tremolo pulses level"
+        } else {
+            ""
+        }
+    }
+
+    fn color_name(slot: usize) -> &'static str {
+        ["cobalt", "amber", "bone", "ember"][slot % 4]
+    }
+
+    fn sync_label(sync: LfoSync) -> &'static str {
+        match sync {
+            LfoSync::Free => "free",
+            LfoSync::L16 => "1/16",
+            LfoSync::L8 => "1/8",
+            LfoSync::L4 => "1/4",
+            LfoSync::L2 => "1/2",
+            LfoSync::Bar => "1 bar",
+            LfoSync::Bars2 => "2 bars",
+            LfoSync::Bars4 => "4 bars",
+        }
+    }
+
+    fn shape_label(shape: ModShape) -> &'static str {
+        match shape {
+            ModShape::Sine => "sine",
+            ModShape::Triangle => "tri",
+            ModShape::Square => "square",
+            ModShape::Saw => "saw",
+        }
+    }
+
+    fn mode_label(mode: AutoPanMode) -> &'static str {
+        match mode {
+            AutoPanMode::Tremolo => "tremolo",
+            AutoPanMode::Pan => "pan",
+        }
+    }
+
+    fn format_param(param: u16, info: daw_core::params::EffectParamInfo, raw: f32) -> String {
+        if param == pid(P::LfoSync) {
+            sync_label(daw_core::choice_at(&LfoSync::ALL, raw)).to_owned()
+        } else if param == pid(P::FlangerThroughZero) {
+            if raw >= 0.5 { "on" } else { "off" }.to_owned()
+        } else if param == pid(P::Wet) || param == pid(P::LfoDepth) {
+            format!("{:.0}%", raw * 100.0)
+        } else if param == pid(P::FlangerFeedback) || param == pid(P::PhaserFeedback) {
+            format!("{:+.0}%", raw * 100.0)
+        } else if param == pid(P::FlangerDelay) {
+            format!("{raw:.2} ms")
+        } else if param == pid(P::LfoHz) {
+            if raw >= 10.0 {
+                format!("{raw:.1} Hz")
+            } else {
+                format!("{raw:.2} Hz")
+            }
+        } else if param == pid(P::PhaserCentre) {
+            if raw >= 1000.0 {
+                format!("{:.2} kHz", raw / 1000.0)
+            } else {
+                format!("{raw:.0} Hz")
+            }
+        } else if param == pid(P::PhaserStages) {
+            format!("{:.0}", raw.round())
+        } else if param == pid(P::PhaserStereo) || param == pid(P::ModPhase) {
+            format!("{raw:.0}°")
+        } else if param == pid(P::ModShape) {
+            shape_label(daw_core::choice_at(&ModShape::ALL, raw)).to_owned()
+        } else if param == pid(P::AutoPanMode) {
+            mode_label(daw_core::choice_at(&AutoPanMode::ALL, raw)).to_owned()
+        } else {
+            format!("{:.0}", info.denormalize(info.normalize(raw)) * 100.0)
+        }
+    }
+
+    fn param_control(
+        ui: &mut egui::Ui,
+        effect: &mut BuiltinEffect,
+        param: u16,
+        slot: usize,
+        width: f32,
+    ) -> (bool, bool) {
+        let kind = effect.kind;
+        let info = daw_core::params::effect_param_info(kind, param)
+            .expect("modulation control metadata");
+        let values = effect.param_values();
+        let raw = values[usize::from(param)];
+        let color = if effect.enabled {
+            eg_control_color(slot)
+        } else {
+            EG_SMOKE
+        };
+        let label = param_label(param);
+        let help = param_help(kind, param);
+        let mut changed = false;
+        let mut interacted = false;
+        if info.unit == daw_core::params::ParamUnit::Boolean
+            && info.min == 0.0
+            && info.max == 1.0
+        {
+            let on = raw >= 0.5;
+            let (response, touch) =
+                colored_toggle(ui, ("mod-toggle", effect.uid, param), label, on, color, width);
+            interacted |= touch;
+            if response.clicked() {
+                changed = effect.set_param_value(param, if on { 0.0 } else { 1.0 });
+            }
+            let current = effect.param_values()[usize::from(param)];
+            let readout = format_param(param, info, current);
+            response.on_hover_text(format!("{label} · {readout} · {help}"));
+            ui.label(
+                egui::RichText::new(readout)
+                    .font(eg_mono(10.0))
+                    .color(if effect.enabled { color } else { EG_SMOKE }),
+            );
+            ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
+            return (changed, interacted);
+        }
+        let mut normalized = info.normalize(raw);
+        let response = ui
+            .push_id(("mod-knob", effect.uid, param), |ui| {
+                if info.min < 0.0 && info.max > 0.0 {
+                    eg_knob_bipolar(ui, &mut normalized, 34.0, color)
+                } else {
+                    eg_knob_wired(ui, &mut normalized, 34.0, false, color)
+                }
+            })
+            .inner;
+        let touch = response.hovered()
+            || response.dragged()
+            || response.changed()
+            || response.double_clicked()
+            || response.clicked();
+        interacted |= touch;
+        if response.double_clicked() {
+            changed = effect.set_param_value(param, info.default);
+        } else if response.changed() {
+            let next = info.denormalize(normalized);
+            changed = effect.set_param_value(param, next);
+        }
+        let current = effect.param_values()[usize::from(param)];
+        let readout = format_param(param, info, current);
+        response.on_hover_text(format!("{label} · {readout} · {help}"));
+        ui.label(
+            egui::RichText::new(readout)
+                .font(eg_mono(10.0))
+                .color(if effect.enabled { color } else { EG_SMOKE }),
+        );
+        ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
+        (changed, interacted)
+    }
+
+    fn colored_toggle(
+        ui: &mut egui::Ui,
+        id_salt: impl std::hash::Hash,
+        label: &str,
+        on: bool,
+        color: Color32,
+        width: f32,
+    ) -> (egui::Response, bool) {
+        ui.push_id(id_salt, |ui| {
+            let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 40.0), Sense::click());
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hovered = response.hovered();
+            let key = Rect::from_center_size(rect.center(), Vec2::new(width.min(68.0), 24.0));
+            let painter = ui.painter_at(rect);
+            let stroke = if on || hovered { color } else { EG_LINE2 };
+            painter.rect_filled(
+                key,
+                0.0,
+                if on { color.gamma_multiply(0.22) } else { EG_CARBON },
+            );
+            painter.rect_stroke(
+                key,
+                0.0,
+                Stroke::new(1.0_f32, stroke),
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(
+                Pos2::new(key.left() + 8.0, key.center().y),
+                2.5,
+                if on { color } else { EG_SMOKE },
+            );
+            painter.text(
+                Pos2::new(key.center().x + 4.0, key.center().y),
+                Align2::CENTER_CENTER,
+                label,
+                eg_mono(8.5),
+                if on || hovered { EG_BONE } else { EG_ASH },
+            );
+            let touch = response.hovered()
+                || response.clicked()
+                || response.is_pointer_button_down_on();
+            (response, touch)
+        })
+        .inner
+    }
+
+    fn stage_help(kind: BuiltinEffectKind, page: usize) -> String {
+        let spec = &pages(kind)[page];
+        let mut text = String::new();
+        for slot in 0..4 {
+            if let Some(&param) = spec.params.get(slot) {
+                text.push_str(&format!(
+                    "{}: {} - {}\n",
+                    color_name(slot),
+                    param_label(param),
+                    param_help(kind, param)
+                ));
+            } else {
+                text.push_str(&format!("{}: unused on this page\n", color_name(slot)));
+            }
+        }
+        text.push_str("idle: one glint, 3 s clock; stops after 60 s without input, when bypassed or with reduced motion.");
+        text
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_stage(
+        painter: &egui::Painter,
+        rect: Rect,
+        kind: BuiltinEffectKind,
+        values: &[f32],
+        page: usize,
+        enabled: bool,
+        idle_active: bool,
+        idle_phase: f32,
+    ) {
+        painter.rect_filled(rect, 0.0, EG_VOID);
+        painter.rect_stroke(
+            rect,
+            0.0,
+            Stroke::new(1.0_f32, EG_LINE),
+            egui::StrokeKind::Inside,
+        );
+        let spec = &pages(kind)[page];
+        let inner = rect.shrink2(Vec2::new(6.0, 6.0));
+        let count = spec.params.len().max(1);
+        let zone_w = inner.width() / count as f32;
+        for (slot, &param) in spec.params.iter().enumerate() {
+            let zone = Rect::from_min_size(
+                Pos2::new(inner.left() + slot as f32 * zone_w, inner.top()),
+                Vec2::new(zone_w, inner.height()),
+            );
+            if slot > 0 {
+                painter.line_segment(
+                    [
+                        Pos2::new(zone.left().round(), inner.top() + 4.0),
+                        Pos2::new(zone.left().round(), inner.bottom() - 4.0),
+                    ],
+                    Stroke::new(1.0_f32, EG_LINE),
+                );
+            }
+            let color = if enabled {
+                eg_control_color(slot)
+            } else {
+                EG_SMOKE
+            };
+            match kind {
+                BuiltinEffectKind::Flanger => {
+                    paint_flanger_actor(painter, zone, kind, param, values, color)
+                }
+                BuiltinEffectKind::Phaser => {
+                    paint_phaser_actor(painter, zone, kind, param, values, color)
+                }
+                BuiltinEffectKind::AutoPan => {
+                    paint_autopan_actor(painter, zone, kind, param, values, color)
+                }
+                _ => {}
+            }
+        }
+        let glint = Pos2::new(rect.right() - 9.0, rect.top() + 9.0 + idle_phase * 2.0);
+        painter.circle_filled(glint, 1.5, if enabled { EG_ASH } else { EG_SMOKE });
+        if !idle_active {
+            painter.text(
+                rect.right_bottom() + Vec2::new(-6.0, -5.0),
+                Align2::RIGHT_BOTTOM,
+                if enabled { "■ still" } else { "bypassed" },
+                eg_mono(8.0),
+                EG_SMOKE,
+            );
+        }
+    }
+
+    fn paint_flanger_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        kind: BuiltinEffectKind,
+        param: u16,
+        values: &[f32],
+        color: Color32,
+    ) {
+        if param == pid(P::LfoDepth) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 5.0;
+            let x1 = zone.right() - 5.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            let amp = normal(kind, values, P::LfoDepth) * zone.height() * 0.22;
+            let points: Vec<Pos2> = (0..=28)
+                .map(|i| {
+                    let f = i as f32 / 28.0;
+                    Pos2::new(
+                        x0 + f * (x1 - x0),
+                        cy - (f * std::f32::consts::TAU * 1.5).sin() * amp,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+        } else if param == pid(P::FlangerDelay) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 5.0;
+            let x1 = zone.right() - 5.0;
+            let spacing = 6.0 + normal(kind, values, P::FlangerDelay) * 12.0;
+            let count = (((x1 - x0) / spacing).floor() as usize + 1).clamp(2, 10);
+            let span = spacing * (count - 1) as f32;
+            let start = zone.center().x - span * 0.5;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.5_f32, color),
+            );
+            for i in 0..count {
+                let x = (start + i as f32 * spacing).round();
+                painter.line_segment(
+                    [Pos2::new(x, cy - 18.0), Pos2::new(x, cy + 18.0)],
+                    Stroke::new(2.0_f32, color),
+                );
+            }
+        } else if param == pid(P::FlangerFeedback) {
+            let cy = zone.center().y;
+            let feedback = value(values, P::FlangerFeedback);
+            let magnitude = (feedback / 0.95).abs().clamp(0.0, 1.0);
+            let count = 1 + (magnitude * 4.0).round() as usize;
+            let direction = if feedback >= 0.0 { -1.0 } else { 1.0 };
+            let cx = zone.left() + 8.0;
+            let max_r = (zone.width() - 16.0).min(36.0);
+            painter.circle_filled(Pos2::new(cx, cy), 2.0, color);
+            for i in 0..count {
+                let radius = 6.0 + if count > 1 {
+                    i as f32 * (max_r - 6.0) / (count - 1) as f32
+                } else {
+                    0.0
+                };
+                let points: Vec<Pos2> = (0..=12)
+                    .map(|k| {
+                        let angle = (-1.22 + 2.44 * k as f32 / 12.0).to_radians();
+                        Pos2::new(
+                            cx + angle.cos() * radius,
+                            cy + direction * angle.sin() * radius * 0.8,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, Stroke::new(1.5_f32, color)));
+            }
+        } else if param == pid(P::Wet) {
+            paint_wet_actor(painter, zone, kind, values, color);
+        } else if param == pid(P::LfoSync) {
+            paint_sync_actor(painter, zone, values, color);
+        } else if param == pid(P::LfoHz) {
+            paint_rate_actor(painter, zone, kind, values, color);
+        } else if param == pid(P::FlangerThroughZero) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 6.0;
+            let x1 = zone.right() - 6.0;
+            let on = value(values, P::FlangerThroughZero) >= 0.5;
+            if on {
+                let points: Vec<Pos2> = (0..=24)
+                    .map(|i| {
+                        let f = i as f32 / 24.0;
+                        Pos2::new(
+                            x0 + f * (x1 - x0),
+                            cy - (f * std::f32::consts::TAU).sin() * 15.0,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+                painter.line_segment(
+                    [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                    Stroke::new(1.5_f32, color),
+                );
+                painter.circle_filled(zone.center(), 2.5, color);
+            } else {
+                let dry = zone.top() + 18.0;
+                painter.line_segment(
+                    [Pos2::new(x0, dry), Pos2::new(x1, dry)],
+                    Stroke::new(1.0_f32, color),
+                );
+                let points: Vec<Pos2> = (0..=16)
+                    .map(|i| {
+                        let f = i as f32 / 16.0;
+                        Pos2::new(
+                            x0 + f * (x1 - x0),
+                            zone.bottom() - 18.0
+                                - (f * std::f32::consts::TAU).sin() * 6.0,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+            }
+        }
+    }
+
+    fn paint_phaser_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        kind: BuiltinEffectKind,
+        param: u16,
+        values: &[f32],
+        color: Color32,
+    ) {
+        if param == pid(P::LfoDepth) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 5.0;
+            let x1 = zone.right() - 5.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            let amp = normal(kind, values, P::LfoDepth) * zone.height() * 0.22;
+            let points: Vec<Pos2> = (0..=28)
+                .map(|i| {
+                    let f = i as f32 / 28.0;
+                    Pos2::new(
+                        x0 + f * (x1 - x0),
+                        cy - (f * std::f32::consts::TAU * 2.0).sin() * amp,
+                    )
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+        } else if param == pid(P::PhaserCentre) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 7.0;
+            let x1 = zone.right() - 7.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            for i in 0..=4 {
+                let x = x0 + (x1 - x0) * i as f32 / 4.0;
+                painter.line_segment(
+                    [Pos2::new(x, cy - 3.0), Pos2::new(x, cy + 3.0)],
+                    Stroke::new(1.0_f32, EG_LINE2),
+                );
+            }
+            let cx = x0 + (x1 - x0) * normal(kind, values, P::PhaserCentre);
+            let notch = vec![
+                Pos2::new(cx - 8.0, cy - 18.0),
+                Pos2::new(cx, cy + 8.0),
+                Pos2::new(cx + 8.0, cy - 18.0),
+            ];
+            painter.add(egui::Shape::line(notch, Stroke::new(2.0_f32, color)));
+        } else if param == pid(P::PhaserStages) {
+            let stages = (value(values, P::PhaserStages).round() as usize).clamp(2, 12);
+            let cy = zone.center().y;
+            let x0 = zone.left() + 6.0;
+            let x1 = zone.right() - 6.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy + 12.0), Pos2::new(x1, cy + 12.0)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            for i in 0..stages {
+                let x = x0 + (x1 - x0) * i as f32 / (stages - 1) as f32;
+                let height = if i % 2 == 0 { 18.0 } else { 10.0 };
+                let y = cy + 12.0 - height;
+                painter.line_segment(
+                    [Pos2::new(x, cy + 12.0), Pos2::new(x, y)],
+                    Stroke::new(2.0_f32, color),
+                );
+                painter.circle_filled(Pos2::new(x, y), 1.8, color);
+            }
+        } else if param == pid(P::PhaserFeedback) {
+            let cy = zone.center().y;
+            let feedback = value(values, P::PhaserFeedback);
+            let magnitude = (feedback / 0.95).abs().clamp(0.0, 1.0);
+            let direction = if feedback >= 0.0 { -1.0 } else { 1.0 };
+            let x0 = zone.left() + 8.0;
+            let x1 = zone.right() - 8.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            for (fraction, scale) in [(0.25_f32, 1.0_f32), (0.75_f32, 0.72_f32)] {
+                let cx = x0 + (x1 - x0) * fraction;
+                let height = 6.0 + magnitude * 20.0 * scale;
+                let notch = vec![
+                    Pos2::new(cx - 8.0, cy),
+                    Pos2::new(cx, cy + direction * height),
+                    Pos2::new(cx + 8.0, cy),
+                ];
+                painter.add(egui::Shape::line(notch, Stroke::new(2.0_f32, color)));
+            }
+        } else if param == pid(P::PhaserStereo) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 7.0;
+            let x1 = zone.right() - 7.0;
+            let offset = normal(kind, values, P::PhaserStereo) * 0.5;
+            for channel in 0..2 {
+                let phase = if channel == 0 { 0.0 } else { offset };
+                let points: Vec<Pos2> = (0..=24)
+                    .map(|i| {
+                        let f = i as f32 / 24.0;
+                        Pos2::new(
+                            x0 + f * (x1 - x0),
+                            cy - (f * std::f32::consts::TAU + phase * std::f32::consts::TAU)
+                                .sin()
+                                * zone.height()
+                                * 0.18,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(if channel == 0 { 2.0_f32 } else { 1.5_f32 }, color),
+                ));
+            }
+        } else if param == pid(P::Wet) {
+            paint_wet_actor(painter, zone, kind, values, color);
+        } else if param == pid(P::LfoSync) {
+            paint_sync_actor(painter, zone, values, color);
+        } else if param == pid(P::LfoHz) {
+            paint_rate_actor(painter, zone, kind, values, color);
+        }
+    }
+
+    fn paint_autopan_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        kind: BuiltinEffectKind,
+        param: u16,
+        values: &[f32],
+        color: Color32,
+    ) {
+        if param == pid(P::ModShape) {
+            let cy = zone.center().y;
+            let x0 = zone.left() + 7.0;
+            let x1 = zone.right() - 7.0;
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            let shape = daw_core::choice_at(&ModShape::ALL, value(values, P::ModShape));
+            let points: Vec<Pos2> = (0..=40)
+                .map(|i| {
+                    let f = i as f32 / 40.0;
+                    let wave = match shape {
+                        ModShape::Sine => (f * std::f32::consts::TAU).sin(),
+                        ModShape::Triangle => {
+                            if f < 0.25 {
+                                4.0 * f
+                            } else if f < 0.75 {
+                                2.0 - 4.0 * f
+                            } else {
+                                4.0 * f - 4.0
+                            }
+                        }
+                        ModShape::Square => {
+                            if f < 0.5 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        }
+                        ModShape::Saw => 2.0 * (f + 0.5).fract() - 1.0,
+                    };
+                    Pos2::new(x0 + f * (x1 - x0), cy - wave * zone.height() * 0.2)
+                })
+                .collect();
+            painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+        } else if param == pid(P::LfoDepth) {
+            let depth = normal(kind, values, P::LfoDepth);
+            let tilt = depth * 0.7;
+            let half = ((zone.width() - 20.0) * 0.42).min(28.0);
+            let center = Pos2::new(zone.center().x, zone.center().y - 2.0);
+            let direction = Vec2::new(tilt.cos(), tilt.sin());
+            let left = center - direction * half;
+            let right = center + direction * half;
+            painter.line_segment([left, right], Stroke::new(2.0_f32, color));
+            painter.circle_filled(center, 3.0, color);
+            painter.circle_filled(left, 2.0, color);
+            painter.circle_filled(right, 2.0, color);
+            painter.line_segment(
+                [
+                    Pos2::new(center.x - 8.0, center.y + 16.0),
+                    Pos2::new(center.x + 8.0, center.y + 16.0),
+                ],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+        } else if param == pid(P::ModPhase) {
+            let phase = normal(kind, values, P::ModPhase);
+            let center = Pos2::new(zone.center().x, zone.center().y);
+            let radius = (zone.width() * 0.24).clamp(10.0, 18.0);
+            painter.circle_stroke(center, radius, Stroke::new(1.0_f32, EG_LINE2));
+            let angle = phase * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+            let direction = Vec2::new(angle.cos(), angle.sin());
+            painter.line_segment([center, center + direction * (radius - 2.0)], Stroke::new(2.0_f32, color));
+            painter.circle_filled(center + direction * (radius - 2.0), 2.4, color);
+            painter.circle_filled(center, 2.0, color);
+        } else if param == pid(P::AutoPanMode) {
+            let mode = daw_core::choice_at(&AutoPanMode::ALL, value(values, P::AutoPanMode));
+            let cy = zone.center().y;
+            let cx = zone.center().x;
+            if mode == AutoPanMode::Pan {
+                let x0 = zone.left() + 13.0;
+                let x1 = zone.right() - 13.0;
+                painter.line_segment(
+                    [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                    Stroke::new(1.0_f32, color),
+                );
+                painter.line_segment(
+                    [Pos2::new(x0, cy - 12.0), Pos2::new(x0, cy + 12.0)],
+                    Stroke::new(2.0_f32, color),
+                );
+                painter.line_segment(
+                    [Pos2::new(x1, cy - 12.0), Pos2::new(x1, cy + 12.0)],
+                    Stroke::new(2.0_f32, color),
+                );
+                painter.circle_filled(Pos2::new(cx, cy), 3.5, color);
+                for (x, dir) in [(zone.left() + 6.0, -1.0_f32), (zone.right() - 6.0, 1.0_f32)] {
+                    painter.line_segment(
+                        [Pos2::new(x, cy), Pos2::new(x + dir * 5.0, cy - 4.0)],
+                        Stroke::new(1.5_f32, color),
+                    );
+                    painter.line_segment(
+                        [Pos2::new(x, cy), Pos2::new(x + dir * 5.0, cy + 4.0)],
+                        Stroke::new(1.5_f32, color),
+                    );
+                }
+            } else {
+                let heights = [8.0_f32, 16.0, 24.0, 16.0, 8.0];
+                let x0 = zone.left() + 9.0;
+                let x1 = zone.right() - 9.0;
+                for (i, height) in heights.into_iter().enumerate() {
+                    let x = x0 + (x1 - x0) * i as f32 / (heights.len() - 1) as f32;
+                    let y = cy + 12.0 - height;
+                    painter.line_segment(
+                        [Pos2::new(x, cy + 12.0), Pos2::new(x, y)],
+                        Stroke::new(2.0_f32, color),
+                    );
+                    painter.circle_filled(Pos2::new(x, y), 1.8, color);
+                }
+                painter.line_segment(
+                    [Pos2::new(x0, cy + 12.0), Pos2::new(x1, cy + 12.0)],
+                    Stroke::new(1.0_f32, EG_LINE2),
+                );
+            }
+        } else if param == pid(P::LfoSync) {
+            paint_sync_actor(painter, zone, values, color);
+        } else if param == pid(P::LfoHz) {
+            paint_rate_actor(painter, zone, kind, values, color);
+        }
+    }
+
+    fn paint_sync_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        values: &[f32],
+        color: Color32,
+    ) {
+        let sync = daw_core::choice_at(&LfoSync::ALL, value(values, P::LfoSync));
+        let cy = zone.center().y;
+        let x0 = zone.left() + 8.1;
+        let x1 = zone.right() - 8.1;
+        if sync == LfoSync::Free {
+            for row in [cy - 6.0, cy + 6.0] {
+                let points: Vec<Pos2> = (0..=16)
+                    .map(|i| {
+                        let f = i as f32 / 16.0;
+                        Pos2::new(
+                            x0 + f * (x1 - x0),
+                            row + (f * std::f32::consts::TAU * 1.5).sin() * 3.0,
+                        )
+                    })
+                    .collect();
+                painter.add(egui::Shape::line(points, Stroke::new(2.0_f32, color)));
+            }
+            return;
+        }
+        let bars = match sync {
+            LfoSync::Bar => 1,
+            LfoSync::Bars2 => 2,
+            LfoSync::Bars4 => 4,
+            _ => 0,
+        };
+        if bars > 0 {
+            let width = (x1 - x0) / bars as f32;
+            for bar in 0..bars {
+                let bx = x0 + bar as f32 * width;
+                let rect = Rect::from_min_max(
+                    Pos2::new(bx + 1.0, cy - 18.0),
+                    Pos2::new(bx + width - 1.0, cy + 18.0),
+                );
+                painter.rect_stroke(
+                    rect,
+                    0.0,
+                    Stroke::new(1.5_f32, color),
+                    egui::StrokeKind::Inside,
+                );
+                for split in 1..4 {
+                    let x = bx + width * split as f32 / 4.0;
+                    painter.line_segment(
+                        [Pos2::new(x, cy - 10.0), Pos2::new(x, cy + 10.0)],
+                        Stroke::new(1.0_f32, color),
+                    );
+                }
+            }
+        } else {
+            let ticks = match sync {
+                LfoSync::L16 => 16,
+                LfoSync::L8 => 8,
+                LfoSync::L4 => 4,
+                LfoSync::L2 => 2,
+                _ => 1,
+            };
+            painter.line_segment(
+                [Pos2::new(x0, cy), Pos2::new(x1, cy)],
+                Stroke::new(1.0_f32, color),
+            );
+            for i in 0..ticks {
+                let x = if ticks == 1 {
+                    zone.center().x
+                } else {
+                    x0 + (x1 - x0) * i as f32 / (ticks - 1) as f32
+                };
+                let half = if i % 2 == 0 { 18.0 } else { 11.0 };
+                painter.line_segment(
+                    [Pos2::new(x, cy - half), Pos2::new(x, cy + half)],
+                    Stroke::new(2.0_f32, color),
+                );
+            }
+        }
+    }
+
+    fn paint_rate_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        kind: BuiltinEffectKind,
+        values: &[f32],
+        color: Color32,
+    ) {
+        let center = Pos2::new(zone.center().x, zone.center().y);
+        let radius = (zone.width() * 0.26).clamp(12.0, 20.0);
+        painter.circle_stroke(center, radius, Stroke::new(1.0_f32, EG_LINE2));
+        let normalized = normal(kind, values, P::LfoHz);
+        let angle = (-225.0_f32 + 270.0 * normalized).to_radians();
+        let direction = Vec2::new(angle.cos(), angle.sin());
+        painter.line_segment(
+            [center, center + direction * (radius - 3.0)],
+            Stroke::new(2.0_f32, color),
+        );
+        painter.circle_filled(center, 3.0, color);
+        for fraction in [0.0_f32, 0.5, 1.0] {
+            let a = (-225.0_f32 + 270.0 * fraction).to_radians();
+            let p = center + Vec2::new(a.cos(), a.sin()) * radius;
+            painter.circle_filled(p, 1.2, color);
+        }
+    }
+
+    fn paint_wet_actor(
+        painter: &egui::Painter,
+        zone: Rect,
+        kind: BuiltinEffectKind,
+        values: &[f32],
+        color: Color32,
+    ) {
+        let wet = normal(kind, values, P::Wet);
+        let x0 = zone.left() + 8.0;
+        let x1 = zone.right() - 8.0;
+        let rows = 5;
+        for row in 0..rows {
+            let y = zone.top() + 18.0
+                + (zone.height() - 36.0) * row as f32 / (rows - 1) as f32;
+            painter.line_segment(
+                [Pos2::new(x0, y), Pos2::new(x1, y)],
+                Stroke::new(1.0_f32, EG_LINE),
+            );
+            if wet > 0.02 {
+                painter.line_segment(
+                    [Pos2::new(x0, y), Pos2::new(x0 + (x1 - x0) * wet, y)],
+                    Stroke::new(2.0_f32, color),
+                );
+            }
+        }
+        let split = x0 + (x1 - x0) * wet;
+        painter.line_segment(
+            [Pos2::new(split, zone.top() + 12.0), Pos2::new(split, zone.bottom() - 12.0)],
+            Stroke::new(1.5_f32, color),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -708,12 +1658,38 @@ mod beat_fx_panel_tests {
         })
     }
 
-    fn click_text(
+    fn frame_at(
         ctx: &egui::Context,
         effect: &mut BuiltinEffect,
+        time: f64,
+        events: Vec<egui::Event>,
+        animation_time: f32,
+    ) -> (egui::FullOutput, bool) {
+        ctx.style_mut(|style| style.animation_time = animation_time);
+        let mut changed = false;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    changed = draw_beat_fx(ui, effect, 1, 0, 0.0, 48_000);
+                });
+            },
+        );
+        (output, changed)
+    }
+
+    fn click_text_at(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        time: f64,
         events_source: impl Fn(&egui::FullOutput) -> Pos2,
     ) -> (egui::FullOutput, bool) {
-        let (output, _) = panel_frame(ctx, effect, Vec::new());
+        let (output, _) = frame_at(ctx, effect, time, Vec::new(), 0.0);
         let pos = events_source(&output);
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -721,57 +1697,317 @@ mod beat_fx_panel_tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = panel_frame(
+        let _ = frame_at(
             ctx,
             effect,
+            time + 0.01,
             vec![egui::Event::PointerMoved(pos), button(true)],
+            0.0,
         );
-        panel_frame(
+        frame_at(
             ctx,
             effect,
+            time + 0.02,
             vec![egui::Event::PointerMoved(pos), button(false)],
+            0.0,
         )
     }
 
     #[test]
-    fn modulation_panels_expose_controls_and_their_keys_edit_the_saved_device() {
+    fn modulation_panels_use_pages_with_at_most_four_colour_wired_controls() {
         let ctx = eg_test_context();
 
         let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
         let (output, changed) = panel_frame(&ctx, &mut flanger, Vec::new());
         assert!(!changed);
-        for label in ["THRU ZERO", "SYNC", "RATE", "DEPTH", "DELAY", "FEEDBACK", "MIX"] {
+        for label in ["1 sweep", "2 motion", "depth", "delay", "feedback", "mix"] {
             assert!(has_text(&output, label), "flanger panel lacks {label}");
         }
+        let (_, _) = click_text_at(&ctx, &mut flanger, 1.0, |output| text_center(output, "2 motion"));
+        let (output, _) = frame_at(&ctx, &mut flanger, 2.0, Vec::new(), 0.0);
+        for label in ["sync", "rate", "through zero"] {
+            assert!(has_text(&output, label), "flanger motion page lacks {label}");
+        }
         assert!(!flanger.beat.flanger.through_zero);
-        let (_, changed) = click_text(&ctx, &mut flanger, |output| text_center(output, "THRU ZERO"));
-        assert!(changed, "clicking THRU ZERO reports an edit");
+        let (_, changed) = click_text_at(&ctx, &mut flanger, 3.0, |output| text_center(output, "through zero"));
+        assert!(changed, "clicking through zero reports an edit");
         assert!(flanger.beat.flanger.through_zero);
 
         let mut phaser = BuiltinEffect::new(BuiltinEffectKind::Phaser);
         let (output, changed) = panel_frame(&ctx, &mut phaser, Vec::new());
         assert!(!changed);
-        for label in [
-            "SYNC", "RATE", "DEPTH", "CENTRE", "FEEDBACK", "STAGES", "STEREO", "MIX",
-        ] {
-            assert!(has_text(&output, label), "phaser panel lacks {label}");
+        for label in ["1 notch", "2 motion", "depth", "centre", "stages", "feedback"] {
+            assert!(has_text(&output, label), "phaser notch page lacks {label}");
         }
+        let _ = phaser;
 
         let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        let ctx = eg_test_context();
         let (output, changed) = panel_frame(&ctx, &mut pan, Vec::new());
         assert!(!changed);
-        for label in [
-            "TREMOLO", "PAN", "SINE", "TRI", "SQR", "SAW", "SYNC", "RATE", "DEPTH", "PHASE",
-        ] {
-            assert!(has_text(&output, label), "auto pan panel lacks {label}");
+        for label in ["1 swing", "2 clock", "shape", "depth", "phase", "mode"] {
+            assert!(has_text(&output, label), "auto pan swing page lacks {label}");
         }
-        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Pan);
-        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "TREMOLO"));
-        assert!(changed, "clicking TREMOLO reports an edit");
-        assert_eq!(pan.beat.auto_pan.mode, daw_core::AutoPanMode::Tremolo);
-        let (_, changed) = click_text(&ctx, &mut pan, |output| text_center(output, "SAW"));
-        assert!(changed, "clicking SAW reports an edit");
-        assert_eq!(pan.beat.auto_pan.shape, daw_core::ModShape::Saw);
+        let (_, _) = click_text_at(&ctx, &mut pan, 1.0, |output| text_center(output, "2 clock"));
+        let (output, _) = frame_at(&ctx, &mut pan, 2.0, Vec::new(), 0.0);
+        for label in ["sync", "rate"] {
+            assert!(has_text(&output, label), "auto pan clock page lacks {label}");
+        }
+    }
+
+    fn stage_signature(
+        ctx: &egui::Context,
+        kind: BuiltinEffectKind,
+        values: &[f32],
+        page: usize,
+        enabled: bool,
+    ) -> (String, Vec<Color32>) {
+        let mut output_shapes = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360.0, 140.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let rect = Rect::from_min_size(Pos2::new(8.0, 8.0), Vec2::new(328.0, 108.0));
+                        modulation_face::paint_stage(
+                            ui.painter(),
+                            rect,
+                            kind,
+                            values,
+                            page,
+                            enabled,
+                            true,
+                            0.0,
+                        );
+                    });
+            },
+        );
+        output_shapes.extend(output.shapes);
+        fn collect(shape: &egui::epaint::Shape, out: &mut Vec<Color32>) {
+            match shape {
+                egui::epaint::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                egui::epaint::Shape::Path(path) => {
+                    if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                        out.push(color);
+                    }
+                }
+                egui::epaint::Shape::Circle(circle) => {
+                    out.push(circle.fill);
+                    out.push(circle.stroke.color);
+                }
+                egui::epaint::Shape::Rect(rect) => {
+                    out.push(rect.fill);
+                    out.push(rect.stroke.color);
+                }
+                egui::epaint::Shape::Text(text) => out.push(text.fallback_color),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut colors = Vec::new();
+        for shape in &output_shapes {
+            collect(&shape.shape, &mut colors);
+        }
+        (format!("{output_shapes:?}"), colors)
+    }
+
+    #[test]
+    fn modulation_stage_visuals_are_parameter_driven_and_colour_wired() {
+        let ctx = eg_test_context();
+        let palette = [EG_COBALT, EG_AMBER, EG_BONE, EG_EMBER];
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let pages = modulation_face::pages(kind);
+            assert_eq!(pages.len(), 2);
+            let mut seen = std::collections::BTreeSet::new();
+            for (page_index, page) in pages.iter().enumerate() {
+                assert!(
+                    !page.params.is_empty() && page.params.len() <= 4,
+                    "{kind:?} {} has {} controls",
+                    page.name,
+                    page.params.len()
+                );
+                for &param in page.params {
+                    assert!(seen.insert(param), "{kind:?} duplicates control {param}");
+                }
+                let effect = BuiltinEffect::new(kind);
+                let defaults = effect.param_values();
+                let (_, colors) = stage_signature(&ctx, kind, &defaults, page_index, true);
+                for (slot, &param) in page.params.iter().enumerate() {
+                    assert!(
+                        colors.contains(&palette[slot]),
+                        "{kind:?} page {} control {param} lacks its colour",
+                        page.name
+                    );
+                    let info = daw_core::params::effect_param_info(kind, param).unwrap();
+                    let mut before = effect.clone();
+                    let mut after = effect.clone();
+                    let alternative = if param == daw_core::EffectParam::ModPhase as u16 {
+                        180.0
+                    } else if info.taper == daw_core::params::ParamTaper::Stepped
+                        || (info.min == 0.0 && info.max == 1.0)
+                    {
+                        if defaults[usize::from(param)] >= (info.min + info.max) * 0.5 {
+                            info.min
+                        } else {
+                            info.max
+                        }
+                    } else if defaults[usize::from(param)] <= (info.min + info.max) * 0.5 {
+                        info.max
+                    } else {
+                        info.min
+                    };
+                    before.set_param_value(param, defaults[usize::from(param)]);
+                    after.set_param_value(param, alternative);
+                    let before_values = before.param_values();
+                    let after_values = after.param_values();
+                    assert_ne!(before_values[usize::from(param)], after_values[usize::from(param)]);
+                    let (before_sig, _) =
+                        stage_signature(&ctx, kind, &before_values, page_index, true);
+                    let (after_sig, _) = stage_signature(&ctx, kind, &after_values, page_index, true);
+                    assert_ne!(
+                        before_sig, after_sig,
+                        "{kind:?} page {} parameter {param} does not drive its actor",
+                        page.name
+                    );
+                }
+            }
+            let expected = match kind {
+                BuiltinEffectKind::Flanger => 7,
+                BuiltinEffectKind::Phaser => 8,
+                BuiltinEffectKind::AutoPan => 6,
+                _ => 0,
+            };
+            assert_eq!(seen.len(), expected, "{kind:?} pages must expose every control");
+        }
+    }
+
+    #[test]
+    fn modulation_face_reduced_motion_and_timeout_stop_idle_repaints() {
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let ctx = eg_test_context();
+            let mut effect = BuiltinEffect::new(kind);
+            for warm in 0..3 {
+                let _ = frame_at(&ctx, &mut effect, warm as f64 * 0.1, Vec::new(), 0.1);
+            }
+            let (animated, _) = frame_at(&ctx, &mut effect, 1.0, Vec::new(), 0.1);
+            let animated_delay =
+                animated.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            assert!(
+                !animated_delay.is_zero()
+                    && animated_delay <= std::time::Duration::from_millis(33),
+                "{kind:?} idle glint schedules a bounded 30 fps wake, got {animated_delay:?}"
+            );
+            let (timed_out, _) = frame_at(&ctx, &mut effect, 62.0, Vec::new(), 0.1);
+            assert_eq!(
+                timed_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                std::time::Duration::MAX,
+                "{kind:?} idle glint stops after 60 s without input"
+            );
+            assert!(
+                has_text(&timed_out, "■ still"),
+                "{kind:?} stopped face shows a still label"
+            );
+            let (reduced, _) = frame_at(&ctx, &mut effect, 63.0, Vec::new(), 0.0);
+            assert_eq!(
+                reduced.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                std::time::Duration::MAX,
+                "{kind:?} reduced motion removes idle repaint"
+            );
+            assert!(has_text(&reduced, "■ still"));
+
+            // Bypass also parks the drawing.
+            let _ = frame_at(&ctx, &mut effect, 64.0, Vec::new(), 0.1);
+            effect.enabled = false;
+            let (bypassed, _) = frame_at(&ctx, &mut effect, 65.0, Vec::new(), 0.1);
+            assert_eq!(
+                bypassed.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                std::time::Duration::MAX,
+                "{kind:?} bypassed face does not schedule idle wakes"
+            );
+            assert!(has_text(&bypassed, "bypassed"));
+        }
+    }
+
+    #[test]
+    fn modulation_face_stage_paint_budget_is_measured() {
+        use std::time::Instant;
+        let ctx = eg_test_context();
+        let mut worst = 0.0_f64;
+        for kind in [
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
+        ] {
+            let effect = BuiltinEffect::new(kind);
+            let values = effect.param_values();
+            for page in 0..2 {
+                let mut total = std::time::Duration::ZERO;
+                let frames = 60_u32;
+                for frame in 0..frames {
+                    let start = std::cell::Cell::new(std::time::Duration::ZERO);
+                    let _ = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Pos2::ZERO,
+                                Vec2::new(360.0, 140.0),
+                            )),
+                            time: Some(f64::from(frame) * 0.033),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default()
+                                .frame(egui::Frame::NONE)
+                                .show(ctx, |ui| {
+                                    let rect = Rect::from_min_size(
+                                        Pos2::new(8.0, 8.0),
+                                        Vec2::new(328.0, 108.0),
+                                    );
+                                    let begin = Instant::now();
+                                    modulation_face::paint_stage(
+                                        ui.painter(),
+                                        rect,
+                                        kind,
+                                        &values,
+                                        page,
+                                        true,
+                                        true,
+                                        0.0,
+                                    );
+                                    start.set(begin.elapsed());
+                                });
+                        },
+                    );
+                    total += start.get();
+                }
+                let average_us = total.as_secs_f64() * 1e6 / f64::from(frames);
+                eprintln!(
+                    "MODULATION_FACE_PAINT kind={kind:?} page={page} avg_us={average_us:.1}"
+                );
+                worst = worst.max(average_us);
+                assert!(
+                    average_us < 1000.0,
+                    "{kind:?} page {page} stage paint {average_us:.1} us exceeds 1 ms"
+                );
+            }
+        }
+        eprintln!("MODULATION_FACE_PAINT worst_avg_us={worst:.1}");
     }
 
     fn chain_frame(
@@ -792,7 +2028,7 @@ mod beat_fx_panel_tests {
     }
 
     #[test]
-    fn modulation_device_cards_click_through_and_mode_stays_live() {
+    fn modulation_device_cards_click_through_and_pages_stay_live() {
         let ctx = eg_test_context();
         let mut studio = Studio::with_sample_rate(48_000);
         let id = studio.project.tracks[0].id;
@@ -802,7 +2038,25 @@ mod beat_fx_panel_tests {
             BuiltinEffect::new(BuiltinEffectKind::AutoPan),
         ];
         let output = chain_frame(&ctx, &mut studio, Vec::new());
-        let pos = text_center(&output, "THRU ZERO");
+        let pos = text_center(&output, "2 motion");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), button(false)],
+        );
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let pos = text_center(&output, "through zero");
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -829,7 +2083,7 @@ mod beat_fx_panel_tests {
         );
         studio.fx_rebuild_pending = false;
         let output = chain_frame(&ctx, &mut studio, Vec::new());
-        let pos = text_center(&output, "TREMOLO");
+        let pos = text_center(&output, "2 clock");
         let button = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -846,14 +2100,189 @@ mod beat_fx_panel_tests {
             &mut studio,
             vec![egui::Event::PointerMoved(pos), button(false)],
         );
-        assert_eq!(
-            studio.project.tracks[0].effects[1].beat.auto_pan.mode,
-            daw_core::AutoPanMode::Tremolo
-        );
         assert!(
             !studio.fx_rebuild_pending,
-            "mode keys are live and never request a graph rebuild"
+            "changing pages never requests a graph rebuild"
         );
+    }
+
+    fn live_mod_graph(rate: u32, effect: &BuiltinEffect) -> daw_engine::AudioGraph {
+        use daw_engine::{GraphBuilder, NodeSpec, Source};
+        let mut builder = GraphBuilder::new(rate);
+        let mut node = NodeSpec::audio(
+            1,
+            Source::Tone {
+                frequency_hz: 220.0,
+                phase: 0.0,
+            },
+        );
+        node.effects = daw_engine::effects::EffectRack::prepare_with_tempo(
+            std::slice::from_ref(effect),
+            rate,
+            daw_engine::beat_effects::RackTempo::default(),
+        );
+        builder
+            .add_node(node)
+            .add_node(NodeSpec::master(9))
+            .route(1, 9, 1.0);
+        builder.build().unwrap()
+    }
+
+    fn assert_live_mod_transition(
+        rate: u32,
+        old_effect: &BuiltinEffect,
+        new_effect: &BuiltinEffect,
+        expected_latency: u64,
+    ) {
+        use daw_engine::{
+            EngineCommand, create_engine, engine::LIVE_SWAP_FADE_FRAMES,
+        };
+        const BLOCK: usize = 128;
+        const PRE_BLOCKS: usize = 24;
+        const POST_BLOCKS: usize = 96;
+        let old_graph = live_mod_graph(rate, old_effect);
+        let new_graph = live_mod_graph(rate, new_effect);
+        assert_eq!(
+            new_graph.node_output_latency(9),
+            Some(expected_latency),
+            "declared latency at {rate}"
+        );
+        let mut pending_swap = Some(new_graph);
+        let (mut controller, mut engine) = create_engine(old_graph);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut actual = Vec::new();
+        let mut buffer = [0.0_f32; BLOCK * 2];
+        let mut swap = None;
+        for block in 0..(PRE_BLOCKS + POST_BLOCKS) {
+            if block == PRE_BLOCKS {
+                swap = Some(actual.len());
+                let next = pending_swap.take().expect("one live swap");
+                assert!(controller.replace_graph_live(next, 1).is_ok());
+            }
+            engine.process_interleaved(&mut buffer, 2);
+            actual.extend(buffer.chunks_exact(2).map(|frame| frame[0]));
+        }
+        controller.collect_retired();
+        let swap = swap.unwrap();
+        let settled = swap + LIVE_SWAP_FADE_FRAMES as usize;
+        let mut reference = Vec::new();
+        let (mut ref_controller, mut ref_engine) = create_engine(live_mod_graph(rate, new_effect));
+        ref_controller.immediate(EngineCommand::Play).unwrap();
+        for _ in 0..(PRE_BLOCKS + POST_BLOCKS) {
+            ref_engine.process_interleaved(&mut buffer, 2);
+            reference.extend(buffer.chunks_exact(2).map(|frame| frame[0]));
+        }
+        let steady = (actual[swap - 2048..swap]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+            / 2048.0)
+            .sqrt();
+        assert!(steady > 0.02, "{rate}: audible tone before swap");
+        let mut min_rms = f32::INFINITY;
+        for start in (swap..settled).step_by(32) {
+            let end = (start + 64).min(actual.len());
+            let rms = (actual[start..end]
+                .iter()
+                .map(|sample| sample * sample)
+                .sum::<f32>()
+                / (end - start) as f32)
+                .sqrt();
+            min_rms = min_rms.min(rms);
+        }
+        assert!(
+            min_rms > steady * 0.35,
+            "live preset/A-B swap at {rate} dropped audio: min {min_rms}, steady {steady}"
+        );
+        let max_step = actual[swap - 256..settled + 256]
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_step < 0.05, "live swap at {rate} clicked: {max_step}");
+        let diff = actual[settled..]
+            .iter()
+            .zip(&reference[settled..])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff < 1e-5,
+            "live preset/A-B swap at {rate} lost history: diff {diff}"
+        );
+    }
+
+    fn modulation_studio(rate: u32) -> (Studio, u64, u64) {
+        let mut studio = Studio::with_sample_rate(rate);
+        studio.project.tracks.clear();
+        let mut track = Track::new(1, "Mod", TrackKind::Audio);
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        effect.beat.flanger.sync = daw_core::LfoSync::Free;
+        effect.beat.flanger.rate_hz = 0.8;
+        effect.beat.flanger.depth = 0.6;
+        effect.beat.flanger.delay_ms = 8.0;
+        effect.beat.flanger.feedback = 0.0;
+        effect.wet = 0.55;
+        let uid = effect.uid;
+        track.effects.push(effect);
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio.history = ProjectHistory::new(&studio.project);
+        (studio, 1, uid)
+    }
+
+    #[test]
+    fn through_zero_preset_and_ab_live_graph_transitions_preserve_history_at_48_and_96_khz() {
+        for rate in [48_000, 96_000] {
+            let reference = daw_engine::beat_effects::flanger_reference_frames(rate) as u64;
+
+            // Preset path through apply_device_preset: same structural
+            // latency change as the factory Through Zero preset.
+            let (mut studio, track, uid) = modulation_studio(rate);
+            let target = PresetTarget::Effect { track, uid };
+            let old_effect = studio.effect_chain(track).unwrap()[0].clone();
+            let mut new_effect = old_effect.clone();
+            new_effect.beat.flanger.through_zero = true;
+            let preset = daw_core::effect_preset(&new_effect, "Through Zero");
+            studio
+                .apply_device_preset(target, &preset)
+                .expect("preset applies");
+            assert!(studio.fx_rebuild_pending, "preset requests latency rebuild");
+            let applied = studio.effect_chain(track).unwrap()[0].clone();
+            assert_eq!(applied.uid, uid, "preset keeps device identity");
+            assert!(applied.beat.flanger.through_zero);
+            assert_live_mod_transition(rate, &old_effect, &applied, reference);
+            studio.fx_rebuild_pending = false;
+            let back = daw_core::effect_preset(&old_effect, "Normal");
+            studio.apply_device_preset(target, &back).unwrap();
+            assert!(studio.fx_rebuild_pending);
+            let restored = studio.effect_chain(track).unwrap()[0].clone();
+            assert_live_mod_transition(rate, &applied, &restored, 0);
+
+            // A/B path: switching sides changes structural mode and must
+            // keep the flanger's history through the live swap.
+            let (mut studio, track, uid) = modulation_studio(rate);
+            let target = PresetTarget::Effect { track, uid };
+            studio.switch_ab(target, daw_core::AbSide::B);
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            studio.effect_chain_mut(track).unwrap()[0]
+                .beat
+                .flanger
+                .through_zero = true;
+            studio.fx_rebuild_pending = false;
+            studio.switch_ab(target, daw_core::AbSide::A);
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert!(studio.fx_rebuild_pending);
+            let side_a = studio.effect_chain(track).unwrap()[0].clone();
+            assert!(!side_a.beat.flanger.through_zero);
+            studio.fx_rebuild_pending = false;
+            studio.switch_ab(target, daw_core::AbSide::B);
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert!(studio.fx_rebuild_pending);
+            let side_b = studio.effect_chain(track).unwrap()[0].clone();
+            assert!(side_b.beat.flanger.through_zero);
+            assert_eq!(side_b.uid, uid);
+            assert_live_mod_transition(rate, &side_a, &side_b, reference);
+            assert_live_mod_transition(rate, &side_b, &side_a, 0);
+        }
     }
 
     #[test]

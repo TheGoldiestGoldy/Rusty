@@ -52,6 +52,11 @@ enum RackEdit {
         param: u16,
         value: f32,
     },
+    EffectStructural {
+        uid: u64,
+        param: u16,
+        value: f32,
+    },
 }
 
 fn rack_chain_mut(rack: &mut DeviceRack, uid: u64) -> Result<&mut RackChain, &'static str> {
@@ -194,6 +199,20 @@ impl Studio {
                                 effect.set_param_value(param, value);
                             }
                         });
+                    }
+                    RackEdit::EffectStructural { uid, param, value } => {
+                        if rack.has_mapping(MacroTarget::Native { uid, param }) {
+                            return Err("the macro owns this parameter");
+                        }
+                        let mut found = false;
+                        rack.visit_audio_effects_mut(&mut |effect| {
+                            if effect.uid == uid {
+                                found = effect.set_param_value(param, value);
+                            }
+                        });
+                        if !found {
+                            return Err("the structural effect parameter is unavailable");
+                        }
                     }
                     RackEdit::AddChain
                     | RackEdit::Assign { .. }
@@ -610,6 +629,42 @@ fn rack_child_editor(
                     );
                 }
             });
+            // Structural device parameters (for example the flanger's
+            // through-zero reference delay) are not macro destinations and
+            // cannot be glided in the live bank; expose them as direct keys
+            // that request the normal structural rebuild.
+            ui.horizontal_wrapped(|ui| {
+                for info in daw_core::params::effect_param_infos(effect.kind) {
+                    if daw_engine::effects::supports_native_effect_automation(effect.kind, info.index) {
+                        continue;
+                    }
+                    let value = values[usize::from(info.index)];
+                    if info.unit == daw_core::params::ParamUnit::Boolean {
+                        let label = info.name.to_lowercase();
+                        let width = (14.0 + 7.0 * label.chars().count() as f32).max(64.0);
+                        if eg_key(
+                            ui,
+                            ("rack-structural", effect.uid, info.index),
+                            Vec2::new(width, 22.0),
+                            &label,
+                            value >= 0.5,
+                            EgKeyStyle::Toggle,
+                        )
+                        .help(
+                            &info.name.to_uppercase(),
+                            "structural: changes the reported latency and rebuilds the graph.",
+                        )
+                        .clicked()
+                        {
+                            *edit = Some(RackEdit::EffectStructural {
+                                uid: effect.uid,
+                                param: info.index,
+                                value: if value >= 0.5 { 0.0 } else { 1.0 },
+                            });
+                        }
+                    }
+                }
+            });
         });
 }
 
@@ -664,5 +719,190 @@ fn rack_mapping_editor(ui: &mut egui::Ui, rack: &DeviceRack, edit: &mut Option<R
                 })
             });
         }
+    }
+}
+
+
+#[cfg(test)]
+mod rack_structural_editor_tests {
+    use super::*;
+    use daw_core::device_rack::{DeviceRack, RackChain, RackDevice, RackKind};
+
+    trait RackDeviceBuiltin {
+        fn builtin(&self) -> Option<&BuiltinEffect>;
+    }
+    impl RackDeviceBuiltin for RackDevice {
+        fn builtin(&self) -> Option<&BuiltinEffect> {
+            match self {
+                RackDevice::Builtin(effect) => Some(effect),
+                _ => None,
+            }
+        }
+    }
+
+    fn text_center(output: &egui::FullOutput, label: &str) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing rack text {label:?}"))
+    }
+
+    fn has_text(output: &egui::FullOutput, label: &str) -> bool {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::epaint::Shape::Text(text) if text.galley.text() == label)
+        })
+    }
+
+    #[test]
+    fn rack_flanger_child_exposes_a_structural_through_zero_control() {
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut rack = DeviceRack {
+            uid: 1,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(2)],
+            macros: Default::default(),
+        };
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        flanger.uid = 3;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(flanger)));
+        let chain = &rack.chains[0];
+        let effect = chain.devices[0].builtin().unwrap();
+
+        let mut edit = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let pos = text_center(&output, "FLANGER");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(pos), button(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let _ = output;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(pos), button(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        assert!(
+            has_text(&output, "through zero"),
+            "rack child must expose the structural through-zero control"
+        );
+        let key_pos = text_center(&output, "through zero");
+        let button = |pressed| egui::Event::PointerButton {
+            pos: key_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(key_pos), button(true)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 520.0))),
+                events: vec![egui::Event::PointerMoved(key_pos), button(false)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, true, &mut edit);
+                });
+            },
+        );
+        match edit {
+            Some(RackEdit::EffectStructural { uid, param, value }) => {
+                assert_eq!(uid, 3);
+                assert_eq!(param, daw_core::EffectParam::FlangerThroughZero as u16);
+                assert_eq!(value, 1.0);
+            }
+            _ => panic!("clicking through zero must emit a structural edit"),
+        }
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        let mut track = Track::new(1, "Mod", TrackKind::Audio);
+        track.racks.push(rack);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![daw_core::TrackEffectRef::Rack(1)],
+            ..Default::default()
+        });
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio
+            .apply_rack_edit(
+                1,
+                1,
+                RackEdit::EffectStructural {
+                    uid: 3,
+                    param: daw_core::EffectParam::FlangerThroughZero as u16,
+                    value: 1.0,
+                },
+            )
+            .unwrap();
+        assert!(studio.fx_rebuild_pending, "structural rack edit rebuilds");
+        let effect = studio.project.tracks[0].racks[0]
+            .audio_effect(3)
+            .expect("rack flanger");
+        assert!(effect.beat.flanger.through_zero);
+        studio.compiled_graph_with_live(false).unwrap();
     }
 }

@@ -495,12 +495,13 @@ impl Flanger {
     }
 
     pub fn copy_state_from(&mut self, other: &Self) -> bool {
-        if self.left.len() != other.left.len()
-            || self.rate != other.rate
-            || self.through_zero != other.through_zero
-        {
+        if self.left.len() != other.left.len() || self.rate != other.rate {
             return false;
         }
+        // Both modes write the wet ring and the dry reference ring on every
+        // frame, so a live card, preset or A/B swap between normal and
+        // through-zero can carry the complete signal history across the
+        // graph crossfade instead of starting with an empty reference delay.
         self.left.copy_from_slice(&other.left);
         self.right.copy_from_slice(&other.right);
         self.dry_left.copy_from_slice(&other.dry_left);

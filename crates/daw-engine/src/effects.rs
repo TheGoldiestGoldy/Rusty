@@ -37,12 +37,7 @@ pub const KEY_SLOTS: usize = BUILTIN_KEY_SLOTS + PLUGIN_KEY_SLOTS;
 /// Parameters with a graph-local automation path. Used by the lane picker
 /// and schedule compiler so unsupported parameters stay inert on load.
 pub fn supports_native_effect_automation(kind: BuiltinEffectKind, param: u16) -> bool {
-    // Both change the unit's reported latency, so they rebuild the graph.
-    param != P::GateLookahead as u16
-        && param != P::FlangerThroughZero as u16
-        && daw_core::params::effect_params(kind)
-            .iter()
-            .any(|entry| entry.0 == param)
+    daw_core::params::effect_param_supports_automation(kind, param)
 }
 
 /// Glide time of a knob change (seconds).

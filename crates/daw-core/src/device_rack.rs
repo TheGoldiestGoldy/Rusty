@@ -473,7 +473,7 @@ impl DeviceRack {
     }
 
     pub fn has_target(&self, target: MacroTarget) -> bool {
-        use crate::params::{effect_param_info, instrument_param_info};
+        use crate::params::instrument_param_info;
         if let MacroTarget::Native { uid, param } = target
             && uid == self.uid
         {
@@ -495,7 +495,8 @@ impl DeviceRack {
                 })
                 || chain.devices.iter().any(|device| match (device, target) {
                     (RackDevice::Builtin(device), MacroTarget::Native { uid, param }) => {
-                        device.uid == uid && effect_param_info(device.kind, param).is_some()
+                        device.uid == uid
+                            && crate::params::effect_param_supports_automation(device.kind, param)
                     }
                     (RackDevice::Plugin(device), MacroTarget::Plugin { uid, .. }) => {
                         device.uid == uid
@@ -1260,6 +1261,58 @@ mod tests {
         rack.chains[0].devices.pop();
         rack.macros[0].mappings[0].target = MacroTarget::Native { uid: 9, param: 0 };
         assert!(rack.validate().is_err());
+    }
+
+    #[test]
+    fn rack_macro_validation_rejects_structural_effect_parameters() {
+        for (kind, param) in [
+            (
+                BuiltinEffectKind::Flanger,
+                crate::params::EffectParam::FlangerThroughZero,
+            ),
+            (
+                BuiltinEffectKind::Gate,
+                crate::params::EffectParam::GateLookahead,
+            ),
+        ] {
+            let mut rack = DeviceRack::new(1, 2, RackKind::Audio);
+            let mut device = BuiltinEffect::new(kind);
+            device.uid = 3;
+            rack.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(device)));
+            rack.macros[0].mappings.push(MacroMapping {
+                target: MacroTarget::Native {
+                    uid: 3,
+                    param: param as u16,
+                },
+                min: 0.0,
+                max: 1.0,
+            });
+            assert!(
+                rack.validate().is_err(),
+                "{kind:?} {param:?} must not be a macro destination"
+            );
+            assert!(!rack.has_target(MacroTarget::Native {
+                uid: 3,
+                param: param as u16,
+            }));
+        }
+        let mut rack = DeviceRack::new(1, 2, RackKind::Audio);
+        let mut device = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        device.uid = 3;
+        rack.chains[0]
+            .devices
+            .push(RackDevice::Builtin(Box::new(device)));
+        rack.macros[0].mappings.push(MacroMapping {
+            target: MacroTarget::Native {
+                uid: 3,
+                param: crate::params::EffectParam::FlangerDelay as u16,
+            },
+            min: 0.0,
+            max: 1.0,
+        });
+        rack.validate().unwrap();
     }
 
     #[test]

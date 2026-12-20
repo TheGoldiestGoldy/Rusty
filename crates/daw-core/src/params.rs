@@ -652,6 +652,15 @@ pub fn effect_param_info(kind: BuiltinEffectKind, index: u16) -> Option<EffectPa
     effect_param_infos(kind).find(|info| info.index == index)
 }
 
+/// Whether a built-in effect parameter has a graph-local automation path.
+/// Structural parameters that change latency or rebuild the graph are
+/// excluded here so lane pickers, macro validation and the engine agree.
+pub fn effect_param_supports_automation(kind: BuiltinEffectKind, index: u16) -> bool {
+    index != EffectParam::GateLookahead as u16
+        && index != EffectParam::FlangerThroughZero as u16
+        && effect_params(kind).iter().any(|entry| entry.0 == index)
+}
+
 pub fn rack_control_info(index: u16) -> Option<DeviceParamInfo> {
     const NAMES: [&str; crate::device_rack::MACRO_COUNT] = [
         "Macro 1", "Macro 2", "Macro 3", "Macro 4", "Macro 5", "Macro 6", "Macro 7", "Macro 8",
@@ -1348,7 +1357,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
     for effect in &track.effects {
         params.extend(
             effect_param_infos(effect.kind)
-                .filter(|info| info.index != EffectParam::GateLookahead as u16)
+                .filter(|info| effect_param_supports_automation(effect.kind, info.index))
                 .map(|info| ParamInfo {
                     id: id(effect.uid, info.index),
                     name: format!("{} {}", effect.kind.label(), info.name),
@@ -1634,6 +1643,32 @@ mod tests {
                 .iter()
                 .all(|p| p.min <= p.default && p.default <= p.max)
         );
+    }
+
+    #[test]
+    fn track_params_omit_structural_native_effect_parameters() {
+        let mut track = Track::new(9, "Mod", TrackKind::Audio);
+        track
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Flanger));
+        track
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Gate));
+        let listed: Vec<(u64, u16)> = track_params(&track)
+            .into_iter()
+            .map(|param| (param.id.device, param.id.index))
+            .collect();
+        let flanger = track.effects[0].uid;
+        let gate = track.effects[1].uid;
+        assert!(
+            !listed.contains(&(flanger, EffectParam::FlangerThroughZero as u16)),
+            "through-zero changes latency and is not automatable"
+        );
+        assert!(
+            !listed.contains(&(gate, EffectParam::GateLookahead as u16)),
+            "gate lookahead is structural and not automatable"
+        );
+        assert!(listed.contains(&(flanger, EffectParam::FlangerDelay as u16)));
     }
 
     #[test]
