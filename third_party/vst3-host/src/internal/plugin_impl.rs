@@ -199,6 +199,11 @@ pub struct PluginImpl {
     /// Counts ordinary (noteId = -1) note-ons by channel/pitch. Fixed-size so MIDI tracking
     /// never allocates on the device callback.
     ordinary_note_counts: [u16; MIDI_CHANNEL_COUNT * 128],
+    /// Number of active (non-zero) entries in `ordinary_note_counts`; each will need one
+    /// note-off event when a panic snapshots it.
+    live_ordinary_pitches: usize,
+    /// Number of active entries in `pending_release_counts`.
+    pending_ordinary_pitches: usize,
 
     // Controller-derived routing tables. Both are built outside process() and only read from
     // the callback; `restartComponent` merely records invalidation flags atomically.
@@ -1739,7 +1744,26 @@ pub(crate) fn snapshot_panic_releases(
     ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
     pending_release_notes: &mut Vec<(i32, i16, i16)>,
     pending_release_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
-) {
+) -> Result<()> {
+    // Every pending panic snapshot must remain no larger than the bounded event queue so a
+    // later empty queue can flush it. Refuse the merge without mutating live state if this
+    // request would exceed that cap; callers keep those notes in live tracking.
+    let mut ordinary_active_after = 0usize;
+    for (pending, live) in pending_release_counts
+        .iter()
+        .zip(ordinary_note_counts.iter())
+    {
+        if *pending != 0 || *live != 0 {
+            ordinary_active_after += 1;
+        }
+    }
+    let required = pending_release_notes
+        .len()
+        .saturating_add(active_notes.len())
+        .saturating_add(ordinary_active_after);
+    if required > MAX_QUEUED_EVENTS {
+        return Err(Error::InputQueueRejected);
+    }
     pending_release_notes.extend_from_slice(active_notes);
     active_notes.clear();
     for (pending, live) in pending_release_counts
@@ -1750,9 +1774,56 @@ pub(crate) fn snapshot_panic_releases(
         *live = 0;
     }
     *panic_pending = true;
+    Ok(())
 }
 
 impl PluginImpl {
+    /// Number of note-off events we would need to retain if every live note were panicked
+    /// now. Pending (`pending_release_*`) and live (`active_notes`/`ordinary_note_counts`)
+    /// obligations are counted together so repeated direct panic requests cannot grow a
+    /// snapshot past what the fixed event queue can ever admit. Conservative pitch overlap
+    /// only refuses slightly earlier, never past the cap.
+    fn release_obligations(&self) -> usize {
+        self.pending_release_notes
+            .len()
+            .saturating_add(self.active_notes.len())
+            .saturating_add(self.pending_ordinary_pitches)
+            .saturating_add(self.live_ordinary_pitches)
+    }
+
+    fn pending_ordinary_pitches(counts: &[u16; MIDI_CHANNEL_COUNT * 128]) -> usize {
+        counts.iter().filter(|&&count| count != 0).count()
+    }
+
+    fn snapshot_current_panic(&mut self) -> Result<()> {
+        snapshot_panic_releases(
+            &mut self.panic_pending,
+            &mut self.active_notes,
+            &mut self.ordinary_note_counts,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
+        )?;
+        self.live_ordinary_pitches = 0;
+        self.pending_ordinary_pitches = Self::pending_ordinary_pitches(&self.pending_release_counts);
+        Ok(())
+    }
+
+    fn flush_pending_panic(&mut self) -> Result<()> {
+        if !self.panic_pending {
+            return Ok(());
+        }
+        let result = flush_pending_panic_releases(
+            &mut self.panic_pending,
+            &self.input_events,
+            &mut self.pending_release_notes,
+            &mut self.pending_release_counts,
+        );
+        // Partial progress of the rare unexpected-rejection path clears some ordinary counts;
+        // keep the admission counter exact on both success and failure.
+        self.pending_ordinary_pitches = Self::pending_ordinary_pitches(&self.pending_release_counts);
+        result
+    }
+
     fn ensure_control_thread(&self, operation: &str) -> Result<()> {
         if thread::current().id() == self.control_thread {
             Ok(())
@@ -2366,6 +2437,8 @@ impl PluginImpl {
                 pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
                 pending_release_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
+                live_ordinary_pitches: 0,
+                pending_ordinary_pitches: 0,
                 midi_mapping_cache: MidiMappingCache::default(),
                 program_change_cache: Vec::new(),
                 dirty_caches: DirtyCaches::default(),
@@ -2737,8 +2810,19 @@ impl PluginImpl {
                 process_context: std::mem::zeroed(),
                 process_context_requirements: self.process_context_requirements,
                 transport_tempo: self.tempo,
-                input_param_changes: ComWrapper::new(ParameterChanges::default()),
-                output_param_changes: ComWrapper::new(ParameterChanges::default()),
+                // Preallocate bounded queue/point storage on the control thread so mapping a
+                // MIDI panic (including all 48 mapped panic controllers) or a full block of
+                // host/editor parameter changes never allocates inside process(). The input
+                // bound covers the pending queue plus editor feedback; the output bound matches
+                // the bounded feedback queue.
+                input_param_changes: ComWrapper::new(ParameterChanges::with_capacity(
+                    MAX_PENDING_PARAM_CHANGES.saturating_add(MAX_EDITOR_FEEDBACK),
+                    MAX_PENDING_PARAM_CHANGES.saturating_add(MAX_EDITOR_FEEDBACK),
+                )),
+                output_param_changes: ComWrapper::new(ParameterChanges::with_capacity(
+                    MAX_OUTPUT_PARAMETER_FEEDBACK,
+                    MAX_OUTPUT_PARAMETER_FEEDBACK,
+                )),
             });
 
             // Initialize process context
@@ -3231,12 +3315,7 @@ impl PluginImpl {
         // Retry a deferred panic release set at most once per block. Admission and failure are
         // allocation-free here: when the queue is still too small the release set stays pending
         // for the next block, with no formatting or logging under the audio callback/mutex.
-        let _ = flush_pending_panic_releases(
-            &mut self.panic_pending,
-            &self.input_events,
-            &mut self.pending_release_notes,
-            &mut self.pending_release_counts,
-        );
+        let _ = self.flush_pending_panic();
 
         let _denormal = crate::internal::denormal::DenormalGuard::new();
         let total = buffers.frame_count(self.block_size);
@@ -3260,12 +3339,10 @@ impl PluginInternal for PluginImpl {
         self.input_events.remaining_capacity()
     }
     fn flush_pending_midi_panic(&mut self) -> Result<()> {
-        flush_pending_panic_releases(
-            &mut self.panic_pending,
-            &self.input_events,
-            &mut self.pending_release_notes,
-            &mut self.pending_release_counts,
-        )
+        self.flush_pending_panic()
+    }
+    fn midi_panic_pending(&self) -> bool {
+        self.panic_pending
     }
     fn midi_controller_assignments(
         &self,
@@ -3781,6 +3858,15 @@ impl PluginInternal for PluginImpl {
                     } else {
                         self.ordinary_note_counts[index].saturating_add(1)
                     };
+                    // Only a newly active channel/pitch adds a release event to a future panic
+                    // snapshot. Refuse it up front once the bounded admission budget is full so
+                    // accepted notes always remain releasable without dropping or reallocating.
+                    if !released
+                        && self.ordinary_note_counts[index] == 0
+                        && self.release_obligations() >= MAX_QUEUED_EVENTS
+                    {
+                        return Err(Error::InputQueueRejected);
+                    }
                     note_count_update = Some((index, next));
                 }
                 MidiEvent::NoteOff {
@@ -3878,7 +3964,14 @@ impl PluginInternal for PluginImpl {
                 return Err(Error::InputQueueRejected);
             }
             if let Some((index, count)) = note_count_update {
+                let was_active = self.ordinary_note_counts[index] != 0;
+                let is_active = count != 0;
                 self.ordinary_note_counts[index] = count;
+                if !was_active && is_active {
+                    self.live_ordinary_pitches = self.live_ordinary_pitches.saturating_add(1);
+                } else if was_active && !is_active {
+                    self.live_ordinary_pitches = self.live_ordinary_pitches.saturating_sub(1);
+                }
             }
         }
         Ok(())
@@ -4269,6 +4362,13 @@ impl PluginInternal for PluginImpl {
         velocity: u8,
         sample_offset: i32,
     ) -> Result<crate::midi::NoteId> {
+        // A per-voice note adds one exact-id release to any future panic snapshot. Reject it
+        // before queueing its note-on when the bounded panic-release budget is already full,
+        // even if the tracker would evict an older voice: keeping the old exact-id release is
+        // preferable to replacing it while total outstanding releases are at the cap.
+        if self.release_obligations() >= MAX_QUEUED_EVENTS {
+            return Err(Error::InputQueueRejected);
+        }
         let id = self.next_note_id;
         self.next_note_id = self.next_note_id.wrapping_add(1).max(1);
         unsafe {
@@ -4842,16 +4942,15 @@ impl PluginInternal for PluginImpl {
     fn midi_panic(&mut self) -> Result<()> {
         // Snapshot the notes active at this request before attempting admission. If the event
         // queue is full, later note-ons stay in the live trackers and are excluded from the retry.
-        snapshot_panic_releases(
-            &mut self.panic_pending,
-            &mut self.active_notes,
-            &mut self.ordinary_note_counts,
-            &mut self.pending_release_notes,
-            &mut self.pending_release_counts,
-        );
-        // The failure carries only counters, so returning it from the audio callback allocates
-        // nothing; normal callers still receive the descriptive Display message.
-        let note_releases = self.flush_pending_midi_panic();
+        // A request that would push the bounded pending snapshot past the queue cap is refused
+        // without mutating live tracking, while an already-pending snapshot is still retried.
+        let note_releases = match self.snapshot_current_panic() {
+            Ok(()) => self.flush_pending_panic(),
+            Err(error) => {
+                let _ = self.flush_pending_panic();
+                Err(error)
+            }
+        };
 
         // Also route the standard panic controllers through IMidiMapping for plugins that
         // explicitly expose them as parameters. Never place legacy-MIDI-out events on input.
@@ -6562,7 +6661,8 @@ mod panic_queue_tests {
             &mut ordinary_note_counts,
             &mut pending_release_notes,
             &mut pending_release_counts,
-        );
+        )
+        .unwrap();
         assert!(active_notes.is_empty());
         assert_eq!(ordinary_note_counts[2 * 128 + 62], 0);
         assert_eq!(pending_release_notes, vec![(7, 0, 60)]);
@@ -6728,5 +6828,494 @@ mod panic_queue_tests {
             pending_parameter_changes.report_dropped_on_control_thread();
         });
         assert_eq!(records, 1);
+    }
+}
+
+#[cfg(test)]
+mod real_processor_tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vst3::{Class, ComRef};
+
+    struct TestModule;
+
+    impl VstModule for TestModule {
+        fn get_factory(&self) -> Result<*mut vst3::Steinberg::IPluginFactory> {
+            Err(Error::Other("test module".into()))
+        }
+
+        fn path(&self) -> &Path {
+            Path::new("/tmp/test-vst3-host-module")
+        }
+    }
+
+    struct TestComponent;
+
+    impl Class for TestComponent {
+        type Interfaces = (IComponent,);
+    }
+
+    impl IPluginBaseTrait for TestComponent {
+        unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+            kResultOk
+        }
+        unsafe fn terminate(&self) -> tresult {
+            kResultOk
+        }
+    }
+
+    impl IComponentTrait for TestComponent {
+        unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+            kResultFalse
+        }
+        unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusCount(&self, _media_type: MediaType, _dir: BusDirection) -> i32 {
+            0
+        }
+        unsafe fn getBusInfo(
+            &self,
+            _media_type: MediaType,
+            _dir: BusDirection,
+            _index: i32,
+            _bus: *mut BusInfo,
+        ) -> tresult {
+            kInvalidArgument
+        }
+        unsafe fn getRoutingInfo(
+            &self,
+            _in_info: *mut RoutingInfo,
+            _out_info: *mut RoutingInfo,
+        ) -> tresult {
+            kNotImplemented
+        }
+        unsafe fn activateBus(
+            &self,
+            _media_type: MediaType,
+            _dir: BusDirection,
+            _index: i32,
+            _state: TBool,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn setActive(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+            kResultOk
+        }
+        unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+            kNotImplemented
+        }
+    }
+
+    #[derive(Default)]
+    struct Observation {
+        param_queues: AtomicUsize,
+        param_points: AtomicUsize,
+        event_count: AtomicUsize,
+        output_queues: AtomicUsize,
+        output_points: AtomicUsize,
+    }
+
+    struct TestProcessor {
+        observation: Arc<Observation>,
+        emit_output: bool,
+    }
+
+    impl Class for TestProcessor {
+        type Interfaces = (IAudioProcessor,);
+    }
+
+    impl IAudioProcessorTrait for TestProcessor {
+        unsafe fn setBusArrangements(
+            &self,
+            _inputs: *mut SpeakerArrangement,
+            _num_ins: i32,
+            _outputs: *mut SpeakerArrangement,
+            _num_outs: i32,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn getBusArrangement(
+            &self,
+            _dir: BusDirection,
+            _index: i32,
+            _arr: *mut SpeakerArrangement,
+        ) -> tresult {
+            kResultOk
+        }
+        unsafe fn canProcessSampleSize(&self, _symbolic_sample_size: i32) -> tresult {
+            kResultOk
+        }
+        unsafe fn getLatencySamples(&self) -> u32 {
+            0
+        }
+        unsafe fn getTailSamples(&self) -> u32 {
+            0
+        }
+        unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+            kResultOk
+        }
+        unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+            kResultOk
+        }
+        unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+            let data = &*data;
+            let mut queues = 0usize;
+            let mut points = 0usize;
+            if let Some(changes) = ComRef::from_raw(data.inputParameterChanges) {
+                queues = changes.getParameterCount().max(0) as usize;
+                for index in 0..queues {
+                    if let Some(queue) = ComRef::from_raw(changes.getParameterData(index as i32)) {
+                        points += queue.getPointCount().max(0) as usize;
+                    }
+                }
+            }
+            let events = ComRef::from_raw(data.inputEvents)
+                .map(|events| events.getEventCount().max(0) as usize)
+                .unwrap_or(0);
+            self.observation
+                .param_queues
+                .store(queues, Ordering::Relaxed);
+            self.observation
+                .param_points
+                .store(points, Ordering::Relaxed);
+            self.observation
+                .event_count
+                .store(events, Ordering::Relaxed);
+
+            let mut output_queues = 0usize;
+            let mut output_points = 0usize;
+            if self.emit_output {
+                if let Some(changes) = ComRef::from_raw(data.outputParameterChanges) {
+                    let id = 7u32;
+                    let mut queue_index = -1;
+                    let raw = changes.addParameterData(&id as *const u32, &mut queue_index as *mut i32);
+                    if !raw.is_null() {
+                        if let Some(queue) = ComRef::from_raw(raw) {
+                            for offset in 0..3 {
+                                let mut point_index = -1;
+                                let _ = queue.addPoint(
+                                    offset,
+                                    0.25,
+                                    &mut point_index as *mut i32,
+                                );
+                            }
+                            output_points += queue.getPointCount().max(0) as usize;
+                            output_queues += 1;
+                        }
+                    }
+                }
+            }
+            self.observation
+                .output_queues
+                .store(output_queues, Ordering::Relaxed);
+            self.observation
+                .output_points
+                .store(output_points, Ordering::Relaxed);
+            kResultOk
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestMapping {
+        None,
+        Distinct,
+        Same(u32),
+    }
+
+    type ParameterLog = Arc<Mutex<Vec<(u32, f64)>>>;
+
+    fn test_plugin_impl(
+        mapping: TestMapping,
+        emit_output: bool,
+    ) -> (PluginImpl, Arc<Observation>, ParameterLog) {
+        let component_wrapper = ComWrapper::new(TestComponent);
+        let component = component_wrapper
+            .to_com_ptr::<IComponent>()
+            .expect("component pointer");
+        let observation = Arc::new(Observation::default());
+        let processor_wrapper = ComWrapper::new(TestProcessor {
+            observation: Arc::clone(&observation),
+            emit_output,
+        });
+        let processor = processor_wrapper
+            .to_com_ptr::<IAudioProcessor>()
+            .expect("processor pointer");
+        let parameter_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
+        let component_handler =
+            Some(ComWrapper::new(ComponentHandler::new(parameter_changes.clone())));
+        let gui_param_changes = Arc::new(Mutex::new(Vec::with_capacity(MAX_EDITOR_FEEDBACK)));
+        let editor_resize = Arc::new(Mutex::new(None));
+        #[cfg(target_os = "linux")]
+        let run_loop = Arc::new(Mutex::new(RunLoopRegistry::new()));
+        #[cfg(target_os = "linux")]
+        let plug_frame = create_host_plug_frame(editor_resize.clone(), run_loop.clone());
+        #[cfg(not(target_os = "linux"))]
+        let plug_frame = create_host_plug_frame(editor_resize.clone());
+
+        let mut midi_mapping_cache = MidiMappingCache::default();
+        if !matches!(mapping, TestMapping::None) {
+            midi_mapping_cache.buses = 1;
+            midi_mapping_cache.assignments =
+                vec![None; MIDI_CHANNEL_COUNT * MIDI_CONTROLLER_COUNT];
+            midi_mapping_cache.mapped = Vec::with_capacity(16 * 3);
+            for channel_index in 0..16u8 {
+                let channel = MidiChannel::from_index(channel_index).expect("MIDI channel");
+                for (slot, controller) in [123u16, 120, 121].into_iter().enumerate() {
+                    let parameter_id = match mapping {
+                        TestMapping::Distinct => {
+                            u32::from(channel_index) * 3 + slot as u32 + 100
+                        }
+                        TestMapping::Same(id) => id,
+                        TestMapping::None => unreachable!(),
+                    };
+                    midi_mapping_cache
+                        .mapped
+                        .push(crate::midi::MidiControllerAssignment {
+                            bus: 0,
+                            channel,
+                            controller: crate::midi::MidiController::Midi1(controller),
+                            parameter_id,
+                        });
+                }
+            }
+        }
+
+        let mut plugin = PluginImpl {
+            component,
+            processor,
+            controller: None,
+            single_component: false,
+            info: PluginInfo {
+                path: std::path::PathBuf::from("/tmp/test-plugin.vst3"),
+                name: "Test".into(),
+                vendor: "Test".into(),
+                version: "1".into(),
+                category: String::new(),
+                uid: "0123456789ABCDEF0123456789ABCDEF".into(),
+                audio_inputs: 0,
+                audio_outputs: 0,
+                has_midi_input: true,
+                has_midi_output: false,
+                has_gui: false,
+            },
+            compatibility: Vec::new(),
+            position: Default::default(),
+            continuous_samples: 0,
+            latency: 0,
+            tail: 0,
+            is_active: true,
+            is_processing: true,
+            sample_rate: 48_000.0,
+            block_size: 64,
+            applied_setup: None,
+            tempo: 120.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            playing: true,
+            process_mode: crate::plugin::ProcessMode::Realtime,
+            process_context_requirements: None,
+            prefetchable_support: None,
+            sample_size: ProcessingSampleSize::F32,
+            bus_activation: BusActivationState::default(),
+            next_note_id: 1,
+            active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
+            panic_pending: false,
+            pending_release_notes: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            pending_release_counts: [0; MIDI_CHANNEL_COUNT * 128],
+            ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
+            live_ordinary_pitches: 0,
+            pending_ordinary_pitches: 0,
+            midi_mapping_cache,
+            program_change_cache: Vec::new(),
+            dirty_caches: DirtyCaches::default(),
+            live_controllers: ArrayQueue::new(256),
+            unit_cache: Mutex::new(None),
+            process_data: None,
+            component_handler,
+            connection: None,
+            pending_param_changes: PendingParameterChanges::new(),
+            gui_param_changes_for_host: gui_param_changes,
+            output_param_feedback: Arc::new(ArrayQueue::new(MAX_OUTPUT_PARAMETER_FEEDBACK)),
+            deferred_controller_sync: Arc::new(ArrayQueue::new(MAX_DEFERRED_CONTROLLER_SYNC)),
+            input_events: create_event_list(),
+            output_events: create_event_list(),
+            chunk_events: Vec::with_capacity(MAX_QUEUED_EVENTS),
+            output_events_owned: Arc::new(ArrayQueue::new(MAX_OUTPUT_MIDI)),
+            editor: EditorState {
+                plugin_view: None,
+                editor_scale_factor: 1.0,
+                plug_frame,
+                editor_resize,
+                #[cfg(target_os = "linux")]
+                run_loop,
+            },
+            _module: Box::new(TestModule),
+            _host_app: create_host_application(),
+            control_thread: thread::current().id(),
+        };
+        plugin
+            .create_process_data()
+            .expect("real process data initialization");
+        (plugin, observation, parameter_changes)
+    }
+
+    fn filler_event() -> PluginEvent {
+        PluginEvent {
+            bus_index: 0,
+            sample_offset: 0,
+            ppq_position: 0.0,
+            flags: 0,
+            data: crate::midi::PluginEventData::NoteOn {
+                channel: 0,
+                pitch: 1,
+                tuning: 0.0,
+                velocity: 1.0,
+                length: 0,
+                note_id: -1,
+            },
+        }
+    }
+
+    #[test]
+    fn repeated_direct_panics_are_bounded_noalloc_and_drain_exact_ids() {
+        let (mut plugin, _obs, _param_changes) = test_plugin_impl(TestMapping::None, false);
+        let mut expected = Vec::with_capacity(4 * 1024);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                for round in 0..4usize {
+                    for voice in 0..1024usize {
+                        let channel_index = ((round * 4 + voice) % 16) as u8;
+                        let channel = MidiChannel::from_index(channel_index).expect("channel");
+                        let pitch = ((voice / 16) % 128) as u8;
+                        let id = plugin
+                            .note_on(channel, pitch, 100, 0)
+                            .expect("note-on admitted within panic budget");
+                        expected.push((id.raw(), channel_index as i16, pitch as i16));
+                    }
+                    // Fill the event list completely so the panic snapshot cannot flush yet.
+                    while plugin.input_events.remaining_capacity() > 0 {
+                        assert!(plugin.input_events.add_event(filler_event()));
+                    }
+                    let error = plugin.midi_panic().expect_err("queue full defers panic");
+                    assert!(matches!(error, Error::MidiPanicPending { .. }));
+                    assert_eq!(plugin.pending_release_notes.len(), (round + 1) * 1024);
+                    plugin.input_events.clear();
+                }
+                assert_eq!(plugin.pending_release_notes.len(), MAX_QUEUED_EVENTS);
+                // Further note-ons are refused at admission rather than extending pending
+                // state past the fixed queue capacity (or allocating).
+                assert!(matches!(
+                    plugin.note_on(MidiChannel::Ch1, 60, 100, 0),
+                    Err(Error::InputQueueRejected)
+                ));
+                assert_eq!(plugin.pending_release_notes.len(), MAX_QUEUED_EVENTS);
+                assert_eq!(expected.len(), MAX_QUEUED_EVENTS);
+
+                // Subsequent empty drain admits the complete bounded snapshot exactly once.
+                plugin
+                    .flush_pending_midi_panic()
+                    .expect("fixed snapshot fits an empty queue");
+                assert!(!plugin.panic_pending);
+                assert!(plugin.pending_release_notes.is_empty());
+                assert!(plugin
+                    .pending_release_counts
+                    .iter()
+                    .all(|&count| count == 0));
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+
+        let mut staged = Vec::new();
+        plugin.input_events.drain_each(|event| staged.push(event));
+        assert_eq!(staged.len(), MAX_QUEUED_EVENTS);
+        for (event, (expected_id, expected_channel, expected_pitch)) in
+            staged.iter().zip(expected)
+        {
+            match &event.data {
+                crate::midi::PluginEventData::NoteOff {
+                    note_id,
+                    channel,
+                    pitch,
+                    ..
+                } => {
+                    assert_eq!(
+                        (*note_id, *channel, *pitch),
+                        (expected_id, expected_channel, expected_pitch)
+                    );
+                }
+                other => panic!("expected exact-id note-off, got {other:?}"),
+            }
+        }
+        // A second retry must not duplicate releases.
+        plugin
+            .flush_pending_midi_panic()
+            .expect("no pending snapshot remains");
+        assert!(plugin.input_events.is_empty());
+    }
+
+    #[test]
+    fn real_process_path_mapped_panic_parameters_and_staging_are_noalloc_and_silent() {
+        for mapping in [TestMapping::Distinct, TestMapping::Same(7)] {
+            let (mut plugin, observation, _param_changes) =
+                test_plugin_impl(mapping, false);
+            let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+            let ((), logs) = crate::test_log::capture(|| {
+                let ((), counts) = crate::test_alloc::measure(|| {
+                    plugin
+                        .send_midi_event_at(
+                            MidiEvent::NoteOn {
+                                channel: MidiChannel::Ch1,
+                                note: 60,
+                                velocity: 100,
+                            },
+                            0,
+                        )
+                        .expect("note-on queues in real staging");
+                    plugin.midi_panic().expect("mapped panic queues controllers");
+                    plugin.process(&mut buffers).expect("real process_chunk path");
+                });
+                assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+            });
+            assert_eq!(logs, 0);
+            let (expected_queues, expected_points) = match mapping {
+                TestMapping::Distinct => (48, 48),
+                TestMapping::Same(_) => (1, 48),
+                TestMapping::None => (0, 0),
+            };
+            assert_eq!(
+                observation.param_queues.load(Ordering::Relaxed),
+                expected_queues
+            );
+            assert_eq!(
+                observation.param_points.load(Ordering::Relaxed),
+                expected_points
+            );
+            assert_eq!(
+                observation.event_count.load(Ordering::Relaxed),
+                2,
+                "staged note-on + panic note-off reached the processor"
+            );
+        }
+    }
+
+    #[test]
+    fn real_process_path_output_parameter_com_staging_is_noalloc_and_silent() {
+        let (mut plugin, observation, _param_changes) = test_plugin_impl(TestMapping::None, true);
+        let mut buffers = AudioBuffers::new(0, 0, 64, 48_000.0);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                plugin.process(&mut buffers).expect("real process_chunk path");
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        assert_eq!(observation.output_queues.load(Ordering::Relaxed), 1);
+        assert_eq!(observation.output_points.load(Ordering::Relaxed), 3);
     }
 }

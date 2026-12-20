@@ -1082,9 +1082,20 @@ pub(crate) trait PluginInternal: Send {
     /// Enqueue note releases retained from a previously deferred MIDI panic before newer
     /// control events are queued for the next block.
     ///
-    /// Allocation-free; an admission failure leaves the snapshot pending for another block.
+    /// Allocation-free for in-process plugins; an admission failure leaves the snapshot pending
+    /// for another block. Isolated plugins implement the command over IPC for direct callers.
     fn flush_pending_midi_panic(&mut self) -> Result<()> {
         Ok(())
+    }
+    /// Callback-path flush gate. In-process plugins attempt the allocation-free flush; isolated
+    /// plugins answer from local pending state without a synchronous helper round trip so the
+    /// next Process command performs the retry and reports whether it remains pending.
+    fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
+        self.flush_pending_midi_panic()
+    }
+    /// Whether a deferred MIDI panic snapshot is still retained for the processor to retry.
+    fn midi_panic_pending(&self) -> bool {
+        false
     }
     /// Start a note and return a per-voice [`NoteId`] for targeting note-expression. Default:
     /// unsupported, for implementations that don't support per-note expression.
@@ -2504,16 +2515,39 @@ impl Plugin {
     /// Try to enqueue note releases retained from a previously deferred MIDI panic before newer
     /// control events are queued for the next block.
     ///
-    /// Playback callbacks call this at the start of every block so a deferred panic's snapshot is
-    /// admitted ahead of younger commands rather than starved by a saturated control stream. The
-    /// operation is allocation-free; if the queue still cannot fit the snapshot it returns
+    /// Direct callers can use this to try admission immediately; playback callbacks use a
+    /// priority gate so a deferred panic's snapshot is admitted ahead of younger commands rather
+    /// than starved by a saturated control stream. For in-process plugins that gate performs the
+    /// allocation-free admission check; for isolated plugins it reads local pending state and
+    /// lets the next `Process` command retry and report status without an extra synchronous IPC
+    /// round trip. If the queue still cannot fit the snapshot, it returns
     /// [`Error::MidiPanicPending`] (or [`Error::InputQueueRejected`]) and leaves the releases
-    /// pending for another block. Direct callers outside the callback can inspect that error.
+    /// pending for another block.
     pub fn flush_pending_midi_panic(&mut self) -> Result<()> {
         self.internal
             .as_mut()
             .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
             .flush_pending_midi_panic()
+    }
+
+    /// Callback-path gate: in-process plugins try the allocation-free flush now; isolated
+    /// plugins report local pending state without a helper round trip (their next Process
+    /// command retries the snapshot and returns its status).
+    pub(crate) fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
+        self.internal
+            .as_mut()
+            .ok_or_else(|| Error::Other("Plugin not initialized".to_string()))?
+            .flush_pending_midi_panic_for_callback()
+    }
+
+    /// Whether the processor still retains a deferred MIDI panic release snapshot.
+    ///
+    /// Isolated helpers also report this after each Process response so the host can leave
+    /// younger controls queued without an extra synchronous pre-flush IPC call.
+    pub fn has_pending_midi_panic(&self) -> bool {
+        self.internal
+            .as_ref()
+            .is_some_and(|internal| internal.midi_panic_pending())
     }
 
     /// Drain the parameter values that changed behind the host's back, as

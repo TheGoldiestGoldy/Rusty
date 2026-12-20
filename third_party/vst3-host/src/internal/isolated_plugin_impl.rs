@@ -213,9 +213,10 @@ fn classify_ipc_error(message: &str) -> Error {
 }
 
 impl IsolatedPluginImpl {
-    /// Expect a `Success` response, mapping anything else to an error.
-    fn expect_success(&self, command: HostCommand, what: &str) -> Result<()> {
-        match self.send_command(command)? {
+    /// Map a command response to `Result`, preserving the typed allocation-free queue errors
+    /// across the JSON isolation boundary instead of flattening them into generic strings.
+    fn map_success(response: HostResponse, what: &str) -> Result<()> {
+        match response {
             HostResponse::Success { .. } => Ok(()),
             HostResponse::Error { message } => Err(Error::Other(format!("{what}: {message}"))),
             HostResponse::MidiPanicPending {
@@ -228,6 +229,16 @@ impl IsolatedPluginImpl {
             HostResponse::InputQueueRejected => Err(Error::InputQueueRejected),
             _ => Err(Error::Other(format!("{what}: unexpected response"))),
         }
+    }
+
+    /// Expect a `Success` response, mapping anything else to an error.
+    fn expect_success(&self, command: HostCommand, what: &str) -> Result<()> {
+        Self::map_success(self.send_command(command)?, what)
+    }
+
+    /// Expect success on an audio/callback path: never auto-recover, log, or sleep inline.
+    fn expect_success_once(&self, command: HostCommand, what: &str) -> Result<()> {
+        Self::map_success(self.send_command_once(command)?, what)
     }
 
     /// Run a poll command whose `PluginInternal` signature has no way to report failure.
@@ -269,6 +280,18 @@ impl IsolatedPluginImpl {
                 None
             }
         }
+    }
+
+    /// Best-effort feedback poll from the audio callback: no inline recovery and no logging.
+    /// The dead helper stays latched for the next fallible control command.
+    fn poll_audio<T>(
+        &self,
+        command: HostCommand,
+        extract: impl FnOnce(HostResponse) -> Option<T>,
+    ) -> Option<T> {
+        self.send_command_once(command)
+            .ok()
+            .and_then(extract)
     }
 }
 
@@ -323,7 +346,7 @@ impl PluginInternal for IsolatedPluginImpl {
         }
     }
     fn send_live_midi_event(&mut self, event: crate::midi::MidiEvent) -> Result<()> {
-        self.expect_success(
+        self.expect_success_once(
             HostCommand::SendLiveMidiEvent { event },
             "SendLiveMidiEvent",
         )
@@ -363,7 +386,7 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn set_parameter_at(&mut self, id: u32, value: f64, sample_offset: i32) -> Result<()> {
-        self.expect_success(
+        self.expect_success_once(
             HostCommand::SetParameterAt {
                 id,
                 value,
@@ -453,7 +476,9 @@ impl PluginInternal for IsolatedPluginImpl {
             HostResponse::AudioOutput {
                 outputs,
                 output_events,
+                pending_midi_panic,
             } => {
+                self.pending_panic_flush = pending_midi_panic;
                 for (ch_idx, output_channel) in buffers.outputs.iter_mut().enumerate() {
                     if let Some(src) = outputs.get(ch_idx) {
                         let n = output_channel.len().min(src.len());
@@ -524,7 +549,9 @@ impl PluginInternal for IsolatedPluginImpl {
             HostResponse::BusAudioOutput {
                 outputs,
                 output_events,
+                pending_midi_panic,
             } => {
+                self.pending_panic_flush = pending_midi_panic;
                 for (destination_bus, source_bus) in buffers.outputs.iter_mut().zip(&outputs) {
                     for (destination, source) in destination_bus
                         .channels
@@ -562,11 +589,11 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn send_midi_event(&mut self, event: MidiEvent) -> Result<()> {
-        self.expect_success(HostCommand::SendMidi { event }, "SendMidi")
+        self.expect_success_once(HostCommand::SendMidi { event }, "SendMidi")
     }
 
     fn send_midi_event_at(&mut self, event: MidiEvent, sample_offset: i32) -> Result<()> {
-        self.expect_success(
+        self.expect_success_once(
             HostCommand::SendMidiAt {
                 event,
                 sample_offset,
@@ -576,12 +603,15 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
-        self.expect_success(HostCommand::SendPluginEvent { event }, "SendPluginEvent")
+        self.expect_success_once(HostCommand::SendPluginEvent { event }, "SendPluginEvent")
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        let result = self.expect_success(HostCommand::MidiPanic, "MidiPanic");
-        self.pending_panic_flush = result.is_err();
+        let result = self.expect_success_once(HostCommand::MidiPanic, "MidiPanic");
+        self.pending_panic_flush = matches!(
+            result,
+            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
+        );
         result
     }
 
@@ -589,14 +619,27 @@ impl PluginInternal for IsolatedPluginImpl {
         if !self.pending_panic_flush {
             return Ok(());
         }
-        let result = self.expect_success(
-            HostCommand::FlushPendingMidiPanic,
-            "FlushPendingMidiPanic",
-        );
+        let result =
+            self.expect_success_once(HostCommand::FlushPendingMidiPanic, "FlushPendingMidiPanic");
         if result.is_ok() {
             self.pending_panic_flush = false;
         }
         result
+    }
+
+    fn flush_pending_midi_panic_for_callback(&mut self) -> Result<()> {
+        // Never issue a synchronous helper round trip just to check priority from a callback:
+        // report local pending state so younger controls stay queued while the next Process
+        // command retries the snapshot and returns its updated status.
+        if self.pending_panic_flush {
+            Err(Error::InputQueueRejected)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn midi_panic_pending(&self) -> bool {
+        self.pending_panic_flush
     }
 
     fn set_bus_active(
@@ -995,14 +1038,12 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
-        self.poll(
-            HostCommand::TakeParameterChanges,
-            "TakeParameterChanges",
-            |response| match response {
+        self.poll_audio(HostCommand::TakeParameterChanges, |response| {
+            match response {
                 HostResponse::ParameterChanges { changes } => Some(changes),
                 _ => None,
-            },
-        )
+            }
+        })
         .unwrap_or_default()
     }
 
@@ -1133,7 +1174,10 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn recover(&mut self) -> Result<()> {
-        self.recover_locked()
+        self.recover_locked()?;
+        // A fresh helper starts with no deferred panic snapshot.
+        self.pending_panic_flush = false;
+        Ok(())
     }
 }
 
@@ -1228,6 +1272,16 @@ mod tests {
 
     impl FakeHelper {
         fn new(name: &str) -> Self {
+            Self::with_cases(
+                name,
+                concat!(
+                    "    *FlushPendingMidiPanic*) printf '%s\\n' '\"InputQueueRejected\"' ;;\n",
+                    "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+                ),
+            )
+        }
+
+        fn with_cases(name: &str, cases: &str) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "vst3_iso_{name}_{}_{:?}",
                 std::process::id(),
@@ -1237,23 +1291,22 @@ mod tests {
             let script = dir.join("fake-helper");
             let log = dir.join("requests.log");
             let mut f = std::fs::File::create(&script).expect("script");
-            write!(
-                f,
+            let text = format!(
                 concat!(
                     "#!/bin/sh\n",
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
-                    "    *FlushPendingMidiPanic*) printf '%s\\n' '\"InputQueueRejected\"' ;;\n",
-                    "    *MidiPanic*) printf '%s\\n' '{{\"MidiPanicPending\":{{\"required\":3,\"available\":1}}}}' ;;\n",
+                    "{cases}",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
                     "  esac\n",
                     "done\n"
                 ),
-                log = log.display()
-            )
-            .expect("write script");
+                log = log.display(),
+                cases = cases
+            );
+            write!(f, "{text}").expect("write script");
             drop(f);
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("chmod");
@@ -1276,6 +1329,14 @@ mod tests {
     }
 
     fn isolated(fake: &FakeHelper) -> IsolatedPluginImpl {
+        isolated_with_recovery(fake, false, 0)
+    }
+
+    fn isolated_with_recovery(
+        fake: &FakeHelper,
+        auto_recover: bool,
+        auto_recover_max_retries: u32,
+    ) -> IsolatedPluginImpl {
         let process = PluginHostProcess::new(Some(fake.script.clone()), FAKE_HELPER_TIMEOUT)
             .expect("spawn fake helper");
         let info = PluginInfo {
@@ -1302,8 +1363,8 @@ mod tests {
             2,
             Some(fake.script.clone()),
             FAKE_HELPER_TIMEOUT,
-            false,
-            0,
+            auto_recover,
+            auto_recover_max_retries,
         )
     }
 
@@ -1441,6 +1502,95 @@ mod tests {
         assert!(
             load.contains(r#""context":"Project""#),
             "load_state must default to a project restore, got {load}"
+        );
+    }
+
+    #[test]
+    fn flush_fault_never_auto_recovers_logs_or_sleeps_under_callback_path() {
+        let fake = FakeHelper::with_cases(
+            "flush_fault_once",
+            concat!(
+                "    *FlushPendingMidiPanic*) exit 17 ;;\n",
+                "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated_with_recovery(&fake, true, 2);
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending {
+                required: 3,
+                available: 1
+            })
+        ));
+        assert!(plugin.pending_panic_flush);
+
+        let started = std::time::Instant::now();
+        let ((result, elapsed), logs) = crate::test_log::capture(|| {
+            let start = std::time::Instant::now();
+            let result = plugin.flush_pending_midi_panic();
+            (result, start.elapsed())
+        });
+        assert!(
+            matches!(result, Err(Error::PluginCrashed)),
+            "a helper exiting during flush is a crash, got {result:?}"
+        );
+        assert!(elapsed < RECOVERY_RETRY_BACKOFF, "flush slept {elapsed:?}");
+        assert!(
+            started.elapsed() < RECOVERY_RETRY_BACKOFF,
+            "flush blocked in recovery"
+        );
+        assert_eq!(logs, 0, "flush path emitted log records with logger enabled");
+        assert_eq!(
+            plugin.recovery_count(),
+            0,
+            "audio-path flush must not respawn/reload the helper"
+        );
+        assert!(plugin.pending_panic_flush);
+        let requests = fake.requests();
+        assert!(
+            requests.iter().all(|r| !r.contains("LoadPlugin")),
+            "flush fault triggered inline recovery: {requests:?}"
+        );
+        assert_eq!(
+            requests.iter().filter(|r| r.contains("FlushPendingMidiPanic")).count(),
+            1,
+            "flush must not be retried after a helper fault: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn legacy_generic_midi_panic_error_is_not_mistaken_for_typed_pending() {
+        let fake = FakeHelper::with_cases(
+            "legacy_generic_panic",
+            concat!(
+                "    *MidiPanic*) printf '%s\\n' '{\"Error\":{\"message\":\"MidiPanic: legacy helper text\"}}' ;;\n",
+                "    *FlushPendingMidiPanic*) printf '%s\\n' '{\"Error\":{\"message\":\"Invalid command: unknown variant\"}}' ;;\n",
+            ),
+        );
+        let mut plugin = isolated(&fake);
+        let error = plugin.midi_panic().expect_err("legacy generic error");
+        assert!(
+            matches!(&error, Error::Other(message) if message.contains("legacy helper text")),
+            "generic helper error must stay Other, got {error:?}"
+        );
+        assert!(
+            !plugin.pending_panic_flush,
+            "generic error must not set typed pending state"
+        );
+        plugin
+            .flush_pending_midi_panic()
+            .expect("no pending typed flush is sent");
+        let requests = fake.requests();
+        assert_eq!(
+            requests.iter().filter(|r| r.contains("MidiPanic")).count(),
+            1,
+            "only the original panic command was sent: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.contains("FlushPendingMidiPanic")),
+            "mismatched generic error must not send a flush command: {requests:?}"
         );
     }
 }

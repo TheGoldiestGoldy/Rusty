@@ -2103,7 +2103,7 @@ impl HostEventList {
     /// every other path into the list; the excess is dropped with a warning.
     pub fn reset_with(&self, events: impl IntoIterator<Item = PluginEvent>) {
         let Ok(mut queued) = self.events.lock() else {
-            log::error!("HostEventList: Failed to lock events for reset_with");
+            // Called from the audio callback when staging each chunk: stay silent on poison.
             return;
         };
         for event in queued.drain(..) {
@@ -2551,15 +2551,83 @@ pub fn create_event_list() -> ComWrapper<HostEventList> {
 }
 
 // Parameter Changes implementation
+/// Sentinel for an empty point linked list / tail node.
+const NO_PARAMETER_POINT: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct ParameterPointNode {
+    offset: i32,
+    value: f64,
+    next: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ParameterPointList {
+    head: u32,
+    len: usize,
+}
+
+impl ParameterPointList {
+    const EMPTY: Self = Self {
+        head: NO_PARAMETER_POINT,
+        len: 0,
+    };
+}
+
+struct ParameterPointArenaState {
+    nodes: Vec<ParameterPointNode>,
+    free: Vec<u32>,
+    /// Zero means an unbounded legacy/test pool; non-zero is a fixed RT preallocation.
+    capacity: usize,
+}
+
+impl ParameterPointArenaState {
+    fn free_chain(&mut self, mut head: u32) {
+        while head != NO_PARAMETER_POINT {
+            let next = self.nodes[head as usize].next;
+            self.free.push(head);
+            head = next;
+        }
+    }
+}
+
+/// Shared fixed-cap point storage for every recycled queue in one [`ParameterChanges`] object.
+/// Nodes are pre-reserved at setup (no allocation in the callback), and each queue owns a
+/// sorted linked list of node indices. A single total cap lets one parameter with many offsets
+/// and many parameters with one offset each coexist without per-queue `Vec` growth.
+struct ParameterPointArena {
+    state: Mutex<ParameterPointArenaState>,
+}
+
+impl ParameterPointArena {
+    fn new(capacity: usize) -> Self {
+        let mut nodes = Vec::new();
+        let mut free = Vec::new();
+        if capacity > 0 {
+            nodes.reserve_exact(capacity);
+            free.reserve_exact(capacity);
+        }
+        Self {
+            state: Mutex::new(ParameterPointArenaState {
+                nodes,
+                free,
+                capacity,
+            }),
+        }
+    }
+}
+
 pub struct ParameterChanges {
     /// A pool of queue objects. Entries `[0, used)` are active this block; entries `[used, len)`
-    /// are recycled — kept allocated and reused across blocks rather than dropped, so the
-    /// steady-state audio path never allocates a `ComWrapper`. The pool only ever grows, bounded
-    /// by the number of distinct parameters changed within a single block.
+    /// are recycled — kept allocated and reused across blocks rather than dropped. Fixed RT
+    /// instances pre-fill this list at construction and never grow it in a callback.
     pub queues: Mutex<Vec<ComWrapper<ParameterValueQueue>>>,
     /// Number of active queues this block (`<= queues.len()`). Mutated only under the `queues`
     /// lock, so the pair stays consistent.
     used: AtomicUsize,
+    arena: Arc<ParameterPointArena>,
+    /// Legacy/default instances grow on first use; RT instances are preallocated and bounded.
+    growable: bool,
 }
 
 impl Default for ParameterChanges {
@@ -2567,42 +2635,79 @@ impl Default for ParameterChanges {
         Self {
             queues: Mutex::new(Vec::new()),
             used: AtomicUsize::new(0),
+            arena: Arc::new(ParameterPointArena::new(0)),
+            growable: true,
         }
     }
 }
 
 impl ParameterChanges {
-    /// Host-side: queue a parameter change point for the next process block. The processor
-    /// reads these from `inputParameterChanges` during `process()`. Points for the same id
-    /// share one queue and are kept ordered by sample offset. Reuses a pooled queue object
-    /// rather than allocating, so this is allocation-free in steady state once the pool has
-    /// grown to the per-block working set.
-    pub fn enqueue(&self, id: u32, sample_offset: i32, value: f64) {
-        if let Ok(mut queues) = self.queues.lock() {
-            let used = self.used.load(Ordering::Relaxed);
-            // Merge into an already-active queue for this id (e.g. several offsets in one block).
-            if let Some(q) = queues[..used].iter().find(|q| q.param_id() == id) {
-                q.insert_point(sample_offset, value);
-                return;
-            }
-            // Otherwise activate a slot: recycle a pooled queue if one exists, else grow once.
-            if used < queues.len() {
-                queues[used].reset(id);
-                queues[used].insert_point(sample_offset, value);
-            } else {
-                let q = ComWrapper::new(ParameterValueQueue::new(id));
-                q.insert_point(sample_offset, value);
-                queues.push(q);
-            }
-            self.used.store(used + 1, Ordering::Relaxed);
+    /// Create a fixed-capacity RT instance: `queue_capacity` distinct parameters and a shared
+    /// `point_capacity` total points across active queues, all allocated now on the control
+    /// thread. Once exhausted, `enqueue`/`addParameterData`/`addPoint` refuse work rather than
+    /// allocating in the callback.
+    pub fn with_capacity(queue_capacity: usize, point_capacity: usize) -> Self {
+        let arena = Arc::new(ParameterPointArena::new(point_capacity));
+        let mut queues = Vec::with_capacity(queue_capacity);
+        for _ in 0..queue_capacity {
+            queues.push(ComWrapper::new(ParameterValueQueue::with_arena(
+                0,
+                Arc::clone(&arena),
+            )));
+        }
+        Self {
+            queues: Mutex::new(queues),
+            used: AtomicUsize::new(0),
+            arena,
+            growable: false,
         }
     }
 
+    /// Host-side: queue a parameter change point for the next process block. The processor
+    /// reads these from `inputParameterChanges` during `process()`. Points for the same id
+    /// share one queue and are kept ordered by sample offset. Reuses pooled queue and point
+    /// storage; on a fixed RT instance it never allocates, refusing overflow instead.
+    pub fn enqueue(&self, id: u32, sample_offset: i32, value: f64) {
+        let Ok(mut queues) = self.queues.lock() else {
+            return;
+        };
+        let used = self.used.load(Ordering::Relaxed);
+        // Merge into an already-active queue for this id (e.g. several offsets in one block).
+        if let Some(q) = queues[..used].iter().find(|q| q.param_id() == id) {
+            q.insert_point(sample_offset, value);
+            return;
+        }
+        // Otherwise activate a slot: recycle a pooled queue if one exists.
+        if used < queues.len() {
+            queues[used].reset(id);
+            if queues[used].insert_point(sample_offset, value) {
+                self.used.store(used + 1, Ordering::Relaxed);
+            }
+        } else if self.growable {
+            let q = ComWrapper::new(ParameterValueQueue::with_arena(
+                id,
+                Arc::clone(&self.arena),
+            ));
+            if q.insert_point(sample_offset, value) {
+                queues.push(q);
+                self.used.store(used + 1, Ordering::Relaxed);
+            }
+        }
+        // Fixed pool full: drop silently (bounded callback storage); no allocation occurs.
+    }
+
     /// Forget all queued changes. Call after each `process()` block so values don't re-stick.
-    /// Only resets the active count — the queue objects are retained for reuse (their points are
-    /// cleared when a slot is recycled), so this allocates and drops nothing.
+    /// Clears point storage back to the shared free list while retaining every queue object,
+    /// so a later block with a different parameter/offset shape can reuse the nodes and this
+    /// allocates and drops nothing.
     pub fn clear_all(&self) {
-        self.used.store(0, Ordering::Relaxed);
+        let used = self.used.swap(0, Ordering::Relaxed);
+        let Ok(queues) = self.queues.lock() else {
+            return;
+        };
+        for queue in &queues[..used.min(queues.len())] {
+            queue.clear_points();
+        }
     }
 
     /// Visit every point the plugin wrote into the active queues for this block.
@@ -2615,10 +2720,7 @@ impl ParameterChanges {
         let used = self.used.load(Ordering::Relaxed).min(queues.len());
         for queue in &queues[..used] {
             let id = queue.param_id();
-            let points = queue.points.lock().unwrap_or_else(|p| p.into_inner());
-            for &(offset, value) in points.iter() {
-                f(id, offset, value);
-            }
+            queue.for_each_point(|offset, value| f(id, offset, value));
         }
     }
 }
@@ -2684,9 +2786,16 @@ impl IParameterChangesTrait for ParameterChanges {
                     }
                 }
 
-                // Activate a slot: recycle a pooled queue if one exists, else grow once.
+                // Activate a slot: recycle a pooled queue if one exists. A fixed RT instance
+                // refuses when every preallocated queue is active rather than allocating.
                 if used == queues.len() {
-                    queues.push(ComWrapper::new(ParameterValueQueue::new(param_id)));
+                    if !self.growable {
+                        return ptr::null_mut();
+                    }
+                    queues.push(ComWrapper::new(ParameterValueQueue::with_arena(
+                        param_id,
+                        Arc::clone(&self.arena),
+                    )));
                 } else {
                     queues[used].reset(param_id);
                 }
@@ -2712,14 +2821,16 @@ pub struct ParameterValueQueue {
     // Atomic so a pooled queue can be re-targeted to a different parameter (see `reset`) without
     // dropping and reallocating the ComWrapper each block.
     pub param_id: AtomicU32,
-    pub points: Mutex<Vec<(i32, f64)>>, // sample offset, value
+    arena: Arc<ParameterPointArena>,
+    points: Mutex<ParameterPointList>,
 }
 
 impl ParameterValueQueue {
-    pub fn new(param_id: u32) -> Self {
+    fn with_arena(param_id: u32, arena: Arc<ParameterPointArena>) -> Self {
         Self {
             param_id: AtomicU32::new(param_id),
-            points: Mutex::new(Vec::new()),
+            arena,
+            points: Mutex::new(ParameterPointList::EMPTY),
         }
     }
 
@@ -2728,26 +2839,100 @@ impl ParameterValueQueue {
         self.param_id.load(Ordering::Relaxed)
     }
 
-    /// Re-target a pooled queue to a new parameter, clearing its points in place (keeping the
-    /// `points` Vec's capacity). Used when recycling a queue object for a different parameter so
-    /// the steady-state path allocates nothing.
-    fn reset(&self, param_id: u32) {
-        self.param_id.store(param_id, Ordering::Relaxed);
-        if let Ok(mut points) = self.points.lock() {
-            points.clear();
+    fn clear_points(&self) {
+        let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        if list.head != NO_PARAMETER_POINT {
+            let mut state = self
+                .arena
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            state.free_chain(list.head);
+            *list = ParameterPointList::EMPTY;
         }
     }
 
+    /// Re-target a pooled queue to a new parameter, clearing its points and returning their
+    /// arena nodes for reuse. Used when recycling a queue object for a different parameter so
+    /// the steady-state path allocates nothing.
+    fn reset(&self, param_id: u32) {
+        self.param_id.store(param_id, Ordering::Relaxed);
+        self.clear_points();
+    }
+
     /// Insert a point keeping sample-offset order (safe host-side population, mirroring the
-    /// COM `addPoint`).
-    fn insert_point(&self, sample_offset: i32, value: f64) {
-        if let Ok(mut points) = self.points.lock() {
-            let pos = points
-                .iter()
-                .position(|(off, _)| *off > sample_offset)
-                .unwrap_or(points.len());
-            points.insert(pos, (sample_offset, value));
+    /// COM `addPoint`). Returns the inserted index, or `None` when a fixed arena is full.
+    fn insert_point_at(&self, sample_offset: i32, value: f64) -> Option<usize> {
+        let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self
+            .arena
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut prev = NO_PARAMETER_POINT;
+        let mut current = list.head;
+        let mut position = 0usize;
+        while current != NO_PARAMETER_POINT {
+            let node = state.nodes[current as usize];
+            if node.offset > sample_offset {
+                break;
+            }
+            prev = current;
+            current = node.next;
+            position += 1;
         }
+        let index = if let Some(index) = state.free.pop() {
+            state.nodes[index as usize] = ParameterPointNode {
+                offset: sample_offset,
+                value,
+                next: current,
+            };
+            index
+        } else if state.capacity == 0 || state.nodes.len() < state.capacity {
+            let index = state.nodes.len();
+            state.nodes.push(ParameterPointNode {
+                offset: sample_offset,
+                value,
+                next: current,
+            });
+            index as u32
+        } else {
+            return None;
+        };
+        if prev == NO_PARAMETER_POINT {
+            list.head = index;
+        } else {
+            state.nodes[prev as usize].next = index;
+        }
+        list.len += 1;
+        Some(position)
+    }
+
+    /// Insert a point keeping sample-offset order, ignoring overflow on a bounded pool.
+    fn insert_point(&self, sample_offset: i32, value: f64) -> bool {
+        self.insert_point_at(sample_offset, value).is_some()
+    }
+
+    fn for_each_point(&self, mut f: impl FnMut(i32, f64)) {
+        let list = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self
+            .arena
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut current = list.head;
+        while current != NO_PARAMETER_POINT {
+            let node = state.nodes[current as usize];
+            f(node.offset, node.value);
+            current = node.next;
+        }
+    }
+
+    #[cfg(test)]
+    fn point_snapshot(&self) -> Vec<(i32, f64)> {
+        let mut points = Vec::new();
+        self.for_each_point(|offset, value| points.push((offset, value)));
+        points
     }
 }
 
@@ -2763,43 +2948,45 @@ impl IParamValueQueueTrait for ParameterValueQueue {
     unsafe fn getPointCount(&self) -> i32 {
         // These run as COM FFI callbacks; a panic (e.g. from `.unwrap()` on a poisoned
         // lock) would unwind across the C++ boundary — UB. Recover the lock instead.
-        self.points.lock().unwrap_or_else(|p| p.into_inner()).len() as i32
+        self.points.lock().unwrap_or_else(|p| p.into_inner()).len as i32
     }
 
     unsafe fn getPoint(&self, index: i32, sample_offset: *mut i32, value: *mut f64) -> i32 {
-        if let Some((offset, val)) = self
-            .points
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(index as usize)
-        {
-            if !sample_offset.is_null() {
-                *sample_offset = *offset;
-            }
-            if !value.is_null() {
-                *value = *val;
-            }
-            kResultOk
-        } else {
-            kResultFalse
+        if index < 0 {
+            return kResultFalse;
         }
+        let list = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        let mut current = list.head;
+        let mut remaining = index as usize;
+        if remaining >= list.len {
+            return kResultFalse;
+        }
+        let state = self
+            .arena
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while remaining > 0 {
+            current = state.nodes[current as usize].next;
+            remaining -= 1;
+        }
+        let node = state.nodes[current as usize];
+        if !sample_offset.is_null() {
+            *sample_offset = node.offset;
+        }
+        if !value.is_null() {
+            *value = node.value;
+        }
+        kResultOk
     }
 
     unsafe fn addPoint(&self, sample_offset: i32, value: f64, index: *mut i32) -> i32 {
-        let mut points = self.points.lock().unwrap_or_else(|p| p.into_inner());
-
-        // Find insertion point
-        let insert_pos = points
-            .iter()
-            .position(|(offset, _)| *offset > sample_offset)
-            .unwrap_or(points.len());
-
-        points.insert(insert_pos, (sample_offset, value));
-
+        let Some(insert_pos) = self.insert_point_at(sample_offset, value) else {
+            return kResultFalse;
+        };
         if !index.is_null() {
             *index = insert_pos as i32;
         }
-
         kResultOk
     }
 }
@@ -3878,6 +4065,33 @@ mod plug_frame_tests {
         assert!(reg.lock().unwrap().handlers.is_empty());
         assert!(reg.lock().unwrap().timers.is_empty());
     }
+    #[test]
+    fn reset_with_poisoned_events_mutex_is_silent_and_allocation_free() {
+        let list = std::sync::Arc::new(HostEventList::new());
+        let filler = crate::midi::PluginEvent::from(crate::midi::MidiEvent::NoteOn {
+            channel: crate::midi::MidiChannel::Ch1,
+            note: 60,
+            velocity: 100,
+        });
+        assert!(list.add_event(filler));
+        let poisoned = std::sync::Arc::clone(&list);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.events.lock().expect("events lock");
+            panic!("poison events mutex for test");
+        })
+        .join();
+        assert!(list.events.lock().is_err());
+
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                list.reset_with(std::iter::empty());
+                list.clear();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0, "poisoned callback staging must not log");
+    }
+
 }
 
 #[cfg(test)]
@@ -3896,9 +4110,9 @@ mod parameter_changes_tests {
         {
             let queues = pc.queues.lock().unwrap();
             let q7 = queues.iter().find(|q| q.param_id() == 7).unwrap();
-            assert_eq!(*q7.points.lock().unwrap(), vec![(0, 0.5), (64, 0.9)]);
+            assert_eq!(q7.point_snapshot(), vec![(0, 0.5), (64, 0.9)]);
             let q3 = queues.iter().find(|q| q.param_id() == 3).unwrap();
-            assert_eq!(*q3.points.lock().unwrap(), vec![(0, 0.1)]);
+            assert_eq!(q3.point_snapshot(), vec![(0, 0.1)]);
         }
 
         // After a block the host clears it so values don't re-stick.
@@ -3952,7 +4166,7 @@ mod parameter_changes_tests {
         {
             let queues = pc.queues.lock().unwrap();
             let q = queues.iter().find(|q| q.param_id() == 42).unwrap();
-            assert_eq!(*q.points.lock().unwrap(), vec![(0, 0.1)]);
+            assert_eq!(q.point_snapshot(), vec![(0, 0.1)]);
         }
         let pool_len_after_block_1 = pc.queues.lock().unwrap().len();
 
@@ -3972,7 +4186,7 @@ mod parameter_changes_tests {
             let queues = pc.queues.lock().unwrap();
             let q = queues.iter().find(|q| q.param_id() == 42).unwrap();
             assert_eq!(
-                *q.points.lock().unwrap(),
+                q.point_snapshot(),
                 vec![(5, 0.9)],
                 "block 2 must only expose its own point, not block 1's stale value"
             );
@@ -3999,13 +4213,86 @@ mod parameter_changes_tests {
 
         let queues = pc.queues.lock().unwrap();
         let q = queues.iter().find(|q| q.param_id() == 1).unwrap();
-        let points = q.points.lock().unwrap();
+        let points = q.point_snapshot();
         let offsets: Vec<i32> = points.iter().map(|(off, _)| *off).collect();
         assert_eq!(offsets, vec![0, 64, 128]);
         // The finite point is intact and the two NaN-valued points are still NaN.
         assert_eq!(points[0].1, 0.25);
         assert!(points[1].1.is_nan());
         assert!(points[2].1.is_nan());
+    }
+
+    #[test]
+    fn fixed_preallocated_parameter_pool_and_nodes_stay_callback_allocation_free() {
+        let pc = ParameterChanges::with_capacity(4, 4);
+        assert_eq!(pc.queues.lock().unwrap().len(), 4);
+
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                pc.enqueue(1, 0, 0.1);
+                pc.enqueue(1, 1, 0.2);
+                pc.enqueue(1, 2, 0.3);
+                pc.enqueue(2, 0, 0.4);
+                assert_eq!(unsafe { pc.getParameterCount() }, 2);
+                // Node arena full: refusal must not allocate or grow the queue pool.
+                pc.enqueue(3, 0, 0.5);
+                assert_eq!(unsafe { pc.getParameterCount() }, 2);
+                let mut seen_points = 0usize;
+                pc.for_each_active_point(|_id, _offset, _value| seen_points += 1);
+                assert_eq!(seen_points, 4);
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+
+        // Clearing frees nodes back to the shared arena so a different shape reuses storage.
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                pc.clear_all();
+                assert_eq!(unsafe { pc.getParameterCount() }, 0);
+                for offset in 0..4 {
+                    pc.enqueue(9, offset, 0.25);
+                }
+                assert_eq!(unsafe { pc.getParameterCount() }, 1);
+                let queues = pc.queues.lock().unwrap();
+                let mut node_count = 0usize;
+                queues[0].for_each_point(|_offset, _value| node_count += 1);
+                assert_eq!(node_count, 4);
+                drop(queues);
+                pc.clear_all();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+
+        // Output COM activation refuses queue/point overflow instead of allocating.
+        let output = ParameterChanges::with_capacity(2, 2);
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                for id in [10u32, 11] {
+                    let mut index = -1;
+                    let ptr = unsafe {
+                        output.addParameterData(&id as *const u32, &mut index as *mut i32)
+                    };
+                    assert!(!ptr.is_null());
+                    assert_eq!(index, id as i32 - 10);
+                }
+                let mut index = -1;
+                let id = 12u32;
+                let ptr =
+                    unsafe { output.addParameterData(&id as *const u32, &mut index as *mut i32) };
+                assert!(ptr.is_null(), "full fixed queue pool must refuse without allocating");
+                let queues = output.queues.lock().unwrap();
+                assert_eq!(queues.len(), 2);
+                assert!(queues[0].insert_point(0, 0.1));
+                assert!(queues[0].insert_point(1, 0.2));
+                assert!(!queues[0].insert_point(2, 0.3), "point arena cap enforced");
+                drop(queues);
+                output.clear_all();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
     }
 }
 

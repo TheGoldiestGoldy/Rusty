@@ -534,6 +534,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                     Ok(()) => HostResponse::AudioOutput {
                         outputs: buffers.outputs,
                         output_events: p.take_output_events(),
+                        pending_midi_panic: p.has_pending_midi_panic(),
                     },
                     Err(e) => err("Process", e),
                 }
@@ -574,6 +575,7 @@ fn handle(command: HostCommand, plugin: &SharedPlugin, sample_rate: &mut f64) ->
                     Ok(()) => HostResponse::BusAudioOutput {
                         outputs: buffers.outputs,
                         output_events: p.take_output_events(),
+                        pending_midi_panic: p.has_pending_midi_panic(),
                     },
                     Err(e) => err("ProcessBuses", e),
                 }
@@ -917,6 +919,39 @@ mod macos {
         }
         if let Some(w) = window {
             w.close();
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_queue_errors_survive_helper_error_mapping() {
+        match err(
+            "MidiPanic",
+            Error::MidiPanicPending {
+                required: 2050,
+                available: 1096,
+            },
+        ) {
+            HostResponse::MidiPanicPending {
+                required,
+                available,
+            } => assert_eq!((required, available), (2050, 1096)),
+            other => panic!("typed panic error flattened: {other:?}"),
+        }
+        assert!(matches!(
+            err("FlushPendingMidiPanic", Error::InputQueueRejected),
+            HostResponse::InputQueueRejected
+        ));
+        match err("MidiPanic", Error::Other("legacy detail".into())) {
+            HostResponse::Error { message } => {
+                assert_eq!(message, "MidiPanic: legacy detail");
+            }
+            other => panic!("generic error changed shape: {other:?}"),
         }
     }
 }

@@ -646,12 +646,10 @@ pub fn play_with_backend<B: AudioBackend>(
         };
         // Flush any deferred panic snapshot before younger queued controls, so its releases keep
         // chronological priority and cannot be starved by a saturated control stream. If it is
-        // still pending, leave the control ring untouched this block; process_audio drains the
-        // existing queue and the next block retries. No logging or allocation on this path.
-        let panic_still_pending = matches!(
-            p.flush_pending_midi_panic(),
-            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
-        );
+        // still pending (or its isolated helper failed before answering), leave the control ring
+        // untouched this block; process_audio drains the existing queue and the next block
+        // retries. No logging or allocation on this path.
+        let panic_still_pending = p.flush_pending_midi_panic_for_callback().is_err();
         if !panic_still_pending {
             let _ = side.apply_control(&mut p);
         }
@@ -750,11 +748,9 @@ pub fn play_with_input_backend<B: AudioBackend>(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        // Same silent deferred-panic priority and stash contract as the output-only callback.
-        let panic_still_pending = matches!(
-            p.flush_pending_midi_panic(),
-            Err(Error::MidiPanicPending { .. } | Error::InputQueueRejected)
-        );
+        // Same silent deferred-panic priority, fault hold and stash contract as the output-only
+        // callback.
+        let panic_still_pending = p.flush_pending_midi_panic_for_callback().is_err();
         if !panic_still_pending {
             let _ = side.apply_control(&mut p);
         }
@@ -871,8 +867,11 @@ mod tests {
         MAX_PENDING_PARAM_CHANGES, PendingParameterChanges, flush_pending_panic_releases,
         snapshot_panic_releases,
     };
+    use crate::internal::isolated_plugin_impl::IsolatedPluginImpl;
     use crate::midi::{MidiChannel, PluginEvent, PluginEventData};
+    use crate::process_isolation::PluginHostProcess;
     use crate::{test_alloc, test_log};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn interleaves_two_channels() {
@@ -1414,7 +1413,8 @@ mod tests {
                 &mut state.ordinary_note_counts,
                 &mut state.pending_release_notes,
                 &mut state.pending_release_counts,
-            );
+            )
+            .expect("callback fake snapshot fits");
             // Model the 16 channels x 3 mapped panic controllers flowing into the real
             // PendingParameterChanges queue (overflow must be silent on this callback).
             for channel in 0..16u32 {
@@ -1994,4 +1994,667 @@ mod tests {
     fn playback_input_callback_progresses_under_repeated_pressure_saturation() {
         run_repeated_saturation(true);
     }
+
+    struct IsolatedFakeHelper {
+        dir: std::path::PathBuf,
+        script: std::path::PathBuf,
+        log: std::path::PathBuf,
+    }
+
+    impl IsolatedFakeHelper {
+        fn new(name: &str, cases: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vst3_playback_iso_{name}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let script = dir.join("fake-helper");
+            let log = dir.join("requests.log");
+            let text = format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "flush_count=0\n",
+                    "process_count=0\n",
+                    "while IFS= read -r line; do\n",
+                    "  printf '%s\\n' \"$line\" >> '{log}'\n",
+                    "  case \"$line\" in\n",
+                    "{cases}",
+                    "    *StartProcessing*) printf '%s\\n' '{{\"Success\":{{\"message\":\"started\"}}}}' ;;\n",
+                    "    *TakeParameterChanges*) printf '%s\\n' '{{\"ParameterChanges\":{{\"changes\":[]}}}}' ;;\n",
+                    "    *Process*)\n",
+                    "      process_count=$((process_count + 1))\n",
+                    "      if [ \"$process_count\" -eq 1 ]; then printf '%s\\n' '{{\"AudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":true}}}}'; else printf '%s\\n' '{{\"AudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                    "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
+                    "  esac\n",
+                    "done\n"
+                ),
+                log = log.display(),
+                cases = cases
+            );
+            std::fs::write(&script, text).expect("write script");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            Self { dir, script, log }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+
+        fn variants(&self) -> Vec<String> {
+            self.requests()
+                .iter()
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .as_str()
+                                .map(str::to_owned)
+                                .or_else(|| {
+                                    value
+                                        .as_object()
+                                        .and_then(|object| object.keys().next().cloned())
+                                })
+                        })
+                        .unwrap_or_else(|| format!("<unparsed:{line}>"))
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for IsolatedFakeHelper {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn isolated_playback_plugin(
+        fake: &IsolatedFakeHelper,
+        auto_recover: bool,
+        max_retries: u32,
+    ) -> Plugin {
+        let process = PluginHostProcess::new(Some(fake.script.clone()), Duration::from_secs(10))
+            .expect("spawn scripted helper");
+        let info = crate::plugin::PluginInfo {
+            path: std::path::PathBuf::from("/tmp/fake-isolated.vst3"),
+            name: "isolated fake".to_string(),
+            vendor: "v".to_string(),
+            version: "1".to_string(),
+            category: String::new(),
+            uid: "u".to_string(),
+            audio_inputs: 0,
+            audio_outputs: CALLBACK_CHANNELS as u32,
+            has_midi_input: true,
+            has_midi_output: false,
+            has_gui: false,
+        };
+        let internal = IsolatedPluginImpl::new(
+            process,
+            info.clone(),
+            48_000.0,
+            CALLBACK_BLOCK_SIZE,
+            120.0,
+            4,
+            4,
+            CALLBACK_CHANNELS,
+            Some(fake.script.clone()),
+            Duration::from_secs(10),
+            auto_recover,
+            max_retries,
+        );
+        Plugin {
+            info,
+            compatibility: Vec::new(),
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size: CALLBACK_BLOCK_SIZE,
+            audio_levels: Arc::new(Mutex::new(AudioLevels::new(CALLBACK_CHANNELS))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(internal)),
+        }
+    }
+
+    fn drive_plain_blocks(
+        mut output: OutputCallback,
+        mut input: Option<InputCallback>,
+        blocks: usize,
+    ) {
+        let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
+        let mut output_data = vec![0.055_f32; frames];
+        let input_data = vec![0.0_f32; frames];
+        for _ in 0..blocks {
+            if let Some(input) = input.as_mut() {
+                input(&input_data);
+            }
+            output(&mut output_data);
+            assert!(output_data.iter().all(|&sample| sample == 0.0));
+        }
+    }
+
+    fn run_isolated_typed_callback_order(duplex: bool) {
+        let cases =
+            "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n";
+        let name = if duplex {
+            "typed_duplex"
+        } else {
+            "typed_output"
+        };
+        let fake = IsolatedFakeHelper::new(name, cases);
+        let backend = FakeBackend::new();
+        let plugin = isolated_playback_plugin(&fake, false, 0);
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 100,
+        }));
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 100,
+        }));
+        assert!(handle.midi_panic());
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(handle.send_midi(MidiEvent::NoteOff {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 0,
+        }));
+        let output = backend.take_output();
+        let input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        drive_plain_blocks(output, input, 3);
+        let variants = fake.variants();
+        let expected = [
+            "StartProcessing",
+            "SendMidiAt",
+            "SendMidiAt",
+            "MidiPanic",
+            "Process",
+            "TakeParameterChanges",
+            "Process",
+            "TakeParameterChanges",
+            "SendMidiAt",
+            "SendMidiAt",
+            "Process",
+            "TakeParameterChanges",
+        ];
+        assert_eq!(
+            variants, expected,
+            "isolated callback must preserve panic priority and keep younger controls until flush succeeds"
+        );
+        assert!(
+            fake.requests()
+                .iter()
+                .all(|line| !line.contains("LoadPlugin")),
+            "normal typed errors must not auto-recover"
+        );
+        assert!(
+            variants
+                .iter()
+                .all(|variant| variant != "FlushPendingMidiPanic"),
+            "callback priority gate must not issue a synchronous pre-flush IPC call"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn isolated_output_callback_keeps_typed_deferred_panic_before_younger_controls() {
+        run_isolated_typed_callback_order(false);
+    }
+
+    #[test]
+    fn isolated_input_callback_keeps_typed_deferred_panic_before_younger_controls() {
+        run_isolated_typed_callback_order(true);
+    }
+
+    fn run_isolated_callback_fault(duplex: bool) {
+        let cases = concat!(
+            "    *\\\"Process\\\"*)\n",
+            "      process_count=$((process_count + 1))\n",
+            "      if [ \"$process_count\" -eq 1 ]; then printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":true}}'; else exit 17; fi ;;\n",
+            "    *MidiPanic*) printf '%s\\n' '{\"MidiPanicPending\":{\"required\":3,\"available\":1}}' ;;\n",
+        );
+        let name = if duplex {
+            "fault_duplex"
+        } else {
+            "fault_output"
+        };
+        let fake = IsolatedFakeHelper::new(name, cases);
+        let backend = FakeBackend::new();
+        let plugin = isolated_playback_plugin(&fake, true, 2);
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 100,
+        }));
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 100,
+        }));
+        assert!(handle.midi_panic());
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 64,
+            velocity: 90,
+        }));
+        let mut output = backend.take_output();
+        let mut input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
+        let mut output_data = vec![0.055_f32; frames];
+        let input_data = vec![0.0_f32; frames];
+        let started = Instant::now();
+        let ((), logs) = test_log::capture(|| {
+            for _ in 0..3 {
+                if let Some(input) = input.as_mut() {
+                    input(&input_data);
+                }
+                output(&mut output_data);
+                assert!(output_data.iter().all(|&sample| sample == 0.0));
+            }
+        });
+        let elapsed = started.elapsed();
+        assert_eq!(logs, 0, "isolated fault path logged under callback");
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "isolated fault path blocked for {elapsed:?}"
+        );
+        let variants = fake.variants();
+        assert_eq!(
+            variants.iter().filter(|v| *v == "LoadPlugin").count(),
+            0,
+            "callback fault triggered auto-recovery: {variants:?}"
+        );
+        assert!(
+            variants.iter().all(|v| *v != "FlushPendingMidiPanic"),
+            "fault path must not issue a separate pre-flush IPC call: {variants:?}"
+        );
+        assert_eq!(
+            variants.iter().filter(|v| *v == "Process").count(),
+            2,
+            "faulting Process was retried from the callback: {variants:?}"
+        );
+        assert_eq!(
+            variants.iter().filter(|v| *v == "SendMidiAt").count(),
+            2,
+            "younger controls must stay queued while the helper is faulted: {variants:?}"
+        );
+        assert_eq!(variants.last().map(String::as_str), Some("Process"));
+        drop(handle);
+    }
+
+    #[test]
+    fn isolated_output_callback_fault_does_not_recover_or_drain_younger_controls() {
+        run_isolated_callback_fault(false);
+    }
+
+    #[test]
+    fn isolated_input_callback_fault_does_not_recover_or_drain_younger_controls() {
+        run_isolated_callback_fault(true);
+    }
+
+    #[test]
+    fn isolated_callback_generic_mismatch_error_is_not_misread_or_retried() {
+        let cases = concat!(
+            "    *\\\"Process\\\"*) printf '%s\\n' '{\"AudioOutput\":{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}' ;;\n",
+            "    *MidiPanic*) printf '%s\\n' '{\"Error\":{\"message\":\"MidiPanic: legacy helper text\"}}' ;;\n",
+        );
+        for duplex in [false, true] {
+            let name = if duplex {
+                "mismatch_duplex"
+            } else {
+                "mismatch_output"
+            };
+            let fake = IsolatedFakeHelper::new(name, cases);
+            let backend = FakeBackend::new();
+            let plugin = isolated_playback_plugin(&fake, true, 2);
+            let handle = if duplex {
+                play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                    .expect("play with input")
+            } else {
+                play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+            };
+            assert!(handle.send_midi(MidiEvent::NoteOn {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 100,
+            }));
+            assert!(handle.midi_panic());
+            let output = backend.take_output();
+            let input = if duplex {
+                Some(backend.take_input())
+            } else {
+                None
+            };
+            let ((), logs) = test_log::capture(|| {
+                drive_plain_blocks(output, input, 2);
+            });
+            assert_eq!(logs, 0);
+            let variants = fake.variants();
+            assert_eq!(
+                variants.iter().filter(|v| *v == "MidiPanic").count(),
+                1,
+                "legacy panic error was retried: {variants:?}"
+            );
+            assert!(
+                variants.iter().all(|v| *v != "FlushPendingMidiPanic"),
+                "legacy generic error must not be guessed into typed pending state: {variants:?}"
+            );
+            assert!(
+                variants.iter().all(|v| *v != "LoadPlugin"),
+                "mismatched helper must not auto-recover: {variants:?}"
+            );
+            drop(handle);
+        }
+    }
+
+
+    fn realtime_plugin_with_deferred_panic() -> (Plugin, Arc<Mutex<CallbackPanicState>>) {
+        let (mut plugin, state) = callback_plugin();
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            plugin
+                .send_midi_event_at(
+                    MidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: 100,
+                    },
+                    0,
+                )
+                .expect("pre-queue older note-on");
+        }
+        assert!(matches!(
+            plugin.midi_panic(),
+            Err(Error::MidiPanicPending { .. })
+        ));
+        {
+            let guard = state.lock().unwrap();
+            assert!(guard.panic_pending);
+            assert_eq!(guard.pending_release_notes.len(), 2);
+        }
+        (plugin, state)
+    }
+
+    #[test]
+    fn realtime_runner_prioritizes_direct_pending_panic_before_younger_controls() {
+        let (plugin, state) = realtime_plugin_with_deferred_panic();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 4096);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOff {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 0,
+        }));
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        assert!(runner.process(&mut buffers).is_ok());
+        assert!(runner.process(&mut buffers).is_ok());
+
+        let guard = state.lock().unwrap();
+        assert!(!guard.panic_pending);
+        assert_eq!(guard.observed.len(), 3000 + 2050 + 2);
+        assert!(guard.observed[..3000]
+            .iter()
+            .all(|event| event.block == 0 && event.kind == 0 && event.note_id == -1));
+        let second = &guard.observed[3000..];
+        assert!(second[..2050]
+            .iter()
+            .all(|event| event.block == 1 && event.kind == 1));
+        assert_eq!(
+            (second[0].note_id, second[0].channel, second[0].pitch),
+            (42, 0, 60)
+        );
+        assert_eq!(
+            (second[1].note_id, second[1].channel, second[1].pitch),
+            (77, 1, 64)
+        );
+        for (index, event) in second[2..2050].iter().enumerate() {
+            assert_eq!(event.note_id, -1);
+            assert_eq!(
+                (event.channel, event.pitch),
+                ((index / 128) as i16, (index % 128) as i16)
+            );
+        }
+        assert_eq!(
+            (second[2050].block, second[2050].kind, second[2050].channel, second[2050].pitch, second[2050].note_id),
+            (1, 0, 0, 60, -1),
+            "younger same-pitch note-on waits until after all old panic releases"
+        );
+        assert_eq!(
+            (second[2051].block, second[2051].kind, second[2051].channel, second[2051].pitch, second[2051].note_id),
+            (1, 1, 0, 60, -1),
+            "younger note keeps its own note-off after the panic releases"
+        );
+        drop(guard);
+        drop(control);
+        let _ = runner.into_plugin();
+    }
+
+    #[test]
+    fn realtime_runner_progresses_under_pressure_and_keeps_younger_notes() {
+        let (plugin, state) = realtime_plugin_with_deferred_panic();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 4096);
+        assert!(runner.start().is_ok());
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        // Block 0: pending flush fails, process drains the older queued note-ons.
+        assert!(runner.process(&mut buffers).is_ok());
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            assert!(control.send_midi(MidiEvent::PolyAftertouch {
+                channel,
+                note,
+                pressure: 64,
+            }));
+        }
+        // Block 1: flush queues the 2050 releases first and drains pressure until the fixed
+        // event list fills; one rejected pressure is stashed and 953 remain in the ring.
+        assert!(runner.process(&mut buffers).is_ok());
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            assert!(control.send_midi(MidiEvent::PolyAftertouch {
+                channel,
+                note,
+                pressure: 65,
+            }));
+        }
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 61,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOff {
+            channel: MidiChannel::Ch1,
+            note: 61,
+            velocity: 0,
+        }));
+        assert!(runner.process(&mut buffers).is_ok());
+
+        let guard = state.lock().unwrap();
+        assert!(!guard.panic_pending);
+        assert_eq!(
+            guard
+                .observed
+                .iter()
+                .filter(|event| event.kind == 1 && event.block == 1)
+                .count(),
+            2050
+        );
+        assert!(guard
+            .observed
+            .iter()
+            .filter(|event| event.kind == 1)
+            .all(|event| event.block == 1 || event.block == 2));
+        let block_one: Vec<_> = guard
+            .observed
+            .iter()
+            .filter(|event| event.block == 1)
+            .copied()
+            .collect();
+        assert_eq!(block_one.len(), 2050 + 2046);
+        assert!(block_one[..2050].iter().all(|event| event.kind == 1));
+        assert!(block_one[2050..].iter().all(|event| event.kind == 2));
+        assert_eq!(
+            guard
+                .observed
+                .iter()
+                .filter(|event| event.kind == 2)
+                .count(),
+            6000,
+            "all pressure commands survive bounded deferred retry"
+        );
+        let tail = &guard.observed[guard.observed.len() - 2..];
+        assert_eq!(
+            (tail[0].block, tail[0].kind, tail[0].channel, tail[0].pitch),
+            (2, 0, 0, 61),
+            "younger note-on is delivered after pressure, without loss or reorder"
+        );
+        assert_eq!(
+            (tail[1].block, tail[1].kind, tail[1].channel, tail[1].pitch),
+            (2, 1, 0, 61)
+        );
+        drop(guard);
+        drop(control);
+        let _ = runner.into_plugin();
+    }
+
+
+    #[test]
+    #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
+    fn actual_helper_integration_preserves_typed_errors_and_both_callbacks() {
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let bundle = std::env::var_os("VST3_HOST_TEST_PLUGIN_BUNDLE")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_TEST_PLUGIN_BUNDLE");
+
+        // Direct isolated protocol: real helper returns typed MidiPanicPending, refuses the
+        // priority flush while the event queue is full, then accepts it after a process block.
+        let mut host = crate::Vst3Host::builder()
+            .sample_rate(48_000.0)
+            .block_size(64)
+            .output_channels(2)
+            .with_process_isolation(true)
+            .helper_path(helper.clone())
+            .response_timeout(Duration::from_secs(10))
+            .build()
+            .expect("build isolated host");
+        let mut plugin = host.load_plugin(&bundle).expect("load fixture in helper");
+        plugin.start_processing().expect("start fixture in helper");
+        for index in 0..3000usize {
+            let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+            let note = ((index / 16) % 128) as u8;
+            plugin
+                .send_midi_event_at(
+                    MidiEvent::NoteOn {
+                        channel,
+                        note,
+                        velocity: 100,
+                    },
+                    0,
+                )
+                .expect("send fixture note");
+        }
+        let error = plugin.midi_panic().expect_err("real helper defers panic");
+        assert!(
+            matches!(error, Error::MidiPanicPending { .. }),
+            "real helper must send typed pending error, got {error:?}"
+        );
+        assert!(matches!(
+            plugin.flush_pending_midi_panic(),
+            Err(Error::MidiPanicPending { .. })
+        ));
+        let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+        plugin
+            .process_audio(&mut buffers)
+            .expect("drain queued events in helper");
+        plugin
+            .flush_pending_midi_panic()
+            .expect("real helper accepts priority flush after drain");
+        plugin
+            .process_audio(&mut buffers)
+            .expect("process released panic block in helper");
+        plugin.stop_processing().expect("stop fixture in helper");
+
+        // Both playback callbacks through the real helper process.
+        for duplex in [false, true] {
+            let mut host = crate::Vst3Host::builder()
+                .sample_rate(48_000.0)
+                .block_size(64)
+                .output_channels(2)
+                .with_process_isolation(true)
+                .helper_path(helper.clone())
+                .response_timeout(Duration::from_secs(10))
+                .build()
+                .expect("build isolated host");
+            let plugin = host.load_plugin(&bundle).expect("load fixture in helper");
+            let backend = FakeBackend::new();
+            let handle = if duplex {
+                play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                    .expect("play isolated with input")
+            } else {
+                play_with_backend(&backend, plugin, callback_config(0)).expect("play isolated")
+            };
+            queue_callback_panic_scenario(&handle);
+            assert!(handle.send_midi(MidiEvent::NoteOn {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 90,
+            }));
+            assert!(handle.send_midi(MidiEvent::NoteOff {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 0,
+            }));
+            let output = backend.take_output();
+            let input = if duplex {
+                Some(backend.take_input())
+            } else {
+                None
+            };
+            drive_plain_blocks(output, input, 3);
+            drop(handle);
+        }
+    }
+
 }

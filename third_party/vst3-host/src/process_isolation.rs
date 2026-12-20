@@ -875,6 +875,10 @@ pub enum HostResponse {
         outputs: Vec<Vec<f32>>,
         /// Owned VST3 events the plugin emitted this block, in order.
         output_events: Vec<crate::midi::PluginEvent>,
+        /// Whether a deferred MIDI panic release snapshot is still pending after this block's
+        /// retry. Defaults to false for compatibility with older helpers' responses.
+        #[serde(default)]
+        pending_midi_panic: bool,
     },
     /// Bus-preserving audio output from a `ProcessBuses` request.
     BusAudioOutput {
@@ -882,6 +886,10 @@ pub enum HostResponse {
         outputs: Vec<crate::audio::AudioBusBuffer>,
         /// Owned VST3 events emitted during the block.
         output_events: Vec<crate::midi::PluginEvent>,
+        /// Whether a deferred MIDI panic release snapshot is still pending after this block's
+        /// retry. Defaults to false for compatibility with older helpers' responses.
+        #[serde(default)]
+        pending_midi_panic: bool,
     },
     /// Current audio-bus layout and activation state.
     AudioBusLayout {
@@ -1743,6 +1751,7 @@ mod wire_tests {
         // round-trips through the JSON transport host and helper share.
         let resp = HostResponse::AudioOutput {
             outputs: vec![vec![0.0, 0.5], vec![-0.5, 0.0]],
+            pending_midi_panic: false,
             output_events: vec![
                 MidiEvent::NoteOn {
                     channel: MidiChannel::Ch1,
@@ -1764,6 +1773,7 @@ mod wire_tests {
             HostResponse::AudioOutput {
                 outputs,
                 output_events,
+                ..
             } => {
                 assert_eq!(outputs, vec![vec![0.0, 0.5], vec![-0.5, 0.0]]);
                 assert_eq!(output_events.len(), 2);
@@ -1893,6 +1903,7 @@ mod wire_tests {
         let response = HostResponse::AudioOutput {
             outputs: Vec::new(),
             output_events: vec![event.clone()],
+            pending_midi_panic: false,
         };
         let json = serde_json::to_string(&response).expect("serialize owned output");
         match serde_json::from_str::<HostResponse>(&json).expect("deserialize owned output") {
@@ -2448,6 +2459,7 @@ mod wire_tests {
         let resp = HostResponse::AudioOutput {
             outputs: vec![channel.clone(), vec![]],
             output_events: Vec::new(),
+            pending_midi_panic: false,
         };
         let json = serde_json::to_string(&resp).expect("serialize");
         assert!(
@@ -2593,6 +2605,7 @@ mod wire_tests {
         let encoded = serde_json::to_string(&HostResponse::AudioOutput {
             outputs: block,
             output_events: Vec::new(),
+            pending_midi_panic: false,
         })
         .expect("encoded json")
         .len();
@@ -2874,6 +2887,69 @@ mod wire_tests {
             "no other command may respawn the helper"
         );
         assert!(!proc.is_alive());
+    }
+
+    /// The typed queue errors must survive the JSON host/helper wire exactly, while the older
+    /// generic `Error { message }` reply still deserializes as an ordinary error (so mismatched
+    /// helpers are not mistaken for the typed pending state).
+    #[test]
+    fn typed_midi_panic_queue_responses_round_trip_and_old_error_stays_generic() {
+        for response in [
+            HostResponse::MidiPanicPending {
+                required: 2050,
+                available: 1096,
+            },
+            HostResponse::InputQueueRejected,
+        ] {
+            let json = serde_json::to_string(&response).expect("serialize typed response");
+            match serde_json::from_str::<HostResponse>(&json).expect("deserialize typed response") {
+                HostResponse::MidiPanicPending {
+                    required,
+                    available,
+                } => assert_eq!((required, available), (2050, 1096)),
+                HostResponse::InputQueueRejected => {}
+                other => panic!("typed queue response changed variant: {other:?}"),
+            }
+        }
+
+        let legacy: HostResponse = serde_json::from_str(
+            r#"{"Error":{"message":"MidiPanic: VST3 input event queue cannot admit MIDI panic: requires 3 release events, 1 slots available"}}"#,
+        )
+        .expect("old helper generic error still parses");
+        assert!(matches!(legacy, HostResponse::Error { .. }));
+
+        assert!(
+            serde_json::from_str::<HostResponse>(r#""FutureResponse""#).is_err(),
+            "an unknown/mismatched response must be rejected rather than guessed"
+        );
+
+        // New helpers add the pending flag to audio responses; old-shaped responses without it
+        // still decode as not pending, preserving wire compatibility both ways.
+        let legacy_audio: HostResponse = serde_json::from_str(
+            r#"{"AudioOutput":{"outputs":[],"output_events":[]}}"#,
+        )
+        .expect("old AudioOutput without pending field still parses");
+        match legacy_audio {
+            HostResponse::AudioOutput {
+                pending_midi_panic,
+                ..
+            } => assert!(!pending_midi_panic),
+            other => panic!("AudioOutput changed variant: {other:?}"),
+        }
+        let with_pending = HostResponse::AudioOutput {
+            outputs: Vec::new(),
+            output_events: Vec::new(),
+            pending_midi_panic: true,
+        };
+        let json = serde_json::to_string(&with_pending).expect("serialize pending response");
+        assert!(json.contains(r#""pending_midi_panic":true"#));
+        match serde_json::from_str::<HostResponse>(&json).expect("decode pending response") {
+            HostResponse::AudioOutput {
+                pending_midi_panic,
+                ..
+            } => assert!(pending_midi_panic),
+            other => panic!("pending AudioOutput changed variant: {other:?}"),
+        }
     }
 }
 
