@@ -1567,7 +1567,9 @@ fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, veloc
 /// Admission is checked up front so an undersized queue rejects the whole note release set
 /// before anything is queued or accounting is cleared. If an enqueue still fails after
 /// admission, each accepted active note is removed immediately so a retry resumes with the
-/// remaining notes instead of duplicating already queued releases.
+/// remaining notes instead of duplicating already queued releases. Both failure variants are
+/// allocation-free, so this helper is safe on the audio callback; descriptive text is formatted
+/// only if a caller actually renders the returned error.
 fn enqueue_panic_note_releases(
     input_events: &HostEventList,
     active_notes: &mut Vec<(i32, i16, i16)>,
@@ -1577,19 +1579,16 @@ fn enqueue_panic_note_releases(
         .iter()
         .filter(|count| **count != 0)
         .count();
-    let required = active_notes
-        .len()
-        .checked_add(ordinary_active)
-        .ok_or_else(|| Error::Other("MIDI panic release count overflow".to_string()))?;
+    let required = active_notes.len().saturating_add(ordinary_active);
     let available = input_events.remaining_capacity();
     if required > available {
-        return Err(Error::Other(format!(
-            "VST3 input event queue cannot admit MIDI panic: requires {required} release events, {available} slots available"
-        )));
+        return Err(Error::MidiPanicPending {
+            required,
+            available,
+        });
     }
 
     // Release per-voice notes with their exact ids first.
-    let mut accepted_active = 0usize;
     for index in 0..active_notes.len() {
         let (note_id, channel, pitch) = active_notes[index];
         let accepted = unsafe {
@@ -1604,18 +1603,15 @@ fn enqueue_panic_note_releases(
             input_events.add_raw_event(&event)
         };
         if !accepted {
-            active_notes.drain(..accepted_active);
-            return Err(Error::Other(
-                "VST3 input event queue full or event rejected".to_string(),
-            ));
+            active_notes.drain(..index);
+            return Err(Error::InputQueueRejected);
         }
-        accepted_active += 1;
     }
     active_notes.clear();
 
     // Ordinary MIDI events use noteId -1, so release every channel/pitch that is active.
-    for index in 0..ordinary_note_counts.len() {
-        if ordinary_note_counts[index] == 0 {
+    for (index, count) in ordinary_note_counts.iter_mut().enumerate() {
+        if *count == 0 {
             continue;
         }
         let channel = (index / 128) as i16;
@@ -1632,16 +1628,18 @@ fn enqueue_panic_note_releases(
             input_events.add_raw_event(&event)
         };
         if !accepted {
-            return Err(Error::Other(
-                "VST3 input event queue full or event rejected".to_string(),
-            ));
+            return Err(Error::InputQueueRejected);
         }
-        ordinary_note_counts[index] = 0;
+        *count = 0;
     }
     Ok(())
 }
 
-fn flush_pending_panic_releases(
+/// Attempt one pending panic note-release flush. The caller in `process_buffer_view` invokes
+/// this at most once per block; an admission failure leaves `panic_pending` set and allocation-free
+/// so the audio callback can quietly retry on the next block. Outside the callback,
+/// `midi_panic` maps the same result to a descriptive `Error` for its caller.
+pub(crate) fn flush_pending_panic_releases(
     panic_pending: &mut bool,
     input_events: &HostEventList,
     active_notes: &mut Vec<(i32, i16, i16)>,
@@ -3130,14 +3128,15 @@ impl PluginImpl {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
         }
-        if let Err(error) = flush_pending_panic_releases(
+        // Retry a deferred panic release set at most once per block. Admission and failure are
+        // allocation-free here: when the queue is still too small the release set stays pending
+        // for the next block, with no formatting or logging under the audio callback/mutex.
+        let _ = flush_pending_panic_releases(
             &mut self.panic_pending,
             &self.input_events,
             &mut self.active_notes,
             &mut self.ordinary_note_counts,
-        ) {
-            log::debug!("MIDI panic note releases remain pending: {error}");
-        }
+        );
 
         let _denormal = crate::internal::denormal::DenormalGuard::new();
         let total = buffers.frame_count(self.block_size);
@@ -4754,6 +4753,9 @@ impl PluginInternal for PluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
+        // A failed admission keeps the note-release set pending for the next processed block.
+        // The failure carries only counters, so returning it from the audio callback allocates
+        // nothing; normal callers still receive the descriptive Display message.
         self.panic_pending = true;
         let note_releases = flush_pending_panic_releases(
             &mut self.panic_pending,
@@ -6366,6 +6368,13 @@ mod panic_queue_tests {
             &mut ordinary_note_counts,
         )
         .unwrap_err();
+        match &error {
+            Error::MidiPanicPending {
+                required,
+                available,
+            } => assert_eq!((*required, *available), (3, 1)),
+            other => panic!("expected MidiPanicPending, got {other:?}"),
+        }
         assert!(
             error
                 .to_string()
@@ -6394,6 +6403,20 @@ mod panic_queue_tests {
         assert_eq!(ordinary_note_counts[2 * 128 + 61], 0);
         {
             let events = list.events.lock().unwrap();
+            assert_eq!(events.len(), 3);
+            let ids: Vec<_> = events
+                .iter()
+                .map(|event| match &event.data {
+                    PluginEventData::NoteOff {
+                        note_id,
+                        channel,
+                        pitch,
+                        ..
+                    } => (*note_id, *channel, *pitch),
+                    other => panic!("expected note off, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(ids, vec![(11, 0, 60), (12, 1, 64), (-1, 2, 61)]);
             let midi: Vec<_> = events.iter().filter_map(PluginEvent::to_midi).collect();
             assert_eq!(
                 midi,
@@ -6427,6 +6450,92 @@ mod panic_queue_tests {
             list.events.lock().unwrap().len(),
             3,
             "a cleared pending panic does not enqueue duplicate releases"
+        );
+    }
+
+    #[test]
+    fn panic_waits_for_queue_capacity_and_retries_once_with_exact_ids() {
+        let list = HostEventList::new();
+        let filler = filler_note_on();
+        for _ in 0..3000 {
+            assert!(list.add_event(filler.clone()));
+        }
+        let mut active_notes = vec![(42, 0, 60), (77, 1, 64)];
+        let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+        ordinary_note_counts.fill(1);
+        let mut panic_pending = true;
+
+        let error = flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap_err();
+        match &error {
+            Error::MidiPanicPending {
+                required,
+                available,
+            } => assert_eq!((*required, *available), (2050, 1096)),
+            other => panic!("expected MidiPanicPending, got {other:?}"),
+        }
+        assert_eq!(
+            list.events.lock().unwrap().len(),
+            3000,
+            "1096 free slots admit zero of 2050 releases"
+        );
+        assert!(panic_pending);
+        assert_eq!(active_notes, vec![(42, 0, 60), (77, 1, 64)]);
+        assert!(ordinary_note_counts.iter().all(|&count| count == 1));
+
+        // The block drains its queued note-ons; the next block's single retry fits.
+        list.clear();
+        flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap();
+        assert!(!panic_pending);
+        assert!(active_notes.is_empty());
+        assert!(ordinary_note_counts.iter().all(|&count| count == 0));
+        {
+            let events = list.events.lock().unwrap();
+            assert_eq!(events.len(), 2050);
+            let ids: Vec<_> = events
+                .iter()
+                .map(|event| match &event.data {
+                    PluginEventData::NoteOff {
+                        note_id,
+                        channel,
+                        pitch,
+                        ..
+                    } => (*note_id, *channel, *pitch),
+                    other => panic!("expected note off, got {other:?}"),
+                })
+                .collect();
+            assert_eq!(ids[0], (42, 0, 60));
+            assert_eq!(ids[1], (77, 1, 64));
+            for (index, (note_id, channel, pitch)) in ids[2..].iter().enumerate() {
+                assert_eq!(*note_id, -1);
+                assert_eq!(
+                    (*channel, *pitch),
+                    ((index / 128) as i16, (index % 128) as i16)
+                );
+            }
+        }
+        flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap();
+        assert_eq!(
+            list.events.lock().unwrap().len(),
+            2050,
+            "a later block must not duplicate the already released panic"
         );
     }
 }

@@ -1061,6 +1061,10 @@ pub(crate) trait PluginInternal: Send {
             .is_ok()
     }
     /// Silence all notes currently tracked by the implementation.
+    ///
+    /// Implementations with bounded input-event queues may return
+    /// [`Error::MidiPanicPending`] while retaining the unqueued notes for a retry once per
+    /// processed block; callers outside the audio callback receive the error for diagnostics.
     fn midi_panic(&mut self) -> Result<()> {
         for i in 0..16 {
             if let Some(channel) = MidiChannel::from_index(i) {
@@ -2474,7 +2478,13 @@ impl Plugin {
         update.apply()
     }
 
-    /// Send MIDI panic (all notes off, all sounds off, reset controllers)
+    /// Send MIDI panic (all notes off, all sounds off, reset controllers).
+    ///
+    /// If the processor's bounded input-event queue cannot admit all pending note releases yet,
+    /// this returns [`Error::MidiPanicPending`] with the required/available slot counts while
+    /// keeping the releases pending for one retry at the start of each subsequent processed
+    /// block. The error carries no heap allocation, so playback callbacks can discard it without
+    /// formatting or logging; direct callers still get the descriptive `Display` message.
     pub fn midi_panic(&mut self) -> Result<()> {
         self.internal
             .as_mut()

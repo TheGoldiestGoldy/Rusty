@@ -59,6 +59,28 @@ pub enum Error {
     #[error("Plugin is not processing")]
     NotProcessing,
 
+    /// A MIDI panic's note releases did not fit in the processor's input-event queue yet.
+    ///
+    /// The host keeps the note releases pending and retries once per processed block. The
+    /// counters are plain integers so constructing this error on an audio callback allocates
+    /// nothing; [`Display`](std::fmt::Display) formats the diagnostic only when a caller renders
+    /// it. Direct callers still receive a descriptive error through the normal `Display`
+    /// formatting.
+    #[error(
+        "VST3 input event queue cannot admit MIDI panic: requires {required} release events, {available} slots available"
+    )]
+    MidiPanicPending {
+        /// Release events required for all tracked notes.
+        required: usize,
+        /// Input-event slots that were free when admission was attempted.
+        available: usize,
+    },
+
+    /// The processor input-event queue rejected an event without more detail. A unit variant so
+    /// this failure can be reported from an audio callback without allocating.
+    #[error("VST3 input event queue full or event rejected")]
+    InputQueueRejected,
+
     /// Other errors
     #[error("{0}")]
     Other(String),
