@@ -1,3 +1,7 @@
+## Rusty launch bar chart
+
+When a request mentions the Rusty bar chart or launch progress, use the [chart standard and current snapshot](docs/launch-progress/README.md) and [all 65 published scores](docs/launch-progress/SCORES.md). Use one widescreen chart for all tasks; report dated, evidence-backed gains by stable task ID. Do not equate merges with owner acceptance.
+
 # Publication snapshot — 22 November 2026
 
 **2026-12-18 UX18-02 first song.** With no chosen template, startup opens an empty Arrangement. File → New Project always starts empty. New, demo and template actions protect pending edits and active takes. Double-click empty space on an editable MIDI lane for a one-bar clip in Piano Roll. See the [first-song report](docs/agent-reports/2026-12-18-launch-ux18-02-first-song.md) for scoped checks. Physical listening and desktop cursor timing remain open.
