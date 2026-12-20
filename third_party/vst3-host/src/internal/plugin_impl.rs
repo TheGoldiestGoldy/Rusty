@@ -1560,6 +1560,85 @@ fn write_note_off_event(event: &mut Event, channel: MidiChannel, note: u8, veloc
     event.__field0.noteOff.tuning = 0.0;
 }
 
+/// Queue the tracked note releases for a MIDI panic into the bounded input event list.
+///
+/// Admission is checked up front so an undersized queue rejects the whole note release set
+/// before anything is queued or accounting is cleared. If an enqueue still fails after
+/// admission, each accepted active note is removed immediately so a retry resumes with the
+/// remaining notes instead of duplicating already queued releases.
+fn enqueue_panic_note_releases(
+    input_events: &HostEventList,
+    active_notes: &mut Vec<(i32, i16, i16)>,
+    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+) -> Result<()> {
+    let ordinary_active = ordinary_note_counts
+        .iter()
+        .filter(|count| **count != 0)
+        .count();
+    let required = active_notes
+        .len()
+        .checked_add(ordinary_active)
+        .ok_or_else(|| Error::Other("MIDI panic release count overflow".to_string()))?;
+    let available = input_events.remaining_capacity();
+    if required > available {
+        return Err(Error::Other(format!(
+            "VST3 input event queue cannot admit MIDI panic: requires {required} release events, {available} slots available"
+        )));
+    }
+
+    // Release per-voice notes with their exact ids first.
+    let mut accepted_active = 0usize;
+    for index in 0..active_notes.len() {
+        let (note_id, channel, pitch) = active_notes[index];
+        let accepted = unsafe {
+            let mut event: Event = std::mem::zeroed();
+            event.busIndex = 0;
+            event.sampleOffset = 0;
+            event.flags = Event_::EventFlags_::kIsLive as u16;
+            event.r#type = kNoteOffEvent as u16;
+            event.__field0.noteOff.noteId = note_id;
+            event.__field0.noteOff.channel = channel;
+            event.__field0.noteOff.pitch = pitch;
+            input_events.add_raw_event(&event)
+        };
+        if !accepted {
+            active_notes.drain(..accepted_active);
+            return Err(Error::Other(
+                "VST3 input event queue full or event rejected".to_string(),
+            ));
+        }
+        accepted_active += 1;
+    }
+    active_notes.clear();
+
+    // Ordinary MIDI events use noteId -1, so release every channel/pitch that is active.
+    for index in 0..ordinary_note_counts.len() {
+        if ordinary_note_counts[index] == 0 {
+            continue;
+        }
+        let channel = (index / 128) as i16;
+        let pitch = (index % 128) as i16;
+        let accepted = unsafe {
+            let mut event: Event = std::mem::zeroed();
+            event.busIndex = 0;
+            event.sampleOffset = 0;
+            event.flags = Event_::EventFlags_::kIsLive as u16;
+            event.r#type = kNoteOffEvent as u16;
+            event.__field0.noteOff.noteId = -1;
+            event.__field0.noteOff.channel = channel;
+            event.__field0.noteOff.pitch = pitch;
+            input_events.add_raw_event(&event)
+        };
+        if !accepted {
+            return Err(Error::Other(
+                "VST3 input event queue full or event rejected".to_string(),
+            ));
+        }
+        ordinary_note_counts[index] = 0;
+    }
+    Ok(())
+}
+
 impl PluginImpl {
     fn ensure_control_thread(&self, operation: &str) -> Result<()> {
         if thread::current().id() == self.control_thread {
@@ -4650,62 +4729,35 @@ impl PluginInternal for PluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        // Release per-voice notes with their exact ids first.
-        for &(note_id, channel, pitch) in self.active_notes.iter() {
-            unsafe {
-                let mut event: Event = std::mem::zeroed();
-                event.busIndex = 0;
-                event.sampleOffset = 0;
-                event.flags = Event_::EventFlags_::kIsLive as u16;
-                event.r#type = kNoteOffEvent as u16;
-                event.__field0.noteOff.noteId = note_id;
-                event.__field0.noteOff.channel = channel;
-                event.__field0.noteOff.pitch = pitch;
-                if !self.input_events.add_raw_event(&event) {
-                    return Err(Error::Other(
-                        "VST3 input event queue full or event rejected".to_string(),
-                    ));
-                }
-            }
-        }
-        self.active_notes.clear();
-
-        // Ordinary MIDI events use noteId -1, so release every channel/pitch that is active.
-        for index in 0..self.ordinary_note_counts.len() {
-            if self.ordinary_note_counts[index] == 0 {
-                continue;
-            }
-            let channel = (index / 128) as i16;
-            let pitch = (index % 128) as i16;
-            unsafe {
-                let mut event: Event = std::mem::zeroed();
-                event.busIndex = 0;
-                event.sampleOffset = 0;
-                event.flags = Event_::EventFlags_::kIsLive as u16;
-                event.r#type = kNoteOffEvent as u16;
-                event.__field0.noteOff.noteId = -1;
-                event.__field0.noteOff.channel = channel;
-                event.__field0.noteOff.pitch = pitch;
-                if !self.input_events.add_raw_event(&event) {
-                    return Err(Error::Other(
-                        "VST3 input event queue full or event rejected".to_string(),
-                    ));
-                }
-            }
-            self.ordinary_note_counts[index] = 0;
-        }
+        let note_releases = enqueue_panic_note_releases(
+            &self.input_events,
+            &mut self.active_notes,
+            &mut self.ordinary_note_counts,
+        );
 
         // Also route the standard panic controllers through IMidiMapping for plugins that
         // explicitly expose them as parameters. Never place legacy-MIDI-out events on input.
+        // These use a separate parameter queue, so attempt all of them even if note-release
+        // admission failed; controllers are idempotent and must not be skipped by that error.
+        let mut controller_error = None;
         for channel in 0..MIDI_CHANNEL_COUNT {
             let Some(channel) = MidiChannel::from_index(channel as u8) else {
                 continue;
             };
             for controller in [123u16, 120, 121] {
-                self.queue_mapped_midi_controller(channel, controller, 0.0, 0)?;
+                if let Err(error) = self.queue_mapped_midi_controller(channel, controller, 0.0, 0) {
+                    if controller_error.is_none() {
+                        controller_error = Some(error);
+                    }
+                }
             }
         }
-        Ok(())
+
+        match (note_releases, controller_error) {
+            (Err(error), _) => Err(error),
+            (Ok(()), Some(error)) => Err(error),
+            (Ok(()), None) => Ok(()),
+        }
     }
 
     fn output_channel_count(&self) -> usize {
@@ -6243,5 +6295,91 @@ mod editor_edit_drain_tests {
         assert!(drain_editor_edits(&edits, &input, &stash));
         assert_eq!(unsafe { input.getParameterCount() }, 1);
         assert_eq!(*stash.lock().unwrap(), vec![(3, 1.0)]);
+    }
+}
+
+#[cfg(test)]
+mod panic_queue_tests {
+    use super::*;
+    use crate::midi::PluginEventData;
+
+    fn filler_note_on() -> PluginEvent {
+        PluginEvent {
+            bus_index: 0,
+            sample_offset: 0,
+            ppq_position: 0.0,
+            flags: 0,
+            data: PluginEventData::NoteOn {
+                channel: 0,
+                pitch: 1,
+                tuning: 0.0,
+                velocity: 1.0,
+                length: 0,
+                note_id: -1,
+            },
+        }
+    }
+
+    #[test]
+    fn panic_note_admission_is_transactional_and_retry_releases_exactly_once() {
+        let list = HostEventList::new();
+        let filler = filler_note_on();
+        for _ in 0..MAX_QUEUED_EVENTS - 1 {
+            assert!(list.add_event(filler.clone()));
+        }
+        let mut active_notes = vec![(11, 0, 60), (12, 1, 64)];
+        let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
+        ordinary_note_counts[2 * 128 + 61] = 3;
+
+        let error = enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("requires 3 release events, 1 slots available"),
+            "{error}"
+        );
+        assert_eq!(
+            list.events.lock().unwrap().len(),
+            MAX_QUEUED_EVENTS - 1,
+            "a rejected panic must not partially enqueue releases"
+        );
+        assert_eq!(active_notes, vec![(11, 0, 60), (12, 1, 64)]);
+        assert_eq!(ordinary_note_counts[2 * 128 + 61], 3);
+
+        list.clear();
+        enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts).unwrap();
+        assert!(active_notes.is_empty());
+        assert_eq!(ordinary_note_counts[2 * 128 + 61], 0);
+        {
+            let events = list.events.lock().unwrap();
+            let midi: Vec<_> = events.iter().filter_map(PluginEvent::to_midi).collect();
+            assert_eq!(
+                midi,
+                vec![
+                    MidiEvent::NoteOff {
+                        channel: MidiChannel::Ch1,
+                        note: 60,
+                        velocity: 0
+                    },
+                    MidiEvent::NoteOff {
+                        channel: MidiChannel::Ch2,
+                        note: 64,
+                        velocity: 0
+                    },
+                    MidiEvent::NoteOff {
+                        channel: MidiChannel::Ch3,
+                        note: 61,
+                        velocity: 0
+                    },
+                ]
+            );
+        }
+        enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts).unwrap();
+        assert_eq!(
+            list.events.lock().unwrap().len(),
+            3,
+            "retry is a no-op"
+        );
     }
 }

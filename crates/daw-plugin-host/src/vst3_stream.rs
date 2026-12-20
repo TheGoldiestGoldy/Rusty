@@ -38,7 +38,6 @@ use vst3_host::{
 
 const BLOCK: usize = 128;
 const BYTES: usize = BLOCK * 2 * 4;
-const MAX_HELD_PER_NOTE: u32 = 255;
 const STATE_SAVED: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const FEEDBACK_PERIOD: Duration = Duration::from_millis(16);
@@ -815,9 +814,9 @@ pub fn save_state_instrument(
 
 /// Count the exact events a block will queue, including panic releases from
 /// earlier held notes, without mutating the live accounting. A bounded queue
-/// must reject an oversized block before any release is dropped. Reject note-ons
-/// beyond the per-note cap instead of clamping: the host must never receive a
-/// note-on that the held-note accounting cannot represent.
+/// must reject an oversized block before any release is dropped. Held-note
+/// counts are truthful across packets; admission is bounded by the actual
+/// event-list capacity, not by an arbitrary per-pitch cap.
 fn required_midi_events(
     events: &[LiveMidiEvent],
     held: &[[u32; 128]; 16],
@@ -865,12 +864,9 @@ fn required_midi_events(
                     // the VST3 host delivers it as kNoteOffEvent.
                     *count = count.saturating_sub(1);
                 } else {
-                    if *count >= MAX_HELD_PER_NOTE {
-                        return Err(format!(
-                            "VST3 MIDI capacity exceeded: note {note} on channel {channel} has more than {MAX_HELD_PER_NOTE} overlapping voices"
-                        ));
-                    }
-                    *count += 1;
+                    *count = (*count).checked_add(1).ok_or_else(|| {
+                        "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
+                    })?;
                 }
             }
             LiveMidiMessage::NoteOff(note) => {
@@ -935,13 +931,9 @@ fn deliver_midi(
                     velocity: 0,
                 }
             } else {
-                if *count >= MAX_HELD_PER_NOTE {
-                    return Err(format!(
-                        "VST3 MIDI capacity exceeded: note {note} on channel {} has more than {MAX_HELD_PER_NOTE} overlapping voices",
-                        event.channel
-                    ));
-                }
-                *count += 1;
+                *count = (*count).checked_add(1).ok_or_else(|| {
+                    "VST3 MIDI capacity exceeded: held-note count overflow".to_string()
+                })?;
                 MidiEvent::NoteOn {
                     channel,
                     note,
@@ -1148,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_held_note_overflow_before_preflight_and_delivery() {
+    fn tracks_same_pitch_notes_across_packets_without_a_per_note_cap() {
         let note_on = LiveMidiEvent {
             offset: 0,
             note: 60,
@@ -1163,58 +1155,124 @@ mod tests {
             channel: 0,
             kind: 2,
         };
-        let mut events = Vec::new();
-        for _ in 0..=MAX_HELD_PER_NOTE {
-            events.push(note_on);
-        }
-        events.push(panic);
-
-        let held = [[0_u32; 128]; 16];
-        let sustained = [false; 16];
-        let overflow = "VST3 MIDI capacity exceeded: note 60 on channel 0 has more than 255 overlapping voices";
-        assert_eq!(
-            required_midi_events(&events, &held, &sustained).unwrap_err(),
-            overflow
-        );
-        assert_eq!(
-            check_midi_event_budget(&events, &held, &sustained, usize::MAX).unwrap_err(),
-            overflow
-        );
-
-        let mut live_held = held;
-        let mut live_sustained = sustained;
+        let mut live_held = [[0_u32; 128]; 16];
+        let mut live_sustained = [false; 16];
         let mut delivered = Vec::new();
-        let max_held = usize::try_from(MAX_HELD_PER_NOTE).unwrap();
-        for event in &events[..max_held] {
+
+        let first_packet = vec![note_on; 255];
+        assert_eq!(
+            required_midi_events(&first_packet, &live_held, &live_sustained).unwrap(),
+            255
+        );
+        for event in &first_packet {
             deliver_midi(*event, &mut live_held, &mut live_sustained, |message, _| {
                 delivered.push(message);
                 Ok(())
             })
             .unwrap();
         }
-        assert_eq!(live_held[0][60], MAX_HELD_PER_NOTE);
-        assert_eq!(
-            deliver_midi(
-                note_on,
-                &mut live_held,
-                &mut live_sustained,
-                |message, _| {
-                    delivered.push(message);
-                    Ok(())
-                }
-            )
-            .unwrap_err(),
-            overflow
-        );
-        assert_eq!(live_held[0][60], MAX_HELD_PER_NOTE);
-        assert_eq!(delivered.len(), max_held);
+        assert_eq!(live_held[0][60], 255);
+        assert_eq!(delivered.len(), 255);
 
+        // A second packet may hold a 256th same-pitch voice; panic then needs
+        // 256 releases + the second packet's note-on = 257 event-list slots.
+        let second_packet = [note_on, panic];
+        assert_eq!(
+            required_midi_events(&second_packet, &live_held, &live_sustained).unwrap(),
+            257
+        );
+        let budget_error =
+            check_midi_event_budget(&second_packet, &live_held, &live_sustained, 256).unwrap_err();
+        assert!(
+            budget_error.contains("expands to 257 events"),
+            "{budget_error}"
+        );
+        check_midi_event_budget(&second_packet, &live_held, &live_sustained, 257).unwrap();
+        for event in &second_packet {
+            deliver_midi(*event, &mut live_held, &mut live_sustained, |message, _| {
+                delivered.push(message);
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(live_held[0][60], 0);
+        assert_eq!(delivered.len(), 255 + 1 + 256);
+        assert!(delivered[..255].iter().all(|message| matches!(
+            message,
+            MidiEvent::NoteOn {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 100
+            }
+        )));
+        assert!(matches!(
+            delivered[255],
+            MidiEvent::NoteOn {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 100
+            }
+        ));
+        assert!(delivered[256..].iter().all(|message| matches!(
+            message,
+            MidiEvent::NoteOff {
+                channel: MidiChannel::Ch1,
+                note: 60,
+                velocity: 0
+            }
+        )));
+    }
+
+    #[test]
+    fn held_release_budget_fails_closed_only_above_event_list_capacity() {
+        let mut held = [[0_u32; 128]; 16];
+        held[0][60] = 4096;
+        let sustained = [false; 16];
+        let panic = LiveMidiEvent {
+            offset: 0,
+            note: 0,
+            velocity: 0,
+            channel: 0,
+            kind: 2,
+        };
+        let tail = LiveMidiEvent {
+            offset: 64,
+            note: 60,
+            velocity: 100,
+            channel: 0,
+            kind: 1,
+        };
+
+        assert_eq!(
+            required_midi_events(&[panic], &held, &sustained).unwrap(),
+            4096
+        );
+        check_midi_event_budget(&[panic], &held, &sustained, 4096).unwrap();
+        assert_eq!(
+            required_midi_events(&[panic, tail], &held, &sustained).unwrap(),
+            4097
+        );
+        let error = check_midi_event_budget(&[panic, tail], &held, &sustained, 4096).unwrap_err();
+        assert!(error.contains("expands to 4097 events"), "{error}");
+        check_midi_event_budget(&[panic, tail], &held, &sustained, 4097).unwrap();
+
+        let mut live_held = held;
+        let mut live_sustained = sustained;
+        let mut released = 0usize;
         deliver_midi(panic, &mut live_held, &mut live_sustained, |message, _| {
-            delivered.push(message);
+            assert!(matches!(
+                message,
+                MidiEvent::NoteOff {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 0
+                }
+            ));
+            released += 1;
             Ok(())
         })
         .unwrap();
-        assert_eq!(delivered.len(), max_held * 2);
+        assert_eq!(released, 4096);
         assert_eq!(live_held[0][60], 0);
     }
 

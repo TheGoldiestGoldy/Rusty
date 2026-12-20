@@ -65,24 +65,37 @@ impl AudioSideChannels {
     /// Drains at most one ring's worth per block: a control thread pushing in a tight loop
     /// refills the ring as fast as this drains it, so an unbounded loop would pin the audio
     /// callback indefinitely. Anything still queued is applied on the next block.
-    fn apply_control(&mut self, plugin: &mut Plugin) {
+    fn apply_control(&mut self, plugin: &mut Plugin) -> Result<()> {
+        let mut failure = None;
         crate::realtime::drain_commands(&mut self.control_rx, |command| match command {
             HybridCommand::LiveMidi { event } => {
-                let _ = plugin.send_live_midi_event(event);
+                if let Err(error) = plugin.send_live_midi_event(event) {
+                    failure.get_or_insert(error);
+                }
             }
             HybridCommand::Midi { event, offset } => {
-                let _ = plugin.send_midi_event_at(event, offset);
+                if let Err(error) = plugin.send_midi_event_at(event, offset) {
+                    failure.get_or_insert(error);
+                }
             }
             HybridCommand::Param { id, value } => {
-                let _ = plugin.queue_processor_parameter_at(id, value, 0);
+                if let Err(error) = plugin.queue_processor_parameter_at(id, value, 0) {
+                    failure.get_or_insert(error);
+                }
             }
             HybridCommand::Transport(change) => {
                 change.apply(plugin);
             }
             HybridCommand::Panic => {
-                let _ = plugin.midi_panic();
+                if let Err(error) = plugin.midi_panic() {
+                    failure.get_or_insert(error);
+                }
             }
         });
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Publish per-channel output peaks into the atomics. Only meaningful after a successful
@@ -594,7 +607,9 @@ pub fn play_with_backend<B: AudioBackend>(
         // Apply queued control before rendering; render; then forward feedback. Levels need a
         // successful render, but MIDI/param feedback is published even when stopped so the UI
         // stays in sync.
-        side.apply_control(&mut p);
+        if let Err(error) = side.apply_control(&mut p) {
+            log::error!("audio control command failed: {error}");
+        }
         if p.process_audio(&mut scratch).is_ok() {
             interleave_outputs(&scratch.outputs, data, channels);
             side.publish_levels(&scratch.outputs);
@@ -690,7 +705,9 @@ pub fn play_with_input_backend<B: AudioBackend>(
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        side.apply_control(&mut p);
+        if let Err(error) = side.apply_control(&mut p) {
+            log::error!("audio control command failed: {error}");
+        }
         if p.process_audio(&mut scratch).is_ok() {
             interleave_outputs(&scratch.outputs, data, out_channels);
             side.publish_levels(&scratch.outputs);
@@ -1014,5 +1031,97 @@ mod tests {
         assert!(scratch.outputs.iter().all(|c| c.len() == 8));
         assert!(scratch.inputs.iter().all(|c| c.len() == 8));
         assert!(scratch.outputs.iter().flatten().all(|&s| s == 0.0));
+    }
+
+    struct FailingPanicInternal {
+        panics: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::plugin::PluginInternal for FailingPanicInternal {
+        fn set_parameter(&mut self, _id: u32, _value: f64) -> Result<()> {
+            Ok(())
+        }
+        fn get_parameter(&self, _id: u32) -> Result<f64> {
+            Ok(0.0)
+        }
+        fn get_all_parameters(&self) -> Result<Vec<crate::parameters::Parameter>> {
+            Ok(Vec::new())
+        }
+        fn format_parameter(&self, _id: u32, _normalized: f64) -> Result<String> {
+            Ok(String::new())
+        }
+        fn process(&mut self, _buffers: &mut AudioBuffers) -> Result<()> {
+            Ok(())
+        }
+        fn send_midi_event(&mut self, _event: MidiEvent) -> Result<()> {
+            Ok(())
+        }
+        fn midi_panic(&mut self) -> Result<()> {
+            self.panics
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(Error::Other(
+                "VST3 input event queue full or event rejected".to_string(),
+            ))
+        }
+        fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
+            Vec::new()
+        }
+        fn start_processing(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn stop_processing(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn has_editor(&self) -> bool {
+            false
+        }
+        fn open_editor(&mut self, _parent: *mut std::ffi::c_void) -> Result<()> {
+            Ok(())
+        }
+        fn close_editor(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn get_editor_size(&self) -> Result<(i32, i32)> {
+            Ok((0, 0))
+        }
+    }
+
+    #[test]
+    fn apply_control_surfaces_midi_panic_failure() {
+        let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut plugin = Plugin {
+            info: crate::plugin::PluginInfo {
+                path: std::path::PathBuf::from("/none.vst3"),
+                name: "fake".to_string(),
+                vendor: String::new(),
+                version: String::new(),
+                category: String::new(),
+                uid: String::new(),
+                audio_inputs: 0,
+                audio_outputs: 2,
+                has_midi_input: true,
+                has_midi_output: false,
+                has_gui: false,
+            },
+            compatibility: Vec::new(),
+            is_processing: true,
+            sample_rate: 44_100.0,
+            block_size: 512,
+            audio_levels: Arc::new(Mutex::new(AudioLevels::new(2))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(FailingPanicInternal {
+                panics: Arc::clone(&panics),
+            })),
+        };
+        let (mut side, ui) = make_side_channels(2);
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
+        let error = side.apply_control(&mut plugin).unwrap_err();
+        assert!(
+            error.to_string().contains("input event queue full"),
+            "{error}"
+        );
+        assert_eq!(panics.load(std::sync::atomic::Ordering::SeqCst), 1);
+        side.apply_control(&mut plugin).unwrap();
     }
 }

@@ -492,6 +492,99 @@ def check_midi_capacity(executable, bundle, directory):
     )
 
 
+def check_cross_packet_same_pitch(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, True, observe=True) as worker:
+        first_packet = [(0, 60, 100, 0, 1)] * 255
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=first_packet)
+        assert set(pcm) == {0.125}, set(pcm)
+        # A 256th held note on the same channel/pitch in the next packet is
+        # legal: it must be sent and remembered, not rejected or clamped.
+        pcm, _, _, _ = worker.exchange(
+            0.0, midi_events=[(0, 60, 101, 0, 1)]
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0,
+            midi_events=[(0, 0, 0, 0, 2), (64, 62, 90, 0, 1)],
+        )
+        assert set(pcm) == {0.125}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = (
+            [(0, 0, 0, 0, 60, 100)] * 255
+            + [(1, 0, 0, 0, 60, 101)]
+            + [(2, 0, 1, 0, 60, 0)] * 256
+            + [(2, 64, 0, 0, 62, 90)]
+        )
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: cross-packet 256th same-pitch voice, "
+        "exact 256 releases and trailing note observed passed",
+        flush=True,
+    )
+
+
+def check_same_pitch_capacity_boundary(executable, bundle, directory):
+    directory.mkdir()
+    held_blocks = [255] * 16 + [16]
+    assert sum(held_blocks) == 4096
+    with start_worker(executable, bundle, directory / "exact", True, observe=True) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # 4096 held same-pitch voices need exactly 4096 release slots: fits.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 0, 0, 0, 2)])
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        expected = []
+        for block, count in enumerate(held_blocks):
+            expected.extend((block, 0, 0, 0, 60, 100) for _ in range(count))
+        expected.extend((len(held_blocks), 0, 1, 0, 60, 0) for _ in range(4096))
+        assert events == expected, (len(events), len(expected))
+        assert params == [], params
+        assert worker.substitutions == 0
+
+    with start_worker(
+        executable,
+        bundle,
+        directory / "overflow",
+        True,
+        capture_stderr=True,
+        observe=True,
+    ) as worker:
+        for count in held_blocks:
+            pcm, _, _, _ = worker.exchange(
+                0.0, midi_events=[(0, 60, 100, 0, 1)] * count
+            )
+            assert set(pcm) == {0.125}, set(pcm)
+        # 4096 held releases + panic + trailing note = 4097 > 4096: fail closed.
+        worker.send_block_no_wait(
+            0.0, midi_events=[(0, 0, 0, 0, 2), (64, 62, 90, 0, 1)]
+        )
+        try:
+            rc = worker.process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            worker.process.kill()
+            worker.process.wait()
+            raise AssertionError(
+                "VST3 worker reported success after overflowing 4096 release slots"
+            )
+        assert rc != 0, "VST3 worker exited successfully after overflowing 4096 release slots"
+        text = worker.stderr.read().decode(errors="replace") if worker.stderr else ""
+        assert "VST3 MIDI capacity exceeded" in text, text
+    print(
+        f"{bundle.stem} instrument: 4096 same-pitch held voices fit exactly and "
+        "4097 release expansion fails closed passed",
+        flush=True,
+    )
+
+
 def wait_for(description, check):
     deadline = time.monotonic() + 2
     while time.monotonic() < deadline:
@@ -679,6 +772,12 @@ def main():
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
             check_midi_capacity(
                 options.worker.resolve(), bundle, root / f"{name}-midi-capacity"
+            )
+            check_cross_packet_same_pitch(
+                options.worker.resolve(), bundle, root / f"{name}-cross-packet"
+            )
+            check_same_pitch_capacity_boundary(
+                options.worker.resolve(), bundle, root / f"{name}-same-pitch-capacity"
             )
             check_latency(options.worker.resolve(), bundle, root / f"{name}-latency")
             check_transport(options.worker.resolve(), bundle, root / f"{name}-transport")
