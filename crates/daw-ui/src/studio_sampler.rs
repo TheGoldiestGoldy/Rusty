@@ -12,19 +12,79 @@ enum SamplerMarker {
     LoopEnd,
 }
 
+/// One rendered frame's clipped, layered sampler drop hit geometry. Drop
+/// targeting only uses this snapshot while it still matches the immediately
+/// preceding rendered frame, live track/instrument, detail layout and
+/// topmost egui layer.
+#[derive(Clone, Debug)]
+struct SamplerDropGeometry {
+    pass_nr: u64,
+    generation: u64,
+    track: u64,
+    instrument_uid: u64,
+    content_rect: Rect,
+    detail_height: f32,
+    detail_rect: Rect,
+    clip_rect: Rect,
+    layer_id: egui::LayerId,
+    base_rect: Rect,
+    zone_rect: Option<Rect>,
+    #[cfg(test)]
+    raw_base_rect: Rect,
+    #[cfg(test)]
+    raw_zone_rect: Option<Rect>,
+    #[cfg(test)]
+    test_fixture: bool,
+}
+
 #[derive(Default)]
 struct SamplerUi {
     dragging: Option<SamplerMarker>,
     /// Keyboard note held by the pointer, as (graph node, note).
     pressed: Option<(u32, u8)>,
-    /// Where the sampler was drawn last frame, for desktop file drops.
-    drop_rect: Option<Rect>,
-    /// Where the zone map was drawn last frame, for multi-file drops.
-    zone_rect: Option<Rect>,
+    /// Last rendered sampler drop hit geometry; cleared at frame start.
+    drop_geometry: Option<SamplerDropGeometry>,
     /// Selected zone row in the zone map.
     selected_zone: Option<usize>,
     /// Selected slice row in the slice bar.
     selected_slice: Option<usize>,
+    /// Substitute the native chooser output only in full-frame UI tests.
+    #[cfg(test)]
+    zone_picker_output: Option<Vec<u8>>,
+}
+
+impl SamplerUi {
+    fn clear_drop_geometry(&mut self) {
+        self.drop_geometry = None;
+    }
+
+    #[cfg(test)]
+    fn set_test_drop_rects(&mut self, base: Rect, zone: Option<Rect>) {
+        self.drop_geometry = Some(SamplerDropGeometry {
+            pass_nr: 0,
+            generation: 0,
+            track: 0,
+            instrument_uid: 0,
+            content_rect: Rect::NOTHING,
+            detail_height: 0.0,
+            detail_rect: Rect::NOTHING,
+            clip_rect: Rect::NOTHING,
+            layer_id: egui::LayerId::background(),
+            base_rect: base,
+            zone_rect: zone,
+            raw_base_rect: base,
+            raw_zone_rect: zone,
+            test_fixture: true,
+        });
+    }
+
+    #[cfg(test)]
+    fn set_test_zone_rect(&mut self, zone: Option<Rect>) {
+        if let Some(geometry) = self.drop_geometry.as_mut() {
+            geometry.zone_rect = zone;
+            geometry.raw_zone_rect = zone;
+        }
+    }
 }
 
 /// Largest zone list the sampler keeps, matching the engine's match array.
@@ -90,7 +150,22 @@ fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
     (0.0..=127.0).contains(&note).then_some(note as u8)
 }
 
-/// Zones for a batch of dropped files. YIN decides the key; a filename note
+/// Zenity appends a newline. Preserve spaces and ordinary punctuation in
+/// filenames and reject a malformed selection instead of opening a lossy path.
+fn sampler_zone_paths(output: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+    let output = std::str::from_utf8(output).map_err(|_| "choose files with UTF-8 names")?;
+    let output = output.strip_suffix('\n').unwrap_or(output);
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<_> = output.split('\u{1f}').map(PathBuf::from).collect();
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err("invalid file selection");
+    }
+    Ok(paths)
+}
+
+/// Zones for a batch of chosen or dropped files. YIN decides the key; a filename note
 /// name is the explicit alternative. Files landing on the same key join one
 /// round-robin group, so repeated hits alternate instead of doubling.
 fn zones_from_files(
@@ -117,9 +192,8 @@ fn zones_from_files(
             break;
         }
         let sample = SampleRef::File { path: path.clone() };
-        let note = frames(&sample)
-            .and_then(|frames| detected_note(&frames, rate))
-            .or_else(|| note_name_from_path(path));
+        let Some(decoded) = frames(&sample) else { continue };
+        let note = detected_note(&decoded, rate).or_else(|| note_name_from_path(path));
         let Some(note) = note else { continue };
         let (group, seq_position) = match groups.get_mut(&note) {
             Some((group, position)) => {
@@ -204,6 +278,10 @@ impl Studio {
     }
 
     fn set_sampler_sample(&mut self, track_id: u64, sample: SampleRef) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
+        }
         self.native_samples.retry_failed();
         self.native_samples.request(&sample);
         let name = sample.label();
@@ -224,33 +302,57 @@ impl Studio {
         self.set_sampler_file(track_id, path);
     }
 
-    /// A desktop file dropped on the sampler panel loads into it, or joins the
-    /// zone map when it lands there. Returns true when the drop was used.
-    fn take_sampler_file_drop(&mut self, ctx: &egui::Context, path: &Path) -> bool {
-        let Some(rect) = self.sampler_ui.drop_rect else { return false };
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
-        let Some(track_id) = self.selected_track else { return false };
-        if self.detail != Detail::Channel
-            || self.native_kind(track_id) != Some(NativeKind::Sampler)
-            || !pointer.is_some_and(|pos| rect.contains(pos))
-        {
-            return false;
+    /// One modal choice captures all paths. The selected track remains the
+    /// owner of the map throughout the choice, independent of pointer motion.
+    fn choose_sampler_zones(&mut self, track_id: u64) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
         }
-        let on_zone_map = self
-            .sampler_ui
-            .zone_rect
-            .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
-        if on_zone_map {
-            self.add_sampler_zones(track_id, &[path.to_path_buf()]);
-        } else {
-            self.set_sampler_file(track_id, path.to_path_buf());
+        let Some(instrument) = self.project.tracks.iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)
+        else { return };
+        let used = instrument.sampler.as_ref().map_or(0, |state| state.zones.len());
+        let remaining = MAX_SAMPLER_ZONES.saturating_sub(used);
+        if remaining == 0 {
+            self.status = "sampler: zone map full".into();
+            return;
         }
-        true
+        #[cfg(test)]
+        let output = self.sampler_ui.zone_picker_output.take().unwrap_or_default();
+        #[cfg(not(test))]
+        let output = match Command::new("zenity").args([
+            "--file-selection", "--multiple", "--separator=\u{1f}",
+            "--title=Add sampler zones",
+            "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
+            "--file-filter=All files | *",
+        ]).output() {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) if output.status.code() == Some(1) => return,
+            _ => {
+                self.error = Some("could not open the sampler file chooser (zenity)".into());
+                return;
+            }
+        };
+        match sampler_zone_paths(&output) {
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) if paths.len() > remaining => {
+                self.status = format!("sampler: choose at most {remaining} more files");
+            }
+            Ok(paths) => self.add_sampler_zones(track_id, &paths),
+            Err(message) => self.error = Some(format!("sampler: {message}")),
+        }
     }
 
-    /// Add zones for dropped files in one project edit, so the gesture is one
-    /// undo step. Decoding waits here on the UI thread, never on the callback.
+    /// Add all selected zones in one project edit. Decoding still waits on
+    /// the UI thread, never on the audio callback.
     fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
+        }
         self.native_samples.set_rate(self.sample_rate);
         self.native_samples.retry_failed();
         let rate = self.sample_rate;
@@ -268,12 +370,16 @@ impl Studio {
             zones_from_files(paths, |sample| cache.frames(sample, true), rate, &existing)
         };
         if zones.is_empty() {
-            self.status = "sampler: no pitch found for the dropped files".into();
+            self.status = "sampler: no playable samples with a detectable pitch or note name".into();
             return;
         }
         let added = zones.len();
         self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
-        self.status = format!("sampler: {added} zone(s) added");
+        self.status = if added < paths.len() {
+            format!("sampler: {added} zones added · {} files skipped", paths.len() - added)
+        } else {
+            format!("sampler: {added} zone(s) added")
+        };
     }
 
     /// Cut the current sample into slices mapped from C1 up. One project edit,
@@ -324,6 +430,15 @@ impl Studio {
     }
 
     fn draw_sampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let instrument_uid = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)
+            .map(|instrument| instrument.uid);
+        self.sampler_ui.clear_drop_geometry();
         let state = self
             .project
             .tracks
@@ -337,10 +452,14 @@ impl Studio {
         // Zone structure is baked into the graph, so it needs a rebuild.
         let mut rebuild = false;
         let mut load = false;
+        let mut add_zones = false;
         let mut clear = false;
         let mut slice = false;
         let mut key_target: Option<u8> = None;
-        self.sampler_ui.zone_rect = None;
+        let mut zone_raw = None;
+        let clip_rect = ui.clip_rect().intersect(ui.ctx().content_rect());
+        let pass_nr = ui.ctx().cumulative_pass_nr();
+        let content_rect = ui.ctx().content_rect();
         let playhead = self.instrument_key(track_id)
             .and_then(|key| self.sampler_handles.get(&key))
             .and_then(|handle| handle.playhead());
@@ -635,11 +754,14 @@ impl Studio {
                     });
             }
 
-            // ---- zone map: keys across, velocity up. Drop files here to add
-            // zones; the engine picks them by key, velocity and round robin.
+            // ---- zone map: keys across, velocity up. ADD ZONES keeps the
+            // base sample intact and maps one or more files together.
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("ZONE MAP").font(eg_mono(9.0)).color(EG_ASH));
+                add_zones = chassis_key(ui, "ADD ZONES", false, 78.0)
+                    .help("ADD ZONES", "choose one or more audio files to map by pitch. undo removes the batch.")
+                    .clicked();
                 let (label, tip) = match edited.round_robin {
                     RoundRobinMode::Cycle => ("RR CYCLE", "round robin takes the next zone in a group."),
                     RoundRobinMode::Random => ("RR RANDOM", "round robin takes a seeded random zone in a group."),
@@ -720,7 +842,7 @@ impl Studio {
                 painter.text(
                     map.center(),
                     egui::Align2::CENTER_CENTER,
-                    "DROP FILES HERE TO MAKE ZONES",
+                    "CHOOSE ADD ZONES TO MAP AUDIO FILES",
                     eg_mono(9.0),
                     EG_ASH,
                 );
@@ -741,7 +863,7 @@ impl Studio {
                     })
                     .map(|(index, _)| index);
             }
-            self.sampler_ui.zone_rect = Some(map);
+            zone_raw = Some(map);
             if let Some(index) = self.sampler_ui.selected_zone {
                 if let Some(zone) = edited.zones.get_mut(index) {
                     ui.horizontal(|ui| {
@@ -895,7 +1017,27 @@ impl Studio {
             }
         });
         let panel = frame.response.rect;
-        self.sampler_ui.drop_rect = Some(panel);
+        if let Some(instrument_uid) = instrument_uid {
+            self.sampler_ui.drop_geometry = Some(SamplerDropGeometry {
+                pass_nr,
+                generation: self.factory.previewer.clear_generation,
+                track: track_id,
+                instrument_uid,
+                content_rect,
+                detail_height: self.detail_height,
+                detail_rect: self.detail_rect,
+                clip_rect,
+                layer_id: frame.response.layer_id,
+                base_rect: panel.intersect(clip_rect),
+                zone_rect: zone_raw.map(|zone| zone.intersect(clip_rect)),
+                #[cfg(test)]
+                raw_base_rect: panel,
+                #[cfg(test)]
+                raw_zone_rect: zone_raw,
+                #[cfg(test)]
+                test_fixture: false,
+            });
+        }
         if let Some(sample) = library_sample_drop_on(ui, panel) {
             self.set_sampler_sample(track_id, sample);
         }
@@ -922,6 +1064,9 @@ impl Studio {
                 track_id,
                 daw_engine::slicing::SliceMode::Transients { sensitivity: 0.5 },
             );
+        }
+        if add_zones {
+            self.choose_sampler_zones(track_id);
         }
         if load && let Some(path) = Self::pick_path(false, true) {
             self.set_sampler_file(track_id, path);

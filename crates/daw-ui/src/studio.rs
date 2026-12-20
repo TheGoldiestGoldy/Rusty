@@ -4700,6 +4700,12 @@ impl Studio {
         self.audio_health.missing_jack_capture = None;
         self.input_probes.clear();
         self.factory.previewer.clear();
+        // Publish the replacement generation synchronously so an already-active
+        // bounded multi-path classifier aborts stale tails before its next path
+        // call, even before the next frame poll. Also disarm a stale hot-swap
+        // target because same track/pad IDs may exist in the new project.
+        self.publish_os_drop_generation();
+        self.library.hot_swap = None;
         self.history = ProjectHistory::new(&project);
         if let Some(job) = &mut self.autosave_job {
             // Let the old write finish without applying it to the new history.
@@ -4753,6 +4759,9 @@ impl Studio {
         }
         self.clip_delete = None;
         self.project_path = path;
+        // Pad and sampler drop hit geometry may be from the previous project.
+        self.drum_ui = DrumRackUi::default();
+        self.sampler_ui.clear_drop_geometry();
         // stop_playback reset live notes. Discard old strokes without
         // committing them or restarting playback on the new project.
         self.step_ui = StepUi {
@@ -5375,6 +5384,15 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // winit 0.30 reports DroppedFile(path) without a release point.
+        // Neither same-frame motion nor a later XQueryPointer sample is
+        // ordered with that drop, even if the pointer appears stationary.
+        self.update_with_drop_release(ctx, None);
+    }
+}
+
+impl Studio {
+    fn update_with_drop_release(&mut self, ctx: &egui::Context, release: Option<Pos2>) {
         self.midi_fx_editor.preview_visible = false;
         self.poll_input_calibration(ctx);
         if cfg!(not(test)) {
@@ -5403,14 +5421,13 @@ impl eframe::App for Studio {
                 .filter_map(|file| file.path.clone())
                 .collect::<Vec<_>>()
         });
-        for path in dropped {
-            if is_midi_path(&path) {
-                self.import_midi_file(&path, None);
-            } else if !self.take_sampler_file_drop(ctx, &path) {
-                self.import_audio(path);
-            }
+        if !dropped.is_empty() {
+            // Route the whole desktop batch through the bounded classifier so
+            // stalled mount metadata never blocks the UI frame, while keeping
+            // MIDI, audio, sampler/pad and folder/library destination rules.
+            self.handle_os_drop_at(ctx, dropped, release);
         }
-        self.sampler_ui.drop_rect = None;
+        self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);
         self.poll_factory(ctx);
         self.factory_credits_window(ctx);
@@ -5750,6 +5767,8 @@ impl eframe::App for Studio {
         } else {
             self.poll_save(ctx);
         }
+        // Clear cached pad drop geometry when no drum rack rendered this pass.
+        self.finish_drum_rack_frame(ctx);
     }
 }
 
