@@ -86,7 +86,7 @@ def render(data, out):
     groups=data["groups"]
     all_rows=[r for _,rr in groups for r in rr]
     fonts={}
-    def txt(x,y,s,size=24,font="body",color=PALE,anchor="lm",limit=None):
+    def txt(x,y,s,size=24,font="body",color=PALE,anchor="lm",limit=None,ellipsis=False):
         def get(n):
             key=(font,n)
             if key not in fonts: fonts[key]=ImageFont.truetype(FONTS[font],n)
@@ -94,6 +94,10 @@ def render(data, out):
         f=get(size)
         while limit and d.textlength(s,font=f)>limit and size>20:
             size-=1; f=get(size)
+        if ellipsis and limit and d.textlength(s,font=f)>limit:
+            while s and d.textlength(s.rstrip()+"…",font=f)>limit:
+                s=s[:-1]
+            s=s.rstrip()+"…"
         if limit and d.textlength(s,font=f)>limit:
             raise ValueError(f"Text does not fit: {s}")
         d.text((x,y),s,font=f,fill=color,anchor=anchor)
@@ -145,7 +149,8 @@ def render(data, out):
     d.line((36,1030,1884,1030),fill=EDGE)
     if hot: d.rectangle((37,1050,54,1064),fill=colors[min(hot)])
     txt(65,1057,"Orange: last two hours or first appearance. Other colors: earlier sessions.",22,"body")
-    txt(1883,1057,"Dec 8 launch snapshot + GitHub evidence. 0% = no progress recorded.",22,"body",MUTED,"rm")
+    basis=data["note"].split(". ",1)[0].strip().rstrip(".")
+    txt(1883,1057,f"{basis}. 0% = no progress recorded.",22,"body",MUTED,"rm",limit=960,ellipsis=True)
     info=PngImagePlugin.PngInfo()
     info.add_text("Rusty launch chart dataset",json.dumps(data,ensure_ascii=True,separators=(",",":")))
     img.save(out,pnginfo=info,optimize=True)
@@ -189,10 +194,22 @@ def main():
             if k in patch: data[k]=patch[k]
         lookup={r["id"]:r for _,rr in data["groups"] for r in rr}
         for key,pairs in patch.get("append",{}).items():
+            if key not in lookup:
+                p.error(f"Unknown launch task ID: {key}")
+            seen=set()
             for session,pp in pairs:
-                if session<1 or session>=len(data["sessions"]) or pp<=0: raise ValueError("Invalid gain")
+                if type(session) is not int or not prior_count<=session<len(data["sessions"]):
+                    p.error(f"New gain for {key} must reference a new session index, not {session}")
+                if type(pp) is not int or pp<=0:
+                    p.error(f"Gain for {key} must be a positive whole number of percentage points")
+                if session in seen:
+                    p.error(f"Duplicate gain for {key} in session {session}")
+                seen.add(session)
+                first_time.add(session)
             lookup[key]["segments"]+=pairs
-            first_time.update(session for session,pp in pairs if session>=prior_count)
+    ids=[r["id"] for _,rr in data["groups"] for r in rr]
+    if len(ids)!=65 or len(set(ids))!=65:
+        p.error("Expected 65 unique launch task IDs")
     apply_palette(data,now,first_time)
     render(data,a.output)
     if a.write_dataset:
