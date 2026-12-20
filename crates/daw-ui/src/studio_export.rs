@@ -1336,7 +1336,17 @@ mod export_tests {
             (BuiltinEffectKind::Filter, EffectParam::Resonance),
             (BuiltinEffectKind::Bitcrusher, EffectParam::Wet),
             (BuiltinEffectKind::Chorus, EffectParam::Wet),
+            (BuiltinEffectKind::Flanger, EffectParam::Wet),
+            (BuiltinEffectKind::Phaser, EffectParam::Wet),
+            (BuiltinEffectKind::AutoPan, EffectParam::LfoDepth),
         ] {
+            let modulation = matches!(
+                kind,
+                BuiltinEffectKind::Chorus
+                    | BuiltinEffectKind::Flanger
+                    | BuiltinEffectKind::Phaser
+                    | BuiltinEffectKind::AutoPan
+            );
             let (mut studio, _) = automated_studio();
             let track = studio.project.track_mut(91).unwrap();
             track.automation.clear();
@@ -1349,6 +1359,12 @@ mod export_tests {
                 effect.beat.chorus.depth = 0.0;
                 effect.beat.chorus.feedback = 0.0;
             }
+            // Time-invariant sweeps, so a seek lands on the exported sound.
+            effect.beat.flanger.depth = 0.0;
+            effect.beat.flanger.delay_ms = 3.0;
+            effect.beat.phaser.depth = 0.0;
+            effect.beat.phaser.centre_hz = 300.0;
+            effect.beat.auto_pan.mode = daw_core::AutoPanMode::Tremolo;
             let uid = effect.uid;
             track.effects.push(effect);
             let manual_schedule = studio.compiled_arrangement_schedule();
@@ -1373,7 +1389,7 @@ mod export_tests {
                 .iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
             let first = peak(&exported[..beat * 2]);
             let last = peak(&exported[beat * 4..]);
-            if kind == BuiltinEffectKind::Chorus {
+            if modulation {
                 let dry = &exported[..beat * 2];
                 let wet = &exported[beat * 4..beat * 6];
                 assert!(dry.iter().zip(wet).any(|(a, b)| (a - b).abs() > 0.02));

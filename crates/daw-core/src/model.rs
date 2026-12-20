@@ -1911,6 +1911,12 @@ pub enum BuiltinEffectKind {
     Glue,
     Multiband,
     DeEss,
+    /// Swept short delay with feedback and an optional through-zero sweep.
+    Flanger,
+    /// Swept all-pass stages with feedback and stereo offset.
+    Phaser,
+    /// Level or balance modulation (AUTO PAN / TREMOLO).
+    AutoPan,
 }
 
 /// MIDI processors that run before a MIDI track's instrument.
@@ -2048,6 +2054,9 @@ impl BuiltinEffectKind {
             Self::Glue => "glue",
             Self::Multiband => "multiband",
             Self::DeEss => "de-ess",
+            Self::Flanger => "FLANGER",
+            Self::Phaser => "PHASER",
+            Self::AutoPan => "AUTO PAN",
         }
     }
 }
@@ -2299,6 +2308,8 @@ impl BuiltinEffect {
                 | BuiltinEffectKind::PlateHall => 0.30,
                 BuiltinEffectKind::Delay => 0.25,
                 BuiltinEffectKind::Chorus => 0.40,
+                BuiltinEffectKind::Flanger | BuiltinEffectKind::Phaser => 0.5,
+                BuiltinEffectKind::AutoPan => 1.0,
                 BuiltinEffectKind::Gate
                 | BuiltinEffectKind::Glue
                 | BuiltinEffectKind::Saturator

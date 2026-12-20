@@ -1160,6 +1160,9 @@ impl Studio {
             daw_core::BuiltinEffectKind::Limiter,
             daw_core::BuiltinEffectKind::Bitcrusher,
             daw_core::BuiltinEffectKind::Chorus,
+            daw_core::BuiltinEffectKind::Flanger,
+            daw_core::BuiltinEffectKind::Phaser,
+            daw_core::BuiltinEffectKind::AutoPan,
         ];
         eg_group_row(
             ui,

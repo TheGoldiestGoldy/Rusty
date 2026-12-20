@@ -4034,10 +4034,14 @@ mod track_lane_context_tests {
         for (kind, param, label, value) in [
             (BuiltinEffectKind::Filter, daw_core::EffectParam::Resonance, "show resonance automation", 0.37),
             (BuiltinEffectKind::Bitcrusher, daw_core::EffectParam::Wet, "show wet automation", 0.63),
+            (BuiltinEffectKind::Flanger, daw_core::EffectParam::Wet, "show mix automation", 0.41),
+            (BuiltinEffectKind::Phaser, daw_core::EffectParam::Wet, "show mix automation", 0.29),
+            (BuiltinEffectKind::AutoPan, daw_core::EffectParam::LfoDepth, "show depth automation", 0.77),
         ] {
             let mut effect = BuiltinEffect::new(kind);
             effect.beat.resonance = value;
             effect.wet = value;
+            effect.beat.auto_pan.depth = value;
             let uid = effect.uid;
             studio.effect_chain_mut(track).unwrap().clear();
             studio.effect_chain_mut(track).unwrap().push(effect);

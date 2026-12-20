@@ -519,6 +519,100 @@ fn draw_beat_fx(
                 );
             });
         }
+        BuiltinEffectKind::Flanger => {
+            let flanger = &mut effect.beat.flanger;
+            let df = &d.flanger;
+            ui.horizontal(|ui| {
+                let mode = if flanger.through_zero { "TZ" } else { "FLANGE" };
+                beat_fx_lcd(ui, &format!("{:.1}MS", flanger.delay_ms),
+                    &format!("{mode} FB {:+.0}", flanger.feedback * 100.0));
+                ui.add_space(4.0);
+                changed |= eg_flag_key(ui, key("flg-tz"), "THRU ZERO", &mut flanger.through_zero,
+                    "THROUGH ZERO",
+                    "delays the dry sound by 5 ms so the sweep passes through it. adds reported latency.");
+            });
+            let flanger = &mut effect.beat.flanger;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("flg-sync"), "SYNC", &LfoSync::ALL,
+                    &mut flanger.sync, df.sync, LfoSync::label,
+                    "sweep cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(flanger.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("flg-rate"), "RATE", &mut flanger.rate_hz,
+                        0.05, 20.0, df.rate_hz, "sweep speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("flg-depth"), "DEPTH", &mut flanger.depth,
+                    0.0..=1.0, df.depth, percent, "how far the delay sweeps. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-delay"), "DELAY", &mut flanger.delay_ms,
+                    0.1..=10.0, df.delay_ms, |v| format!("{v:.2} ms"),
+                    "longest delay of the sweep. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-fb"), "FEEDBACK", &mut flanger.feedback,
+                    -0.95..=0.95, df.feedback, |v| format!("{:+.0}%", v * 100.0),
+                    "resonance. negative is hollow, positive is ringing. double-click resets.");
+                changed |= eg_device_knob(ui, key("flg-wet"), "MIX", &mut effect.wet,
+                    0.0..=1.0, defaults.wet, percent,
+                    "blend of original and swept sound. 50% is deepest. double-click resets.");
+            });
+        }
+        BuiltinEffectKind::Phaser => {
+            let phaser = &mut effect.beat.phaser;
+            let dp = &d.phaser;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("phs-sync"), "SYNC", &LfoSync::ALL,
+                    &mut phaser.sync, dp.sync, LfoSync::label,
+                    "sweep cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(phaser.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("phs-rate"), "RATE", &mut phaser.rate_hz,
+                        0.05, 20.0, dp.rate_hz, "sweep speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("phs-depth"), "DEPTH", &mut phaser.depth,
+                    0.0..=1.0, dp.depth, |v| format!("±{:.1} oct", v * 3.0),
+                    "how far the notches sweep. double-click resets.");
+                changed |= eg_hz_knob(ui, key("phs-centre"), "CENTRE", &mut phaser.centre_hz,
+                    100.0, 8000.0, dp.centre_hz, "middle of the sweep. double-click resets.");
+                changed |= eg_device_knob(ui, key("phs-fb"), "FEEDBACK", &mut phaser.feedback,
+                    -0.95..=0.95, dp.feedback, |v| format!("{:+.0}%", v * 100.0),
+                    "sharpens the notches. double-click resets.");
+                changed |= eg_choice_knob(ui, key("phs-stages"), "STAGES",
+                    &[2_u8, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &mut phaser.stages, dp.stages,
+                    |v| ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]
+                        [usize::from(v.clamp(2, 12) - 2)],
+                    "all-pass stages. every two make one notch.");
+                changed |= eg_device_knob(ui, key("phs-stereo"), "STEREO", &mut phaser.stereo_deg,
+                    0.0..=180.0, dp.stereo_deg, |v| format!("{v:.0}°"),
+                    "offsets the right channel's sweep. 0 is mono. double-click resets.");
+                changed |= eg_device_knob(ui, key("phs-wet"), "MIX", &mut effect.wet,
+                    0.0..=1.0, defaults.wet, percent,
+                    "blend of original and phased sound. 50% is deepest. double-click resets.");
+            });
+        }
+        BuiltinEffectKind::AutoPan => {
+            use daw_core::{AutoPanMode, ModShape};
+            let pan = &mut effect.beat.auto_pan;
+            let da = &d.auto_pan;
+            ui.horizontal(|ui| {
+                changed |= eg_choice_keys(ui, key("pan-mode"), &AutoPanMode::ALL, &mut pan.mode,
+                    AutoPanMode::label, "MODE",
+                    "tremolo moves the level. pan moves the sound between left and right.");
+                ui.add_space(6.0);
+                changed |= eg_choice_keys(ui, key("pan-shape"), &ModShape::ALL, &mut pan.shape,
+                    ModShape::label, "SHAPE", "waveform of the movement.");
+            });
+            let pan = &mut effect.beat.auto_pan;
+            ui.horizontal_wrapped(|ui| {
+                changed |= eg_choice_knob(ui, key("pan-sync"), "SYNC", &LfoSync::ALL,
+                    &mut pan.sync, da.sync, LfoSync::label,
+                    "cycle in notes, locked to the song, or free for Hz.");
+                ui.add_enabled_ui(pan.sync == LfoSync::Free, |ui| {
+                    changed |= eg_hz_knob(ui, key("pan-rate"), "RATE", &mut pan.rate_hz,
+                        0.05, 20.0, da.rate_hz, "speed when sync is free. double-click resets.");
+                });
+                changed |= eg_device_knob(ui, key("pan-depth"), "DEPTH", &mut pan.depth,
+                    0.0..=1.0, da.depth, percent, "how much it moves. 0 is off. double-click resets.");
+                changed |= eg_device_knob(ui, key("pan-phase"), "PHASE", &mut pan.phase_deg,
+                    0.0..=360.0, da.phase_deg, |v| format!("{v:.0}°"),
+                    "shifts the cycle against the beat. double-click resets.");
+            });
+        }
         BuiltinEffectKind::Bitcrusher => {
             let beat = &mut effect.beat;
             ui.horizontal(|ui| {
@@ -550,6 +644,9 @@ mod beat_fx_panel_tests {
             BuiltinEffectKind::Limiter,
             BuiltinEffectKind::Bitcrusher,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
         ] {
             assert!(BUILTIN_EFFECTS.contains(&kind), "{kind:?} missing from the Library");
             assert!(!effect_description(kind).is_empty());

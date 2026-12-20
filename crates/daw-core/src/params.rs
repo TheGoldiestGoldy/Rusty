@@ -138,7 +138,7 @@ pub const MIXER_VOLUME: u16 = 0;
 pub const MIXER_PAN: u16 = 1;
 
 /// Cells in an effect's parameter bank. Indices 0..8 are the EQ band gains.
-pub const EFFECT_PARAM_COUNT: usize = 88;
+pub const EFFECT_PARAM_COUNT: usize = 98;
 
 /// Fixed slots of a built-in effect's parameters (shared by every kind; a
 /// kind uses the slots [`effect_params`] lists for it).
@@ -241,6 +241,25 @@ pub enum EffectParam {
     MbOutput = 85,
     DeEssFreq = 86,
     DeEssRange = 87,
+    /// FLANGER (rate, sync and depth share the LFO slots).
+    FlangerDelay = 88,
+    FlangerFeedback = 89,
+    /// 1.0 delays the dry path so the sweep passes through it. Structural:
+    /// it changes the reported latency, so it rebuilds the graph and is
+    /// not automatable.
+    FlangerThroughZero = 90,
+    /// PHASER (rate, sync and depth share the LFO slots).
+    PhaserStages = 91,
+    PhaserCentre = 92,
+    PhaserFeedback = 93,
+    /// Right-channel modulation offset in degrees.
+    PhaserStereo = 94,
+    /// AUTO PAN: index into [`crate::ModShape::ALL`].
+    ModShape = 95,
+    /// AUTO PAN cycle offset in degrees.
+    ModPhase = 96,
+    /// AUTO PAN: index into [`crate::AutoPanMode::ALL`].
+    AutoPanMode = 97,
 }
 
 impl EffectParam {
@@ -392,6 +411,33 @@ pub fn effect_params(kind: BuiltinEffectKind) -> &'static [(u16, &'static str, f
             (45, "Voices", 2.0, 4.0),
             (46, "Ensemble", 0.0, 1.0),
             (8, "Mix", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Flanger => &[
+            (31, "Rate", 0.05, 20.0),
+            (30, "Sync", 0.0, 7.0),
+            (32, "Depth", 0.0, 1.0),
+            (88, "Delay", 0.1, 10.0),
+            (89, "Feedback", -0.95, 0.95),
+            (90, "Through zero", 0.0, 1.0),
+            (8, "Mix", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::Phaser => &[
+            (31, "Rate", 0.05, 20.0),
+            (30, "Sync", 0.0, 7.0),
+            (32, "Depth", 0.0, 1.0),
+            (92, "Centre", 100.0, 8000.0),
+            (93, "Feedback", -0.95, 0.95),
+            (91, "Stages", 2.0, 12.0),
+            (94, "Stereo", 0.0, 180.0),
+            (8, "Mix", 0.0, 1.0),
+        ],
+        BuiltinEffectKind::AutoPan => &[
+            (31, "Rate", 0.05, 20.0),
+            (30, "Sync", 0.0, 7.0),
+            (32, "Depth", 0.0, 1.0),
+            (95, "Shape", 0.0, 3.0),
+            (96, "Phase", 0.0, 360.0),
+            (97, "Mode", 0.0, 1.0),
         ],
         BuiltinEffectKind::Bitcrusher => &[
             (40, "Bits", 1.0, 16.0),
@@ -834,13 +880,13 @@ const fn effect_param_unit(index: u16) -> ParamUnit {
         | 83
         | 85
         | 87 => ParamUnit::Decibels,
-        8 | 10 | 21 | 28 | 32 | 43 | 44 | 61 | 62 => ParamUnit::Percent,
+        8 | 10 | 21 | 28 | 32 | 43 | 44 | 61 | 62 | 89 | 93 => ParamUnit::Percent,
         9 => ParamUnit::Seconds,
         12 | 68 | 70 | 74 | 76 | 80 | 82 => ParamUnit::Ratio,
-        13 | 14 | 20 | 42 | 55 | 58 | 60 => ParamUnit::Milliseconds,
-        17 | 23 | 24 | 27 | 31 | 51 | 65 | 66 | 86 => ParamUnit::Hertz,
-        18 | 22 | 26 | 46 | 50 | 53 | 54 | 64 | 72 | 78 | 84 => ParamUnit::Boolean,
-        19 | 25 | 30 | 33 | 35 | 52 => ParamUnit::Choice,
+        13 | 14 | 20 | 42 | 55 | 58 | 60 | 88 => ParamUnit::Milliseconds,
+        17 | 23 | 24 | 27 | 31 | 51 | 65 | 66 | 86 | 92 => ParamUnit::Hertz,
+        18 | 22 | 26 | 46 | 50 | 53 | 54 | 64 | 72 | 78 | 84 | 90 => ParamUnit::Boolean,
+        19 | 25 | 30 | 33 | 35 | 52 | 95 | 97 => ParamUnit::Choice,
         40 => ParamUnit::Bits,
         41 | 49 | 56 => ParamUnit::Multiplier,
         _ => ParamUnit::Unitless,
@@ -852,10 +898,11 @@ const fn effect_param_taper(index: u16) -> ParamTaper {
         // These are the parameters currently presented by the source's
         // logarithmic frequency knob (`eg_hz_knob`). Key HPF deliberately
         // remains linear because its UI has a special 0 = OFF region.
-        23 | 24 | 27 | 31 | 65 | 66 | 68 | 70 | 74 | 76 | 80 | 82 | 86 => ParamTaper::Logarithmic,
-        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 | 50 | 52 | 53 | 54 | 64 | 72 | 78 | 84 => {
-            ParamTaper::Stepped
+        23 | 24 | 27 | 31 | 65 | 66 | 68 | 70 | 74 | 76 | 80 | 82 | 86 | 92 => {
+            ParamTaper::Logarithmic
         }
+        18 | 19 | 22 | 25 | 26 | 30 | 33 | 35 | 45 | 46 | 50 | 52 | 53 | 54 | 64 | 72 | 78 | 84
+        | 90 | 91 | 95 | 97 => ParamTaper::Stepped,
         _ => ParamTaper::Linear,
     }
 }
@@ -919,6 +966,33 @@ impl BuiltinEffect {
             values[EffectParam::ChorusFeedback.index()] = chorus.feedback;
             values[EffectParam::ChorusVoices.index()] = f32::from(chorus.voices);
             values[EffectParam::ChorusEnsemble.index()] = flag(chorus.ensemble);
+        }
+        let flanger = &beat.flanger;
+        values[EffectParam::FlangerDelay.index()] = flanger.delay_ms;
+        values[EffectParam::FlangerFeedback.index()] = flanger.feedback;
+        values[EffectParam::FlangerThroughZero.index()] = flag(flanger.through_zero);
+        let phaser = &beat.phaser;
+        values[EffectParam::PhaserStages.index()] = f32::from(phaser.stages);
+        values[EffectParam::PhaserCentre.index()] = phaser.centre_hz;
+        values[EffectParam::PhaserFeedback.index()] = phaser.feedback;
+        values[EffectParam::PhaserStereo.index()] = phaser.stereo_deg;
+        let auto_pan = &beat.auto_pan;
+        values[EffectParam::ModShape.index()] =
+            crate::choice_index(&crate::ModShape::ALL, auto_pan.shape);
+        values[EffectParam::ModPhase.index()] = auto_pan.phase_deg;
+        values[EffectParam::AutoPanMode.index()] =
+            crate::choice_index(&crate::AutoPanMode::ALL, auto_pan.mode);
+        // The modulation devices share the LFO rate, sync and depth slots.
+        let lfo = match self.kind {
+            BuiltinEffectKind::Flanger => Some((flanger.sync, flanger.rate_hz, flanger.depth)),
+            BuiltinEffectKind::Phaser => Some((phaser.sync, phaser.rate_hz, phaser.depth)),
+            BuiltinEffectKind::AutoPan => Some((auto_pan.sync, auto_pan.rate_hz, auto_pan.depth)),
+            _ => None,
+        };
+        if let Some((sync, rate_hz, depth)) = lfo {
+            values[EffectParam::LfoSync.index()] = crate::choice_index(&crate::LfoSync::ALL, sync);
+            values[EffectParam::LfoHz.index()] = rate_hz;
+            values[EffectParam::LfoDepth.index()] = depth;
         }
         let utility = &self.utility;
         values[EffectParam::UtilityGain.index()] = utility.gain_db;
@@ -1067,26 +1141,28 @@ impl BuiltinEffect {
             i if i == EffectParam::FilterDrive.index() => self.beat.filter_drive_db = value,
             i if i == EffectParam::LfoSync.index() => {
                 let sync = crate::choice_at(&crate::LfoSync::ALL, value);
-                if self.kind == BuiltinEffectKind::Chorus {
-                    self.beat.chorus.sync = sync;
-                } else {
-                    self.beat.lfo_sync = sync;
+                match self.kind {
+                    BuiltinEffectKind::Chorus => self.beat.chorus.sync = sync,
+                    BuiltinEffectKind::Flanger => self.beat.flanger.sync = sync,
+                    BuiltinEffectKind::Phaser => self.beat.phaser.sync = sync,
+                    BuiltinEffectKind::AutoPan => self.beat.auto_pan.sync = sync,
+                    _ => self.beat.lfo_sync = sync,
                 }
             }
-            i if i == EffectParam::LfoHz.index() => {
-                if self.kind == BuiltinEffectKind::Chorus {
-                    self.beat.chorus.rate_hz = value;
-                } else {
-                    self.beat.lfo_hz = value;
-                }
-            }
-            i if i == EffectParam::LfoDepth.index() => {
-                if self.kind == BuiltinEffectKind::Chorus {
-                    self.beat.chorus.depth = value;
-                } else {
-                    self.beat.lfo_depth = value;
-                }
-            }
+            i if i == EffectParam::LfoHz.index() => match self.kind {
+                BuiltinEffectKind::Chorus => self.beat.chorus.rate_hz = value,
+                BuiltinEffectKind::Flanger => self.beat.flanger.rate_hz = value,
+                BuiltinEffectKind::Phaser => self.beat.phaser.rate_hz = value,
+                BuiltinEffectKind::AutoPan => self.beat.auto_pan.rate_hz = value,
+                _ => self.beat.lfo_hz = value,
+            },
+            i if i == EffectParam::LfoDepth.index() => match self.kind {
+                BuiltinEffectKind::Chorus => self.beat.chorus.depth = value,
+                BuiltinEffectKind::Flanger => self.beat.flanger.depth = value,
+                BuiltinEffectKind::Phaser => self.beat.phaser.depth = value,
+                BuiltinEffectKind::AutoPan => self.beat.auto_pan.depth = value,
+                _ => self.beat.lfo_depth = value,
+            },
             i if i == EffectParam::LfoShape.index() => {
                 self.beat.lfo_shape = crate::choice_at(&crate::LfoShape::ALL, value);
             }
@@ -1108,6 +1184,24 @@ impl BuiltinEffect {
             }
             i if i == EffectParam::ChorusEnsemble.index() => {
                 self.beat.chorus.ensemble = value >= 0.5;
+            }
+            i if i == EffectParam::FlangerDelay.index() => self.beat.flanger.delay_ms = value,
+            i if i == EffectParam::FlangerFeedback.index() => self.beat.flanger.feedback = value,
+            i if i == EffectParam::FlangerThroughZero.index() => {
+                self.beat.flanger.through_zero = value >= 0.5;
+            }
+            i if i == EffectParam::PhaserStages.index() => {
+                self.beat.phaser.stages = value.round().clamp(2.0, 12.0) as u8;
+            }
+            i if i == EffectParam::PhaserCentre.index() => self.beat.phaser.centre_hz = value,
+            i if i == EffectParam::PhaserFeedback.index() => self.beat.phaser.feedback = value,
+            i if i == EffectParam::PhaserStereo.index() => self.beat.phaser.stereo_deg = value,
+            i if i == EffectParam::ModShape.index() => {
+                self.beat.auto_pan.shape = crate::choice_at(&crate::ModShape::ALL, value);
+            }
+            i if i == EffectParam::ModPhase.index() => self.beat.auto_pan.phase_deg = value,
+            i if i == EffectParam::AutoPanMode.index() => {
+                self.beat.auto_pan.mode = crate::choice_at(&crate::AutoPanMode::ALL, value);
             }
             i if i == EffectParam::UtilityGain.index() => self.utility.gain_db = value,
             i if i == EffectParam::UtilityPan.index() => self.utility.pan = value,
@@ -1146,6 +1240,10 @@ impl BuiltinEffect {
         match self.kind {
             BuiltinEffectKind::Gate => {
                 defaults.dynamics.gate_lookahead = self.dynamics.gate_lookahead
+            }
+            // Through-zero changes the flanger's reported latency.
+            BuiltinEffectKind::Flanger => {
+                defaults.beat.flanger.through_zero = self.beat.flanger.through_zero
             }
             BuiltinEffectKind::Convolution => {
                 defaults.spatial.response = self.spatial.response.clone();
@@ -1267,7 +1365,7 @@ pub fn track_params(track: &Track) -> Vec<ParamInfo> {
 mod tests {
     use super::*;
 
-    const EFFECT_KINDS: [BuiltinEffectKind; 21] = [
+    const EFFECT_KINDS: [BuiltinEffectKind; 24] = [
         BuiltinEffectKind::Eq3,
         BuiltinEffectKind::Eq8,
         BuiltinEffectKind::VocalReverb,
@@ -1289,6 +1387,9 @@ mod tests {
         BuiltinEffectKind::Glue,
         BuiltinEffectKind::Multiband,
         BuiltinEffectKind::DeEss,
+        BuiltinEffectKind::Flanger,
+        BuiltinEffectKind::Phaser,
+        BuiltinEffectKind::AutoPan,
     ];
 
     #[test]
@@ -1341,6 +1442,9 @@ mod tests {
                 BuiltinEffectKind::Limiter => &[39, 38, 14],
                 BuiltinEffectKind::Bitcrusher => &[40, 41, 8],
                 BuiltinEffectKind::Chorus => &[31, 30, 32, 42, 43, 44, 45, 46, 8],
+                BuiltinEffectKind::Flanger => &[31, 30, 32, 88, 89, 90, 8],
+                BuiltinEffectKind::Phaser => &[31, 30, 32, 92, 93, 91, 94, 8],
+                BuiltinEffectKind::AutoPan => &[31, 30, 32, 95, 96, 97],
                 BuiltinEffectKind::Utility => &[47, 48, 49, 50, 51, 52, 53, 54],
                 BuiltinEffectKind::Convolution => &[8, 10, 55, 56],
                 BuiltinEffectKind::PlateHall => &[8, 9, 10, 56],
@@ -1357,6 +1461,43 @@ mod tests {
                 "duplicate {kind:?} parameter id"
             );
         }
+    }
+
+    #[test]
+    fn flanger_through_zero_is_structural_and_other_modulation_knobs_are_live() {
+        let base = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        let mut live = base.clone();
+        live.beat.flanger.delay_ms = 1.0;
+        live.beat.flanger.feedback = -0.9;
+        live.beat.flanger.rate_hz = 3.0;
+        assert_eq!(base.without_live_params(), live.without_live_params());
+        let mut through_zero = base.clone();
+        through_zero.beat.flanger.through_zero = true;
+        assert_ne!(base.without_live_params(), through_zero.without_live_params());
+        for kind in [BuiltinEffectKind::Phaser, BuiltinEffectKind::AutoPan] {
+            let base = BuiltinEffect::new(kind);
+            let mut edited = base.clone();
+            edited.beat.phaser.stages = 12;
+            edited.beat.auto_pan.mode = crate::AutoPanMode::Tremolo;
+            assert_eq!(base.without_live_params(), edited.without_live_params());
+        }
+    }
+
+    #[test]
+    fn modulation_devices_keep_their_lfo_slots_apart() {
+        let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+        assert!(flanger.set_param_value(EffectParam::LfoHz as u16, 7.0));
+        assert!(flanger.set_param_value(EffectParam::LfoDepth as u16, 0.25));
+        assert_eq!(flanger.beat.flanger.rate_hz, 7.0);
+        assert_eq!(flanger.beat.flanger.depth, 0.25);
+        assert_eq!(flanger.beat.lfo_hz, crate::BeatFxParams::default().lfo_hz);
+        assert_eq!(flanger.beat.phaser, crate::PhaserParams::default());
+        let mut pan = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        assert!(pan.set_param_value(EffectParam::ModShape as u16, 3.0));
+        assert!(pan.set_param_value(EffectParam::AutoPanMode as u16, 0.0));
+        assert_eq!(pan.beat.auto_pan.shape, crate::ModShape::Saw);
+        assert_eq!(pan.beat.auto_pan.mode, crate::AutoPanMode::Tremolo);
+        assert!(!pan.set_param_value(EffectParam::Wet as u16, 0.5), "auto pan has no mix");
     }
 
     #[test]
@@ -1397,6 +1538,9 @@ mod tests {
             BuiltinEffectKind::Filter,
             BuiltinEffectKind::Delay,
             BuiltinEffectKind::Chorus,
+            BuiltinEffectKind::Flanger,
+            BuiltinEffectKind::Phaser,
+            BuiltinEffectKind::AutoPan,
         ] {
             let mut effect = BuiltinEffect::new(kind);
             effect.sidechain = Some(crate::SidechainConfig::new(2));
