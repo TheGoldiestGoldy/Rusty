@@ -68,6 +68,10 @@ pub struct IsolatedPluginImpl {
     poll_error_logged: std::sync::atomic::AtomicBool,
     /// A helper-side deferred MIDI panic needs a priority flush before younger controls.
     pending_panic_flush: bool,
+    /// Monotonic helper-instance/fault generation. Incremented whenever the current helper
+    /// becomes fatally unusable or a fresh helper replaces it; deferred controls captured in an
+    /// older generation must never be replayed into a new helper.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 /// Cap on buffered output MIDI, matching the in-process path's MAX_OUTPUT_MIDI.
@@ -116,6 +120,36 @@ impl IsolatedPluginImpl {
             recovery_count: std::sync::atomic::AtomicU64::new(0),
             poll_error_logged: std::sync::atomic::AtomicBool::new(false),
             pending_panic_flush: false,
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Send a command constructed by `build` once, with NO recovery.
+    ///
+    /// `build` runs only while the helper is known alive, so a latched-dead helper does not
+    /// clone audio buffers or marshal commands just to discover it is gone. Fault paths are
+    /// typed and allocation/log-free; the helper generation advances when the helper becomes
+    /// fatally unusable.
+    fn send_command_once_with(&self, build: impl FnOnce() -> HostCommand) -> Result<HostResponse> {
+        let mut process = self
+            .process
+            .lock()
+            .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
+        if !process.is_alive() {
+            self.generation
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(Error::PluginCrashed);
+        }
+        let command = build();
+        match process.send_command_raw(command) {
+            Ok(response) => Ok(response),
+            Err(failure) => {
+                if failure.is_fatal_helper_failure() {
+                    self.generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(failure.into_plugin_error())
+            }
         }
     }
 
@@ -126,14 +160,7 @@ impl IsolatedPluginImpl {
     /// `process()` on the audio thread, where a synchronous respawn+reload would stall it for
     /// hundreds of milliseconds — so it never recovers inline.
     fn send_command_once(&self, command: HostCommand) -> Result<HostResponse> {
-        let mut process = self
-            .process
-            .lock()
-            .map_err(|e| Error::Other(format!("Failed to lock process: {}", e)))?;
-
-        process
-            .send_command(command)
-            .map_err(|e| classify_ipc_error(&e))
+        self.send_command_once_with(|| command)
     }
 
     /// Send a command, transparently respawning + reloading the helper and retrying on a
@@ -195,24 +222,22 @@ impl IsolatedPluginImpl {
     }
 }
 
-/// Classify a low-level IPC error string into a typed library error.
-fn classify_ipc_error(message: &str) -> Error {
-    let lo = message.to_lowercase();
-    if lo.contains("timed out") {
-        Error::PluginTimeout
-    } else if lo.contains("crash")
-        || lo.contains("no longer running")
-        || lo.contains("gone")
-        || lo.contains("exited")
-        || lo.contains("not running")
-    {
-        Error::PluginCrashed
-    } else {
-        Error::Other(format!("IPC error: {message}"))
-    }
-}
-
 impl IsolatedPluginImpl {
+    /// A successful helper-side note-scoped event flushed any pending panic snapshot before
+    /// queueing the younger event; mirror that fact into the local callback gate. A typed
+    /// `MidiPanicPending` proves the helper still retains its snapshot. Other errors (e.g. a
+    /// full event queue after admission) leave the latch to the next Process response.
+    fn reconcile_note_event_latch(&mut self, result: Result<()>, note_scoped: bool) -> Result<()> {
+        if note_scoped {
+            match &result {
+                Ok(()) => self.pending_panic_flush = false,
+                Err(Error::MidiPanicPending { .. }) => self.pending_panic_flush = true,
+                Err(_) => {}
+            }
+        }
+        result
+    }
+
     /// Map a command response to `Result`, preserving the typed allocation-free queue errors
     /// across the JSON isolation boundary instead of flattening them into generic strings.
     fn map_success(response: HostResponse, what: &str) -> Result<()> {
@@ -250,10 +275,10 @@ impl IsolatedPluginImpl {
     /// polling every UI frame gets one line, not sixty a second.
     ///
     /// The death itself is not swallowed. [`PluginHostProcess`] latches its `dead` flag on the
-    /// failing exchange and answers every later command with "Helper process is no longer
-    /// running", which [`classify_ipc_error`] maps to [`Error::PluginCrashed`] — so the next
-    /// fallible command (or [`PluginInternal::recover`]) still surfaces it. With auto-recover
-    /// enabled, a poll is itself a control-plane command and will respawn+reload the helper.
+    /// failing exchange and answers every later command with an already-dead typed failure,
+    /// which maps to [`Error::PluginCrashed`] — so the next fallible command (or
+    /// [`PluginInternal::recover`]) still surfaces it. With auto-recover enabled, a poll is
+    /// itself a control-plane command and will respawn+reload the helper.
     fn poll<T>(
         &self,
         command: HostCommand,
@@ -289,9 +314,7 @@ impl IsolatedPluginImpl {
         command: HostCommand,
         extract: impl FnOnce(HostResponse) -> Option<T>,
     ) -> Option<T> {
-        self.send_command_once(command)
-            .ok()
-            .and_then(extract)
+        self.send_command_once(command).ok().and_then(extract)
     }
 }
 
@@ -467,7 +490,7 @@ impl PluginInternal for IsolatedPluginImpl {
             .unwrap_or(self.block_size);
 
         // Audio-thread path: never auto-recover inline (a respawn would stall the callback).
-        let response = match self.send_command_once(HostCommand::Process {
+        let response = match self.send_command_once_with(|| HostCommand::Process {
             inputs: buffers.inputs.clone(),
             frames: frames as u32,
         }) {
@@ -510,7 +533,17 @@ impl PluginInternal for IsolatedPluginImpl {
                 }
                 Ok(())
             }
+            HostResponse::ProcessError {
+                message,
+                pending_midi_panic,
+            } => {
+                self.pending_panic_flush = pending_midi_panic;
+                Err(Error::ProcessError(format!("Process error: {}", message)))
+            }
             HostResponse::Error { message } => {
+                // Matched helpers carry the actual latch in ProcessError; a legacy generic
+                // error cannot prove a snapshot survived, so do not suppress controls forever.
+                self.pending_panic_flush = false;
                 Err(Error::ProcessError(format!("Process error: {}", message)))
             }
             _ => Err(Error::Other(
@@ -540,17 +573,16 @@ impl PluginInternal for IsolatedPluginImpl {
             .map(Vec::len)
             .next()
             .unwrap_or(buffers.block_size);
-        let outputs = buffers
-            .outputs
-            .iter()
-            .map(|bus| AudioBusConfig {
-                channel_count: bus.channels.len(),
-                active: bus.active,
-            })
-            .collect();
-        let response = match self.send_command_once(HostCommand::ProcessBuses {
+        let response = match self.send_command_once_with(|| HostCommand::ProcessBuses {
             inputs: buffers.inputs.clone(),
-            outputs,
+            outputs: buffers
+                .outputs
+                .iter()
+                .map(|bus| AudioBusConfig {
+                    channel_count: bus.channels.len(),
+                    active: bus.active,
+                })
+                .collect(),
             frames: frames as u32,
         }) {
             Ok(response) => response,
@@ -595,9 +627,21 @@ impl PluginInternal for IsolatedPluginImpl {
                 }
                 Ok(())
             }
-            HostResponse::Error { message } => Err(Error::ProcessError(format!(
-                "ProcessBuses error: {message}"
-            ))),
+            HostResponse::ProcessBusesError {
+                message,
+                pending_midi_panic,
+            } => {
+                self.pending_panic_flush = pending_midi_panic;
+                Err(Error::ProcessError(format!(
+                    "ProcessBuses error: {message}"
+                )))
+            }
+            HostResponse::Error { message } => {
+                self.pending_panic_flush = false;
+                Err(Error::ProcessError(format!(
+                    "ProcessBuses error: {message}"
+                )))
+            }
             _ => Err(Error::Other(
                 "ProcessBuses: unexpected response".to_string(),
             )),
@@ -605,21 +649,44 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn send_midi_event(&mut self, event: MidiEvent) -> Result<()> {
-        self.expect_success_once(HostCommand::SendMidi { event }, "SendMidi")
+        let note_scoped = matches!(
+            &event,
+            MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. } | MidiEvent::PolyAftertouch { .. }
+        );
+        let result = self.expect_success_once(HostCommand::SendMidi { event }, "SendMidi");
+        self.reconcile_note_event_latch(result, note_scoped)
     }
 
     fn send_midi_event_at(&mut self, event: MidiEvent, sample_offset: i32) -> Result<()> {
-        self.expect_success_once(
+        let note_scoped = matches!(
+            &event,
+            MidiEvent::NoteOn { .. } | MidiEvent::NoteOff { .. } | MidiEvent::PolyAftertouch { .. }
+        );
+        let result = self.expect_success_once(
             HostCommand::SendMidiAt {
                 event,
                 sample_offset,
             },
             "SendMidiAt",
-        )
+        );
+        self.reconcile_note_event_latch(result, note_scoped)
     }
 
     fn send_plugin_event(&mut self, event: PluginEvent) -> Result<()> {
-        self.expect_success_once(HostCommand::SendPluginEvent { event }, "SendPluginEvent")
+        let note_scoped = matches!(
+            &event.data,
+            crate::midi::PluginEventData::NoteOn { .. }
+                | crate::midi::PluginEventData::NoteOff { .. }
+                | crate::midi::PluginEventData::PolyPressure { .. }
+                | crate::midi::PluginEventData::NoteExpressionValue { .. }
+                | crate::midi::PluginEventData::NoteExpressionText { .. }
+                | crate::midi::PluginEventData::NoteExpressionIntValue { .. }
+                | crate::midi::PluginEventData::Chord { .. }
+                | crate::midi::PluginEventData::Scale { .. }
+        );
+        let result =
+            self.expect_success_once(HostCommand::SendPluginEvent { event }, "SendPluginEvent");
+        self.reconcile_note_event_latch(result, note_scoped)
     }
 
     fn midi_panic(&mut self) -> Result<()> {
@@ -726,20 +793,34 @@ impl PluginInternal for IsolatedPluginImpl {
             velocity,
             sample_offset,
         })? {
-            HostResponse::NoteStarted { note_id } => Ok(crate::midi::NoteId(note_id)),
+            HostResponse::NoteStarted { note_id } => {
+                self.pending_panic_flush = false;
+                Ok(crate::midi::NoteId(note_id))
+            }
+            HostResponse::MidiPanicPending {
+                required,
+                available,
+            } => {
+                self.pending_panic_flush = true;
+                Err(Error::MidiPanicPending {
+                    required,
+                    available,
+                })
+            }
             HostResponse::Error { message } => Err(Error::Other(format!("NoteOn: {message}"))),
             _ => Err(Error::Other("NoteOn: unexpected response".to_string())),
         }
     }
 
     fn note_off(&mut self, id: crate::midi::NoteId, sample_offset: i32) -> Result<()> {
-        self.expect_success(
+        let result = self.expect_success(
             HostCommand::NoteOff {
                 note_id: id.raw(),
                 sample_offset,
             },
             "NoteOff",
-        )
+        );
+        self.reconcile_note_event_latch(result, true)
     }
 
     fn send_note_expression(
@@ -749,7 +830,7 @@ impl PluginInternal for IsolatedPluginImpl {
         value: f64,
         sample_offset: i32,
     ) -> Result<()> {
-        self.expect_success(
+        let result = self.expect_success(
             HostCommand::SendNoteExpression {
                 note_id: id.raw(),
                 kind,
@@ -757,7 +838,8 @@ impl PluginInternal for IsolatedPluginImpl {
                 sample_offset,
             },
             "SendNoteExpression",
-        )
+        );
+        self.reconcile_note_event_latch(result, true)
     }
 
     fn note_expressions(
@@ -1054,12 +1136,13 @@ impl PluginInternal for IsolatedPluginImpl {
     }
 
     fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
-        self.poll_audio(HostCommand::TakeParameterChanges, |response| {
-            match response {
+        self.poll_audio(
+            HostCommand::TakeParameterChanges,
+            |response| match response {
                 HostResponse::ParameterChanges { changes } => Some(changes),
                 _ => None,
-            }
-        })
+            },
+        )
         .unwrap_or_default()
     }
 
@@ -1189,6 +1272,10 @@ impl PluginInternal for IsolatedPluginImpl {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn recover(&mut self) -> Result<()> {
         self.recover_locked()?;
         // A fresh helper starts with no deferred panic snapshot.
@@ -1214,7 +1301,7 @@ impl IsolatedPluginImpl {
         // Spawn a fresh helper and reload the plugin from the original path + settings.
         let mut fresh = PluginHostProcess::new(self.helper_path.clone(), self.response_timeout)
             .map_err(|e| Error::ProcessError(format!("Failed to respawn helper: {e}")))?;
-        match fresh.send_command(HostCommand::LoadPlugin {
+        match fresh.send_command_raw(HostCommand::LoadPlugin {
             path: self.info.path.display().to_string(),
             sample_rate: self.sample_rate,
             block_size: self.block_size as u32,
@@ -1230,13 +1317,13 @@ impl IsolatedPluginImpl {
             }
             Ok(_) => return Err(Error::Other("unexpected response while reloading".into())),
             // The reload itself crashed the fresh helper — the plugin is unrecoverable.
-            Err(e) => return Err(classify_ipc_error(&e)),
+            Err(error) => return Err(error.into_plugin_error()),
         }
 
         // Re-apply a non-default process mode before (re)starting processing — the fresh
         // helper's plugin comes up in `Realtime`. Best-effort, like the rest of the replay.
         if self.process_mode != crate::plugin::ProcessMode::Realtime {
-            let _ = fresh.send_command(HostCommand::SetProcessMode {
+            let _ = fresh.send_command_raw(HostCommand::SetProcessMode {
                 mode: self.process_mode,
             });
         }
@@ -1244,15 +1331,17 @@ impl IsolatedPluginImpl {
         // Tempo and time signature travel with `LoadPlugin` above; the transport's playing
         // state does not, and a fresh plugin comes up playing.
         if !self.is_playing {
-            let _ = fresh.send_command(HostCommand::SetPlaying { playing: false });
+            let _ = fresh.send_command_raw(HostCommand::SetPlaying { playing: false });
         }
 
         // Restore processing state (parameter values are NOT replayed; see Plugin::recover).
         if self.is_processing {
-            let _ = fresh.send_command(HostCommand::StartProcessing);
+            let _ = fresh.send_command_raw(HostCommand::StartProcessing);
         }
 
         *process = fresh;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.recovery_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(())
@@ -1313,6 +1402,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
                     "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":1,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
                     "{cases}",
                     "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
@@ -1330,6 +1420,13 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<String> {
+            self.raw_requests()
+                .into_iter()
+                .filter(|line| !line.contains("\"Hello\""))
+                .collect()
+        }
+
+        fn raw_requests(&self) -> Vec<String> {
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
                 .lines()
@@ -1440,7 +1537,11 @@ mod tests {
         assert!(matches!(result, Err(Error::PluginCrashed)));
         assert_eq!(logs, 0, "process fault logged on callback path");
         assert!(!plugin.pending_panic_flush);
-        assert_eq!(plugin.recovery_count(), 0, "process fault auto-recovered inline");
+        assert_eq!(
+            plugin.recovery_count(),
+            0,
+            "process fault auto-recovered inline"
+        );
         assert!(
             fake.requests().iter().all(|r| !r.contains("LoadPlugin")),
             "process fault triggered helper reload: {:?}",
@@ -1479,7 +1580,11 @@ mod tests {
         assert!(matches!(result, Err(Error::PluginCrashed)));
         assert_eq!(logs, 0, "process_buses fault logged on callback path");
         assert!(!plugin.pending_panic_flush);
-        assert_eq!(plugin.recovery_count(), 0, "process_buses fault auto-recovered inline");
+        assert_eq!(
+            plugin.recovery_count(),
+            0,
+            "process_buses fault auto-recovered inline"
+        );
         assert!(
             fake.requests().iter().all(|r| !r.contains("LoadPlugin")),
             "process_buses fault triggered helper reload: {:?}",
@@ -1675,7 +1780,10 @@ mod tests {
             started.elapsed() < RECOVERY_RETRY_BACKOFF,
             "flush blocked in recovery"
         );
-        assert_eq!(logs, 0, "flush path emitted log records with logger enabled");
+        assert_eq!(
+            logs, 0,
+            "flush path emitted log records with logger enabled"
+        );
         assert_eq!(
             plugin.recovery_count(),
             0,
@@ -1688,7 +1796,10 @@ mod tests {
             "flush fault triggered inline recovery: {requests:?}"
         );
         assert_eq!(
-            requests.iter().filter(|r| r.contains("FlushPendingMidiPanic")).count(),
+            requests
+                .iter()
+                .filter(|r| r.contains("FlushPendingMidiPanic"))
+                .count(),
             1,
             "flush must not be retried after a helper fault: {requests:?}"
         );
@@ -1728,5 +1839,98 @@ mod tests {
                 .all(|r| !r.contains("FlushPendingMidiPanic")),
             "mismatched generic error must not send a flush command: {requests:?}"
         );
+    }
+
+    #[test]
+    fn live_process_errors_carry_the_actual_pending_latch_for_both_variants() {
+        for use_buses in [false, true] {
+            for reported_pending in [false, true] {
+                let reported = if reported_pending { "true" } else { "false" };
+                let name = format!("process_error_{use_buses}_{reported_pending}");
+                let state = std::env::temp_dir().join(format!(
+                    "vst3_process_error_{name}_{}.state",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_file(&state);
+                let cases = format!(
+                    concat!(
+                        "    *MidiPanic*) printf '%s\\n' '{{\"MidiPanicPending\":{{\"required\":3,\"available\":1}}}}' ;;\n",
+                        "    *ProcessBuses*)\n",
+                        "      if [ ! -f '{state}' ]; then touch '{state}'; printf '%s\\n' '{{\"ProcessBusesError\":{{\"message\":\"ProcessBuses: failed\",\"pending_midi_panic\":{reported}}}}}'; else printf '%s\\n' '{{\"BusAudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                        "    *\\\"Process\\\"*)\n",
+                        "      if [ ! -f '{state}' ]; then touch '{state}'; printf '%s\\n' '{{\"ProcessError\":{{\"message\":\"Process: failed\",\"pending_midi_panic\":{reported}}}}}'; else printf '%s\\n' '{{\"AudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                    ),
+                    state = state.display(),
+                    reported = reported
+                );
+                let fake = FakeHelper::with_cases(&name, &cases);
+                let mut plugin = isolated_with_recovery(&fake, true, 2);
+                assert!(matches!(
+                    plugin.midi_panic(),
+                    Err(Error::MidiPanicPending { .. })
+                ));
+                assert!(plugin.pending_panic_flush);
+                assert!(plugin.flush_pending_midi_panic_for_callback().is_err());
+
+                let run_process = |plugin: &mut IsolatedPluginImpl| -> Result<()> {
+                    if use_buses {
+                        let layout = AudioBusLayout {
+                            inputs: Vec::new(),
+                            outputs: vec![AudioBusConfig {
+                                channel_count: 2,
+                                active: true,
+                            }],
+                        };
+                        let mut buffers = BusAudioBuffers::new(&layout, 64, 44_100.0);
+                        plugin.process_buses(&mut buffers)
+                    } else {
+                        let mut buffers = AudioBuffers::new(0, 2, 64, 44_100.0);
+                        plugin.process(&mut buffers)
+                    }
+                };
+                let (result, logs) = crate::test_log::capture(|| run_process(&mut plugin));
+                assert_eq!(logs, 0, "{name}: live process error logged");
+                assert!(
+                    matches!(result, Err(Error::ProcessError(_))),
+                    "{name}: expected ProcessError, got {result:?}"
+                );
+                assert_eq!(
+                    plugin.pending_panic_flush, reported_pending,
+                    "{name}: error must carry the helper's actual pending latch"
+                );
+                assert_eq!(
+                    plugin.flush_pending_midi_panic_for_callback().is_ok(),
+                    !reported_pending,
+                    "{name}: callback gate must match reported pending state"
+                );
+                assert_eq!(plugin.recovery_count(), 0);
+                assert!(fake.requests().iter().all(|r| !r.contains("LoadPlugin")));
+
+                if reported_pending {
+                    let (second, logs) = crate::test_log::capture(|| run_process(&mut plugin));
+                    assert_eq!(logs, 0);
+                    assert!(second.is_ok(), "{name}: second success failed: {second:?}");
+                    assert!(!plugin.pending_panic_flush);
+                    assert!(plugin.flush_pending_midi_panic_for_callback().is_ok());
+                }
+                plugin
+                    .send_midi_event_at(
+                        crate::midi::MidiEvent::NoteOn {
+                            channel: crate::midi::MidiChannel::Ch1,
+                            note: 60,
+                            velocity: 100,
+                        },
+                        0,
+                    )
+                    .expect("younger control applies once latch is reconciled");
+                let requests = fake.requests();
+                assert!(
+                    requests.iter().any(|r| r.contains("SendMidiAt"))
+                        && requests.iter().all(|r| !r.contains("LoadPlugin")),
+                    "{name}: expected ordered younger control without recovery: {requests:?}"
+                );
+                let _ = std::fs::remove_file(&state);
+            }
+        }
     }
 }

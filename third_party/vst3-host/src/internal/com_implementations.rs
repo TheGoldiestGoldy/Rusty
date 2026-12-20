@@ -2559,19 +2559,41 @@ struct ParameterPointNode {
     offset: i32,
     value: f64,
     next: u32,
+    prev: u32,
 }
 
 #[derive(Clone, Copy)]
 struct ParameterPointList {
     head: u32,
+    tail: u32,
     len: usize,
+    cursor_index: usize,
+    cursor_node: u32,
 }
 
 impl ParameterPointList {
     const EMPTY: Self = Self {
         head: NO_PARAMETER_POINT,
+        tail: NO_PARAMETER_POINT,
         len: 0,
+        cursor_index: 0,
+        cursor_node: NO_PARAMETER_POINT,
     };
+}
+
+/// Test-only count of linked-list node steps taken by `getPoint`/sorted insertion. A linear
+/// cursor must keep a sequential 4,096-point read bounded well below the old quadratic walk.
+#[cfg(test)]
+static PARAMETER_POINT_TRAVERSALS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn reset_parameter_point_traversal_count() {
+    PARAMETER_POINT_TRAVERSALS.store(0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn parameter_point_traversal_count() -> u64 {
+    PARAMETER_POINT_TRAVERSALS.load(Ordering::Relaxed)
 }
 
 struct ParameterPointArenaState {
@@ -2622,6 +2644,10 @@ pub struct ParameterChanges {
     /// are recycled — kept allocated and reused across blocks rather than dropped. Fixed RT
     /// instances pre-fill this list at construction and never grow it in a callback.
     pub queues: Mutex<Vec<ComWrapper<ParameterValueQueue>>>,
+    /// Active parameter id → queue slot, maintained under the same lock ordering as `queues`.
+    /// Avoids rescanning every active queue for each distinct parameter during a full-block
+    /// staging burst; capacity is preallocated for fixed RT instances.
+    active_ids: Mutex<HashMap<u32, usize>>,
     /// Number of active queues this block (`<= queues.len()`). Mutated only under the `queues`
     /// lock, so the pair stays consistent.
     used: AtomicUsize,
@@ -2634,6 +2660,7 @@ impl Default for ParameterChanges {
     fn default() -> Self {
         Self {
             queues: Mutex::new(Vec::new()),
+            active_ids: Mutex::new(HashMap::new()),
             used: AtomicUsize::new(0),
             arena: Arc::new(ParameterPointArena::new(0)),
             growable: true,
@@ -2657,6 +2684,7 @@ impl ParameterChanges {
         }
         Self {
             queues: Mutex::new(queues),
+            active_ids: Mutex::new(HashMap::with_capacity(queue_capacity)),
             used: AtomicUsize::new(0),
             arena,
             growable: false,
@@ -2672,24 +2700,30 @@ impl ParameterChanges {
             return;
         };
         let used = self.used.load(Ordering::Relaxed);
+        let mut active_ids = self
+            .active_ids
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // Merge into an already-active queue for this id (e.g. several offsets in one block).
-        if let Some(q) = queues[..used].iter().find(|q| q.param_id() == id) {
-            q.insert_point(sample_offset, value);
-            return;
+        if let Some(&index) = active_ids.get(&id) {
+            if index < used {
+                queues[index].insert_point(sample_offset, value);
+                return;
+            }
         }
         // Otherwise activate a slot: recycle a pooled queue if one exists.
         if used < queues.len() {
             queues[used].reset(id);
             if queues[used].insert_point(sample_offset, value) {
+                active_ids.insert(id, used);
                 self.used.store(used + 1, Ordering::Relaxed);
             }
         } else if self.growable {
-            let q = ComWrapper::new(ParameterValueQueue::with_arena(
-                id,
-                Arc::clone(&self.arena),
-            ));
+            let q = ComWrapper::new(ParameterValueQueue::with_arena(id, Arc::clone(&self.arena)));
             if q.insert_point(sample_offset, value) {
+                let index = queues.len();
                 queues.push(q);
+                active_ids.insert(id, index);
                 self.used.store(used + 1, Ordering::Relaxed);
             }
         }
@@ -2702,12 +2736,15 @@ impl ParameterChanges {
     /// allocates and drops nothing.
     pub fn clear_all(&self) {
         let used = self.used.swap(0, Ordering::Relaxed);
-        let Ok(queues) = self.queues.lock() else {
-            return;
-        };
-        for queue in &queues[..used.min(queues.len())] {
-            queue.clear_points();
+        if let Ok(queues) = self.queues.lock() {
+            for queue in &queues[..used.min(queues.len())] {
+                queue.clear_points();
+            }
         }
+        self.active_ids
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clear();
     }
 
     /// Visit every point the plugin wrote into the active queues for this block.
@@ -2773,13 +2810,17 @@ impl IParameterChangesTrait for ParameterChanges {
         match self.queues.lock() {
             Ok(mut queues) => {
                 let used = self.used.load(Ordering::Relaxed);
+                let mut active_ids = self
+                    .active_ids
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 // Reuse an already-active queue for this parameter if present.
-                for (i, queue) in queues[..used].iter().enumerate() {
-                    if queue.param_id() == param_id {
+                if let Some(&queue_index) = active_ids.get(&param_id) {
+                    if queue_index < used {
                         if !index.is_null() {
-                            *index = i as i32;
+                            *index = queue_index as i32;
                         }
-                        return queue
+                        return queues[queue_index]
                             .as_com_ref::<IParamValueQueue>()
                             .map(|ptr| ptr.as_ptr())
                             .unwrap_or(ptr::null_mut());
@@ -2808,6 +2849,7 @@ impl IParameterChangesTrait for ParameterChanges {
                     *index = used as i32;
                 }
 
+                active_ids.insert(param_id, used);
                 self.used.store(used + 1, Ordering::Relaxed);
                 queue_ptr
             }
@@ -2842,11 +2884,7 @@ impl ParameterValueQueue {
     fn clear_points(&self) {
         let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
         if list.head != NO_PARAMETER_POINT {
-            let mut state = self
-                .arena
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
             state.free_chain(list.head);
             *list = ParameterPointList::EMPTY;
         }
@@ -2862,49 +2900,69 @@ impl ParameterValueQueue {
 
     /// Insert a point keeping sample-offset order (safe host-side population, mirroring the
     /// COM `addPoint`). Returns the inserted index, or `None` when a fixed arena is full.
+    /// Appending in nondecreasing offset order is O(1) via the tail pointer, so sequential
+    /// staging never degrades into a repeated head-to-tail scan.
     fn insert_point_at(&self, sample_offset: i32, value: f64) -> Option<usize> {
         let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
-        let mut state = self
-            .arena
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let mut prev = NO_PARAMETER_POINT;
-        let mut current = list.head;
-        let mut position = 0usize;
-        while current != NO_PARAMETER_POINT {
-            let node = state.nodes[current as usize];
-            if node.offset > sample_offset {
-                break;
-            }
-            prev = current;
-            current = node.next;
-            position += 1;
-        }
+        let mut state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
         let index = if let Some(index) = state.free.pop() {
-            state.nodes[index as usize] = ParameterPointNode {
-                offset: sample_offset,
-                value,
-                next: current,
-            };
             index
         } else if state.capacity == 0 || state.nodes.len() < state.capacity {
-            let index = state.nodes.len();
-            state.nodes.push(ParameterPointNode {
-                offset: sample_offset,
-                value,
-                next: current,
-            });
-            index as u32
+            u32::try_from(state.nodes.len()).ok()?
         } else {
             return None;
         };
+        let (prev, current, position) = if list.len == 0 {
+            (NO_PARAMETER_POINT, NO_PARAMETER_POINT, 0usize)
+        } else {
+            let tail = state.nodes[list.tail as usize];
+            if tail.offset <= sample_offset {
+                (list.tail, NO_PARAMETER_POINT, list.len)
+            } else {
+                let mut prev = NO_PARAMETER_POINT;
+                let mut current = list.head;
+                let mut position = 0usize;
+                while current != NO_PARAMETER_POINT {
+                    let node = state.nodes[current as usize];
+                    if node.offset > sample_offset {
+                        break;
+                    }
+                    prev = current;
+                    current = node.next;
+                    position += 1;
+                    #[cfg(test)]
+                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
+                }
+                (prev, current, position)
+            }
+        };
+        let node = ParameterPointNode {
+            offset: sample_offset,
+            value,
+            next: current,
+            prev,
+        };
+        if index as usize == state.nodes.len() {
+            state.nodes.push(node);
+        } else {
+            state.nodes[index as usize] = node;
+        }
         if prev == NO_PARAMETER_POINT {
             list.head = index;
         } else {
             state.nodes[prev as usize].next = index;
         }
+        if current == NO_PARAMETER_POINT {
+            list.tail = index;
+        } else {
+            state.nodes[current as usize].prev = index;
+        }
         list.len += 1;
+        // Structural insertion shifts positions; the next reader rebuilds a cursor from the
+        // nearer endpoint. Appends reset too, which is cheap because the next `getPoint(0)`
+        // starts at head.
+        list.cursor_node = NO_PARAMETER_POINT;
+        list.cursor_index = 0;
         Some(position)
     }
 
@@ -2915,11 +2973,7 @@ impl ParameterValueQueue {
 
     fn for_each_point(&self, mut f: impl FnMut(i32, f64)) {
         let list = self.points.lock().unwrap_or_else(|p| p.into_inner());
-        let state = self
-            .arena
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut current = list.head;
         while current != NO_PARAMETER_POINT {
             let node = state.nodes[current as usize];
@@ -2955,22 +3009,58 @@ impl IParamValueQueueTrait for ParameterValueQueue {
         if index < 0 {
             return kResultFalse;
         }
-        let list = self.points.lock().unwrap_or_else(|p| p.into_inner());
-        let mut current = list.head;
-        let mut remaining = index as usize;
-        if remaining >= list.len {
+        let mut list = self.points.lock().unwrap_or_else(|p| p.into_inner());
+        let target = index as usize;
+        if target >= list.len {
             return kResultFalse;
         }
-        let state = self
-            .arena
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        while remaining > 0 {
-            current = state.nodes[current as usize].next;
-            remaining -= 1;
-        }
-        let node = state.nodes[current as usize];
+        let state = self.arena.state.lock().unwrap_or_else(|p| p.into_inner());
+        let node_index = if list.cursor_node != NO_PARAMETER_POINT {
+            let mut current = list.cursor_node;
+            let mut cursor_index = list.cursor_index;
+            if target >= cursor_index {
+                while cursor_index < target {
+                    current = state.nodes[current as usize].next;
+                    cursor_index += 1;
+                    #[cfg(test)]
+                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                while cursor_index > target {
+                    current = state.nodes[current as usize].prev;
+                    cursor_index -= 1;
+                    #[cfg(test)]
+                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            current
+        } else {
+            let mut current;
+            let tail_index = list.len - 1;
+            if target <= tail_index - target {
+                current = list.head;
+                let mut position = 0usize;
+                while position < target {
+                    current = state.nodes[current as usize].next;
+                    position += 1;
+                    #[cfg(test)]
+                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                current = list.tail;
+                let mut position = tail_index;
+                while position > target {
+                    current = state.nodes[current as usize].prev;
+                    position -= 1;
+                    #[cfg(test)]
+                    PARAMETER_POINT_TRAVERSALS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            current
+        };
+        list.cursor_node = node_index;
+        list.cursor_index = target;
+        let node = state.nodes[node_index as usize];
         if !sample_offset.is_null() {
             *sample_offset = node.offset;
         }
@@ -4091,7 +4181,6 @@ mod plug_frame_tests {
         });
         assert_eq!(logs, 0, "poisoned callback staging must not log");
     }
-
 }
 
 #[cfg(test)]
@@ -4281,7 +4370,10 @@ mod parameter_changes_tests {
                 let id = 12u32;
                 let ptr =
                     unsafe { output.addParameterData(&id as *const u32, &mut index as *mut i32) };
-                assert!(ptr.is_null(), "full fixed queue pool must refuse without allocating");
+                assert!(
+                    ptr.is_null(),
+                    "full fixed queue pool must refuse without allocating"
+                );
                 let queues = output.queues.lock().unwrap();
                 assert_eq!(queues.len(), 2);
                 assert!(queues[0].insert_point(0, 0.1));
@@ -4289,6 +4381,64 @@ mod parameter_changes_tests {
                 assert!(!queues[0].insert_point(2, 0.3), "point arena cap enforced");
                 drop(queues);
                 output.clear_all();
+            });
+            assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn fixed_4096_point_staging_and_sequential_read_are_linear_and_bounded() {
+        const POINTS: usize = 4096;
+        let pc = ParameterChanges::with_capacity(4096, POINTS);
+        let mut index = -1i32;
+        let id = 77u32;
+        let raw = unsafe { pc.addParameterData(&id as *const u32, &mut index as *mut i32) };
+        assert!(!raw.is_null());
+        assert_eq!(index, 0);
+        reset_parameter_point_traversal_count();
+        let ((), logs) = crate::test_log::capture(|| {
+            let ((), counts) = crate::test_alloc::measure(|| {
+                let queues = pc.queues.lock().unwrap();
+                let queue = &queues[index as usize];
+                for offset in 0..POINTS {
+                    assert_eq!(
+                        queue.insert_point_at(offset as i32, offset as f64 / POINTS as f64),
+                        Some(offset),
+                        "increasing-offset staging appends in O(1)"
+                    );
+                }
+                let queue_ref = queue
+                    .as_com_ref::<IParamValueQueue>()
+                    .expect("recycled queue COM pointer");
+                assert_eq!(unsafe { queue_ref.getPointCount() }, POINTS as i32);
+                for point in 0..POINTS {
+                    let mut offset = -1i32;
+                    let mut value = 0.0f64;
+                    assert_eq!(
+                        unsafe { queue_ref.getPoint(point as i32, &mut offset, &mut value) },
+                        kResultOk
+                    );
+                    assert_eq!(offset, point as i32);
+                    assert_eq!(value, point as f64 / POINTS as f64);
+                }
+                for point in (0..POINTS).rev() {
+                    let mut offset = -1i32;
+                    let mut value = 0.0f64;
+                    assert_eq!(
+                        unsafe { queue_ref.getPoint(point as i32, &mut offset, &mut value) },
+                        kResultOk
+                    );
+                    assert_eq!(offset, point as i32);
+                    assert_eq!(value, point as f64 / POINTS as f64);
+                }
+                let traversals = parameter_point_traversal_count();
+                assert!(
+                    traversals <= 2 * (POINTS as u64 - 1),
+                    "sequential forward/reverse reads must be linear, saw {traversals} steps"
+                );
+                drop(queues);
+                pc.clear_all();
             });
             assert_eq!(counts, crate::test_alloc::AllocCounts::ZERO);
         });

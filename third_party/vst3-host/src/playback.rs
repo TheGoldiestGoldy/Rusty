@@ -36,6 +36,14 @@ enum HybridCommand {
     Panic,
 }
 
+/// A retryable control command plus the plugin generation in which it was rejected. A
+/// generation change (helper fault/recovery) invalidates it so old events never replay into a
+/// fresh helper; fatal helper errors are never deferred at all.
+struct DeferredHybridCommand {
+    command: HybridCommand,
+    generation: u64,
+}
+
 /// Peak amplitude of one channel buffer, sanitizing non-finite samples to 0.
 fn channel_peak(buf: &[f32]) -> f32 {
     buf.iter()
@@ -53,9 +61,10 @@ struct AudioSideChannels {
     control_rx: Consumer<HybridCommand>,
     out_midi_tx: Producer<MidiEvent>,
     param_tx: Producer<(u32, f64)>,
-    /// A younger control command rejected by a temporarily full event queue or timed out; retried
-    /// at the start of the next block instead of being dropped, preserving bounded progress/order.
-    deferred_command: Option<HybridCommand>,
+    /// A younger control command rejected by a temporarily full event queue in the current
+    /// generation; retried at the start of the next block (or dropped if the helper generation
+    /// changed), preserving bounded progress/order without cross-generation replay.
+    deferred_command: Option<DeferredHybridCommand>,
     /// One `AtomicU32` per output channel holding the max per-block peak (f32 bits) since the
     /// UI last read it. Peaks are non-negative, so `fetch_max` on the bit pattern is a valid
     /// float max.
@@ -82,8 +91,10 @@ impl AudioSideChannels {
     /// refills the ring as fast as this drains it, so an unbounded loop would pin the audio
     /// callback indefinitely. Anything still queued is applied on the next block. A deferred
     /// panic stops the drain so younger commands stay queued until the pending snapshot gets
-    /// priority next block; commands rejected by a temporarily full event queue or timed out are
-    /// stashed in one deferred slot and retried next block instead of being lost or reordered.
+    /// priority next block; a command rejected by a temporarily full event queue is stashed in
+    /// one deferred slot with the current plugin generation and retried only if that generation
+    /// is still current. Helper crash/timeout errors are fatal (the exchange kills/latches the
+    /// helper) and are dropped rather than replayed; the bounded one-ring drain continues.
     ///
     /// Returns the first control error for diagnostics/tests. The playback callbacks deliberately
     /// discard the returned error: a MIDI-panic admission failure is retained as pending state in
@@ -91,15 +102,17 @@ impl AudioSideChannels {
     /// callback must not format/log or allocate on that error path.
     fn apply_control(&mut self, plugin: &mut Plugin) -> Result<()> {
         let mut failure = None;
-        if let Some(command) = self.deferred_command.take() {
-            match apply_hybrid_command(plugin, &command) {
-                Ok(()) => {}
-                Err(error @ (Error::InputQueueRejected | Error::PluginTimeout)) => {
-                    self.deferred_command = Some(command);
-                    return Err(error);
-                }
-                Err(error) => {
-                    failure.get_or_insert(error);
+        if let Some(deferred) = self.deferred_command.take() {
+            if plugin.generation() == deferred.generation {
+                match apply_hybrid_command(plugin, &deferred.command) {
+                    Ok(()) => {}
+                    Err(error @ Error::InputQueueRejected) => {
+                        self.deferred_command = Some(deferred);
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
                 }
             }
         }
@@ -109,6 +122,7 @@ impl AudioSideChannels {
                 break;
             };
             let is_panic = matches!(&command, HybridCommand::Panic);
+            let generation = plugin.generation();
             match apply_hybrid_command(plugin, &command) {
                 Ok(()) => {}
                 Err(error @ Error::MidiPanicPending { .. }) => {
@@ -119,15 +133,17 @@ impl AudioSideChannels {
                     failure.get_or_insert(error);
                     break;
                 }
-                Err(error @ (Error::InputQueueRejected | Error::PluginTimeout)) => {
+                Err(error @ Error::InputQueueRejected) => {
                     failure.get_or_insert(error);
-                    self.deferred_command = Some(command);
+                    self.deferred_command = Some(DeferredHybridCommand {
+                        command,
+                        generation,
+                    });
                     break;
                 }
-                Err(error @ Error::PluginCrashed) => {
-                    failure.get_or_insert(error);
-                }
                 Err(error) => {
+                    // Helper crash/timeout (and other non-retryable control errors): drop this
+                    // command; continue the bounded drain instead of replaying a dead event.
                     failure.get_or_insert(error);
                 }
             }
@@ -866,11 +882,11 @@ pub fn play_realtime_with_backend<B: AudioBackend>(
 mod tests {
     use super::*;
     use crate::internal::com_implementations::HostEventList;
-    use crate::internal::plugin_impl::{
-        MAX_PENDING_PARAM_CHANGES, PendingParameterChanges, flush_pending_panic_releases,
-        snapshot_panic_releases,
-    };
     use crate::internal::isolated_plugin_impl::IsolatedPluginImpl;
+    use crate::internal::plugin_impl::{
+        flush_pending_panic_releases, snapshot_panic_releases, PendingParameterChanges,
+        MAX_MAPPED_PANIC_PARAMETER_CHANGES, MAX_PENDING_PARAM_CHANGES,
+    };
     use crate::midi::{MidiChannel, PluginEvent, PluginEventData};
     use crate::process_isolation::PluginHostProcess;
     use crate::{test_alloc, test_log};
@@ -1230,14 +1246,16 @@ mod tests {
         crash_midi_sends_remaining: u64,
         timeout_midi_sends_remaining: u64,
         reject_midi_sends_remaining: u64,
+        generation: u64,
     }
 
     impl CallbackPanicState {
         fn new() -> Self {
             let mut pending_parameter_changes = PendingParameterChanges::new();
-            // Leave the mapped-controller queue saturated before the callback starts so the
-            // panic's CC123/120/121 writes exercise the overflow path under the logger guard.
-            for index in 0..MAX_PENDING_PARAM_CHANGES {
+            // Saturate the ordinary parameter staging up to its cap, leaving only the reserved
+            // tail for the panic's mapped CC123/120/121 points.
+            let normal_limit = MAX_PENDING_PARAM_CHANGES - MAX_MAPPED_PANIC_PARAMETER_CHANGES;
+            for index in 0..normal_limit {
                 assert!(pending_parameter_changes.push(index as u32, 0.25, 0));
             }
             Self {
@@ -1259,6 +1277,7 @@ mod tests {
                 crash_midi_sends_remaining: 0,
                 timeout_midi_sends_remaining: 0,
                 reject_midi_sends_remaining: 0,
+                generation: 0,
             }
         }
     }
@@ -1268,6 +1287,12 @@ mod tests {
     }
 
     impl crate::plugin::PluginInternal for CallbackPendingInternal {
+        fn generation(&self) -> u64 {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .generation
+        }
         fn set_parameter(&mut self, _id: u32, _value: f64) -> Result<()> {
             Ok(())
         }
@@ -1444,9 +1469,11 @@ mod tests {
             for channel in 0..16u32 {
                 for controller in [123u32, 120, 121] {
                     state.mapped_panic_controller_pushes += 1;
-                    state
-                        .pending_parameter_changes
-                        .push(channel * 1000 + controller, 0.0, 0);
+                    assert!(state.pending_parameter_changes.push_reserved(
+                        channel * 1000 + controller,
+                        0.0,
+                        0
+                    ));
                 }
             }
             flush_pending_panic_releases(
@@ -1556,14 +1583,10 @@ mod tests {
         type Device = ();
         type Error = FakeBackendError;
 
-        fn enumerate_output_devices(
-            &self,
-        ) -> std::result::Result<Vec<Self::Device>, Self::Error> {
+        fn enumerate_output_devices(&self) -> std::result::Result<Vec<Self::Device>, Self::Error> {
             Ok(Vec::new())
         }
-        fn enumerate_input_devices(
-            &self,
-        ) -> std::result::Result<Vec<Self::Device>, Self::Error> {
+        fn enumerate_input_devices(&self) -> std::result::Result<Vec<Self::Device>, Self::Error> {
             Ok(Vec::new())
         }
         fn default_output_device(&self) -> Option<Self::Device> {
@@ -1694,21 +1717,29 @@ mod tests {
         }
     }
 
-    fn assert_mapped_controller_overflow_reports_outside(
+    fn assert_mapped_panic_controllers_fit_reserved_tail(
         state: &mut CallbackPanicState,
         expected_pushes: u32,
     ) {
         assert_eq!(state.mapped_panic_controller_pushes, expected_pushes);
         assert_eq!(
-            state.pending_parameter_changes.dropped_count(),
-            u64::from(expected_pushes)
+            state.pending_parameter_changes.as_slice().len(),
+            MAX_PENDING_PARAM_CHANGES
         );
-        let ((), records) =
-            test_log::capture(|| state.pending_parameter_changes.report_dropped_on_control_thread());
-        assert_eq!(records, 1, "overflow warning is retained for non-RT service");
-        let ((), records) =
-            test_log::capture(|| state.pending_parameter_changes.report_dropped_on_control_thread());
-        assert_eq!(records, 0, "the deferred warning is reported once");
+        assert_eq!(
+            state.pending_parameter_changes.dropped_count(),
+            0,
+            "panic controllers use the reserved tail without dropping any point"
+        );
+        let ((), records) = test_log::capture(|| {
+            state
+                .pending_parameter_changes
+                .report_dropped_on_control_thread()
+        });
+        assert_eq!(
+            records, 0,
+            "no overflow warning is pending for reserved panic points"
+        );
     }
 
     fn assert_old_releases_and_state(state: &CallbackPanicState) {
@@ -1717,10 +1748,7 @@ mod tests {
         assert_eq!(state.process_flush_attempts, 1);
         assert!(!state.panic_pending);
         assert!(state.pending_release_notes.is_empty());
-        assert!(state
-            .pending_release_counts
-            .iter()
-            .all(|&count| count == 0));
+        assert!(state.pending_release_counts.iter().all(|&count| count == 0));
         assert!(state.active_notes.is_empty());
         assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
         assert_eq!(state.observed.len(), 3000 + 2 + 2048);
@@ -1800,7 +1828,10 @@ mod tests {
                 assert!(matches!(error, Error::PluginCrashed));
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2, "ring continues after fatal command");
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "ring continues after fatal command"
+                    );
                     assert_eq!(guard.input_events.remaining_capacity(), 4095);
                 }
                 side.apply_control(&mut plugin).unwrap();
@@ -1809,7 +1840,10 @@ mod tests {
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
         });
-        assert_eq!(logs, 0, "fatal control handling must stay silent and allocation-free");
+        assert_eq!(
+            logs, 0,
+            "fatal control handling must stay silent and allocation-free"
+        );
         let guard = state.lock().unwrap();
         let events = guard.input_events.events.lock().unwrap();
         let pitches: Vec<i16> = events
@@ -1894,7 +1928,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_control_retries_timeout_before_draining_younger_commands() {
+    fn apply_control_drops_timeout_and_drains_younger_commands() {
         let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
         let (mut plugin, state) = callback_plugin();
         assert!(queue_command(
@@ -1921,30 +1955,24 @@ mod tests {
         ));
         let ((), logs) = test_log::capture(|| {
             let ((), counts) = test_alloc::measure(|| {
-                state.lock().unwrap().timeout_midi_sends_remaining = 2;
+                state.lock().unwrap().timeout_midi_sends_remaining = 1;
                 let error = side.apply_control(&mut plugin).unwrap_err();
                 assert!(matches!(error, Error::PluginTimeout));
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 1);
-                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "timed-out command is dropped and younger ring command drains"
+                    );
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
                 }
-                assert!(side.deferred_command.is_some());
-
-                let error = side.apply_control(&mut plugin).unwrap_err();
-                assert!(matches!(error, Error::PluginTimeout));
-                {
-                    let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2, "deferred timeout is retried");
-                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
-                }
-                assert!(side.deferred_command.is_some());
-
+                assert!(side.deferred_command.is_none());
+                // The real timeout also kills/latches the helper (generation advances); the
+                // timed-out command is never replayed even after recovery.
+                state.lock().unwrap().generation += 1;
                 side.apply_control(&mut plugin).unwrap();
                 let guard = state.lock().unwrap();
-                assert_eq!(guard.midi_send_calls, 4);
-                assert_eq!(guard.input_events.remaining_capacity(), 4094);
-                assert!(side.deferred_command.is_none());
+                assert_eq!(guard.midi_send_calls, 2, "timed-out command is not retried");
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
         });
@@ -1959,7 +1987,73 @@ mod tests {
                 other => panic!("expected queued note event, got {other:?}"),
             })
             .collect();
-        assert_eq!(events, vec![(1, 64), (0, 65)]);
+        assert_eq!(events, vec![(0, 65)]);
+    }
+
+    #[test]
+    fn apply_control_drops_deferred_command_across_generations_without_replay() {
+        let (mut side, ui) = make_side_channels(CALLBACK_CHANNELS);
+        let (mut plugin, state) = callback_plugin();
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 60,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        assert!(queue_command(
+            &ui.control_tx,
+            HybridCommand::Midi {
+                event: MidiEvent::NoteOn {
+                    channel: MidiChannel::Ch1,
+                    note: 62,
+                    velocity: 90,
+                },
+                offset: 0,
+            }
+        ));
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                state.lock().unwrap().reject_midi_sends_remaining = 1;
+                let error = side.apply_control(&mut plugin).unwrap_err();
+                assert!(matches!(error, Error::InputQueueRejected));
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(guard.midi_send_calls, 1);
+                    assert_eq!(guard.input_events.remaining_capacity(), 4096);
+                }
+                let deferred = side.deferred_command.as_ref().expect("deferred command");
+                assert_eq!(deferred.generation, 0);
+                // A control-side helper recovery happens before the next callback.
+                state.lock().unwrap().generation = 1;
+                side.apply_control(&mut plugin).unwrap();
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "old rejected note is not replayed into the fresh generation"
+                    );
+                    assert_eq!(guard.input_events.remaining_capacity(), 4095);
+                }
+                assert!(side.deferred_command.is_none());
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+        let guard = state.lock().unwrap();
+        let events = guard.input_events.events.lock().unwrap();
+        let pitches: Vec<i16> = events
+            .iter()
+            .map(|event| match &event.data {
+                PluginEventData::NoteOn { pitch, .. } => *pitch,
+                other => panic!("expected queued note-on, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(pitches, vec![62]);
     }
 
     fn run_output_or_duplex_callback_retry(duplex: bool) {
@@ -1982,7 +2076,7 @@ mod tests {
         assert_callback_results_silent(&results);
         let mut guard = state.lock().unwrap();
         assert_old_releases_and_state(&guard);
-        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        assert_mapped_panic_controllers_fit_reserved_tail(&mut guard, 48);
         drop(guard);
         drop(handle);
     }
@@ -2003,10 +2097,7 @@ mod tests {
         assert_eq!(state.process_flush_attempts, 1);
         assert!(!state.panic_pending);
         assert!(state.pending_release_notes.is_empty());
-        assert!(state
-            .pending_release_counts
-            .iter()
-            .all(|&count| count == 0));
+        assert!(state.pending_release_counts.iter().all(|&count| count == 0));
         assert!(state.active_notes.is_empty());
         assert!(state.ordinary_note_counts.iter().all(|&count| count == 0));
         assert_eq!(state.observed.len(), 3000 + 2 + 2048 + 2);
@@ -2043,18 +2134,28 @@ mod tests {
                 ((index / 128) as i16, (index % 128) as i16)
             );
         }
-        assert!(second_block[2..2050]
-            .iter()
-            .all(|event| event.kind == 1));
+        assert!(second_block[2..2050].iter().all(|event| event.kind == 1));
         let new_note_on = second_block[2050];
         let new_note_off = second_block[2051];
         assert_eq!(
-            (new_note_on.block, new_note_on.kind, new_note_on.channel, new_note_on.pitch, new_note_on.note_id),
+            (
+                new_note_on.block,
+                new_note_on.kind,
+                new_note_on.channel,
+                new_note_on.pitch,
+                new_note_on.note_id
+            ),
             (1, 0, 0, 60, -1),
             "younger same-pitch note-on waits until after every old panic release"
         );
         assert_eq!(
-            (new_note_off.block, new_note_off.kind, new_note_off.channel, new_note_off.pitch, new_note_off.note_id),
+            (
+                new_note_off.block,
+                new_note_off.kind,
+                new_note_off.channel,
+                new_note_off.pitch,
+                new_note_off.note_id
+            ),
             (1, 1, 0, 60, -1),
             "younger note-on keeps its own matching note-off after the panic releases"
         );
@@ -2102,7 +2203,7 @@ mod tests {
         assert_callback_results_silent(&results);
         let mut guard = state.lock().unwrap();
         assert_new_note_after_panic_order(&guard);
-        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        assert_mapped_panic_controllers_fit_reserved_tail(&mut guard, 48);
         drop(guard);
         drop(handle);
     }
@@ -2158,10 +2259,7 @@ mod tests {
         assert_eq!(guard.process_flush_attempts, 1);
         assert!(!guard.panic_pending);
         assert!(guard.pending_release_notes.is_empty());
-        assert!(guard
-            .pending_release_counts
-            .iter()
-            .all(|&count| count == 0));
+        assert!(guard.pending_release_counts.iter().all(|&count| count == 0));
         assert!(guard.active_notes.is_empty());
         assert!(guard.ordinary_note_counts.iter().all(|&count| count == 0));
 
@@ -2199,7 +2297,7 @@ mod tests {
             .iter()
             .filter(|event| event.block == 2)
             .all(|event| event.kind == 2));
-        assert_mapped_controller_overflow_reports_outside(&mut guard, 48);
+        assert_mapped_panic_controllers_fit_reserved_tail(&mut guard, 48);
         drop(guard);
         drop(handle);
     }
@@ -2239,6 +2337,7 @@ mod tests {
                     "while IFS= read -r line; do\n",
                     "  printf '%s\\n' \"$line\" >> '{log}'\n",
                     "  case \"$line\" in\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
                     "{cases}",
                     "    *StartProcessing*) printf '%s\\n' '{{\"Success\":{{\"message\":\"started\"}}}}' ;;\n",
                     "    *TakeParameterChanges*) printf '%s\\n' '{{\"ParameterChanges\":{{\"changes\":[]}}}}' ;;\n",
@@ -2260,6 +2359,13 @@ mod tests {
         }
 
         fn requests(&self) -> Vec<String> {
+            self.raw_requests()
+                .into_iter()
+                .filter(|line| !line.contains("\"Hello\""))
+                .collect()
+        }
+
+        fn raw_requests(&self) -> Vec<String> {
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
                 .lines()
@@ -2274,14 +2380,11 @@ mod tests {
                     serde_json::from_str::<serde_json::Value>(line)
                         .ok()
                         .and_then(|value| {
-                            value
-                                .as_str()
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    value
-                                        .as_object()
-                                        .and_then(|object| object.keys().next().cloned())
-                                })
+                            value.as_str().map(str::to_owned).or_else(|| {
+                                value
+                                    .as_object()
+                                    .and_then(|object| object.keys().next().cloned())
+                            })
                         })
                         .unwrap_or_else(|| format!("<unparsed:{line}>"))
                 })
@@ -2295,12 +2398,146 @@ mod tests {
         }
     }
 
+    /// Multi-process helper used to test real process death/timeout + control-side recovery.
+    /// Instance 1 injects the fault; fresh instance 2 (a new process + new handshake) handles
+    /// recovery and younger controls normally.
+    struct RecoveryFakeHelper {
+        dir: std::path::PathBuf,
+        script: std::path::PathBuf,
+        log: std::path::PathBuf,
+    }
+
+    impl RecoveryFakeHelper {
+        fn new(name: &str, timeout_fault: bool) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "vst3_playback_recovery_{name}_{}_{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("temp dir");
+            let script = dir.join("fake-helper");
+            let log = dir.join("requests.log");
+            let counter = dir.join("instance");
+            let first_send = if timeout_fault {
+                "exec sleep 5"
+            } else {
+                "printf '%s\\n' '\"InputQueueRejected\"'"
+            };
+            let text = format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "n=$(cat '{counter}' 2>/dev/null || echo 0)\n",
+                    "n=$((n + 1))\n",
+                    "printf '%s' \"$n\" > '{counter}'\n",
+                    "while IFS= read -r line; do\n",
+                    "  printf '%s\\n' \"$line\" >> '{log}'\n",
+                    "  case \"$line\" in\n",
+                    "    *Hello*) printf '%s\\n' '{{\"Hello\":{{\"protocol_version\":2,\"capabilities\":3}}}}' ;;\n",
+                    "    *Shutdown*) exit 0 ;;\n",
+                    "    *LoadPlugin*) printf '%s\\n' '{{\"PluginInfo\":{{\"vendor\":\"v\",\"name\":\"n\",\"version\":\"1\",\"category\":\"\",\"uid\":\"u\",\"has_gui\":false,\"audio_inputs\":0,\"audio_outputs\":2,\"output_channels\":2,\"has_midi_input\":true,\"has_midi_output\":false}}}}' ;;\n",
+                    "    *StartProcessing*) printf '%s\\n' '{{\"Success\":{{\"message\":\"started\"}}}}' ;;\n",
+                    "    *TakeParameterChanges*) printf '%s\\n' '{{\"ParameterChanges\":{{\"changes\":[]}}}}' ;;\n",
+                    "    *SendMidiAt*)\n",
+                    "      if [ \"$n\" -eq 1 ]; then {first_send}; else printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}'; fi ;;\n",
+                    "    *\\\"Process\\\"*)\n",
+                    "      if [ \"$n\" -eq 1 ]; then exit 17; else printf '%s\\n' '{{\"AudioOutput\":{{\"outputs\":[],\"output_events\":[],\"pending_midi_panic\":false}}}}'; fi ;;\n",
+                    "    *) printf '%s\\n' '{{\"Success\":{{\"message\":\"ok\"}}}}' ;;\n",
+                    "  esac\n",
+                    "done\n"
+                ),
+                counter = counter.display(),
+                log = log.display(),
+                first_send = first_send
+            );
+            std::fs::write(&script, text).expect("write script");
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+            Self { dir, script, log }
+        }
+
+        fn raw_requests(&self) -> Vec<String> {
+            std::fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for RecoveryFakeHelper {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn isolated_playback_plugin_from_script(
+        script: std::path::PathBuf,
+        timeout: Duration,
+    ) -> Plugin {
+        let process =
+            PluginHostProcess::new(Some(script.clone()), timeout).expect("spawn scripted helper");
+        let info = crate::plugin::PluginInfo {
+            path: std::path::PathBuf::from("/tmp/fake-isolated.vst3"),
+            name: "isolated fake".to_string(),
+            vendor: "v".to_string(),
+            version: "1".to_string(),
+            category: String::new(),
+            uid: "u".to_string(),
+            audio_inputs: 0,
+            audio_outputs: CALLBACK_CHANNELS as u32,
+            has_midi_input: true,
+            has_midi_output: false,
+            has_gui: false,
+        };
+        let internal = IsolatedPluginImpl::new(
+            process,
+            info.clone(),
+            48_000.0,
+            CALLBACK_BLOCK_SIZE,
+            120.0,
+            4,
+            4,
+            CALLBACK_CHANNELS,
+            Some(script),
+            timeout,
+            false,
+            0,
+        );
+        Plugin {
+            info,
+            compatibility: Vec::new(),
+            is_processing: false,
+            sample_rate: 48_000.0,
+            block_size: CALLBACK_BLOCK_SIZE,
+            audio_levels: Arc::new(Mutex::new(AudioLevels::new(CALLBACK_CHANNELS))),
+            parameter_change_callback: None,
+            audio_callback: None,
+            internal: Some(Box::new(internal)),
+        }
+    }
+
     fn isolated_playback_plugin(
         fake: &IsolatedFakeHelper,
         auto_recover: bool,
         max_retries: u32,
     ) -> Plugin {
-        let process = PluginHostProcess::new(Some(fake.script.clone()), Duration::from_secs(10))
+        isolated_playback_plugin_with_timeout(
+            fake,
+            auto_recover,
+            max_retries,
+            Duration::from_secs(10),
+        )
+    }
+
+    fn isolated_playback_plugin_with_timeout(
+        fake: &IsolatedFakeHelper,
+        auto_recover: bool,
+        max_retries: u32,
+        timeout: Duration,
+    ) -> Plugin {
+        let process = PluginHostProcess::new(Some(fake.script.clone()), timeout)
             .expect("spawn scripted helper");
         let info = crate::plugin::PluginInfo {
             path: std::path::PathBuf::from("/tmp/fake-isolated.vst3"),
@@ -2325,7 +2562,7 @@ mod tests {
             4,
             CALLBACK_CHANNELS,
             Some(fake.script.clone()),
-            Duration::from_secs(10),
+            timeout,
             auto_recover,
             max_retries,
         );
@@ -2496,17 +2733,35 @@ mod tests {
         let mut output_data = vec![0.055_f32; frames];
         let input_data = vec![0.0_f32; frames];
         let started = Instant::now();
-        let ((), logs) = test_log::capture(|| {
-            for _ in 0..3 {
-                if let Some(input) = input.as_mut() {
-                    input(&input_data);
+        let mut all_logs = 0usize;
+        for block in 0..3 {
+            let ((), block_logs) = test_log::capture(|| {
+                if block == 2 {
+                    // The helper latched dead during block 1's Process; draining queued
+                    // controls + Process + feedback in block 2 must be allocation/log free.
+                    let ((), counts) = test_alloc::measure(|| {
+                        if let Some(input) = input.as_mut() {
+                            input(&input_data);
+                        }
+                        output(&mut output_data);
+                    });
+                    assert_eq!(
+                        counts,
+                        test_alloc::AllocCounts::ZERO,
+                        "latched-dead isolated callback drain allocated/freed"
+                    );
+                } else {
+                    if let Some(input) = input.as_mut() {
+                        input(&input_data);
+                    }
+                    output(&mut output_data);
                 }
-                output(&mut output_data);
                 assert!(output_data.iter().all(|&sample| sample == 0.0));
-            }
-        });
+            });
+            all_logs += block_logs;
+        }
         let elapsed = started.elapsed();
-        assert_eq!(logs, 0, "isolated fault path logged under callback");
+        assert_eq!(all_logs, 0, "isolated fault path logged under callback");
         assert!(
             elapsed < Duration::from_millis(200),
             "isolated fault path blocked for {elapsed:?}"
@@ -2541,6 +2796,211 @@ mod tests {
     #[test]
     fn isolated_input_callback_fault_resolves_without_recovery_or_logging() {
         run_isolated_callback_fault(true);
+    }
+
+    fn run_playback_recovery_after_helper_fault(timeout_fault: bool, duplex: bool) {
+        let name = format!(
+            "{}_{}_{}",
+            if timeout_fault { "timeout" } else { "death" },
+            if duplex { "duplex" } else { "output" },
+            std::process::id()
+        );
+        let helper = RecoveryFakeHelper::new(&name, timeout_fault);
+        let backend = FakeBackend::new();
+        let timeout = if timeout_fault {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_secs(10)
+        };
+        let plugin = isolated_playback_plugin_from_script(helper.script.clone(), timeout);
+        let handle = if duplex {
+            play_with_input_backend(&backend, plugin, callback_config(CALLBACK_CHANNELS))
+                .expect("play with input")
+        } else {
+            play_with_backend(&backend, plugin, callback_config(0)).expect("play")
+        };
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 100,
+        }));
+        let mut output = backend.take_output();
+        let mut input = if duplex {
+            Some(backend.take_input())
+        } else {
+            None
+        };
+        let frames = CALLBACK_BLOCK_SIZE * CALLBACK_CHANNELS;
+        let mut output_data = vec![0.055_f32; frames];
+        let input_data = vec![0.0_f32; frames];
+
+        // Fault block: either the first control is rejected and following Process kills the
+        // helper, or the control itself times out and the host kills/latches the helper.
+        let ((), block1_logs) = test_log::capture(|| {
+            if let Some(input) = input.as_mut() {
+                input(&input_data);
+            }
+            output(&mut output_data);
+            assert!(output_data.iter().all(|&sample| sample == 0.0));
+        });
+        assert_eq!(block1_logs, 0);
+        {
+            let plugin = handle.lock();
+            assert_eq!(plugin.recovery_count(), 0);
+            assert!(plugin.generation() > 0, "fatal fault advances generation");
+        }
+
+        // Recovery runs on the control thread between callbacks, spawning a fresh helper and
+        // reloading the loaded plugin state.
+        handle.lock().recover().expect("control-side recovery");
+        assert_eq!(handle.lock().recovery_count(), 1);
+        assert!(handle.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        let ((), block2_logs) = test_log::capture(|| {
+            if let Some(input) = input.as_mut() {
+                input(&input_data);
+            }
+            output(&mut output_data);
+            assert!(output_data.iter().all(|&sample| sample == 0.0));
+        });
+        assert_eq!(block2_logs, 0);
+        drop(handle);
+
+        let raw = helper.raw_requests();
+        let load_pos = raw
+            .iter()
+            .position(|line| line.contains("\"LoadPlugin\""))
+            .expect("recovery sent LoadPlugin to the fresh helper");
+        let hellos = raw.iter().filter(|line| line.contains("\"Hello\"")).count();
+        assert!(hellos >= 2, "both helper generations negotiated: {raw:?}");
+        assert_eq!(
+            raw.iter()
+                .filter(|line| line.contains("\"SendMidiAt\"") && line.contains("\"note\":60"))
+                .count(),
+            1,
+            "faulted old control was sent once to the old helper only"
+        );
+        assert!(
+            !raw[load_pos..]
+                .iter()
+                .any(|line| line.contains("\"SendMidiAt\"") && line.contains("\"note\":60")),
+            "stale old-generation control replayed into fresh helper: {raw:?}"
+        );
+        assert!(
+            raw[load_pos..]
+                .iter()
+                .any(|line| line.contains("\"SendMidiAt\"") && line.contains("\"note\":62")),
+            "new control reached fresh helper: {raw:?}"
+        );
+    }
+
+    #[test]
+    fn playback_output_recovers_real_helper_process_death_without_stale_replay() {
+        run_playback_recovery_after_helper_fault(false, false);
+    }
+
+    #[test]
+    fn playback_input_recovers_real_helper_process_death_without_stale_replay() {
+        run_playback_recovery_after_helper_fault(false, true);
+    }
+
+    #[test]
+    fn playback_output_recovers_real_helper_timeout_without_stale_retry() {
+        run_playback_recovery_after_helper_fault(true, false);
+    }
+
+    #[test]
+    fn realtime_runner_drops_deferred_control_after_real_helper_process_death() {
+        let helper = RecoveryFakeHelper::new(&format!("rt_death_{}", std::process::id()), false);
+        let plugin =
+            isolated_playback_plugin_from_script(helper.script.clone(), Duration::from_secs(10));
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let (result, logs) = test_log::capture(|| runner.process(&mut buffers));
+        assert_eq!(logs, 0);
+        assert!(matches!(result, Err(Error::PluginCrashed)), "{result:?}");
+        assert_eq!(runner.plugin().recovery_count(), 0);
+        assert!(runner.plugin().generation() > 0);
+        let (result, logs) = test_log::capture(|| runner.process(&mut buffers));
+        assert_eq!(logs, 0);
+        assert!(matches!(result, Err(Error::PluginCrashed)), "{result:?}");
+        let raw = helper.raw_requests();
+        let send_lines: Vec<&String> = raw
+            .iter()
+            .filter(|line| line.contains("\"SendMidiAt\""))
+            .collect();
+        assert_eq!(
+            send_lines.len(),
+            1,
+            "old deferred/younger controls must not cross IPC after death: {raw:?}"
+        );
+        assert!(send_lines[0].contains("\"note\":60"));
+        assert!(!raw.iter().any(|line| line.contains("\"note\":62")));
+        assert_eq!(
+            raw.iter()
+                .filter(|line| line.contains("\"Process\""))
+                .count(),
+            1
+        );
+        assert!(runner.stop().is_err());
+        let _plugin = runner.into_plugin();
+        drop(control);
+    }
+
+    #[test]
+    fn realtime_runner_drops_timed_out_control_after_real_helper_timeout() {
+        let helper = RecoveryFakeHelper::new(&format!("rt_timeout_{}", std::process::id()), true);
+        let plugin =
+            isolated_playback_plugin_from_script(helper.script.clone(), Duration::from_secs(1));
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let started = Instant::now();
+        let (result, logs) = test_log::capture(|| runner.process(&mut buffers));
+        assert_eq!(logs, 0);
+        assert!(matches!(result, Err(Error::PluginCrashed)), "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(runner.plugin().recovery_count(), 0);
+        assert!(runner.plugin().generation() > 0);
+        let (result, logs) = test_log::capture(|| runner.process(&mut buffers));
+        assert_eq!(logs, 0);
+        assert!(matches!(result, Err(Error::PluginCrashed)), "{result:?}");
+        let raw = helper.raw_requests();
+        assert_eq!(
+            raw.iter()
+                .filter(|line| line.contains("\"SendMidiAt\""))
+                .count(),
+            1,
+            "timed-out command is not retried after killing the helper: {raw:?}"
+        );
+        assert_eq!(
+            raw.iter()
+                .filter(|line| line.contains("\"Process\""))
+                .count(),
+            0,
+            "dead helper must not receive a later Process IPC"
+        );
+        let _plugin = runner.into_plugin();
+        drop(control);
     }
 
     #[test]
@@ -2597,7 +3057,6 @@ mod tests {
             drop(handle);
         }
     }
-
 
     fn realtime_plugin_with_deferred_panic() -> (Plugin, Arc<Mutex<CallbackPanicState>>) {
         let (mut plugin, state) = callback_plugin();
@@ -2672,12 +3131,24 @@ mod tests {
             );
         }
         assert_eq!(
-            (second[2050].block, second[2050].kind, second[2050].channel, second[2050].pitch, second[2050].note_id),
+            (
+                second[2050].block,
+                second[2050].kind,
+                second[2050].channel,
+                second[2050].pitch,
+                second[2050].note_id
+            ),
             (1, 0, 0, 60, -1),
             "younger same-pitch note-on waits until after all old panic releases"
         );
         assert_eq!(
-            (second[2051].block, second[2051].kind, second[2051].channel, second[2051].pitch, second[2051].note_id),
+            (
+                second[2051].block,
+                second[2051].kind,
+                second[2051].channel,
+                second[2051].pitch,
+                second[2051].note_id
+            ),
             (1, 1, 0, 60, -1),
             "younger note keeps its own note-off after the panic releases"
         );
@@ -2708,7 +3179,10 @@ mod tests {
                 assert!(runner.process(&mut buffers).is_ok());
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2, "drain continues after fatal command");
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "drain continues after fatal command"
+                    );
                     assert_eq!(guard.observed.len(), 1);
                     assert_eq!(guard.observed[0].pitch, 62);
                 }
@@ -2739,7 +3213,7 @@ mod tests {
     }
 
     #[test]
-    fn realtime_runner_retries_timeout_before_draining_younger_commands() {
+    fn realtime_runner_drops_timeout_and_drains_younger_commands() {
         let (plugin, state) = callback_plugin();
         let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
         assert!(runner.start().is_ok());
@@ -2753,7 +3227,47 @@ mod tests {
             note: 62,
             velocity: 90,
         }));
-        state.lock().unwrap().timeout_midi_sends_remaining = 2;
+        state.lock().unwrap().timeout_midi_sends_remaining = 1;
+        let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
+        let ((), logs) = test_log::capture(|| {
+            let ((), counts) = test_alloc::measure(|| {
+                assert!(runner.process(&mut buffers).is_ok());
+                {
+                    let guard = state.lock().unwrap();
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "timeout dropped while younger command drains"
+                    );
+                    assert_eq!(guard.observed.len(), 1);
+                    assert_eq!((guard.observed[0].kind, guard.observed[0].pitch), (0, 62));
+                }
+                state.lock().unwrap().generation += 1;
+                assert!(runner.process(&mut buffers).is_ok());
+                let guard = state.lock().unwrap();
+                assert_eq!(guard.midi_send_calls, 2, "timeout command is not retried");
+                assert_eq!(guard.observed.len(), 1);
+            });
+            assert_eq!(counts, test_alloc::AllocCounts::ZERO);
+        });
+        assert_eq!(logs, 0);
+    }
+
+    #[test]
+    fn realtime_runner_drops_deferred_command_across_generations_without_replay() {
+        let (plugin, state) = callback_plugin();
+        let (mut runner, mut control) = RealtimePluginRunner::new(plugin, 8);
+        assert!(runner.start().is_ok());
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 60,
+            velocity: 90,
+        }));
+        assert!(control.send_midi(MidiEvent::NoteOn {
+            channel: MidiChannel::Ch1,
+            note: 62,
+            velocity: 90,
+        }));
+        state.lock().unwrap().reject_midi_sends_remaining = 1;
         let mut buffers = AudioBuffers::new(0, CALLBACK_CHANNELS, CALLBACK_BLOCK_SIZE, 48_000.0);
         let ((), logs) = test_log::capture(|| {
             let ((), counts) = test_alloc::measure(|| {
@@ -2763,18 +3277,21 @@ mod tests {
                     assert_eq!(guard.midi_send_calls, 1);
                     assert!(guard.observed.is_empty());
                 }
+                state.lock().unwrap().generation = 1;
                 assert!(runner.process(&mut buffers).is_ok());
                 {
                     let guard = state.lock().unwrap();
-                    assert_eq!(guard.midi_send_calls, 2, "deferred timeout is retried");
-                    assert!(guard.observed.is_empty());
+                    assert_eq!(
+                        guard.midi_send_calls, 2,
+                        "old rejected note is not replayed after generation change"
+                    );
+                    assert_eq!(guard.observed.len(), 1);
+                    assert_eq!((guard.observed[0].kind, guard.observed[0].pitch), (0, 62));
                 }
                 assert!(runner.process(&mut buffers).is_ok());
                 let guard = state.lock().unwrap();
-                assert_eq!(guard.midi_send_calls, 4);
-                assert_eq!(guard.observed.len(), 2);
-                assert_eq!((guard.observed[0].kind, guard.observed[0].pitch), (1, 60));
-                assert_eq!((guard.observed[1].kind, guard.observed[1].pitch), (0, 62));
+                assert_eq!(guard.midi_send_calls, 2);
+                assert_eq!(guard.observed.len(), 1);
             });
             assert_eq!(counts, test_alloc::AllocCounts::ZERO);
         });
@@ -2913,7 +3430,6 @@ mod tests {
         let _ = runner.into_plugin();
     }
 
-
     #[test]
     #[ignore = "requires built vst3-host-helper and VST3 fixture bundle via VST3_HOST_HELPER_TEST_BIN / VST3_HOST_TEST_PLUGIN_BUNDLE"]
     fn actual_helper_integration_preserves_typed_errors_and_both_callbacks() {
@@ -2972,6 +3488,68 @@ mod tests {
             .expect("process released panic block in helper");
         plugin.stop_processing().expect("stop fixture in helper");
 
+        // Direct isolated note event after a deferred panic + process: the helper must flush
+        // the pending snapshot before admitting the younger same-pitch note and clear its
+        // reported pending latch in the following Process response.
+        {
+            let mut host = crate::Vst3Host::builder()
+                .sample_rate(48_000.0)
+                .block_size(64)
+                .output_channels(2)
+                .with_process_isolation(true)
+                .helper_path(helper.clone())
+                .response_timeout(Duration::from_secs(10))
+                .build()
+                .expect("build isolated host for direct ordering");
+            let mut plugin = host.load_plugin(&bundle).expect("load fixture in helper");
+            plugin.start_processing().expect("start fixture in helper");
+            for index in 0..3000usize {
+                let channel = MidiChannel::from_index((index % 16) as u8).expect("channel");
+                let note = ((index / 16) % 128) as u8;
+                plugin
+                    .send_midi_event_at(
+                        MidiEvent::NoteOn {
+                            channel,
+                            note,
+                            velocity: 100,
+                        },
+                        0,
+                    )
+                    .expect("queue fixture note");
+            }
+            assert!(matches!(
+                plugin.midi_panic(),
+                Err(Error::MidiPanicPending { .. })
+            ));
+            let mut buffers = AudioBuffers::new(0, 2, 64, 48_000.0);
+            plugin
+                .process_audio(&mut buffers)
+                .expect("drain older events while panic remains pending");
+            assert!(plugin.has_pending_midi_panic());
+            plugin
+                .send_midi_event_at(
+                    MidiEvent::NoteOn {
+                        channel: MidiChannel::Ch1,
+                        note: 60,
+                        velocity: 90,
+                    },
+                    0,
+                )
+                .expect("helper flushes pending releases before younger same-pitch note");
+            assert!(
+                !plugin.has_pending_midi_panic(),
+                "successful note-scoped helper event reconciles local pending latch"
+            );
+            plugin
+                .process_audio(&mut buffers)
+                .expect("process ordered isolated events");
+            assert!(
+                !plugin.has_pending_midi_panic(),
+                "helper-reported pending latch remains clear after admitted flush"
+            );
+            plugin.stop_processing().expect("stop fixture in helper");
+        }
+
         // Both playback callbacks through the real helper process.
         for duplex in [false, true] {
             let mut host = crate::Vst3Host::builder()
@@ -3013,4 +3591,83 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "requires built vst3-host-helper via VST3_HOST_HELPER_TEST_BIN"]
+    fn actual_helper_rejects_legacy_host_wire_deterministically() {
+        use std::io::{BufRead, BufReader, Write};
+        let helper = std::env::var_os("VST3_HOST_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_HELPER_TEST_BIN");
+        let mut child = std::process::Command::new(&helper)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn helper");
+        let mut stdin = child.stdin.take().expect("helper stdin");
+        let legacy = crate::process_isolation::HostCommand::LoadPlugin {
+            path: "/tmp/legacy-host.vst3".to_string(),
+            sample_rate: 48_000.0,
+            block_size: 64,
+            tempo: 120.0,
+            time_sig_numerator: 4,
+            time_sig_denominator: 4,
+            class_id: None,
+        };
+        writeln!(
+            stdin,
+            "{}",
+            serde_json::to_string(&legacy).expect("legacy JSON")
+        )
+        .expect("write legacy command");
+        stdin.flush().expect("flush legacy command");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().expect("helper stdout"))
+            .read_line(&mut line)
+            .expect("read deterministic rejection");
+        let value: serde_json::Value =
+            serde_json::from_str(&line).expect("legacy-parseable JSON response");
+        let message = value
+            .get("Error")
+            .and_then(|error| error.get("message"))
+            .and_then(|message| message.as_str())
+            .expect("old host can parse Error { message } envelope");
+        assert!(
+            message.contains("protocol mismatch") && message.contains("handshake"),
+            "new helper must reject legacy host wire deterministically, got: {line}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait().expect("helper status") {
+                Some(_) => break,
+                None if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    panic!("helper did not exit after rejecting legacy host wire");
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires old incompatible helper via VST3_HOST_OLD_HELPER_TEST_BIN"]
+    fn actual_old_helper_is_rejected_by_new_host_deterministically() {
+        let old_helper = std::env::var_os("VST3_HOST_OLD_HELPER_TEST_BIN")
+            .map(std::path::PathBuf::from)
+            .expect("VST3_HOST_OLD_HELPER_TEST_BIN");
+        let started = Instant::now();
+        let error = match PluginHostProcess::new(Some(old_helper), Duration::from_secs(5)) {
+            Ok(_) => panic!("old unversioned helper must be rejected during negotiation"),
+            Err(error) => error,
+        };
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "new host waited for timeout instead of deterministic rejection: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            error.contains("protocol mismatch") && !error.to_lowercase().contains("timed out"),
+            "new host must reject old helper deterministically, got: {error}"
+        );
+    }
 }

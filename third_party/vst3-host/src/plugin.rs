@@ -747,12 +747,20 @@ pub struct SuspendedLiveProcessor<'a>(&'a mut Plugin);
 impl<'a> SuspendedLiveProcessor<'a> {
     /// Apply the requested latency change on the original control thread.
     pub fn reactivate(&mut self) -> Result<(u32, u32)> {
-        self.0.internal.as_mut().expect("an open split has a host").reactivate_live_latency()
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .reactivate_live_latency()
     }
 
     /// Resume on the audio thread after the owner reactivated the component.
     pub fn resume(self) -> Result<LiveProcessor<'a>> {
-        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(true)?;
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .set_live_processing(true)?;
         Ok(LiveProcessor(self.0))
     }
 }
@@ -760,12 +768,20 @@ impl<'a> SuspendedLiveProcessor<'a> {
 impl<'a> LiveProcessor<'a> {
     /// Consume only the latency flag, leaving unrelated host requests intact.
     pub fn take_latency_change(&self) -> bool {
-        self.0.internal.as_ref().expect("an open split has a host").take_live_latency_change()
+        self.0
+            .internal
+            .as_ref()
+            .expect("an open split has a host")
+            .take_live_latency_change()
     }
 
     /// Stop the processor at a block boundary and hand it to the owner.
     pub fn suspend_for_latency(self) -> Result<SuspendedLiveProcessor<'a>> {
-        self.0.internal.as_mut().expect("an open split has a host").set_live_processing(false)?;
+        self.0
+            .internal
+            .as_mut()
+            .expect("an open split has a host")
+            .set_live_processing(false)?;
         Ok(SuspendedLiveProcessor(self.0))
     }
 }
@@ -867,7 +883,9 @@ pub struct LiveTransportContext {
 // Internal trait for hiding implementation details
 pub(crate) trait PluginInternal: Send {
     fn set_live_transport_context(&mut self, _context: LiveTransportContext) -> Result<()> {
-        Err(Error::Other("live transport context is not supported".into()))
+        Err(Error::Other(
+            "live transport context is not supported".into(),
+        ))
     }
     fn scoped_live_control(&mut self) -> Result<LiveControl> {
         Err(Error::Other(
@@ -880,11 +898,15 @@ pub(crate) trait PluginInternal: Send {
     }
 
     fn set_live_processing(&mut self, _processing: bool) -> Result<()> {
-        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
+        Err(Error::Other(
+            "A latency restart requires a local VST3 instance".into(),
+        ))
     }
 
     fn reactivate_live_latency(&mut self) -> Result<(u32, u32)> {
-        Err(Error::Other("A latency restart requires a local VST3 instance".into()))
+        Err(Error::Other(
+            "A latency restart requires a local VST3 instance".into(),
+        ))
     }
 
     fn midi_controller_assignments(
@@ -1349,6 +1371,15 @@ pub(crate) trait PluginInternal: Send {
         Err(Error::Other(
             "recovery is only supported for process-isolated plugins".to_string(),
         ))
+    }
+    /// Monotonic identity/fault generation of the backing plugin instance.
+    ///
+    /// Isolated plugins advance this whenever the helper becomes fatally unusable or is
+    /// replaced by recovery. Deferred audio-callback controls carry the generation in which
+    /// they were rejected and are discarded if it changes, so a stale event is never replayed
+    /// into a fresh helper. In-process plugins are a single stable generation (0).
+    fn generation(&self) -> u64 {
+        0
     }
     /// The size the plugin's editor has requested (via `IPlugFrame`) since the last poll.
     fn take_editor_resize_request(&self) -> Option<(i32, i32)> {
@@ -2872,6 +2903,12 @@ impl Plugin {
             .as_ref()
             .map(|i| i.recovery_count())
             .unwrap_or(0)
+    }
+
+    /// Internal lifecycle/fault generation used to invalidate deferred callback controls
+    /// when an isolated helper dies or is replaced.
+    pub(crate) fn generation(&self) -> u64 {
+        self.internal.as_ref().map(|i| i.generation()).unwrap_or(0)
     }
 
     /// Total number of output audio channels across the plugin's output buses.

@@ -33,7 +33,12 @@
 //! # }
 //! ```
 
-use crate::{audio::AudioBuffers, error::{Error, Result}, midi::MidiEvent, plugin::Plugin};
+use crate::{
+    audio::AudioBuffers,
+    error::{Error, Result},
+    midi::MidiEvent,
+    plugin::Plugin,
+};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     mem::ManuallyDrop,
@@ -123,6 +128,12 @@ enum RtCommand {
     Panic,
 }
 
+/// Retryable command bound to the plugin generation that rejected it.
+struct DeferredRtCommand {
+    command: RtCommand,
+    generation: u64,
+}
+
 fn apply_rt_command(plugin: &mut Plugin, command: &RtCommand) -> Result<()> {
     match command {
         RtCommand::Midi { event, offset } => plugin.send_midi_event_at(*event, *offset),
@@ -172,9 +183,10 @@ fn apply_rt_command(plugin: &mut Plugin, command: &RtCommand) -> Result<()> {
 pub struct RealtimePluginRunner {
     plugin: Option<Plugin>,
     rx: Consumer<RtCommand>,
-    /// Younger command rejected by a temporarily full event queue or timed out; retried at the
-    /// start of the next block so bounded progress never drops or reorders queued control.
-    deferred_command: Option<RtCommand>,
+    /// Younger command rejected by a temporarily full event queue, tagged with the plugin
+    /// generation; retried only if that generation is unchanged. Crashes/timeouts drop fatal
+    /// commands instead of crossing helper generations.
+    deferred_command: Option<DeferredRtCommand>,
     teardown_tx: SyncSender<ManuallyDrop<Plugin>>,
 }
 
@@ -306,14 +318,15 @@ impl RealtimePluginRunner {
         // drains the events already staged and the next block retries the snapshot first.
         let panic_still_pending = plugin.flush_pending_midi_panic_for_callback().is_err();
         if !panic_still_pending {
-            if let Some(command) = self.deferred_command.take() {
-                match apply_rt_command(plugin, &command) {
-                    Ok(()) => {}
-                    Err(Error::InputQueueRejected | Error::PluginTimeout) => {
-                        self.deferred_command = Some(command);
+            if let Some(deferred) = self.deferred_command.take() {
+                if plugin.generation() == deferred.generation {
+                    match apply_rt_command(plugin, &deferred.command) {
+                        Ok(()) => {}
+                        Err(Error::InputQueueRejected) => {
+                            self.deferred_command = Some(deferred);
+                        }
+                        Err(_) => {}
                     }
-                    Err(Error::PluginCrashed) => {}
-                    Err(_) => {}
                 }
             }
             if self.deferred_command.is_none() {
@@ -323,20 +336,22 @@ impl RealtimePluginRunner {
                         break;
                     };
                     let is_panic = matches!(&command, RtCommand::Panic);
+                    let generation = plugin.generation();
                     match apply_rt_command(plugin, &command) {
                         Ok(()) => {}
                         Err(Error::MidiPanicPending { .. }) => break,
                         Err(Error::InputQueueRejected) if is_panic => break,
                         Err(Error::InputQueueRejected) => {
-                            self.deferred_command = Some(command);
+                            self.deferred_command = Some(DeferredRtCommand {
+                                command,
+                                generation,
+                            });
                             break;
                         }
-                        Err(Error::PluginTimeout) => {
-                            self.deferred_command = Some(command);
-                            break;
+                        Err(_) => {
+                            // Crash/timeout are fatal (the helper exchange kills or latches the
+                            // helper) and are dropped rather than retried across generations.
                         }
-                        Err(Error::PluginCrashed) => {}
-                        Err(_) => {}
                     }
                 }
             }
