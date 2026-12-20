@@ -283,11 +283,314 @@ struct PadLoadPending {
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
 }
 
-#[derive(Clone)]
-struct PadDropCommit {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PadLineageKey {
     generation: u64,
+    track: u64,
+    bank: u8,
+    pad: usize,
+    instrument_uid: u64,
+}
+
+impl PadLineageKey {
+    fn from_state(generation: u64, state: &PadSwapTargetState) -> Self {
+        Self {
+            generation,
+            track: state.track,
+            bank: state.bank as u8,
+            pad: state.pad,
+            instrument_uid: state.instrument_uid,
+        }
+    }
+
+    fn bank(self) -> daw_core::drum_rack::DrumBank {
+        daw_core::drum_rack::DrumBank::ALL[(self.bank as usize).min(3)]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum AudioLineageKind {
+    Session,
+    Arrangement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct AudioLineageKey {
+    generation: u64,
+    track: u64,
+    kind: AudioLineageKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SamplerLineageKey {
+    generation: u64,
+    track: u64,
+    instrument_uid: u64,
+}
+
+#[derive(Clone)]
+struct ManagedLineage<S> {
     intent_seq: u64,
-    target_after: PadSwapTargetState,
+    epoch: u64,
+    state: S,
+}
+
+#[derive(Clone)]
+struct LineageEntry<S> {
+    epoch: u64,
+    state: S,
+    managed_commit: Option<ManagedLineage<S>>,
+}
+
+fn lineage_observe<K, S>(
+    clock: &mut u64,
+    map: &mut HashMap<K, LineageEntry<S>>,
+    key: K,
+    state: S,
+) -> u64
+where
+    K: Eq + std::hash::Hash,
+    S: Clone + PartialEq,
+{
+    if let Some(entry) = map.get(&key)
+        && entry.state == state
+    {
+        return entry.epoch;
+    }
+    *clock = clock.saturating_add(1);
+    let epoch = *clock;
+    map.insert(
+        key,
+        LineageEntry {
+            epoch,
+            state,
+            managed_commit: None,
+        },
+    );
+    epoch
+}
+
+fn lineage_record_managed<K, S>(
+    clock: &mut u64,
+    map: &mut HashMap<K, LineageEntry<S>>,
+    key: K,
+    state: S,
+    intent_seq: u64,
+) -> u64
+where
+    K: Clone + Eq + std::hash::Hash,
+    S: Clone + PartialEq,
+{
+    let epoch = lineage_observe(clock, map, key.clone(), state.clone());
+    if let Some(entry) = map.get_mut(&key) {
+        entry.managed_commit = Some(ManagedLineage {
+            intent_seq,
+            epoch,
+            state,
+        });
+    }
+    epoch
+}
+
+fn lineage_reconciles<K, S>(
+    map: &HashMap<K, LineageEntry<S>>,
+    key: &K,
+    current: &S,
+    epoch: u64,
+    intent_seq: u64,
+) -> bool
+where
+    K: Eq + std::hash::Hash,
+    S: PartialEq,
+{
+    map.get(key).is_some_and(|entry| {
+        entry.state == *current
+            && entry.managed_commit.as_ref().is_some_and(|commit| {
+                commit.epoch == epoch && commit.intent_seq < intent_seq && commit.state == *current
+            })
+    })
+}
+
+/// Causal per-target mutation lineage for delayed OS drops. Epochs advance on
+/// any observed target state change (including manual edits and Undo), and a
+/// managed commit only reconciles a stale drop while its exact epoch is still
+/// current. Value equality alone never reintroduces an old edit lineage.
+#[derive(Default)]
+struct OsDropLineage {
+    generation: Option<u64>,
+    clock: u64,
+    pads: HashMap<PadLineageKey, LineageEntry<PadSwapTargetState>>,
+    audio: HashMap<AudioLineageKey, LineageEntry<AudioDestinationSnapshot>>,
+    samplers: HashMap<SamplerLineageKey, LineageEntry<SamplerState>>,
+    midi: HashMap<u64, LineageEntry<MidiTempoMeterState>>,
+}
+
+impl OsDropLineage {
+    fn begin_generation(&mut self, generation: u64) {
+        if self.generation == Some(generation)
+            || self.generation.is_some_and(|current| generation < current)
+        {
+            return;
+        }
+        self.generation = Some(generation);
+        self.pads.clear();
+        self.audio.clear();
+        self.samplers.clear();
+        self.midi.clear();
+    }
+
+    fn observe_pad(&mut self, generation: u64, state: PadSwapTargetState) -> u64 {
+        self.begin_generation(generation);
+        let key = PadLineageKey::from_state(generation, &state);
+        lineage_observe(&mut self.clock, &mut self.pads, key, state)
+    }
+
+    fn record_pad_managed(
+        &mut self,
+        generation: u64,
+        state: PadSwapTargetState,
+        intent_seq: u64,
+    ) -> u64 {
+        self.begin_generation(generation);
+        let key = PadLineageKey::from_state(generation, &state);
+        lineage_record_managed(&mut self.clock, &mut self.pads, key, state, intent_seq)
+    }
+
+    fn pad_reconciles(
+        &self,
+        generation: u64,
+        current: &PadSwapTargetState,
+        epoch: u64,
+        intent_seq: u64,
+    ) -> bool {
+        let key = PadLineageKey::from_state(generation, current);
+        lineage_reconciles(&self.pads, &key, current, epoch, intent_seq)
+    }
+
+    fn observe_audio(
+        &mut self,
+        generation: u64,
+        track: u64,
+        kind: AudioLineageKind,
+        snapshot: AudioDestinationSnapshot,
+    ) -> u64 {
+        self.begin_generation(generation);
+        let key = AudioLineageKey {
+            generation,
+            track,
+            kind,
+        };
+        lineage_observe(&mut self.clock, &mut self.audio, key, snapshot)
+    }
+
+    fn record_audio_managed(
+        &mut self,
+        generation: u64,
+        track: u64,
+        kind: AudioLineageKind,
+        snapshot: AudioDestinationSnapshot,
+        intent_seq: u64,
+    ) -> u64 {
+        self.begin_generation(generation);
+        let key = AudioLineageKey {
+            generation,
+            track,
+            kind,
+        };
+        lineage_record_managed(&mut self.clock, &mut self.audio, key, snapshot, intent_seq)
+    }
+
+    fn audio_reconciles(
+        &self,
+        generation: u64,
+        track: u64,
+        kind: AudioLineageKind,
+        current: &AudioDestinationSnapshot,
+        epoch: u64,
+        intent_seq: u64,
+    ) -> bool {
+        let key = AudioLineageKey {
+            generation,
+            track,
+            kind,
+        };
+        lineage_reconciles(&self.audio, &key, current, epoch, intent_seq)
+    }
+
+    fn observe_sampler(
+        &mut self,
+        generation: u64,
+        track: u64,
+        instrument_uid: u64,
+        state: SamplerState,
+    ) -> u64 {
+        self.begin_generation(generation);
+        let key = SamplerLineageKey {
+            generation,
+            track,
+            instrument_uid,
+        };
+        lineage_observe(&mut self.clock, &mut self.samplers, key, state)
+    }
+
+    fn record_sampler_managed(
+        &mut self,
+        generation: u64,
+        track: u64,
+        instrument_uid: u64,
+        state: SamplerState,
+        intent_seq: u64,
+    ) -> u64 {
+        self.begin_generation(generation);
+        let key = SamplerLineageKey {
+            generation,
+            track,
+            instrument_uid,
+        };
+        lineage_record_managed(&mut self.clock, &mut self.samplers, key, state, intent_seq)
+    }
+
+    fn sampler_reconciles(
+        &self,
+        generation: u64,
+        track: u64,
+        instrument_uid: u64,
+        current: &SamplerState,
+        epoch: u64,
+        intent_seq: u64,
+    ) -> bool {
+        let key = SamplerLineageKey {
+            generation,
+            track,
+            instrument_uid,
+        };
+        lineage_reconciles(&self.samplers, &key, current, epoch, intent_seq)
+    }
+
+    fn observe_midi(&mut self, generation: u64, state: MidiTempoMeterState) -> u64 {
+        self.begin_generation(generation);
+        lineage_observe(&mut self.clock, &mut self.midi, generation, state)
+    }
+
+    fn record_midi_managed(
+        &mut self,
+        generation: u64,
+        state: MidiTempoMeterState,
+        intent_seq: u64,
+    ) -> u64 {
+        self.begin_generation(generation);
+        lineage_record_managed(&mut self.clock, &mut self.midi, generation, state, intent_seq)
+    }
+
+    fn midi_reconciles(
+        &self,
+        generation: u64,
+        current: &MidiTempoMeterState,
+        epoch: u64,
+        intent_seq: u64,
+    ) -> bool {
+        lineage_reconciles(&self.midi, &generation, current, epoch, intent_seq)
+    }
 }
 
 #[derive(Default)]
@@ -296,7 +599,7 @@ struct PadLoadManager {
     pending: Option<PadLoadPending>,
     drop_classify: DropClassifyManager,
     intent_clock: u64,
-    last_drop_pad_commit: Option<PadDropCommit>,
+    lineage: OsDropLineage,
 }
 
 impl PadLoadManager {
@@ -335,11 +638,15 @@ struct SamplerDropTarget {
     zones: bool,
     instrument_uid: u64,
     expected_state: SamplerState,
+    baseline_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 enum PadDropIntent {
-    Ready(PadSwapTargetState),
+    Ready {
+        target: PadSwapTargetState,
+        baseline_epoch: u64,
+    },
     Unavailable(&'static str),
 }
 
@@ -354,19 +661,35 @@ enum AudioDestinationSnapshot {
     },
 }
 
+impl AudioDestinationSnapshot {
+    fn kind(&self) -> AudioLineageKind {
+        match self {
+            Self::Session { .. } => AudioLineageKind::Session,
+            Self::Arrangement { .. } => AudioLineageKind::Arrangement,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AudioDropIntent {
     ExistingTrack {
         track: u64,
         snapshot: AudioDestinationSnapshot,
+        baseline_epoch: u64,
     },
     NewTrack,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-struct MidiTempoMeterSnapshot {
+struct MidiTempoMeterState {
     tempo_map: daw_core::TempoMap,
     time_signature: TimeSignature,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct MidiTempoMeterSnapshot {
+    state: MidiTempoMeterState,
+    baseline_epoch: u64,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1032,6 +1355,7 @@ impl Studio {
             sample,
             select_pad,
             None,
+            None,
             intent_seq,
         )
     }
@@ -1045,6 +1369,7 @@ impl Studio {
         sample: SampleRef,
         select_pad: bool,
         expected_target: Option<&PadSwapTargetState>,
+        baseline_epoch: Option<u64>,
         intent_seq: u64,
     ) -> PadSwapOutcome {
         if self.recorder.is_some() || self.midi_take.is_some() {
@@ -1052,36 +1377,35 @@ impl Studio {
             return PadSwapOutcome::Rejected;
         }
         let from_drop = expected_target.is_some();
+        let generation = self.factory.previewer.clear_generation;
+        let current = self.pad_swap_target_state(track_id, bank, pad);
+        let current_epoch = current
+            .as_ref()
+            .map(|state| self.library.pad_load.lineage.observe_pad(generation, state.clone()));
         let target = if let Some(expected) = expected_target {
-            match self.pad_swap_target_state(track_id, bank, pad) {
-                Some(current) if &current == expected => current,
-                Some(current) => {
-                    // Same-pad drops A then B can race with A's decode: when
-                    // A has already committed before B is classified, B may
-                    // reconcile only against our own earlier managed drop
-                    // commit. Any manual/later snapshot change still rejects.
-                    let reconciled = self.library.pad_load.last_drop_pad_commit.as_ref().is_some_and(|commit| {
-                        commit.generation == self.factory.previewer.clear_generation
-                            && commit.intent_seq < intent_seq
-                            && commit.target_after == current
-                    });
-                    if !reconciled {
-                        self.status = "drop ignored: pad target changed while classifying".into();
-                        return PadSwapOutcome::Rejected;
-                    }
-                    current
-                }
-                None => {
-                    self.status = "drop ignored: pad target changed while classifying".into();
-                    return PadSwapOutcome::Rejected;
-                }
+            let (Some(baseline_epoch), Some(current), Some(epoch)) =
+                (baseline_epoch, current, current_epoch)
+            else {
+                self.status = "drop ignored: pad target changed while classifying".into();
+                return PadSwapOutcome::Rejected;
+            };
+            let exact = &current == expected && epoch == baseline_epoch;
+            let reconciled = self
+                .library
+                .pad_load
+                .lineage
+                .pad_reconciles(generation, &current, epoch, intent_seq);
+            if !exact && !reconciled {
+                self.status = "drop ignored: pad target changed while classifying".into();
+                return PadSwapOutcome::Rejected;
             }
+            current
         } else {
-            let Some(target) = self.pad_swap_target_state(track_id, bank, pad) else {
+            let Some(current) = current else {
                 self.status = self.pad_swap_unavailable_status(track_id).into();
                 return PadSwapOutcome::Rejected;
             };
-            target
+            current
         };
         if let SampleRef::File { path } = &sample
             && !is_supported_audio_path(path)
@@ -1095,7 +1419,6 @@ impl Studio {
             self.status = "drop ignored: a newer pad edit is pending".into();
             return PadSwapOutcome::Rejected;
         }
-        let generation = self.factory.previewer.clear_generation;
         if self.library.pad_load.pending.as_ref().is_some_and(|pending| {
             pending.generation == generation
                 && pending.rate == self.sample_rate
@@ -1156,11 +1479,11 @@ impl Studio {
         let Some(target_after) = self.pad_swap_target_state(target.track, target.bank, target.pad) else {
             return;
         };
-        self.library.pad_load.last_drop_pad_commit = Some(PadDropCommit {
-            generation: self.factory.previewer.clear_generation,
-            intent_seq,
-            target_after,
-        });
+        let generation = self.factory.previewer.clear_generation;
+        self.library
+            .pad_load
+            .lineage
+            .record_pad_managed(generation, target_after, intent_seq);
     }
 
     fn finish_pad_swap(&mut self, pending: PadLoadPending, decoded: NativeSample) {
@@ -1319,10 +1642,20 @@ impl Studio {
         Some((track, self.drum_ui.bank, pad))
     }
 
+    fn current_sampler_state(&self, track_id: u64, instrument_uid: u64) -> Option<SamplerState> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
+            return None;
+        }
+        let instrument = track.instrument.as_ref()?;
+        (instrument.uid == instrument_uid && instrument.bank == SAMPLER_BANK)
+            .then(|| instrument.sampler.clone().unwrap_or_default())
+    }
+
     /// Sampler drop target for one OS path, resolved from geometry and the
     /// sampler's identity/state at drop time so a delayed classification
     /// cannot redirect the edit to another track or overwrite a later edit.
-    fn os_drop_sampler_target(&self, ctx: &egui::Context) -> Option<SamplerDropTarget> {
+    fn os_drop_sampler_target(&mut self, ctx: &egui::Context) -> Option<SamplerDropTarget> {
         let rect = self.sampler_ui.drop_rect?;
         let pointer = ctx.input(|input| input.pointer.latest_pos());
         let track_id = self.selected_track?;
@@ -1332,111 +1665,262 @@ impl Studio {
         {
             return None;
         }
-        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
-        if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
-            return None;
-        }
-        let instrument = track.instrument.as_ref()?;
-        if instrument.bank != SAMPLER_BANK {
-            return None;
-        }
-        let zones = self
-            .sampler_ui
-            .zone_rect
-            .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
+        let (instrument_uid, expected_state, zones) = {
+            let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+            if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
+                return None;
+            }
+            let instrument = track.instrument.as_ref()?;
+            if instrument.bank != SAMPLER_BANK {
+                return None;
+            }
+            let zones = self
+                .sampler_ui
+                .zone_rect
+                .is_some_and(|zone| pointer.is_some_and(|pos| zone.contains(pos)));
+            (
+                instrument.uid,
+                instrument.sampler.clone().unwrap_or_default(),
+                zones,
+            )
+        };
+        let generation = self.factory.previewer.clear_generation;
+        let baseline_epoch =
+            self.library
+                .pad_load
+                .lineage
+                .observe_sampler(generation, track_id, instrument_uid, expected_state.clone());
         Some(SamplerDropTarget {
             track: track_id,
             zones,
-            instrument_uid: instrument.uid,
-            expected_state: instrument.sampler.clone().unwrap_or_default(),
+            instrument_uid,
+            expected_state,
+            baseline_epoch,
         })
     }
 
-    fn sampler_drop_target_matches(&self, target: &SamplerDropTarget) -> bool {
-        let Some(track) = self.project.tracks.iter().find(|track| track.id == target.track) else {
+    fn sampler_drop_target_matches(&mut self, target: &SamplerDropTarget, intent_seq: u64) -> bool {
+        let generation = self.factory.previewer.clear_generation;
+        let Some(current) = self.current_sampler_state(target.track, target.instrument_uid) else {
+            let key = SamplerLineageKey {
+                generation,
+                track: target.track,
+                instrument_uid: target.instrument_uid,
+            };
+            self.library.pad_load.lineage.samplers.remove(&key);
             return false;
         };
-        if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
-            return false;
+        let epoch = self.library.pad_load.lineage.observe_sampler(
+            generation,
+            target.track,
+            target.instrument_uid,
+            current.clone(),
+        );
+        if current == target.expected_state && epoch == target.baseline_epoch {
+            return true;
         }
-        let Some(instrument) = track.instrument.as_ref() else { return false };
-        instrument.uid == target.instrument_uid
-            && instrument.bank == SAMPLER_BANK
-            && instrument.sampler.clone().unwrap_or_default() == target.expected_state
+        self.library.pad_load.lineage.sampler_reconciles(
+            generation,
+            target.track,
+            target.instrument_uid,
+            &current,
+            epoch,
+            intent_seq,
+        )
     }
 
-    fn os_drop_audio_intent(&self) -> AudioDropIntent {
+    fn capture_audio_destination_state(
+        &self,
+        track_id: u64,
+        kind: AudioLineageKind,
+    ) -> Option<AudioDestinationSnapshot> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        if track.kind != TrackKind::Audio {
+            return None;
+        }
+        Some(match kind {
+            AudioLineageKind::Session => AudioDestinationSnapshot::Session {
+                scenes: self
+                    .project
+                    .session
+                    .as_ref()
+                    .map(|session| session.scenes.clone())
+                    .unwrap_or_default(),
+                slots: track
+                    .session_slots
+                    .iter()
+                    .map(|(&scene, clip)| {
+                        (scene, clip.id, clip.start.ticks(), clip.duration.ticks())
+                    })
+                    .collect(),
+            },
+            AudioLineageKind::Arrangement => AudioDestinationSnapshot::Arrangement {
+                clips: track
+                    .clips
+                    .iter()
+                    .map(|clip| (clip.id, clip.start.ticks(), clip.duration.ticks()))
+                    .collect(),
+            },
+        })
+    }
+
+    fn os_drop_audio_intent(&mut self) -> AudioDropIntent {
         let selected_audio = self.selected_track.filter(|id| {
             self.project
                 .tracks
                 .iter()
                 .any(|track| track.id == *id && track.kind == TrackKind::Audio)
         });
-        match selected_audio {
-            Some(track_id) => {
-                let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
-                    return AudioDropIntent::NewTrack;
-                };
-                let snapshot = match self.view {
-                    View::Session => AudioDestinationSnapshot::Session {
-                        scenes: self
-                            .project
-                            .session
-                            .as_ref()
-                            .map(|session| session.scenes.clone())
-                            .unwrap_or_default(),
-                        slots: track
-                            .session_slots
-                            .iter()
-                            .map(|(&scene, clip)| {
-                                (scene, clip.id, clip.start.ticks(), clip.duration.ticks())
-                            })
-                            .collect(),
-                    },
-                    View::Arrangement => AudioDestinationSnapshot::Arrangement {
-                        clips: track
-                            .clips
-                            .iter()
-                            .map(|clip| (clip.id, clip.start.ticks(), clip.duration.ticks()))
-                            .collect(),
-                    },
-                };
-                AudioDropIntent::ExistingTrack { track: track_id, snapshot }
-            }
-            None => AudioDropIntent::NewTrack,
+        let Some(track_id) = selected_audio else {
+            return AudioDropIntent::NewTrack;
+        };
+        let kind = if self.view == View::Session {
+            AudioLineageKind::Session
+        } else {
+            AudioLineageKind::Arrangement
+        };
+        let Some(snapshot) = self.capture_audio_destination_state(track_id, kind) else {
+            return AudioDropIntent::NewTrack;
+        };
+        let generation = self.factory.previewer.clear_generation;
+        let baseline_epoch = self.library.pad_load.lineage.observe_audio(
+            generation,
+            track_id,
+            kind,
+            snapshot.clone(),
+        );
+        AudioDropIntent::ExistingTrack {
+            track: track_id,
+            snapshot,
+            baseline_epoch,
         }
     }
 
     fn audio_drop_destination_matches(
-        &self,
+        &mut self,
         track_id: u64,
         snapshot: &AudioDestinationSnapshot,
+        baseline_epoch: u64,
+        intent_seq: u64,
     ) -> bool {
-        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+        let generation = self.factory.previewer.clear_generation;
+        let kind = snapshot.kind();
+        let Some(current) = self.capture_audio_destination_state(track_id, kind) else {
             return false;
         };
-        if track.kind != TrackKind::Audio {
+        if matches!(snapshot, AudioDestinationSnapshot::Session { .. })
+            && self.project.session.is_none()
+        {
             return false;
         }
-        match snapshot {
-            AudioDestinationSnapshot::Session { scenes, slots } => {
-                self.project
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| &session.scenes == scenes)
-                    && track
-                        .session_slots
-                        .iter()
-                        .map(|(&scene, clip)| {
-                            (scene, clip.id, clip.start.ticks(), clip.duration.ticks())
-                        })
-                        .eq(slots.iter().copied())
+        let epoch = self.library.pad_load.lineage.observe_audio(
+            generation,
+            track_id,
+            kind,
+            current.clone(),
+        );
+        if current == *snapshot && epoch == baseline_epoch {
+            return true;
+        }
+        self.library.pad_load.lineage.audio_reconciles(
+            generation, track_id, kind, &current, epoch, intent_seq,
+        )
+    }
+
+    fn current_midi_tempo_meter_state(&self) -> MidiTempoMeterState {
+        MidiTempoMeterState {
+            tempo_map: self.project.tempo_map.clone(),
+            time_signature: self.project.time_signature,
+        }
+    }
+
+    fn midi_drop_intent_matches(
+        &mut self,
+        snapshot: &MidiTempoMeterSnapshot,
+        intent_seq: u64,
+    ) -> bool {
+        let generation = self.factory.previewer.clear_generation;
+        let current = self.current_midi_tempo_meter_state();
+        let epoch = self
+            .library
+            .pad_load
+            .lineage
+            .observe_midi(generation, current.clone());
+        if current == snapshot.state && epoch == snapshot.baseline_epoch {
+            return true;
+        }
+        self.library
+            .pad_load
+            .lineage
+            .midi_reconciles(generation, &current, epoch, intent_seq)
+    }
+
+    /// Observe every tracked drop target once per frame so external edits and
+    /// Undo advance its epoch and invalidate older managed-commit lineage even
+    /// when the target's value later returns to an earlier snapshot.
+    fn sync_os_drop_lineage(&mut self) {
+        let generation = self.factory.previewer.clear_generation;
+        self.library.pad_load.lineage.begin_generation(generation);
+        let pad_keys: Vec<PadLineageKey> =
+            self.library.pad_load.lineage.pads.keys().copied().collect();
+        for key in pad_keys {
+            let current = self
+                .pad_swap_target_state(key.track, key.bank(), key.pad)
+                .filter(|state| state.instrument_uid == key.instrument_uid);
+            match current {
+                Some(state) => {
+                    self.library.pad_load.lineage.observe_pad(generation, state);
+                }
+                None => {
+                    self.library.pad_load.lineage.pads.remove(&key);
+                }
             }
-            AudioDestinationSnapshot::Arrangement { clips } => track
-                .clips
-                .iter()
-                .map(|clip| (clip.id, clip.start.ticks(), clip.duration.ticks()))
-                .eq(clips.iter().copied()),
+        }
+        let audio_keys: Vec<AudioLineageKey> =
+            self.library.pad_load.lineage.audio.keys().copied().collect();
+        for key in audio_keys {
+            let current = self.capture_audio_destination_state(key.track, key.kind);
+            match current {
+                Some(snapshot) => {
+                    self.library.pad_load.lineage.observe_audio(
+                        generation, key.track, key.kind, snapshot,
+                    );
+                }
+                None => {
+                    self.library.pad_load.lineage.audio.remove(&key);
+                }
+            }
+        }
+        let sampler_keys: Vec<SamplerLineageKey> = self
+            .library
+            .pad_load
+            .lineage
+            .samplers
+            .keys()
+            .copied()
+            .collect();
+        for key in sampler_keys {
+            let current = self.current_sampler_state(key.track, key.instrument_uid);
+            match current {
+                Some(state) => {
+                    self.library.pad_load.lineage.observe_sampler(
+                        generation,
+                        key.track,
+                        key.instrument_uid,
+                        state,
+                    );
+                }
+                None => {
+                    self.library.pad_load.lineage.samplers.remove(&key);
+                }
+            }
+        }
+        if self.library.pad_load.lineage.midi.contains_key(&generation) {
+            let current = self.current_midi_tempo_meter_state();
+            self.library
+                .pad_load
+                .lineage
+                .observe_midi(generation, current);
         }
     }
 
@@ -1455,12 +1939,24 @@ impl Studio {
     /// Wired from `Studio::update` by the reserved `studio.rs` drop loop.
     #[cfg_attr(not(test), allow(dead_code))]
     fn handle_os_drop(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        self.sync_os_drop_lineage();
+        let generation = self.factory.previewer.clear_generation;
         let pointer = ctx.input(|input| input.pointer.latest_pos());
         let drop_seq = self.library.pad_load.next_intent_seq();
         let pad_geometry = self.os_drop_pad_at(ctx);
         let pad = pad_geometry.map(|(track, bank, pad)| {
             match self.pad_swap_target_state(track, bank, pad) {
-                Some(state) => PadDropIntent::Ready(state),
+                Some(state) => {
+                    let baseline_epoch = self
+                        .library
+                        .pad_load
+                        .lineage
+                        .observe_pad(generation, state.clone());
+                    PadDropIntent::Ready {
+                        target: state,
+                        baseline_epoch,
+                    }
+                }
                 None => PadDropIntent::Unavailable(self.pad_swap_unavailable_status(track)),
             }
         });
@@ -1469,12 +1965,20 @@ impl Studio {
         let midi_tempo_meter = paths
             .iter()
             .any(|path| is_midi_path(path))
-            .then(|| MidiTempoMeterSnapshot {
-                tempo_map: self.project.tempo_map.clone(),
-                time_signature: self.project.time_signature,
+            .then(|| {
+                let state = self.current_midi_tempo_meter_state();
+                let baseline_epoch = self
+                    .library
+                    .pad_load
+                    .lineage
+                    .observe_midi(generation, state.clone());
+                MidiTempoMeterSnapshot {
+                    state,
+                    baseline_epoch,
+                }
             });
         let context = OsDropContext {
-            generation: self.factory.previewer.clear_generation,
+            generation,
             drop_seq,
             view: self.view,
             over_library: pointer.is_some_and(|at| self.library.panel.contains(at)),
@@ -1490,6 +1994,7 @@ impl Studio {
     }
 
     fn poll_os_drop_route(&mut self, ctx: &egui::Context) {
+        self.sync_os_drop_lineage();
         let mut results = Vec::new();
         let mut disconnected = false;
         if let Some(receiver) = self.library.pad_load.drop_classify.receiver.as_ref() {
@@ -1546,8 +2051,7 @@ impl Studio {
                     allowed
                 } else {
                     let allowed = result.context.midi_tempo_meter.as_ref().is_none_or(|snapshot| {
-                        self.project.tempo_map == snapshot.tempo_map
-                            && self.project.time_signature == snapshot.time_signature
+                        self.midi_drop_intent_matches(snapshot, result.context.drop_seq)
                     });
                     midi_allowed = Some(allowed);
                     if !allowed {
@@ -1562,9 +2066,18 @@ impl Studio {
                 let previous_view = self.view;
                 let view_changed = previous_view != view;
                 let next_id_before = self.next_id;
+                let before_tempo = self.current_midi_tempo_meter_state();
                 self.view = view;
                 self.import_midi_file(&path, None);
                 let imported = self.next_id != next_id_before;
+                let after_tempo = self.current_midi_tempo_meter_state();
+                if after_tempo != before_tempo {
+                    self.library.pad_load.lineage.record_midi_managed(
+                        generation,
+                        after_tempo,
+                        result.context.drop_seq,
+                    );
+                }
                 self.view = previous_view;
                 if view_changed && imported {
                     self.restart_for_edit();
@@ -1575,7 +2088,8 @@ impl Studio {
                 let allowed = if let Some(allowed) = sampler_allowed {
                     allowed
                 } else {
-                    let allowed = self.sampler_drop_target_matches(target);
+                    let allowed =
+                        self.sampler_drop_target_matches(target, result.context.drop_seq);
                     sampler_allowed = Some(allowed);
                     if !allowed {
                         self.status =
@@ -1586,10 +2100,25 @@ impl Studio {
                 if !allowed {
                     continue;
                 }
+                let before_state =
+                    self.current_sampler_state(target.track, target.instrument_uid);
                 if target.zones {
                     self.add_sampler_zones(target.track, &[path]);
                 } else {
                     self.set_sampler_file(target.track, path);
+                }
+                let after_state =
+                    self.current_sampler_state(target.track, target.instrument_uid);
+                if after_state != before_state
+                    && let Some(after_state) = after_state
+                {
+                    self.library.pad_load.lineage.record_sampler_managed(
+                        generation,
+                        target.track,
+                        target.instrument_uid,
+                        after_state,
+                        result.context.drop_seq,
+                    );
                 }
                 continue;
             }
@@ -1598,7 +2127,10 @@ impl Studio {
                     PadDropIntent::Unavailable(message) => {
                         self.status = message.into();
                     }
-                    PadDropIntent::Ready(target) => {
+                    PadDropIntent::Ready {
+                        target,
+                        baseline_epoch,
+                    } => {
                         let name = path
                             .file_name()
                             .unwrap_or_default()
@@ -1611,6 +2143,7 @@ impl Studio {
                             SampleRef::File { path: path.clone() },
                             true,
                             Some(&target),
+                            Some(baseline_epoch),
                             result.context.drop_seq,
                         ) {
                             PadSwapOutcome::Applied => {
@@ -1632,12 +2165,22 @@ impl Studio {
                 continue;
             }
             match &result.context.audio {
-                AudioDropIntent::ExistingTrack { track, snapshot } => {
+                AudioDropIntent::ExistingTrack {
+                    track,
+                    snapshot,
+                    baseline_epoch,
+                } => {
                     let track = *track;
+                    let baseline_epoch = *baseline_epoch;
                     let allowed = if let Some(allowed) = audio_allowed {
                         allowed
                     } else {
-                        let allowed = self.audio_drop_destination_matches(track, snapshot);
+                        let allowed = self.audio_drop_destination_matches(
+                            track,
+                            snapshot,
+                            baseline_epoch,
+                            result.context.drop_seq,
+                        );
                         audio_allowed = Some(allowed);
                         if !allowed {
                             self.status =
@@ -1668,6 +2211,18 @@ impl Studio {
                         self.import_audio_cell(track, None, path.clone());
                         self.next_id != next_id_before
                     };
+                    if imported
+                        && let Some(current) =
+                            self.capture_audio_destination_state(track, snapshot.kind())
+                    {
+                        self.library.pad_load.lineage.record_audio_managed(
+                            generation,
+                            track,
+                            snapshot.kind(),
+                            current,
+                            result.context.drop_seq,
+                        );
+                    }
                     self.audio_drop_after_import(&path);
                     self.view = previous_view;
                     if view_changed && imported {
@@ -1962,6 +2517,59 @@ mod library_dnd_tests {
         }
     }
 
+    fn wait_drop_classifier_outstanding(
+        studio: &mut Studio,
+        ctx: &egui::Context,
+        expected: usize,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            studio.poll_factory(ctx);
+            if studio.library.pad_load.drop_classify.outstanding == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "classifier did not reach outstanding {expected}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn pump_until(
+        studio: &mut Studio,
+        ctx: &egui::Context,
+        what: &str,
+        done: impl Fn(&Studio) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.poll_factory(ctx);
+            if done(studio) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what} did not settle; outstanding {} pending {:?} status {}",
+                studio.library.pad_load.drop_classify.outstanding,
+                studio.library.pad_load.pending.is_some(),
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn sampler_sample(studio: &Studio, track_id: u64) -> Option<SampleRef> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.sampler.as_ref())
+            .and_then(|sampler| sampler.sample.clone())
+    }
+
     fn sampler_drop_studio() -> (Studio, u64) {
         let mut studio = Studio::with_sample_rate(48_000);
         let track_id = studio
@@ -2009,6 +2617,16 @@ mod library_dnd_tests {
         (studio, track)
     }
 
+    fn midi_drop_studio(tag: &str) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new(tag, Tempo::from_bpm(120.0).unwrap());
+        studio.selected_track = None;
+        studio.project.tracks.clear();
+        studio.view = View::Arrangement;
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        studio
+    }
+
     fn clip_sources(track: &Track) -> Vec<PathBuf> {
         track
             .clips
@@ -2018,6 +2636,44 @@ mod library_dnd_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn track_clip_sources(studio: &Studio, track_id: u64) -> Vec<PathBuf> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map(clip_sources)
+            .unwrap_or_default()
+    }
+
+    fn track_session_sources(studio: &Studio, track_id: u64) -> Vec<PathBuf> {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map(|track| {
+                track
+                    .session_slots
+                    .values()
+                    .filter_map(|clip| match &clip.kind {
+                        ClipKind::Audio(audio) => Some(audio.source.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn track_session_slot_count(studio: &Studio, track_id: u64) -> usize {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map_or(0, |track| track.session_slots.len())
     }
 
     #[test]
@@ -3713,20 +4369,31 @@ mod library_dnd_tests {
         }, |ctx| studio.handle_os_drop(ctx, vec![b.clone()]));
         release_tx.send(()).unwrap();
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        // Process A's classifier result while B's classifier stays blocked,
+        // then wait for A's decoder entry before submitting/replacing with B.
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        assert_eq!(
+            studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+            Some(SampleRef::File { path: a.clone() }),
+            "first distinct-pad drop starts its decoder while B classifies"
+        );
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("A reached the pad decoder while B was still classifying");
         release_tx.send(()).unwrap();
-        let old_pad_one = pad_sample(&studio, track, 1);
-        // Both classifier results are processed while the pad worker stays
-        // blocked; FIFO routing reaches A then B and the later pad request
-        // owns the single pending slot without any timing assumption.
         wait_drop_classifier_idle(&mut studio, &ctx);
-        pad_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let old_pad_one = pad_sample(&studio, track, 1);
         assert_eq!(
             studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
             Some(SampleRef::File { path: b.clone() }),
             "later distinct-pad drop owns the single pending pad slot"
         );
+        // A's cancelled decode returns without delivering; the worker then
+        // enters B's decode, which must be the next decoder entry.
         pad_release_tx.send(()).unwrap();
-        pad_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("B reached the pad decoder after the superseded A decode returned");
         pad_release_tx.send(()).unwrap();
         pump_pad_load(&mut studio, &ctx, |studio| {
             pad_sample(studio, track, 2) == Some(SampleRef::File { path: b.clone() })
@@ -4258,6 +4925,639 @@ mod library_dnd_tests {
         assert_eq!(pad_sample(&studio, track, 3), Some(manual));
         assert!(!studio.soundfont_rebuild_pending);
         assert!(studio.status.contains("pad target changed while classifying"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn same_pad_drop_rejects_undo_restoring_an_earlier_managed_pad() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("undo-managed-pad");
+        let a = dir.join("undo-a.wav");
+        let b = dir.join("undo-b.wav");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] =
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![a.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        release_tx.send(()).unwrap();
+        let a_ref = SampleRef::File { path: a.clone() };
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(a_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+                && studio.library.pad_load.drop_classify.outstanding == 0
+        });
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 1);
+
+        let manual = SampleRef::File { path: dir.join("undo-manual.wav") };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(manual.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        observe_swap(&mut studio);
+        assert_eq!(studio.history.undo_len(), 2);
+
+        let _ = ctx.run(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+            ..Default::default()
+        }, |ctx| studio.handle_os_drop(ctx, vec![b.clone()]));
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        assert_eq!(pad_sample(&studio, track, 3), Some(manual));
+
+        // Real Undo restores the earlier managed state A while B waits in
+        // classification; B must still reject rather than accept equality
+        // with the old managed commit record.
+        studio.history_step(false);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(a_ref.clone()),
+            "real undo restored the earlier managed pad"
+        );
+        let after_undo = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(
+            studio.project, after_undo,
+            "stale same-pad drop must not overwrite a state restored by Undo"
+        );
+        assert_eq!(pad_sample(&studio, track, 3), Some(a_ref));
+        assert!(
+            studio.status.contains("pad target changed while classifying"),
+            "{}",
+            studio.status
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn managed_pad_commits_keep_per_target_lineage_across_other_pad_commits() {
+        let ctx = eg_test_context();
+        for case in 0..2 {
+            let other_first = case == 1;
+            let tag = format!("pad-lineage-{case}");
+            let (mut studio, track, dir) = drum_rack_studio(&tag);
+            let pa = dir.join("lineage-p-a.wav");
+            let px = dir.join("lineage-q-x.wav");
+            let pb = dir.join("lineage-p-b.wav");
+            write_test_wav(&pa, 2_400, 48_000);
+            write_test_wav(&px, 2_400, 48_000);
+            write_test_wav(&pb, 2_400, 48_000);
+            studio.detail = Detail::Channel;
+            studio.drum_ui.track = Some(track);
+            studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+            studio.drum_ui.pad_rects[3] =
+                Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.pad_rects[5] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.library.panel =
+                Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let send_drop = |studio: &mut Studio, x: f32, path: PathBuf| {
+                let _ = ctx.run(egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(Pos2::new(x, 20.0))],
+                    ..Default::default()
+                }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+            };
+            if other_first {
+                send_drop(&mut studio, 100.0, px.clone());
+                send_drop(&mut studio, 30.0, pa.clone());
+                send_drop(&mut studio, 30.0, pb.clone());
+            } else {
+                send_drop(&mut studio, 30.0, pa.clone());
+                send_drop(&mut studio, 100.0, px.clone());
+                send_drop(&mut studio, 30.0, pb.clone());
+            }
+            let a_ref = SampleRef::File { path: pa.clone() };
+            let x_ref = SampleRef::File { path: px.clone() };
+            let b_ref = SampleRef::File { path: pb.clone() };
+            let (first_path, second_path, first_pad, second_pad, first_ref, second_ref) =
+                if other_first {
+                    (&px, &pa, 5usize, 3usize, &x_ref, &a_ref)
+                } else {
+                    (&pa, &px, 3usize, 5usize, &a_ref, &x_ref)
+                };
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                *first_path
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                *second_path
+            );
+            wait_drop_classifier_outstanding(&mut studio, &ctx, 2);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first pad decoder entry while B classifier is blocked");
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(first_ref.clone())
+            );
+            pad_release_tx.send(()).unwrap();
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, first_pad) == Some(first_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+
+            release_tx.send(()).unwrap();
+            assert_eq!(
+                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                pb
+            );
+            wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second pad decoder entry while B classifier is blocked");
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(second_ref.clone())
+            );
+            pad_release_tx.send(()).unwrap();
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, second_pad) == Some(second_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("newest P drop reaches the decoder after both other commits");
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(b_ref.clone())
+            );
+            pad_release_tx.send(()).unwrap();
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample(studio, track, 3) == Some(b_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(pad_sample(&studio, track, 3), Some(b_ref));
+            assert_eq!(pad_sample(&studio, track, 5), Some(x_ref));
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // A later manual edit on P stays protected even when Q commits after
+        // A and before B's classifier reaches the UI.
+        let (mut studio, track, dir) = drum_rack_studio("pad-lineage-manual");
+        let pa = dir.join("lineage-manual-a.wav");
+        let px = dir.join("lineage-manual-x.wav");
+        let pb = dir.join("lineage-manual-b.wav");
+        write_test_wav(&pa, 2_400, 48_000);
+        write_test_wav(&px, 2_400, 48_000);
+        write_test_wav(&pb, 2_400, 48_000);
+        studio.detail = Detail::Channel;
+        studio.drum_ui.track = Some(track);
+        studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+        studio.drum_ui.pad_rects[3] =
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.drum_ui.pad_rects[5] =
+            Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+        studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+        let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let send_drop = |studio: &mut Studio, x: f32, path: PathBuf| {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(x, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        };
+        send_drop(&mut studio, 30.0, pa.clone());
+        send_drop(&mut studio, 100.0, px.clone());
+        send_drop(&mut studio, 30.0, pb.clone());
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), pa);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), px);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 2);
+        let a_ref = SampleRef::File { path: pa };
+        let x_ref = SampleRef::File { path: px };
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("A decoder entry");
+        pad_release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(a_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        let manual = SampleRef::File { path: dir.join("lineage-manual-edit.wav") };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.sample = Some(manual.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), pb);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("X decoder entry");
+        pad_release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 5) == Some(x_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        let after_x = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_x, "stale B must not overwrite manual P edit");
+        assert_eq!(pad_sample(&studio, track, 3), Some(manual));
+        assert_eq!(pad_sample(&studio, track, 5), Some(x_ref));
+        assert!(
+            studio.status.contains("pad target changed while classifying"),
+            "{}",
+            studio.status
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_blocked_arrangement_audio_drops_allow_second_and_reject_external_edit() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-arrangement-separate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        let external = dir.join("external.wav");
+        write_test_wav(&first, 2_400, 48_000);
+        write_test_wav(&second, 2_400, 48_000);
+        write_test_wav(&external, 2_400, 48_000);
+
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first separate Arrangement clip", |studio| {
+            track_clip_sources(studio, track).len() == 1
+        });
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            track_clip_sources(studio, track).len() == 2
+        });
+        let mut sources = track_clip_sources(&studio, track);
+        sources.sort();
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(sources, expected, "sequential separate drops import both clips");
+
+        let (mut studio, track) = audio_drop_studio(View::Arrangement, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first Arrangement clip before edit", |studio| {
+            track_clip_sources(studio, track).len() == 1
+        });
+        studio.import_audio_cell(track, None, external.clone());
+        let after_external = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(
+            studio.project, after_external,
+            "external Arrangement edit rejects the older separate drop"
+        );
+        assert!(
+            studio.status.contains("audio destination changed while classifying"),
+            "{}",
+            studio.status
+        );
+        let mut sources = track_clip_sources(&studio, track);
+        sources.sort();
+        let mut expected = vec![first, external];
+        expected.sort();
+        assert_eq!(sources, expected);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_blocked_session_audio_drops_allow_second_and_reject_external_edit() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-session-separate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        let external = dir.join("external.wav");
+        write_test_wav(&first, 2_400, 48_000);
+        write_test_wav(&second, 2_400, 48_000);
+        write_test_wav(&external, 2_400, 48_000);
+
+        let (mut studio, track) = audio_drop_studio(View::Session, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first separate Session slot", |studio| {
+            track_session_slot_count(studio, track) == 1
+        });
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            track_session_slot_count(studio, track) == 2
+        });
+        let mut sources = track_session_sources(&studio, track);
+        sources.sort();
+        let mut expected = vec![first.clone(), second.clone()];
+        expected.sort();
+        assert_eq!(sources, expected, "sequential separate drops fill two Session slots");
+
+        let (mut studio, track) = audio_drop_studio(View::Session, true);
+        let track = track.unwrap();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first Session clip before edit", |studio| {
+            track_session_slot_count(studio, track) == 1
+        });
+        let scene = studio.first_empty_scene(track).unwrap();
+        studio.import_audio_cell(track, Some(scene), external.clone());
+        let after_external = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_external, "external Session edit rejects the older separate drop");
+        assert!(
+            studio.status.contains("audio destination changed while classifying"),
+            "{}",
+            studio.status
+        );
+        let mut sources = track_session_sources(&studio, track);
+        sources.sort();
+        let mut expected = vec![first, external];
+        expected.sort();
+        assert_eq!(sources, expected);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_blocked_sampler_drops_allow_second_and_reject_external_edit() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-sampler-separate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.wav");
+        let second = dir.join("second.wav");
+        let external = dir.join("external.wav");
+        write_test_wav(&first, 48_000, 48_000);
+        write_test_wav(&second, 48_000, 48_000);
+        write_test_wav(&external, 48_000, 48_000);
+
+        // Zone-map route: separate gestures both add a zone.
+        let (mut studio, track) = sampler_drop_studio();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first separate sampler zone", |studio| {
+            sampler_zones(studio, track).len() == 1
+        });
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            sampler_zones(studio, track).len() == 2
+        });
+        let zones = sampler_zones(&studio, track);
+        assert!(zones.contains(&SampleRef::File { path: first.clone() }), "{zones:?}");
+        assert!(zones.contains(&SampleRef::File { path: second.clone() }), "{zones:?}");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+
+        // Zone-map route external edit rejects the older gesture.
+        let (mut studio, track) = sampler_drop_studio();
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first sampler zone before edit", |studio| {
+            sampler_zones(studio, track).len() == 1
+        });
+        studio.add_sampler_zones(track, std::slice::from_ref(&external));
+        let after_external = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_external, "external sampler zone edit rejects the older gesture");
+        assert!(
+            studio.status.contains("sampler target changed while classifying"),
+            "{}",
+            studio.status
+        );
+        let zones = sampler_zones(&studio, track);
+        assert!(zones.contains(&SampleRef::File { path: first.clone() }), "{zones:?}");
+        assert!(zones.contains(&SampleRef::File { path: external.clone() }), "{zones:?}");
+        assert_eq!(zones.len(), 2);
+
+        // Sample-file route: separate gestures set the sample sequentially.
+        let (first, second, external) = (dir.join("sample-first.wav"), dir.join("sample-second.wav"), dir.join("sample-external.wav"));
+        write_test_wav(&first, 2_400, 48_000);
+        write_test_wav(&second, 2_400, 48_000);
+        write_test_wav(&external, 2_400, 48_000);
+        let (mut studio, track) = sampler_drop_studio();
+        studio.sampler_ui.zone_rect = None;
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        let first_ref = SampleRef::File { path: first.clone() };
+        pump_until(&mut studio, &ctx, "first sampler sample", |studio| {
+            sampler_sample(studio, track) == Some(first_ref.clone())
+        });
+        release_tx.send(()).unwrap();
+        let second_ref = SampleRef::File { path: second.clone() };
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            sampler_sample(studio, track) == Some(second_ref.clone())
+        });
+        assert_eq!(sampler_sample(&studio, track), Some(second_ref));
+
+        // Sample-file route external edit rejects the older gesture.
+        let (mut studio, track) = sampler_drop_studio();
+        studio.sampler_ui.zone_rect = None;
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first sampler sample before edit", |studio| {
+            sampler_sample(studio, track) == Some(first_ref.clone())
+        });
+        studio.set_sampler_file(track, external.clone());
+        let after_external = studio.project.clone();
+        let external_ref = SampleRef::File { path: external };
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(studio.project, after_external, "external sampler sample edit rejects the older gesture");
+        assert!(
+            studio.status.contains("sampler target changed while classifying"),
+            "{}",
+            studio.status
+        );
+        assert_eq!(sampler_sample(&studio, track), Some(external_ref));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_blocked_midi_drops_allow_second_and_reject_external_edit() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-midi-separate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.mid");
+        let second = dir.join("second.mid");
+        let mut first_source = Studio::with_sample_rate(48_000);
+        first_source.project.tempo_map =
+            daw_core::TempoMap::new(Tempo::from_bpm(90.0).unwrap());
+        let (first_bytes, _) = first_source.midi_export_bytes(true).unwrap();
+        fs::write(&first, first_bytes).unwrap();
+        let mut second_source = Studio::with_sample_rate(48_000);
+        second_source.project.tempo_map =
+            daw_core::TempoMap::new(Tempo::from_bpm(140.0).unwrap());
+        let (second_bytes, _) = second_source.midi_export_bytes(true).unwrap();
+        fs::write(&second, second_bytes).unwrap();
+        let mut counter = midi_drop_studio("midi count");
+        counter.import_midi_file(&first, None);
+        let per_file = counter.project.tracks.len();
+        assert!(per_file > 0);
+
+        let mut studio = midi_drop_studio("midi separate");
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first separate MIDI import", |studio| {
+            studio.project.tracks.len() == per_file
+        });
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| {
+            studio.project.tracks.len() == per_file * 2
+        });
+        let bpm = studio
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .unwrap()
+            .bpm();
+        assert!((bpm - 140.0).abs() < 0.1, "second MIDI file tempo applied: {bpm}");
+
+        let mut studio = midi_drop_studio("midi separate external");
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        for path in [&first, &second] {
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(900.0, 300.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+        }
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), first);
+        release_tx.send(()).unwrap();
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), second);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        pump_until(&mut studio, &ctx, "first MIDI import before edit", |studio| {
+            studio.project.tracks.len() == per_file
+        });
+        studio.project.tempo_map =
+            daw_core::TempoMap::new(Tempo::from_bpm(100.0).unwrap());
+        let after_external = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, os_drop_idle);
+        assert_eq!(
+            studio.project, after_external,
+            "external tempo edit rejects the older separate MIDI drop"
+        );
+        assert!(
+            studio.status.contains("project tempo or meter changed while classifying"),
+            "{}",
+            studio.status
+        );
+        assert_eq!(studio.project.tracks.len(), per_file);
         let _ = fs::remove_dir_all(dir);
     }
 }
