@@ -5440,3 +5440,35 @@ fn master_monitor_before_after_match_mono_and_dry_meters_never_allocate() {
     });
     assert!(block.iter().any(|sample| sample.abs() > 0.001));
 }
+
+#[test]
+fn monitored_output_true_peak_never_allocates() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder.add_node(NodeSpec::audio(
+        1,
+        Source::Tone {
+            frequency_hz: 12_000.0,
+            phase: 0.125,
+        },
+    ));
+    builder.add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .immediate(EngineCommand::SetMasterMonitor {
+            before: true,
+            gain_db: -6.0,
+            mono: false,
+        })
+        .unwrap();
+    let mut stereo = [0.0_f32; 128 * 2];
+    let mut mono = [0.0_f32; 128];
+    assert_no_alloc(|| {
+        for _ in 0..8 {
+            engine.process_interleaved(&mut stereo, 2);
+            engine.process_interleaved(&mut mono, 1);
+        }
+    });
+    assert!(stereo.iter().any(|sample| sample.abs() > 0.001));
+}

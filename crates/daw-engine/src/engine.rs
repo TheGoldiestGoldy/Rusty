@@ -1092,6 +1092,9 @@ pub struct RenderEngine {
     live_loudness: Box<crate::loudness::LiveLoudness>,
     live_loudness_dry: Box<crate::loudness::LiveLoudness>,
     live_true_peak: Box<crate::loudness::LiveTruePeak>,
+    /// Separate post-monitor estimator for the output clip latch. Keeping it
+    /// independent avoids feeding audition or count-in into Match analysis.
+    output_true_peak: Box<crate::loudness::LiveTruePeak>,
     /// Monitoring-only Before/After, level and mono stage.
     master_monitor: MasterMonitor,
     count_in: Option<ActiveCountIn>,
@@ -1203,6 +1206,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         live_loudness: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
         live_loudness_dry: Box::new(crate::loudness::LiveLoudness::new(sample_rate)),
         live_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
+        output_true_peak: Box::new(crate::loudness::LiveTruePeak::new()),
         master_monitor: MasterMonitor::new(sample_rate),
         count_in: None,
         session_recording_ticket: 0,
@@ -2780,12 +2784,13 @@ impl RenderEngine {
                     for channel in frame.iter_mut() {
                         *channel = shaped(*channel);
                     }
-                    if frame.get(master..master + 2).is_some() {
-                        (sanitize(sample.left), sanitize(sample.right))
+                    if let Some([left, right]) = frame.get(master..master + 2) {
+                        (*left, *right)
                     } else {
                         (0.0, 0.0)
                     }
                 };
+                self.output_true_peak.push_frame(left, right);
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
                 if self.scope_phase == 0 {
@@ -2849,7 +2854,8 @@ impl RenderEngine {
         self.telemetry
             .master_true_peak_bits
             .store(true_peak.to_bits(), Ordering::Relaxed);
-        if peak >= 1.0 || true_peak >= 1.0 {
+        let output_true_peak = self.output_true_peak.take_block_peak();
+        if peak >= 1.0 || true_peak >= 1.0 || output_true_peak >= 1.0 {
             self.telemetry.master_clip.store(true, Ordering::Relaxed);
         }
         self.graph.publish_node_peaks(
@@ -4116,6 +4122,56 @@ mod master_monitor_tests {
             1.0
         );
         assert!(telemetry.master_clip.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn before_monitor_intersample_over_latches_clip_without_changing_mix_analysis() {
+        // The dry before signal has an intersample over but no over-range
+        // samples. The wet mastering mix is attenuated well below 0 dBTP.
+        let frames: Vec<_> = (0..16_384)
+            .map(|n| {
+                let value = (std::f64::consts::TAU * 12_000.0 * n as f64 / f64::from(RATE)
+                    + std::f64::consts::FRAC_PI_4)
+                    .sin() as f32
+                    * 1.15;
+                StereoFrame {
+                    left: value,
+                    right: value,
+                }
+            })
+            .collect();
+        let source = Source::Samples {
+            frames: Arc::from(frames),
+            start_frame: 0,
+        };
+        let mut gain = BuiltinEffect::new(BuiltinEffectKind::Utility);
+        gain.utility.gain_db = -12.0;
+        let (mut controller, mut engine) = create_engine(master_graph(&[gain], source));
+        controller.immediate(EngineCommand::Play).unwrap();
+        controller
+            .immediate(EngineCommand::SetMasterMonitor {
+                before: true,
+                gain_db: 0.0,
+                mono: false,
+            })
+            .unwrap();
+        let output = render(&mut controller, &mut engine, 8192);
+        let sample_peak = output.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        let mix_peak = f32::from_bits(
+            engine
+                .telemetry
+                .master_true_peak_bits
+                .load(Ordering::Relaxed),
+        );
+        assert!(
+            sample_peak > 0.75 && sample_peak < 1.0,
+            "output sample peak {sample_peak}"
+        );
+        assert!(mix_peak < 0.5, "wet mix true peak {mix_peak}");
+        assert!(
+            engine.telemetry.master_clip.load(Ordering::Relaxed),
+            "monitored intersample over must latch clip"
+        );
     }
 
     #[test]

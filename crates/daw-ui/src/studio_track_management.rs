@@ -820,12 +820,12 @@ impl Studio {
                                     .help("LOUDNESS",
                                         "live ebu r128 loudness: momentary (400 ms), short-term (3 s) and integrated since play from stop.");
                                 ui.label(egui::RichText::new(format!(
-                                    "TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
+                                    "MIX TRUE PEAK {} dBTP", Self::true_peak_text(loudness.true_peak)))
                                     .font(eg_mono(8.0)).color(EG_ASH))
-                                    .help("TRUE PEAK", "4x oversampled master peak. above 0 dbtp latches clip.");
+                                    .help("MIX TRUE PEAK", "4x estimate before audition and count-in. the clip light also checks the monitored output.");
                                 if eg_key(ui, "master-clip", Vec2::new(58.0, 12.0),
                                     "CLIP", master_clip, EgKeyStyle::Toggle)
-                                    .help("CLIP", "lit when the master reached 0 dBFS or 0 dbtp. click to clear all clip leds.")
+                                    .help("CLIP", "lit when the mix or monitored output reaches 0 dBFS or an estimated 0 dBTP. click to clear all clip leds.")
                                     .clicked()
                                 {
                                     master_clip_reset = true;
