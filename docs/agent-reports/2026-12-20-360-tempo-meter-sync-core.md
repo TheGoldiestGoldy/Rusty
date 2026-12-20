@@ -132,3 +132,12 @@ All in 360-owned `crates/daw-engine/tests/modulation_timeline_rt.rs` (6 tests to
 - Existing `DelaySync` echo-time scheduling still uses opening `RackTempo`; this slice covers synced modulation LFOs.
 - 96 kHz parallel-route compensation dropout remains assigned to supervisor 05 and was untouched.
 - Fresh independent read-only review, hosted CI, merge, installation and physical listening remain external gates.
+
+### Current-main reconciliation and final tested candidate
+
+After the first push of this hook (`8a6db3d`), remote `main` advanced from `db6b941` to `37806de7b5a1fd43ef6168ab5c807f74ec21d3c3` (PR #213 transport/marker UI changes in `studio_views.rs` and new marker/transport files; no overlap with this hook's files). `origin/main` was merged cleanly as `192ac307ad9ab4824b642811924ca73669cdae1b` (tree `90188ef2bc9a691a41ac33108b34b09117ebe502`), and all final gates were rerun on that combined candidate:
+
+- Final tested source commit `192ac307ad9ab4824b642811924ca73669cdae1b` (tree `90188ef2bc9a691a41ac33108b34b09117ebe502`), based on current main `37806de`; report-only commit follows.
+- Format `evidence/304-merged-main-fmt.log` pass; workspace `evidence/301-merged-main-workspace.log` **2,332 passed / 0 failed / 64 ignored across 43 summaries**; strict all-targets Clippy `evidence/302-merged-main-clippy.log` pass; release `rt_no_alloc` `evidence/303-merged-main-rt-release.log` **84 passed / 0 failed / 1 ignored**; scripts `evidence/305-merged-main-scripts-tests.log` **28 passed**; license `evidence/306-merged-main-license.log` pass; notices `evidence/307-merged-main-notices.log` empty pass; `git diff --check` `evidence/308-merged-main-diff-check.log` pass; release UI build `evidence/309-merged-main-release-ui.log` pass; copied binary version `evidence/310-merged-main-binary-version.log` **`Rusty v0.1.0-dev (192ac307ad9a)`**; `--check-project` `evidence/311-merged-main-check-project.log` pass.
+- Focused hook and clock evidence remains `280`/`281`/`284`/`285`; previous pre-merge full gates `290`–`300` remain historical for `4c987f6`.
+- Storage at final guard: **62.02 GB / 70 GB**; three original untracked 2026-12-13 checkpoint reports remain byte-identical; no unrelated work, reserved/420/460 edits, self-review, merge, installation, chart publication or physical listening.
