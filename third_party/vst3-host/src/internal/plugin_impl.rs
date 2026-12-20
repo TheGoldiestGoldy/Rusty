@@ -189,6 +189,8 @@ pub struct PluginImpl {
     // release by pitch as well as by id. Pre-reserved and capped, so tracking never allocates on
     // the audio thread and a caller that never releases its notes can't grow it without bound.
     active_notes: Vec<(i32, i16, i16)>,
+    /// Keep retrying a failed panic release admission on each process block.
+    panic_pending: bool,
     /// Counts ordinary (noteId = -1) note-ons by channel/pitch. Fixed-size so MIDI tracking
     /// never allocates on the device callback.
     ordinary_note_counts: [u16; MIDI_CHANNEL_COUNT * 128],
@@ -1639,6 +1641,20 @@ fn enqueue_panic_note_releases(
     Ok(())
 }
 
+fn flush_pending_panic_releases(
+    panic_pending: &mut bool,
+    input_events: &HostEventList,
+    active_notes: &mut Vec<(i32, i16, i16)>,
+    ordinary_note_counts: &mut [u16; MIDI_CHANNEL_COUNT * 128],
+) -> Result<()> {
+    if !*panic_pending {
+        return Ok(());
+    }
+    enqueue_panic_note_releases(input_events, active_notes, ordinary_note_counts)?;
+    *panic_pending = false;
+    Ok(())
+}
+
 impl PluginImpl {
     fn ensure_control_thread(&self, operation: &str) -> Result<()> {
         if thread::current().id() == self.control_thread {
@@ -2249,6 +2265,7 @@ impl PluginImpl {
                 bus_activation,
                 next_note_id: 1,
                 active_notes: Vec::with_capacity(MAX_TRACKED_NOTES),
+                panic_pending: false,
                 ordinary_note_counts: [0; MIDI_CHANNEL_COUNT * 128],
                 midi_mapping_cache: MidiMappingCache::default(),
                 program_change_cache: Vec::new(),
@@ -3112,6 +3129,14 @@ impl PluginImpl {
     fn process_buffer_view(&mut self, buffers: &mut CallerAudioBuffers<'_>) -> Result<()> {
         if !self.is_active || !self.is_processing {
             return Err(Error::NotProcessing);
+        }
+        if let Err(error) = flush_pending_panic_releases(
+            &mut self.panic_pending,
+            &self.input_events,
+            &mut self.active_notes,
+            &mut self.ordinary_note_counts,
+        ) {
+            log::debug!("MIDI panic note releases remain pending: {error}");
         }
 
         let _denormal = crate::internal::denormal::DenormalGuard::new();
@@ -4729,7 +4754,9 @@ impl PluginInternal for PluginImpl {
     }
 
     fn midi_panic(&mut self) -> Result<()> {
-        let note_releases = enqueue_panic_note_releases(
+        self.panic_pending = true;
+        let note_releases = flush_pending_panic_releases(
+            &mut self.panic_pending,
             &self.input_events,
             &mut self.active_notes,
             &mut self.ordinary_note_counts,
@@ -6330,9 +6357,15 @@ mod panic_queue_tests {
         let mut active_notes = vec![(11, 0, 60), (12, 1, 64)];
         let mut ordinary_note_counts = [0u16; MIDI_CHANNEL_COUNT * 128];
         ordinary_note_counts[2 * 128 + 61] = 3;
+        let mut panic_pending = true;
 
-        let error = enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts)
-            .unwrap_err();
+        let error = flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap_err();
         assert!(
             error
                 .to_string()
@@ -6346,9 +6379,17 @@ mod panic_queue_tests {
         );
         assert_eq!(active_notes, vec![(11, 0, 60), (12, 1, 64)]);
         assert_eq!(ordinary_note_counts[2 * 128 + 61], 3);
+        assert!(panic_pending, "a rejected panic must remain pending");
 
         list.clear();
-        enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts).unwrap();
+        flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap();
+        assert!(!panic_pending, "successful admission clears the pending panic");
         assert!(active_notes.is_empty());
         assert_eq!(ordinary_note_counts[2 * 128 + 61], 0);
         {
@@ -6375,11 +6416,17 @@ mod panic_queue_tests {
                 ]
             );
         }
-        enqueue_panic_note_releases(&list, &mut active_notes, &mut ordinary_note_counts).unwrap();
+        flush_pending_panic_releases(
+            &mut panic_pending,
+            &list,
+            &mut active_notes,
+            &mut ordinary_note_counts,
+        )
+        .unwrap();
         assert_eq!(
             list.events.lock().unwrap().len(),
             3,
-            "retry is a no-op"
+            "a cleared pending panic does not enqueue duplicate releases"
         );
     }
 }

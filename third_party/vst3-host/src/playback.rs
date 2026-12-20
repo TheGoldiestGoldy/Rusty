@@ -1057,11 +1057,16 @@ mod tests {
             Ok(())
         }
         fn midi_panic(&mut self) -> Result<()> {
-            self.panics
+            let attempt = self
+                .panics
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Err(Error::Other(
-                "VST3 input event queue full or event rejected".to_string(),
-            ))
+            if attempt == 0 {
+                Err(Error::Other(
+                    "VST3 input event queue full or event rejected".to_string(),
+                ))
+            } else {
+                Ok(())
+            }
         }
         fn get_parameter_changes(&self) -> Vec<(u32, f64)> {
             Vec::new()
@@ -1087,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_control_surfaces_midi_panic_failure() {
+    fn apply_control_surfaces_midi_panic_failure_and_allows_retry() {
         let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut plugin = Plugin {
             info: crate::plugin::PluginInfo {
@@ -1122,6 +1127,9 @@ mod tests {
             "{error}"
         );
         assert_eq!(panics.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert!(queue_command(&ui.control_tx, HybridCommand::Panic));
         side.apply_control(&mut plugin).unwrap();
+        assert_eq!(panics.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
