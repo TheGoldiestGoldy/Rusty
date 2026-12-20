@@ -5,23 +5,42 @@
 // through the insert's lock-free ring (never a graph rebuild); the plug-in
 // answers with its own value text. The values themselves persist in the
 // native state blob, captured when a gesture ends (one undo step), so the
-// project never keeps a second copy of them.
+// project never keeps a second copy of them. A wheel burst has no pointer
+// release: it stays open while the wheel turns and commits once when idle.
 
 /// Parameter rows the card shows before it scrolls.
 const PARAM_ROW_H: f32 = 26.0;
 const PARAM_LIST_H: f32 = 236.0;
+/// Idle time after the last wheel notch before a wheel burst commits.
+const PLUGIN_WHEEL_IDLE: Duration = Duration::from_millis(180);
 
 /// What one parameter row asks for after it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ParamGesture {
     /// The value moved; the gesture is still going.
     Move(u32, f64),
+    /// One wheel notch moved the value; the burst commits when idle.
+    Wheel(u32, f64),
     /// The value moved and the gesture finished (release, click, reset).
     Commit(u32, f64),
     /// The gesture finished without a further move.
     End(u32),
     /// Right-click → Show automation.
     ShowAutomation(u32),
+}
+
+/// One in-flight wheel burst on a plug-in parameter card.
+#[derive(Clone, Copy, Debug)]
+struct WheelParamGesture {
+    track_id: u64,
+    index: usize,
+    param_id: u32,
+    /// Egui input time (seconds) after which the burst is idle and commits.
+    deadline: f64,
+}
+
+fn wheel_param_gesture_id() -> egui::Id {
+    egui::Id::new("plugin-param-wheel-gesture")
 }
 
 impl Studio {
@@ -123,6 +142,8 @@ impl Studio {
 
     /// Parameter section of a plug-in card: search, list, knobs.
     fn plugin_param_section(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize, enabled: bool) {
+        let ctx = ui.ctx().clone();
+        self.flush_wheel_gesture(&ctx, false);
         let Some(control) = self.plugin_control(track_id, index) else {
             if !enabled || self.playing || self.recorder.is_some() || self.driver.is_some() {
                 return;
@@ -226,19 +247,74 @@ impl Studio {
                 }
             });
         if let Some(gesture) = gesture {
-            self.apply_param_gesture(track_id, index, &control, gesture);
+            self.apply_param_gesture(&ctx, track_id, index, &control, gesture);
         }
+        self.flush_wheel_gesture(&ctx, false);
+    }
+
+    /// End a wheel burst on its deadline (or immediately when another
+    /// gesture/parameter takes over). One burst becomes one state capture.
+    fn flush_wheel_gesture(&mut self, ctx: &egui::Context, force: bool) {
+        let id = wheel_param_gesture_id();
+        let Some(pending) = ctx.data(|data| data.get_temp::<WheelParamGesture>(id)) else {
+            return;
+        };
+        let now = ctx.input(|input| input.time);
+        if !force && now < pending.deadline {
+            ctx.request_repaint_after(Duration::from_secs_f64((pending.deadline - now).max(0.0)));
+            return;
+        }
+        ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
+        if self.plugin_control(pending.track_id, pending.index).is_none() {
+            return;
+        }
+        self.record_plugin_touch(
+            pending.track_id,
+            pending.index,
+            LivePluginControl::next_touch_sequence(),
+            pending.param_id,
+        );
+        // The idle window is far longer than an audio block, so the last
+        // wheel value has reached the worker; capture without another block.
+        self.capture_plugin_param_state(pending.track_id, pending.index);
+        self.dirty = true;
+    }
+
+    fn arm_wheel_gesture(&self, ctx: &egui::Context, track_id: u64, index: usize, param_id: u32) {
+        let now = ctx.input(|input| input.time);
+        let pending = WheelParamGesture {
+            track_id,
+            index,
+            param_id,
+            deadline: now + PLUGIN_WHEEL_IDLE.as_secs_f64(),
+        };
+        ctx.data_mut(|data| data.insert_temp(wheel_param_gesture_id(), pending));
+        ctx.request_repaint_after(PLUGIN_WHEEL_IDLE);
     }
 
     fn apply_param_gesture(
         &mut self,
+        ctx: &egui::Context,
         track_id: u64,
         index: usize,
         control: &LivePluginControl,
         gesture: ParamGesture,
     ) {
+        let same_wheel = matches!(gesture, ParamGesture::Wheel(param_id, _)
+            if ctx
+                .data(|data| data.get_temp::<WheelParamGesture>(wheel_param_gesture_id()))
+                .is_some_and(|pending| {
+                    pending.track_id == track_id
+                        && pending.index == index
+                        && pending.param_id == param_id
+                }));
+        if !same_wheel {
+            self.flush_wheel_gesture(ctx, true);
+        }
         let (id, value) = match gesture {
-            ParamGesture::Move(id, value) | ParamGesture::Commit(id, value) => {
+            ParamGesture::Move(id, value)
+            | ParamGesture::Wheel(id, value)
+            | ParamGesture::Commit(id, value) => {
                 control.set_param(id, value);
                 (id, Some(value))
             }
@@ -248,9 +324,27 @@ impl Studio {
                 return;
             }
         };
+        if matches!(gesture, ParamGesture::Wheel(..)) {
+            // The project's last-touched mark and state blob move together
+            // when the burst ends, so the burst is one undo step.
+            self.automation_param_move(track_id, index, id, value);
+            self.arm_wheel_gesture(ctx, track_id, index, id);
+            return;
+        }
         self.record_plugin_touch(track_id, index, LivePluginControl::next_touch_sequence(), id);
         // An explicit move in Rusty's own plug-in card is a confirmed user
         // gesture (worker feedback never is): record it for automation.
+        self.automation_param_move(track_id, index, id, value);
+        if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
+            // One gesture, one undo step: the moved value lands in the state
+            // blob once, when the hand lets go.
+            self.wait_for_param_echo(control);
+            self.capture_plugin_param_state(track_id, index);
+            self.dirty = true;
+        }
+    }
+
+    fn automation_param_move(&mut self, track_id: u64, index: usize, id: u32, value: Option<f64>) {
         if let Some(value) = value
             && self.automation_write_active()
             && let Some(uid) = self
@@ -270,12 +364,43 @@ impl Studio {
                 value as f32,
             );
         }
-        if matches!(gesture, ParamGesture::Commit(..) | ParamGesture::End(_)) {
-            // One gesture, one undo step: the moved value lands in the state
-            // blob once, when the hand lets go.
-            self.wait_for_param_echo(control);
-            self.capture_live_plugin_states(Some(track_id));
-            self.dirty = true;
+    }
+
+    /// Capture this insert's native state even while the transport is stopped
+    /// and its driver is parked: the worker's control exchange stays alive.
+    fn capture_plugin_param_state(&mut self, track_id: u64, index: usize) {
+        let Some(key) = self.live_clap_controls.get(&(track_id, index)).copied() else {
+            return;
+        };
+        let Some(runtime) = self.live_plugin_runtimes.get(&key) else {
+            return;
+        };
+        if runtime.bridge.is_finished() {
+            return;
+        }
+        let rate = self.sample_rate;
+        let name = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map(|track| track.name.clone());
+        let Some(insert) = self
+            .project
+            .tracks
+            .iter_mut()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.live_inserts.get_mut(index))
+        else {
+            return;
+        };
+        if !insert.enabled {
+            return;
+        }
+        if let Err(error) = capture_running_insert(insert, rate, runtime)
+            && let Some(name) = name
+        {
+            self.error = Some(format!("{name}: kept previous plug-in state ({error})"));
         }
     }
 
@@ -451,7 +576,7 @@ fn plugin_param_row(
                 gesture = Some(if response.dragged() {
                     ParamGesture::Move(info.id, next)
                 } else {
-                    ParamGesture::Commit(info.id, next)
+                    ParamGesture::Wheel(info.id, next)
                 });
             } else if response.drag_stopped() {
                 gesture = Some(ParamGesture::End(info.id));
@@ -469,7 +594,11 @@ fn plugin_param_row(
             if response.double_clicked() {
                 gesture = Some(ParamGesture::Commit(info.id, info.default_normalized()));
             } else if response.changed() {
-                gesture = Some(ParamGesture::Move(info.id, f64::from(value)));
+                gesture = Some(if response.dragged() {
+                    ParamGesture::Move(info.id, f64::from(value))
+                } else {
+                    ParamGesture::Wheel(info.id, f64::from(value))
+                });
             } else if response.drag_stopped() {
                 gesture = Some(ParamGesture::End(info.id));
             }
@@ -908,6 +1037,10 @@ mod real_plugin_param_tests {
         exercise(bundle, "ABCDEF019182FAEB566D624153675854".into(), true);
     }
 }
+
+#[cfg(test)]
+#[path = "studio_plugin_params_regression_tests.rs"]
+mod plugin_param_regression_tests;
 
 #[cfg(test)]
 mod plugin_automation_tests {
