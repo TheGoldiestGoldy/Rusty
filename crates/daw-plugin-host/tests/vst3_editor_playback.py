@@ -603,18 +603,19 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
             )
             assert set(pcm) == {0.125}, set(pcm)
         # At the 4096-voice limit, skip only the first NoteOn and preserve the
-        # following NoteOff in this packet.
+        # following NoteOff in this packet. The delivered NoteOff clears the
+        # fixture's held-note output in this same block.
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 100, 0, 1), (64, 60, 0, 0, 0)]
         )
-        assert set(pcm) == {0.125}, set(pcm)
-        # Drain the remaining 4095 voices. Silence here proves the NoteOff in
-        # the overflow packet was delivered instead of dropping the whole packet.
+        assert set(pcm) == {0.0}, set(pcm)
+        # Drain the remaining 4095 voices; the observation check below confirms
+        # that only the overflow packet's NoteOff reached the plug-in.
         for _ in range(16):
             pcm, _, _, _ = worker.exchange(
                 0.0, midi_events=[(0, 60, 0, 0, 0)] * 255
             )
-            assert set(pcm) == {0.125}, set(pcm)
+            assert set(pcm) == {0.0}, set(pcm)
         pcm, _, _, _ = worker.exchange(
             0.0, midi_events=[(0, 60, 0, 0, 0)] * 15
         )
@@ -627,6 +628,10 @@ def check_cross_block_voice_overflow(executable, bundle, directory):
         gain, events, params = decode_observation(worker.snapshot())
         assert abs(gain - 1.0) < 1e-9, gain
         assert params == [], params
+        # Blocks 0..16 hold the 4096 voices; block 17 is the overflow packet,
+        # where only the NoteOff at its original offset must be observed.
+        overflow_events = [event for event in events if event[0] == 17]
+        assert overflow_events == [(17, 64, 1, 0, 60, 0)], overflow_events
         assert sum(1 for event in events if event[2] == 0) == 4096 + 1
         assert sum(1 for event in events if event[2] == 1) == 4097
         assert worker.substitutions == 0
