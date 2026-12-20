@@ -976,4 +976,90 @@ mod browser_geometry_tests {
             );
         }
     }
+
+    #[test]
+    fn space_on_a_focused_built_in_preset_previews_while_playback_keeps_running() {
+        use egui::{Event, RawInput};
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-native-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("previews")).unwrap();
+        let preview_path = dir.join("previews/native-synth.wav");
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        };
+        let mut writer = hound::WavWriter::create(&preview_path, spec).unwrap();
+        for _ in 0..4_800 {
+            writer.write_sample(0.25_f32).unwrap();
+            writer.write_sample(0.25_f32).unwrap();
+        }
+        writer.finalize().unwrap();
+        let kind = daw_engine::NativeKind::Poly;
+        let preset = 0;
+        let name = kind.presets()[preset].name;
+        let id = native_preset_id(kind.bank(), name);
+        let row_id = format!("native-preset:{}:{}", kind.bank(), name);
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.browser_ready = true;
+        studio.playing = true;
+        studio.browser_section = BrowserSection::Instruments;
+        studio.library_selected = Some(row_id.clone());
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: dir.clone(),
+            packs: vec![],
+            errors: vec![],
+        }));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: id.clone(),
+                name: name.to_string(),
+                path: "previews/native-synth.wav".into(),
+                silent: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 720.0));
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        studio.library.visible = vec![(row_id.clone(), LibraryItem::Device(kind, preset))];
+        studio.library.focus_requested = true;
+        let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(ctx.memory(|memory| memory.has_focus(library_keyboard_id())));
+        let _ = ctx.run(RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::Key {
+                key: egui::Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }, |ctx| {
+            studio.studio_browser(ctx);
+        });
+        assert!(studio.playing, "space on a focused built-in preset must not stop playback: {}", studio.status);
+        assert_eq!(
+            studio.factory.previewer.track().map(|track| track.id.clone()),
+            Some(id),
+            "the focused preset must be routed to the audition player: {}",
+            studio.status
+        );
+        drop(studio);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
