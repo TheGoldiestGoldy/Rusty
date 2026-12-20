@@ -642,7 +642,20 @@ impl Studio {
                 id
             }
         };
+        if !self.can_assign_flat_instrument(track_id) {
+            return;
+        }
         self.assign_instrument(track_id, &bank, preset);
+        let assigned = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .is_some_and(|instrument| instrument.bank == bank);
+        if !assigned {
+            return;
+        }
         self.device_tab = DeviceTab::Instrument;
         self.show_devices = true;
     }

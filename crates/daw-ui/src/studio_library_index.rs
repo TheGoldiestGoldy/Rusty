@@ -463,6 +463,8 @@ struct LibraryState {
     /// Hot-swap armed from the Library toolbar (clicking rows replaces the
     /// target in place, one undo step each). Session only.
     hot_swap: Option<HotSwapTarget>,
+    /// Single bounded worker for hot-swap pad sample validation/decoding.
+    pad_load: PadLoadManager,
     /// Clicking a row previews it. Off: click selects only; Space previews.
     auto_preview: bool,
 }
@@ -498,6 +500,7 @@ impl Default for LibraryState {
             focus_requested: false,
             scroll_to_selected: false,
             hot_swap: None,
+            pad_load: PadLoadManager::default(),
             auto_preview: true,
         }
     }
@@ -974,8 +977,10 @@ impl Studio {
         self.factory.previewer.play_track(path, id, name, tempo_match, hint);
     }
 
-    /// Toggle the cue for the selected Library sample/factory row while the
-    /// Library owns keyboard focus (Space does not reach transport then).
+    /// Toggle the cue for the selected Library sample, factory row or
+    /// built-in instrument preset while the Library owns keyboard focus
+    /// (Space does not reach transport then). The cue is separate from the
+    /// transport, so auditioning never stops running playback.
     fn toggle_library_selected_preview(&mut self, ctx: &egui::Context) -> bool {
         if matches!(self.browser_section, BrowserSection::Factory) {
             if let Some(row) = self.factory.selected {
@@ -983,25 +988,58 @@ impl Studio {
             }
             return false;
         }
-        let Some(path) = self
-            .library_selected
-            .as_deref()
-            .and_then(|id| id.strip_prefix("sample:"))
-            .map(PathBuf::from)
-        else {
+        let Some(selected) = self.library_selected.clone() else {
             return false;
         };
-        let id = format!("sample:{}", path.display());
-        if self.factory.previewer.is_active()
-            && self.factory.previewer.track().is_some_and(|track| track.id == id)
-        {
-            self.factory.previewer.stop();
-            self.status = "preview stopped".into();
-        } else {
-            self.audition_library_sample(path);
+        if let Some(path) = selected.strip_prefix("sample:").map(PathBuf::from) {
+            let id = format!("sample:{}", path.display());
+            if self.factory.previewer.is_active()
+                && self.factory.previewer.track().is_some_and(|track| track.id == id)
+            {
+                self.factory.previewer.stop();
+                self.status = "preview stopped".into();
+            } else {
+                self.audition_library_sample(path);
+            }
+            ctx.request_repaint();
+            return true;
         }
-        ctx.request_repaint();
-        true
+        let item = self
+            .library
+            .visible
+            .iter()
+            .find(|(id, _)| id == &selected)
+            .map(|(_, item)| item.clone());
+        if let Some(LibraryItem::Device(kind, preset)) = item {
+            let toggled = self.toggle_native_preview(kind, preset);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        // Fall back to the visible row id formats when the last frame's row
+        // list is not present (for example right after a focus change).
+        if let Some(rest) = selected.strip_prefix("native-preset:")
+            && let Some((bank, name)) = rest.split_once(':')
+            && let Some(kind) = daw_engine::NativeKind::from_bank(bank)
+            && let Some(index) = kind.presets().iter().position(|preset| preset.name == name)
+        {
+            let toggled = self.toggle_native_preview(kind, index);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        if let Some(bank) = selected.strip_prefix("native-device:")
+            && let Some(kind) = daw_engine::NativeKind::from_bank(bank)
+        {
+            let toggled = self.toggle_native_preview(kind, 0);
+            if toggled {
+                ctx.request_repaint();
+            }
+            return toggled;
+        }
+        false
     }
 
     /// Wait for the workers to answer the newest scan and search.

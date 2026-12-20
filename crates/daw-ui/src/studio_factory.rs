@@ -428,6 +428,10 @@ struct SamplePreviewer {
     worker: Option<PreviewWorker>,
     /// Cancellation token of the newest loading request.
     current_cancel: Option<Arc<PreviewAtomicBool>>,
+    /// Bumped by `clear()`, which project installation also calls. Pending
+    /// pad-load requests remember this generation so a stale decode cannot
+    /// land in a replacement project with reused track or pad IDs.
+    clear_generation: u64,
 }
 
 impl Default for SamplePreviewer {
@@ -448,6 +452,7 @@ impl Default for SamplePreviewer {
             tempo_match: None,
             worker: None,
             current_cancel: None,
+            clear_generation: 0,
         }
     }
 }
@@ -576,6 +581,14 @@ impl SamplePreviewer {
 
     /// Stop and forget the named item (project switch or a missing preview).
     fn clear(&mut self) {
+        self.forget_item();
+        self.clear_generation = self.clear_generation.wrapping_add(1);
+    }
+
+    /// Clear the player without marking a project replacement. Used when an
+    /// individual preview has no generated file, so pending pad swaps keep
+    /// their project generation.
+    fn forget_item(&mut self) {
         self.stop();
         self.track = None;
         self.peaks = None;
@@ -1652,6 +1665,7 @@ impl Studio {
         if self.factory.previewer.poll() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
+        self.poll_pad_swap(ctx);
         if self.poll_import_tempo() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -1718,12 +1732,51 @@ impl Studio {
     }
 
     /// Load a factory kit into a DRUM RACK on the selected MIDI track or a new one.
-    fn load_factory_kit(&mut self, target: Option<u64>, pack: &str, kit: &daw_core::content::KitDef) {
+    /// Returns false without touching the project when the loader refuses.
+    fn load_factory_kit(&mut self, target: Option<u64>, pack: &str, kit: &daw_core::content::KitDef) -> bool {
         let target = target.filter(|id| {
             self.project.tracks.iter().any(|t| t.id == *id && t.kind == TrackKind::Midi)
         });
+        if let Some(track_id) = target
+            && !self.can_assign_flat_instrument(track_id)
+        {
+            return false;
+        }
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "finish the take before changing devices".into();
+            return false;
+        }
+        if target.is_none()
+            && (self.project.tracks.len() >= MAX_TRACKS
+                || self.visible_clip_count() >= self.visible_clip_limit())
+        {
+            self.error = Some(format!(
+                "limit: at most {} clips and {MAX_TRACKS} tracks",
+                self.visible_clip_limit()
+            ));
+            self.status = "limit reached; cannot add a track".into();
+            return false;
+        }
+        let track_count_before = self.project.tracks.len();
+        let selected_before = self.selected_track;
         self.load_native_device(target, DRUM_RACK_BANK);
-        let Some(track_id) = self.selected_track else { return };
+        let Some(track_id) = self.selected_track else { return false };
+        if target.is_none()
+            && (self.project.tracks.len() != track_count_before + 1
+                || self.selected_track == selected_before)
+        {
+            return false;
+        }
+        let loaded_drum_rack = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .is_some_and(|instrument| instrument.bank == DRUM_RACK_BANK);
+        if !loaded_drum_rack {
+            return false;
+        }
         let rack = drum_rack_from_content_kit(pack, kit);
         if let Some(track) = self.project.track_mut(track_id) {
             if let Some(instrument) = track.instrument.as_mut() {
@@ -1733,6 +1786,7 @@ impl Studio {
         }
         self.soundfont_rebuild_pending = true;
         self.status = format!("{} loaded in a DRUM RACK", kit.name);
+        true
     }
 
     /// Project tempo at the transport playhead; the cue preview follows the
@@ -1800,13 +1854,13 @@ impl Studio {
                 );
                 self.status = format!("auditioning {name} · no generated preview");
             } else {
-                self.factory.previewer.clear();
+                self.factory.previewer.forget_item();
                 self.factory.previewer.error = Some(format!("sample file is missing: {}", path.display()));
                 self.status = format!("{name}: sample file is missing");
             }
             return;
         }
-        self.factory.previewer.clear();
+        self.factory.previewer.forget_item();
         self.factory.previewer.error = Some(format!(
             "no preview generated for {name}. run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
         ));
@@ -1824,6 +1878,23 @@ impl Studio {
             None,
             PreviewSoundHint { loop_kind: Some(true), bpm: None },
         );
+    }
+
+    /// Space on a selected built-in preset (including while the project is
+    /// playing) toggles its cue preview. The cue stream is independent of the
+    /// transport, so playback never stops to audition a preset.
+    fn toggle_native_preview(&mut self, kind: daw_engine::NativeKind, preset: usize) -> bool {
+        let Some(preset_ref) = kind.presets().get(preset) else { return false };
+        let id = native_preset_id(kind.bank(), preset_ref.name);
+        if self.factory.previewer.is_active()
+            && self.factory.previewer.track().is_some_and(|track| track.id == id)
+        {
+            self.factory.previewer.stop();
+            self.status = "preview stopped".into();
+        } else {
+            self.start_native_preview(kind, preset);
+        }
+        true
     }
 
     /// The compact cue transport and waveform beneath the factory detail box
@@ -3938,5 +4009,117 @@ mod factory_tests {
         assert!(labels.iter().any(|label| label == "120 bpm"), "{labels:?}");
         assert!(labels.iter().any(|label| label == "Test Loop"), "{labels:?}");
         assert!(segments >= peaks.len(), "waveform bars are drawn from the peaks: {segments}");
+    }
+
+    fn run_production_stems_job(studio: &mut Studio, destination: &Path) -> Vec<Vec<u8>> {
+        let stage = destination.join(".stage");
+        fs::create_dir_all(&stage).unwrap();
+        studio.export_job = Some(ArrangementExportJob {
+            options: ExportOptions {
+                content: ExportContent::Stems,
+                ..ExportOptions::default()
+            },
+            project: studio.project.clone(),
+            rate: 48_000,
+            project_path: None,
+            start: 0,
+            end: 4_000,
+            outputs: [1, 2]
+                .into_iter()
+                .map(|id| ExportOutput {
+                    channel: Some(id),
+                    name: format!("stem-{id}.wav"),
+                })
+                .collect(),
+            rendered: Vec::new(),
+            completed: Vec::new(),
+            stage,
+            destination: destination.to_path_buf(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            result: None,
+        });
+        studio.poll_arrangement_export();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while studio.export_job.is_some() {
+            assert!(std::time::Instant::now() < deadline, "stems export timed out");
+            studio.poll_arrangement_export();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        (1..=2)
+            .map(|id| fs::read(destination.join(format!("stem-{id}.wav"))).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn production_per_channel_stems_are_isolated_from_an_active_cue() {
+        let dir = preview_dir("production-stems-cue");
+        let wav = dir.join("fixture.wav");
+        write_export_wav(
+            &wav,
+            48_000,
+            None,
+            DitherMode::Truncation,
+            std::iter::once(Ok(vec![0.25; 9_600])),
+        )
+        .unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("stems cue proof", Tempo::from_bpm(120.0).unwrap());
+        for track_id in [1, 2] {
+            let mut track = Track::new(track_id, format!("Track {track_id}"), TrackKind::Audio);
+            track.clips.push(printed_clip(track_id + 10, wav.clone(), 0, PPQ * 2));
+            studio.project.tracks.push(track);
+        }
+        let before_project = studio.project.clone();
+        let baseline_dir = dir.join("baseline");
+        let cue_dir = dir.join("with-cue");
+        fs::create_dir_all(&baseline_dir).unwrap();
+        fs::create_dir_all(&cue_dir).unwrap();
+        let baseline = run_production_stems_job(&mut studio, &baseline_dir);
+        assert!(baseline.iter().any(|bytes| bytes.iter().any(|&byte| byte != 0)));
+
+        // A loud cue tone on the dedicated preview output while the production
+        // per-channel stem job renders and publishes each requested stem.
+        let cue_frames: Arc<[StereoFrame]> = (0..48_000)
+            .map(|index| {
+                let sample = (std::f32::consts::TAU * 1_000.0 * index as f32 / 48_000.0).sin() * 0.5;
+                StereoFrame { left: sample, right: sample }
+            })
+            .collect::<Vec<_>>()
+            .into();
+        studio.factory.volume = 0.7;
+        studio.factory.previewer.set_volume(0.7);
+        studio.factory.previewer.track = Some(PreviewTrack {
+            id: "cue:stem-proof".into(),
+            name: "cue proof tone".into(),
+            path: wav.clone(),
+            hint: PreviewSoundHint::default(),
+        });
+        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
+            frames: Some(Arc::clone(&cue_frames)),
+            position: 0,
+            playing: true,
+        };
+        let mut cue_block = vec![0.0_f32; 512 * 2];
+        studio.factory.previewer.shared.render(&mut cue_block, 2);
+        let cue_peak = cue_block.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        assert!(cue_peak > 0.2, "the cue output is active: {cue_peak}");
+
+        studio.export_summary = None;
+        studio.error = None;
+        let with_cue = run_production_stems_job(&mut studio, &cue_dir);
+        assert_eq!(baseline, with_cue, "per-channel stems must be bit-identical with an active cue");
+        assert_eq!(studio.project, before_project, "rendering stems with a cue never edits the project");
+        assert!(studio.factory.previewer.is_playing(), "the cue stays active through stem export");
+        assert!(
+            studio
+                .export_summary
+                .as_ref()
+                .is_some_and(|summary| summary.len() == 2),
+            "both production stems were published"
+        );
+        let _ = fs::remove_dir_all(dir);
     }
 }

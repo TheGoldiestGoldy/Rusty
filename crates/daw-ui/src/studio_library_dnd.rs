@@ -3,6 +3,270 @@
 // strips. A single click only selects a Library row (samples also audition);
 // insertion/import happens when the row is dropped on a valid target.
 
+use std::sync::{
+    Condvar as PadCondvar, Mutex as PadMutex,
+    atomic::{AtomicBool as PadAtomicBool, AtomicU64 as PadAtomicU64},
+};
+
+/// One pending pad-sample load resolved and committed only after decode.
+struct PadLoadJob {
+    sample: SampleRef,
+    rate: u32,
+    cancel: Arc<PadAtomicBool>,
+    result: std::sync::mpsc::Sender<Result<NativeSample, String>>,
+}
+
+#[derive(Default)]
+struct PadLoadQueueState {
+    pending: Option<PadLoadJob>,
+    current: Option<Arc<PadAtomicBool>>,
+    shutdown: bool,
+}
+
+/// At most one running pad decode and one latest pending request. Replacing a
+/// request cancels both so rapid clicks never accumulate decoders or stale
+/// completed buffers.
+struct PadLoadQueue {
+    state: PadMutex<PadLoadQueueState>,
+    ready: PadCondvar,
+}
+
+impl PadLoadQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: PadMutex::new(PadLoadQueueState::default()),
+            ready: PadCondvar::new(),
+        })
+    }
+
+    fn submit(&self, job: PadLoadJob) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+        state.pending = Some(job);
+        self.ready.notify_one();
+    }
+
+    fn cancel_all(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+        self.ready.notify_all();
+    }
+
+    fn next_job(&self) -> Option<PadLoadJob> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.shutdown {
+                return None;
+            }
+            if let Some(job) = state.pending.take() {
+                if job.cancel.load(Ordering::Acquire) {
+                    continue;
+                }
+                state.current = Some(Arc::clone(&job.cancel));
+                return Some(job);
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn finish_current(&self, cancel: &Arc<PadAtomicBool>) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            state.current = None;
+        }
+    }
+}
+
+#[derive(Default)]
+struct PadLoadWorkerStats {
+    started: PadAtomicU64,
+    finished: PadAtomicU64,
+    cancelled: PadAtomicU64,
+    active: PadAtomicU64,
+    max_active: PadAtomicU64,
+    exited: PadAtomicU64,
+}
+
+struct PadLoadWorker {
+    queue: Arc<PadLoadQueue>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PadLoadWorker {
+    fn spawn() -> std::io::Result<Self> {
+        Self::spawn_with(execute_pad_load_job).map(|(worker, _stats)| worker)
+    }
+
+    fn spawn_with(
+        run: impl Fn(&PadLoadJob) + Send + 'static,
+    ) -> std::io::Result<(Self, Arc<PadLoadWorkerStats>)> {
+        let queue = PadLoadQueue::new();
+        let stats = Arc::new(PadLoadWorkerStats::default());
+        let thread_queue = Arc::clone(&queue);
+        let thread_stats = Arc::clone(&stats);
+        let handle = std::thread::Builder::new()
+            .name("rusty-pad-load".into())
+            .spawn(move || pad_load_worker_loop(&thread_queue, &thread_stats, run))?;
+        Ok((
+            Self {
+                queue,
+                handle: Some(handle),
+            },
+            stats,
+        ))
+    }
+}
+
+impl Drop for PadLoadWorker {
+    fn drop(&mut self) {
+        // Same nonblocking teardown as the audition worker: cancel queued and
+        // running work, wake the thread and detach it. A decode blocked in
+        // file I/O cannot hang window close or project replacement.
+        self.queue.shutdown();
+        if let Some(handle) = self.handle.take() {
+            drop(handle);
+        }
+    }
+}
+
+fn pad_load_worker_loop(
+    queue: &PadLoadQueue,
+    stats: &PadLoadWorkerStats,
+    run: impl Fn(&PadLoadJob),
+) {
+    while let Some(job) = queue.next_job() {
+        if job.cancel.load(Ordering::Acquire) {
+            stats.cancelled.fetch_add(1, Ordering::AcqRel);
+            queue.finish_current(&job.cancel);
+            continue;
+        }
+        stats.started.fetch_add(1, Ordering::AcqRel);
+        let active = stats.active.fetch_add(1, Ordering::AcqRel) + 1;
+        stats.max_active.fetch_max(active, Ordering::AcqRel);
+        run(&job);
+        stats.active.fetch_sub(1, Ordering::AcqRel);
+        if job.cancel.load(Ordering::Acquire) {
+            stats.cancelled.fetch_add(1, Ordering::AcqRel);
+        } else {
+            stats.finished.fetch_add(1, Ordering::AcqRel);
+        }
+        queue.finish_current(&job.cancel);
+    }
+    stats.exited.fetch_add(1, Ordering::AcqRel);
+}
+
+fn execute_pad_load_job(job: &PadLoadJob) {
+    execute_pad_load_job_with(job, load_native_sample);
+}
+
+fn execute_pad_load_job_with(
+    job: &PadLoadJob,
+    load: impl FnOnce(&SampleRef, u32) -> Result<NativeSample, String>,
+) {
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let result = load(&job.sample, job.rate);
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let _ = job.result.send(result);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PadSwapTargetState {
+    track: u64,
+    bank: daw_core::drum_rack::DrumBank,
+    pad: usize,
+    instrument_uid: u64,
+    expected_previous: Option<SampleRef>,
+}
+
+struct PadLoadPending {
+    target: PadSwapTargetState,
+    sample: SampleRef,
+    select_pad: bool,
+    generation: u64,
+    rate: u32,
+    receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
+}
+
+#[derive(Default)]
+struct PadLoadManager {
+    worker: Option<PadLoadWorker>,
+    pending: Option<PadLoadPending>,
+}
+
+impl PadLoadManager {
+    fn ensure_worker(&mut self) -> Result<(), String> {
+        if self.worker.is_none() {
+            self.worker = Some(PadLoadWorker::spawn().map_err(|error| format!("sample loader: {error}"))?);
+        }
+        Ok(())
+    }
+
+    fn cancel_pending(&mut self) {
+        if let Some(worker) = &self.worker {
+            worker.queue.cancel_all();
+        }
+        self.pending = None;
+    }
+
+    fn submit(&mut self, job: PadLoadJob, pending: PadLoadPending) -> Result<(), String> {
+        self.ensure_worker()?;
+        if let Some(worker) = &self.worker {
+            worker.queue.submit(job);
+        }
+        self.pending = Some(pending);
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PadSwapOutcome {
+    Rejected,
+    Applied,
+    Pending,
+}
+
+fn is_supported_audio_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "wav" | "wave" | "flac" | "mp3" | "mp1" | "mp2" | "ogg" | "ogv" | "oga"
+                    | "ogx" | "ogm" | "spx" | "opus" | "aif" | "aiff" | "aifc" | "caf"
+                    | "mp4" | "m4a" | "m4p" | "m4b" | "m4r" | "m4v" | "mov" | "webm" | "mkv"
+            )
+        })
+}
+
 /// Something dragged out of the Library.
 #[derive(Clone, Debug, PartialEq)]
 enum LibraryItem {
@@ -174,6 +438,10 @@ impl Studio {
             self.status = "hot-swap targets a midi track or drum pad".into();
             return;
         }
+        if Self::instrument_rack(track).is_some() {
+            self.status = "select a chain inside the instrument rack to change its device".into();
+            return;
+        }
         let is_drum = track
             .instrument
             .as_ref()
@@ -203,14 +471,26 @@ impl Studio {
         match target {
             HotSwapTarget::Pad { track, bank, pad } => {
                 let Some(sample) = library_item_sample_ref(item) else { return false; };
-                if self.swap_drum_pad_sample(track, bank, pad, sample) {
-                    self.status = format!(
-                        "hot-swapped pad {:02} · undo restores the previous sample",
-                        pad + 1
-                    );
-                } else if !self.project.tracks.iter().any(|candidate| candidate.id == track) {
-                    self.library.hot_swap = None;
-                    self.status = "hot-swap target is gone; swap off".into();
+                let name = sample.label();
+                match self.request_pad_sample_swap(track, bank, pad, sample, false) {
+                    PadSwapOutcome::Applied => {
+                        self.status = format!(
+                            "hot-swapped pad {:02} · undo restores the previous sample",
+                            pad + 1
+                        );
+                    }
+                    PadSwapOutcome::Pending => {
+                        self.status = format!(
+                            "pad {:02}: loading {name} · current sound stays until ready",
+                            pad + 1
+                        );
+                    }
+                    PadSwapOutcome::Rejected => {
+                        if !self.project.tracks.iter().any(|candidate| candidate.id == track) {
+                            self.library.hot_swap = None;
+                            self.status = "hot-swap target is gone; swap off".into();
+                        }
+                    }
                 }
                 true
             }
@@ -226,52 +506,108 @@ impl Studio {
                 if !compatible {
                     return false;
                 }
-                let is_midi = self.project.tracks.iter().any(|candidate| {
-                    candidate.id == track && candidate.kind == TrackKind::Midi
-                });
-                if !is_midi {
+                let Some(track_state) = self.project.tracks.iter().find(|candidate| candidate.id == track) else {
                     self.library.hot_swap = None;
                     self.status = "hot-swap target is gone; swap off".into();
+                    return true;
+                };
+                if track_state.kind != TrackKind::Midi {
+                    self.library.hot_swap = None;
+                    self.status = "hot-swap target is gone; swap off".into();
+                    return true;
+                }
+                if Self::instrument_rack(track_state).is_some() {
+                    // A flat-instrument loader refuses rack tracks; reject the
+                    // whole attempt here before touching selection, devices or
+                    // the project, including factory kits and presets.
+                    self.status = "select a chain inside the instrument rack to change its device".into();
                     return true;
                 }
                 if self.recorder.is_some() || self.midi_take.is_some() {
                     self.status = "finish the take before swapping instruments".into();
                     return true;
                 }
+                let assigned_bank = if let LibraryItem::Instrument(_) = item {
+                    let Some(bank) = self.default_bank_name() else {
+                        self.error = Some("install a soundfont bank before assigning a preset.".into());
+                        self.status = "install a soundfont bank before assigning a preset".into();
+                        return true;
+                    };
+                    Some(bank)
+                } else {
+                    None
+                };
+                let factory_kit = if let LibraryItem::FactoryKit(pack, index) = item {
+                    let kit = self
+                        .factory
+                        .library
+                        .as_ref()
+                        .and_then(|library| library.pack(pack))
+                        .and_then(|pack| pack.manifest.kits.get(*index))
+                        .cloned();
+                    if kit.is_none() {
+                        return true;
+                    }
+                    kit
+                } else {
+                    None
+                };
+                if let LibraryItem::Native(bank) = item
+                    && daw_core::native_device(bank).is_none()
+                    && daw_engine::NativeKind::from_bank(bank).is_none()
+                {
+                    return true;
+                }
                 let prior = self.selected_track;
+                let before_instrument = self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|candidate| candidate.id == track)
+                    .and_then(|candidate| candidate.instrument.clone());
                 self.selected_track = Some(track);
                 let applied = match item {
                     LibraryItem::Instrument(preset) => {
                         self.assign_preset_to_selected_or_new(*preset);
-                        true
+                        assigned_bank.is_some_and(|bank| {
+                            self.project
+                                .tracks
+                                .iter()
+                                .find(|candidate| candidate.id == track)
+                                .and_then(|candidate| candidate.instrument.as_ref())
+                                .is_some_and(|instrument| instrument.bank == bank)
+                        })
                     }
                     LibraryItem::Device(kind, preset) => {
                         self.assign_native_device(*kind, *preset);
-                        true
+                        self.project
+                            .tracks
+                            .iter()
+                            .find(|candidate| candidate.id == track)
+                            .and_then(|candidate| candidate.instrument.as_ref())
+                            .is_some_and(|instrument| instrument.bank == kind.bank())
                     }
                     LibraryItem::Native(bank) => {
                         self.load_native_device(Some(track), bank);
-                        true
+                        self.project
+                            .tracks
+                            .iter()
+                            .find(|candidate| candidate.id == track)
+                            .and_then(|candidate| candidate.instrument.as_ref())
+                            != before_instrument.as_ref()
                     }
                     LibraryItem::FactoryInstrument(pack, sfz, name) => {
                         self.load_factory_instrument(Some(track), pack, sfz, name);
-                        true
+                        self.project
+                            .tracks
+                            .iter()
+                            .find(|candidate| candidate.id == track)
+                            .and_then(|candidate| candidate.instrument.as_ref())
+                            != before_instrument.as_ref()
                     }
-                    LibraryItem::FactoryKit(pack, index) => {
-                        let kit = self
-                            .factory
-                            .library
-                            .as_ref()
-                            .and_then(|library| library.pack(pack))
-                            .and_then(|pack| pack.manifest.kits.get(*index))
-                            .cloned();
-                        if let Some(kit) = kit {
-                            self.load_factory_kit(Some(track), pack, &kit);
-                            true
-                        } else {
-                            false
-                        }
-                    }
+                    LibraryItem::FactoryKit(pack, _) => factory_kit.as_ref().is_some_and(|kit| {
+                        self.load_factory_kit(Some(track), pack, kit)
+                    }),
                     _ => false,
                 };
                 if !applied {
@@ -286,65 +622,255 @@ impl Studio {
         }
     }
 
-    /// Replace one DRUM RACK pad's sample in place as a single project edit.
-    /// Used by hot-swap clicks, focused Enter and OS file drops onto a pad.
-    fn swap_drum_pad_sample(
-        &mut self,
+    /// Current flat DRUM RACK target for one pad, or None when the track is
+    /// missing, not a flat drum rack, rack-backed, or the pad note is invalid.
+    fn pad_swap_target_state(
+        &self,
         track_id: u64,
         bank: daw_core::drum_rack::DrumBank,
         pad: usize,
+    ) -> Option<PadSwapTargetState> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        if track.kind != TrackKind::Midi || Self::instrument_rack(track).is_some() {
+            return None;
+        }
+        let instrument = track.instrument.as_ref()?;
+        if instrument.bank != DRUM_RACK_BANK || bank.note(pad).is_none() || pad >= DRUM_PADS {
+            return None;
+        }
+        let expected_previous = instrument
+            .drum_rack
+            .as_ref()
+            .and_then(|rack| rack.pads.get(pad))
+            .and_then(|pad| pad.sample.clone());
+        Some(PadSwapTargetState {
+            track: track_id,
+            bank,
+            pad,
+            instrument_uid: instrument.uid,
+            expected_previous,
+        })
+    }
+
+    /// Keep only native sample buffers the current project references, so
+    /// swapped-out or superseded hot-swap buffers are freed promptly.
+    fn prune_native_sample_cache(&mut self) {
+        let referenced: HashSet<SampleRef> = project_native_samples(&self.project).into_iter().collect();
+        self.native_samples.slots.retain(|sample, _| referenced.contains(sample));
+    }
+
+    /// Apply a validated pad swap as one project edit and refresh the live
+    /// params. The decoded sample is inserted before this is called.
+    fn apply_pad_sample_swap(
+        &mut self,
+        target: &PadSwapTargetState,
         sample: SampleRef,
+        select_pad: bool,
     ) -> bool {
-        if self.recorder.is_some() || self.midi_take.is_some() {
-            self.status = "finish the take before changing pad samples".into();
+        if self.pad_swap_target_state(target.track, target.bank, target.pad).as_ref() != Some(target) {
             return false;
         }
-        let valid = self
-            .project
-            .tracks
-            .iter()
-            .find(|track| track.id == track_id)
-            .is_some_and(|track| {
-                track.kind == TrackKind::Midi
-                    && track
-                        .instrument
-                        .as_ref()
-                        .is_some_and(|instrument| instrument.bank == DRUM_RACK_BANK)
-            });
-        if !valid || bank.note(pad).is_none() {
-            self.status = "hot-swap needs a drum rack pad".into();
-            return false;
-        }
-        self.native_samples.retry_failed();
-        self.native_samples.request(&sample);
         let updated = {
             let Some(instrument) = self
                 .project
-                .track_mut(track_id)
+                .track_mut(target.track)
                 .and_then(|track| track.instrument.as_mut())
             else {
                 return false;
             };
+            if instrument.uid != target.instrument_uid || instrument.bank != DRUM_RACK_BANK {
+                return false;
+            }
             let uid = instrument.uid;
             let rack = instrument.drum_rack.get_or_insert_with(DrumRackState::default);
-            let Some(slot) = rack.pad_mut(bank, pad) else { return false; };
+            let Some(slot) = rack.pad_mut(target.bank, target.pad) else { return false; };
             slot.sample = Some(sample);
             slot.layers = None;
             slot.region = None;
             slot.fade_in_ms = 0;
             slot.fade_out_ms = 0;
             slot.reversed = false;
-            if bank == daw_core::drum_rack::DrumBank::A {
+            if target.bank == daw_core::drum_rack::DrumBank::A {
                 rack.kit = None;
             }
             (uid, daw_engine::DrumRackParams::from_state(rack))
         };
-        if let Some(handle) = self.drum_rack_handles.get(&(track_id, updated.0)) {
+        if let Some(handle) = self.drum_rack_handles.get(&(target.track, updated.0)) {
             handle.set_params(updated.1);
         }
         self.dirty = true;
         self.soundfont_rebuild_pending = true;
+        if select_pad {
+            self.drum_ui.selected_pad = target.pad;
+        }
         true
+    }
+
+    /// Request a DRUM RACK pad sample change. Missing/unsupported files and
+    /// rack-backed tracks are rejected before mutation; a new source is
+    /// decoded on the single bounded worker while the old pad keeps sounding,
+    /// and only a still-current successful decode commits the edit.
+    fn request_pad_sample_swap(
+        &mut self,
+        track_id: u64,
+        bank: daw_core::drum_rack::DrumBank,
+        pad: usize,
+        sample: SampleRef,
+        select_pad: bool,
+    ) -> PadSwapOutcome {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "finish the take before changing pad samples".into();
+            return PadSwapOutcome::Rejected;
+        }
+        let Some(target) = self.pad_swap_target_state(track_id, bank, pad) else {
+            let rack_backed = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .is_some_and(|track| Self::instrument_rack(track).is_some());
+            self.status = if rack_backed {
+                "select a chain inside the instrument rack to change its device".into()
+            } else {
+                "hot-swap needs a drum rack pad".into()
+            };
+            return PadSwapOutcome::Rejected;
+        };
+        if let SampleRef::File { path } = &sample {
+            if !path.is_file() {
+                self.status = format!("pad unchanged: file missing: {}", path.display());
+                return PadSwapOutcome::Rejected;
+            }
+            if !is_supported_audio_path(path) {
+                self.status = format!("pad unchanged: unsupported audio file: {}", path.display());
+                return PadSwapOutcome::Rejected;
+            }
+        }
+        let generation = self.factory.previewer.clear_generation;
+        if self.library.pad_load.pending.as_ref().is_some_and(|pending| {
+            pending.generation == generation
+                && pending.rate == self.sample_rate
+                && pending.target == target
+                && pending.sample == sample
+        }) {
+            return PadSwapOutcome::Pending;
+        }
+        self.library.pad_load.cancel_pending();
+        self.native_samples.set_rate(self.sample_rate);
+        if self.native_samples.ready(&sample).is_some() {
+            if self.apply_pad_sample_swap(&target, sample, select_pad) {
+                self.prune_native_sample_cache();
+                return PadSwapOutcome::Applied;
+            }
+            self.status = "pad unchanged: target changed before the swap applied".into();
+            return PadSwapOutcome::Rejected;
+        }
+        let cancel = Arc::new(PadAtomicBool::new(false));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let job = PadLoadJob {
+            sample: sample.clone(),
+            rate: self.sample_rate,
+            cancel,
+            result: sender,
+        };
+        let pending = PadLoadPending {
+            target,
+            sample,
+            select_pad,
+            generation,
+            rate: self.sample_rate,
+            receiver,
+        };
+        if let Err(error) = self.library.pad_load.submit(job, pending) {
+            self.status = format!("pad unchanged: {error}");
+            return PadSwapOutcome::Rejected;
+        }
+        self.prune_native_sample_cache();
+        PadSwapOutcome::Pending
+    }
+
+    fn finish_pad_swap(&mut self, pending: PadLoadPending, decoded: NativeSample) {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            self.status = "pad unchanged: finish the take before changing pad samples".into();
+            self.prune_native_sample_cache();
+            return;
+        }
+        if pending.rate != self.sample_rate
+            || pending.generation != self.factory.previewer.clear_generation
+            || self.pad_swap_target_state(pending.target.track, pending.target.bank, pending.target.pad)
+                .as_ref()
+                != Some(&pending.target)
+        {
+            self.status = "pad unchanged: target changed while loading".into();
+            self.prune_native_sample_cache();
+            return;
+        }
+        self.native_samples.set_rate(self.sample_rate);
+        self.native_samples.slots.insert(
+            pending.sample.clone(),
+            NativeSampleSlot::Ready(decoded),
+        );
+        if !self.apply_pad_sample_swap(
+            &pending.target,
+            pending.sample.clone(),
+            pending.select_pad,
+        ) {
+            self.status = "pad unchanged: target changed before the swap applied".into();
+            self.prune_native_sample_cache();
+            return;
+        }
+        self.status = if pending.select_pad {
+            format!(
+                "pad {:02} now plays {} · undo restores the previous sample",
+                pending.target.pad + 1,
+                pending.sample.label()
+            )
+        } else {
+            format!(
+                "hot-swapped pad {:02} · undo restores the previous sample",
+                pending.target.pad + 1
+            )
+        };
+        self.prune_native_sample_cache();
+    }
+
+    /// Called once per frame from `poll_factory`: resolve the one current pad
+    /// load, discard stale results after project replacement, and prune old
+    /// buffers. Decoding never runs on the UI or audio thread.
+    fn poll_pad_swap(&mut self, ctx: &egui::Context) {
+        let stale = self.library.pad_load.pending.as_ref().is_some_and(|pending| {
+            pending.generation != self.factory.previewer.clear_generation
+                || pending.rate != self.sample_rate
+        });
+        if stale {
+            self.library.pad_load.cancel_pending();
+            self.prune_native_sample_cache();
+            return;
+        }
+        let received = self.library.pad_load.pending.as_ref().map(|pending| {
+            pending.receiver.try_recv()
+        });
+        match received {
+            Some(Ok(result)) => {
+                let pending = self.library.pad_load.pending.take().expect("checked above");
+                match result {
+                    Ok(decoded) => self.finish_pad_swap(pending, decoded),
+                    Err(error) => {
+                        self.status = format!("pad unchanged: {error}");
+                        self.prune_native_sample_cache();
+                    }
+                }
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                self.library.pad_load.pending = None;
+                self.status = "pad unchanged: sample loader stopped".into();
+                self.prune_native_sample_cache();
+            }
+            None => {}
+        }
     }
 
     /// Enter in the focused Library: load the selected item to the chosen
@@ -369,11 +895,21 @@ impl Studio {
                     } else {
                         daw_core::drum_rack::DrumBank::A
                     };
-                    if self.swap_drum_pad_sample(track, bank, pad, sample) {
-                        self.status = format!(
-                            "loaded into pad {:02} · undo restores the previous sample",
-                            pad + 1
-                        );
+                    let name = sample.label();
+                    match self.request_pad_sample_swap(track, bank, pad, sample, false) {
+                        PadSwapOutcome::Applied => {
+                            self.status = format!(
+                                "loaded into pad {:02} · undo restores the previous sample",
+                                pad + 1
+                            );
+                        }
+                        PadSwapOutcome::Pending => {
+                            self.status = format!(
+                                "pad {:02}: loading {name} · current sound stays until ready",
+                                pad + 1
+                            );
+                        }
+                        PadSwapOutcome::Rejected => {}
                     }
                     return;
                 }
@@ -438,12 +974,26 @@ impl Studio {
                     .unwrap_or_default()
                     .to_string_lossy()
                     .into_owned();
-                if self.swap_drum_pad_sample(track, bank, pad, SampleRef::File { path: path.clone() }) {
-                    self.drum_ui.selected_pad = pad;
-                    self.status = format!(
-                        "pad {:02} now plays {name} · undo restores the previous sample",
-                        pad + 1
-                    );
+                match self.request_pad_sample_swap(
+                    track,
+                    bank,
+                    pad,
+                    SampleRef::File { path: path.clone() },
+                    true,
+                ) {
+                    PadSwapOutcome::Applied => {
+                        self.status = format!(
+                            "pad {:02} now plays {name} · undo restores the previous sample",
+                            pad + 1
+                        );
+                    }
+                    PadSwapOutcome::Pending => {
+                        self.status = format!(
+                            "pad {:02}: loading {name} · current sound stays until ready",
+                            pad + 1
+                        );
+                    }
+                    PadSwapOutcome::Rejected => {}
                 }
                 continue;
             }
@@ -482,6 +1032,21 @@ impl Studio {
                 }
                 _ => "drop effects onto a track, the fx chain or a mixer strip".into(),
             };
+            return;
+        }
+        let rack_refused = track.is_some_and(|track| {
+            Self::instrument_rack(track).is_some()
+                && matches!(
+                    &item,
+                    LibraryItem::Instrument(_)
+                        | LibraryItem::Native(_)
+                        | LibraryItem::Device(..)
+                        | LibraryItem::FactoryInstrument(..)
+                        | LibraryItem::FactoryKit(..)
+                )
+        });
+        if rack_refused {
+            self.status = "select a chain inside the instrument rack to change its device".into();
             return;
         }
         if let Some(id) = target {
@@ -605,19 +1170,20 @@ mod library_dnd_tests {
 
     #[test]
     fn hot_swap_on_a_pad_is_one_undo_step_and_undo_restores_the_previous_sample() {
+        let ctx = eg_test_context();
         let (mut studio, track, dir) = drum_rack_studio("pad-swap");
         let before = studio.project.clone();
         let new_sample = dir.join("new-kick.wav");
+        write_test_wav(&new_sample, 2_400, 48_000);
         studio.library.hot_swap = Some(HotSwapTarget::Pad {
             track,
             bank: daw_core::drum_rack::DrumBank::A,
             pad: 3,
         });
         assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_sample.clone())));
-        assert_eq!(
-            pad_sample(&studio, track, 3),
-            Some(SampleRef::File { path: new_sample.clone() })
-        );
+        pump_pad_swap(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(SampleRef::File { path: new_sample.clone() })
+        });
         assert_eq!(pad_sample(&studio, track, 5), Some(SampleRef::File { path: dir.join("old-hit.wav") }));
         assert!(studio.soundfont_rebuild_pending);
         observe_swap(&mut studio);
@@ -697,12 +1263,16 @@ mod library_dnd_tests {
 
     #[test]
     fn enter_activates_a_library_sample_into_the_selected_drum_pad() {
+        let ctx = eg_test_context();
         let (mut studio, track, dir) = drum_rack_studio("enter-pad");
         let before = studio.project.clone();
         studio.drum_ui.selected_pad = 5;
         let path = dir.join("via-enter.wav");
+        write_test_wav(&path, 2_400, 48_000);
         studio.activate_library_item(LibraryItem::Sample(path.clone()));
-        assert_eq!(pad_sample(&studio, track, 5), Some(SampleRef::File { path }));
+        pump_pad_swap(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 5) == Some(SampleRef::File { path: path.clone() })
+        });
         assert_eq!(pad_sample(&studio, track, 3), Some(SampleRef::File { path: dir.join("old-kick.wav") }));
         observe_swap(&mut studio);
         assert_eq!(studio.history.undo_len(), 1);
@@ -716,6 +1286,7 @@ mod library_dnd_tests {
         let ctx = eg_test_context();
         let (mut studio, track, dir) = drum_rack_studio("keyboard");
         let path = dir.join("arrow-load.wav");
+        write_test_wav(&path, 2_400, 48_000);
         studio.library.visible = vec![
             ("fx:EQ3".into(), LibraryItem::Effect(BuiltinEffectKind::Eq3)),
             (format!("sample:{}", path.display()), LibraryItem::Sample(path.clone())),
@@ -758,6 +1329,9 @@ mod library_dnd_tests {
         assert_eq!(studio.library_selected.as_deref(), Some("fx:EQ3"));
         press(&mut studio, egui::Key::ArrowDown, true);
         press(&mut studio, egui::Key::Enter, true);
+        pump_pad_swap(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(SampleRef::File { path: path.clone() })
+        });
         assert_eq!(
             pad_sample(&studio, track, 3),
             Some(SampleRef::File { path: path.clone() }),
@@ -858,6 +1432,9 @@ mod library_dnd_tests {
             events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
+        pump_pad_swap(&mut studio, &ctx, |studio| {
+            pad_sample(studio, drum_track, 2) == Some(SampleRef::File { path: wav.clone() })
+        });
         assert_eq!(
             pad_sample(&studio, drum_track, 2),
             Some(SampleRef::File { path: wav.clone() }),
@@ -1000,5 +1577,321 @@ mod library_dnd_tests {
             pressed: false, modifiers: Default::default() }], &mut delivered);
         frame(vec![], &mut delivered);
         assert_eq!(delivered, vec![LibraryItem::Effect(BuiltinEffectKind::Eq3)]);
+    }
+
+    fn pump_pad_swap(studio: &mut Studio, ctx: &egui::Context, done: impl Fn(&Studio) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.poll_native_samples(ctx);
+            studio.poll_factory(ctx);
+            if done(studio) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "pad load never settled; status {}", studio.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn rack_backed_studio(tag: &str) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new(tag, Tempo::from_bpm(120.0).unwrap());
+        studio.project.tracks.push(Track::new(1, "RACK", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.create_channel_instrument_rack(1).unwrap();
+        studio.dirty = false;
+        studio.soundfont_rebuild_pending = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio
+    }
+
+    #[test]
+    fn rack_backed_hot_swap_is_refused_before_any_project_or_ui_mutation() {
+        let kit = daw_core::content::KitDef {
+            name: "Refused Kit".into(),
+            pads: vec![],
+            mapping: String::new(),
+            preview_role: String::new(),
+        };
+        let pack = InstalledPack {
+            dir: PathBuf::from("/fixture/pack"),
+            manifest: daw_core::content::PackManifest {
+                id: "fixture".into(),
+                name: "Fixture".into(),
+                kits: vec![kit.clone()],
+                ..Default::default()
+            },
+            assets: vec![],
+        };
+        let mut studio = rack_backed_studio("rack-swap");
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: PathBuf::from("/fixture"),
+            packs: vec![pack],
+            errors: vec![],
+        }));
+        let before = studio.project.clone();
+        let selected_before = studio.selected_track;
+        let devices_before = studio.show_devices;
+        let dirty_before = studio.dirty;
+        let rebuild_before = studio.soundfont_rebuild_pending;
+        let hot_swap = Some(HotSwapTarget::Instrument { track: 1 });
+        studio.library.hot_swap = hot_swap;
+        let items = [
+            LibraryItem::Instrument(PRESETS[0]),
+            LibraryItem::Device(daw_engine::NativeKind::Poly, 0),
+            LibraryItem::Native(DRUM_RACK_BANK),
+            LibraryItem::FactoryInstrument("fixture".into(), "piano.sfz".into(), "Piano".into()),
+            LibraryItem::FactoryKit("fixture".into(), 0),
+        ];
+        for item in &items {
+            assert!(studio.apply_hot_swap_item(item), "compatible row belongs to the armed target");
+            assert_eq!(studio.project, before, "{} must not edit the project", item.label());
+            assert_eq!(studio.selected_track, selected_before, "{} must not change selection", item.label());
+            assert_eq!(studio.show_devices, devices_before, "{} must not open devices", item.label());
+            assert_eq!(studio.dirty, dirty_before, "{} must not mark dirty", item.label());
+            assert_eq!(
+                studio.soundfont_rebuild_pending, rebuild_before,
+                "{} must not queue a rebuild", item.label()
+            );
+            assert_eq!(studio.library.hot_swap, hot_swap, "{} keeps the target unchanged", item.label());
+            assert!(
+                !studio.status.contains("hot-swapped"),
+                "{} must not report success: {}",
+                item.label(),
+                studio.status
+            );
+        }
+        studio.apply_library_drop(Some(1), LibraryItem::FactoryKit("fixture".into(), 0));
+        assert_eq!(studio.project, before, "a direct factory-kit drop must also be refused");
+        studio.library.hot_swap = None;
+        studio.selected_track = Some(1);
+        studio.toggle_hot_swap_target();
+        assert!(studio.library.hot_swap.is_none(), "a rack-backed track must not arm hot-swap");
+        assert!(!studio.status.contains("hot-swap on"), "{}", studio.status);
+    }
+
+    #[test]
+    fn invalid_os_pad_drops_keep_the_working_pad_and_project_unchanged() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!("rusty-460-invalid-drop-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.wav");
+        let corrupt = dir.join("corrupt.wav");
+        fs::write(&corrupt, b"this is not a wav file").unwrap();
+        let unsupported = dir.join("notes.txt");
+        fs::write(&unsupported, b"plain text").unwrap();
+        for path in [missing, corrupt, unsupported] {
+            let (mut studio, track, drum_dir) = drum_rack_studio("invalid-drop");
+            studio.detail = Detail::Channel;
+            studio.drum_ui.bank = daw_core::drum_rack::DrumBank::A;
+            studio.drum_ui.pad_rects[3] = Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.library.panel = Rect::from_min_size(Pos2::new(600.0, 0.0), Vec2::new(260.0, 600.0));
+            let before = studio.project.clone();
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::PointerMoved(Pos2::new(30.0, 20.0))],
+                ..Default::default()
+            }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
+            assert_eq!(studio.project, before, "invalid drop {} must preserve the pad immediately", path.display());
+            let deadline = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < deadline {
+                studio.poll_factory(&ctx);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(studio.project, before, "invalid drop {} must stay refused", path.display());
+            assert_eq!(
+                pad_sample(&studio, track, 3),
+                Some(SampleRef::File { path: drum_dir.join("old-kick.wav") }),
+                "the working pad stays in place for {}",
+                path.display()
+            );
+            assert!(!studio.soundfont_rebuild_pending, "no stale rebuild for {}", path.display());
+            assert!(!studio.dirty, "no dirty mark for {}", path.display());
+            assert!(studio.status.contains("pad unchanged"), "status: {}", studio.status);
+            let _ = fs::remove_dir_all(drum_dir);
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rapid_pad_hot_swaps_keep_the_old_pad_until_the_latest_load_is_ready() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("rapid-pad");
+        let old_wav = dir.join("old-kick.wav");
+        write_test_wav(&old_wav, 4_800, 48_000);
+        let old_ref = SampleRef::File { path: old_wav };
+        studio.native_samples.set_rate(48_000);
+        studio.native_samples.slots.insert(
+            old_ref.clone(),
+            NativeSampleSlot::Ready(NativeSample {
+                frames: vec![StereoFrame { left: 0.1, right: 0.1 }; 256].into(),
+                peaks: vec![0.1_f32].into(),
+            }),
+        );
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let mut latest = None;
+        for index in 0..24 {
+            let path = dir.join(format!("rapid-{index}.wav"));
+            write_test_wav(&path, 1_200, 48_000);
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(path.clone())));
+            latest = Some(path);
+        }
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(old_ref.clone()),
+            "the previous working sample stays on the pad while the latest request loads"
+        );
+        assert!(
+            studio.native_samples.slots.len() <= 2,
+            "rapid requests must not accumulate native cache entries: {}",
+            studio.native_samples.slots.len()
+        );
+        assert!(!studio.soundfont_rebuild_pending, "no rebuild before the current request succeeds");
+        let latest = SampleRef::File { path: latest.unwrap() };
+        pump_pad_swap(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(latest.clone())
+        });
+        assert!(studio.soundfont_rebuild_pending, "the committed swap asks for one rebuild");
+        assert!(
+            studio.native_samples.slots.len() <= project_native_samples(&studio.project).len(),
+            "settled cache keeps only referenced samples: {} > {}",
+            studio.native_samples.slots.len(),
+            project_native_samples(&studio.project).len()
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pad_load_queue_coalesces_rapid_requests_to_one_pending_job() {
+        let queue = PadLoadQueue::new();
+        let mut receivers = Vec::new();
+        let mut cancels = Vec::new();
+        for index in 0..=50 {
+            let cancel = Arc::new(PadAtomicBool::new(false));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            queue.submit(PadLoadJob {
+                sample: SampleRef::File { path: PathBuf::from(format!("rapid-pad-{index}.wav")) },
+                rate: 48_000,
+                cancel: Arc::clone(&cancel),
+                result: sender,
+            });
+            receivers.push(receiver);
+            cancels.push(cancel);
+        }
+        {
+            let state = queue.state.lock().unwrap();
+            assert_eq!(
+                state.pending.as_ref().map(|job| job.sample.clone()),
+                Some(SampleRef::File { path: PathBuf::from("rapid-pad-50.wav") })
+            );
+        }
+        for index in 0..50 {
+            assert!(cancels[index].load(Ordering::Acquire), "superseded pad request {index} cancelled");
+            assert!(
+                matches!(receivers[index].try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)),
+                "superseded pad request {index} sender dropped"
+            );
+        }
+        assert!(!cancels[50].load(Ordering::Acquire), "newest pad request stays live");
+        let job = queue.next_job().expect("latest request runs");
+        assert_eq!(job.sample, SampleRef::File { path: PathBuf::from("rapid-pad-50.wav") });
+        queue.cancel_all();
+        assert!(cancels[50].load(Ordering::Acquire), "cancelling pending work stops the running pad request");
+        queue.shutdown();
+        assert!(queue.next_job().is_none());
+    }
+
+    #[test]
+    fn pad_worker_teardown_does_not_wait_for_a_blocked_file_read() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (worker, stats) = PadLoadWorker::spawn_with(move |job| {
+            execute_pad_load_job_with(job, |_sample, _rate| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Ok(NativeSample {
+                    frames: Arc::from([]),
+                    peaks: Arc::from([]),
+                })
+            });
+        })
+        .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let cancel = Arc::new(PadAtomicBool::new(false));
+        worker.queue.submit(PadLoadJob {
+            sample: SampleRef::File { path: PathBuf::from("stalled-pad.wav") },
+            rate: 48_000,
+            cancel: Arc::clone(&cancel),
+            result: sender,
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the injected blocked read entered");
+        let started = std::time::Instant::now();
+        drop(worker);
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "pad worker teardown blocked: {elapsed:?}");
+        assert!(cancel.load(Ordering::Acquire), "running pad request cancelled on teardown");
+        assert_eq!(stats.active.load(Ordering::Acquire), 1, "the detached worker is still blocked");
+        assert_eq!(stats.exited.load(Ordering::Acquire), 0, "teardown must not join blocked I/O");
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while stats.exited.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(stats.exited.load(Ordering::Acquire), 1, "detached pad worker exits once the read returns");
+        assert_eq!(stats.cancelled.load(Ordering::Acquire), 1);
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn stale_pad_load_result_never_lands_in_a_replacement_project() {
+        let ctx = eg_test_context();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (worker, _stats) = PadLoadWorker::spawn_with(move |job| {
+            execute_pad_load_job_with(job, |sample, rate| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                load_native_sample(sample, rate)
+            });
+        })
+        .unwrap();
+        let (mut studio, track, dir) = drum_rack_studio("stale-pad-generation");
+        let new_sample = dir.join("stale-new.wav");
+        write_test_wav(&new_sample, 2_400, 48_000);
+        studio.library.pad_load.worker = Some(worker);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(new_sample)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the stale candidate decode started");
+        let replacement = studio.project.clone();
+        studio.install_project_at(Some(dir.join("replace.rusty")), replacement.clone(), HashMap::new(), Vec::new());
+        let rebuild_before = studio.soundfont_rebuild_pending;
+        release_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            studio.poll_factory(&ctx);
+            if studio.library.pad_load.pending.is_none() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "stale pad load did not settle");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(studio.project, replacement, "a stale decode must not edit the replacement project");
+        assert_eq!(studio.soundfont_rebuild_pending, rebuild_before, "no stale rebuild request");
+        assert!(studio.library.pad_load.pending.is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 }
