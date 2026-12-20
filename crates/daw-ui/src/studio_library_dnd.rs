@@ -284,6 +284,7 @@ struct PadLoadPending {
     accepted_epoch: u64,
     from_drop: bool,
     started: Arc<PadAtomicBool>,
+    pin_token: Option<PadPinToken>,
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
 }
 
@@ -342,9 +343,28 @@ struct ManagedLineage<S> {
 #[derive(Clone)]
 struct LineageEntry<S> {
     epoch: u64,
+    incarnation: u64,
     state: S,
     managed_commit: Option<ManagedLineage<S>>,
     pins: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PadPinToken {
+    key: PadLineageKey,
+    incarnation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AudioPinToken {
+    key: AudioLineageKey,
+    incarnation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SamplerPinToken {
+    key: SamplerLineageKey,
+    incarnation: u64,
 }
 
 const MAX_LINEAGE_TARGETS: usize = 32;
@@ -357,6 +377,7 @@ struct PadIntentRecord {
 
 fn lineage_observe<K, S>(
     clock: &mut u64,
+    incarnation_clock: &mut u64,
     map: &mut HashMap<K, LineageEntry<S>>,
     key: K,
     state: S,
@@ -370,12 +391,14 @@ where
             return entry.epoch;
         }
         let pins = entry.pins;
+        let incarnation = entry.incarnation;
         *clock = clock.saturating_add(1);
         let epoch = *clock;
         map.insert(
             key,
             LineageEntry {
                 epoch,
+                incarnation,
                 state,
                 managed_commit: None,
                 pins,
@@ -393,11 +416,13 @@ where
         map.remove(&oldest);
     }
     *clock = clock.saturating_add(1);
+    *incarnation_clock = incarnation_clock.saturating_add(1);
     let epoch = *clock;
     map.insert(
         key,
         LineageEntry {
             epoch,
+            incarnation: *incarnation_clock,
             state,
             managed_commit: None,
             pins: 0,
@@ -408,6 +433,7 @@ where
 
 fn lineage_record_managed<K, S>(
     clock: &mut u64,
+    incarnation_clock: &mut u64,
     map: &mut HashMap<K, LineageEntry<S>>,
     key: K,
     state: S,
@@ -417,7 +443,7 @@ where
     K: Clone + Eq + std::hash::Hash,
     S: Clone + PartialEq,
 {
-    let epoch = lineage_observe(clock, map, key.clone(), state.clone());
+    let epoch = lineage_observe(clock, incarnation_clock, map, key.clone(), state.clone());
     if let Some(entry) = map.get_mut(&key) {
         entry.managed_commit = Some(ManagedLineage {
             intent_seq,
@@ -455,6 +481,7 @@ where
 struct OsDropLineage {
     generation: Option<u64>,
     clock: u64,
+    incarnation_clock: u64,
     pads: HashMap<PadLineageKey, LineageEntry<PadSwapTargetState>>,
     pad_intents: HashMap<PadLineageKey, PadIntentRecord>,
     global_pad_intent: PadIntentRecord,
@@ -482,91 +509,87 @@ impl OsDropLineage {
     fn observe_pad(&mut self, generation: u64, state: PadSwapTargetState) -> u64 {
         self.begin_generation(generation);
         let key = PadLineageKey::from_state(generation, &state);
-        lineage_observe(&mut self.clock, &mut self.pads, key, state)
+        lineage_observe(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.pads,
+            key,
+            state,
+        )
     }
 
-    fn pin_pad_key(&mut self, generation: u64, target: &PadSwapTargetState) {
+    fn pin_pad_key(
+        &mut self,
+        generation: u64,
+        target: &PadSwapTargetState,
+    ) -> Option<PadPinToken> {
         self.begin_generation(generation);
         let key = PadLineageKey::from_state(generation, target);
-        if let Some(entry) = self.pads.get_mut(&key) {
-            entry.pins = entry.pins.saturating_add(1);
-        }
+        let entry = self.pads.get_mut(&key)?;
+        entry.pins = entry.pins.saturating_add(1);
+        Some(PadPinToken {
+            key,
+            incarnation: entry.incarnation,
+        })
     }
 
-    fn unpin_pad_key(&mut self, generation: u64, target: &PadSwapTargetState) {
-        let key = PadLineageKey::from_state(generation, target);
-        if let Some(entry) = self.pads.get_mut(&key) {
+    fn unpin_pad_token(&mut self, token: PadPinToken) {
+        if let Some(entry) = self.pads.get_mut(&token.key)
+            && entry.incarnation == token.incarnation
+        {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
 
-    fn pin_audio_key(&mut self, generation: u64, track: u64, kind: AudioLineageKind) {
+    fn pin_audio_key(
+        &mut self,
+        generation: u64,
+        track: u64,
+        kind: AudioLineageKind,
+    ) -> Option<AudioPinToken> {
         self.begin_generation(generation);
         let key = AudioLineageKey { generation, track, kind };
-        if let Some(entry) = self.audio.get_mut(&key) {
-            entry.pins = entry.pins.saturating_add(1);
-        }
+        let entry = self.audio.get_mut(&key)?;
+        entry.pins = entry.pins.saturating_add(1);
+        Some(AudioPinToken {
+            key,
+            incarnation: entry.incarnation,
+        })
     }
 
-    fn unpin_audio_key(&mut self, generation: u64, track: u64, kind: AudioLineageKind) {
-        let key = AudioLineageKey { generation, track, kind };
-        if let Some(entry) = self.audio.get_mut(&key) {
+    fn unpin_audio_token(&mut self, token: AudioPinToken) {
+        if let Some(entry) = self.audio.get_mut(&token.key)
+            && entry.incarnation == token.incarnation
+        {
             entry.pins = entry.pins.saturating_sub(1);
         }
     }
 
-    fn pin_sampler_key(&mut self, generation: u64, track: u64, instrument_uid: u64) {
+    fn pin_sampler_key(
+        &mut self,
+        generation: u64,
+        track: u64,
+        instrument_uid: u64,
+    ) -> Option<SamplerPinToken> {
         self.begin_generation(generation);
         let key = SamplerLineageKey {
             generation,
             track,
             instrument_uid,
         };
-        if let Some(entry) = self.samplers.get_mut(&key) {
-            entry.pins = entry.pins.saturating_add(1);
-        }
+        let entry = self.samplers.get_mut(&key)?;
+        entry.pins = entry.pins.saturating_add(1);
+        Some(SamplerPinToken {
+            key,
+            incarnation: entry.incarnation,
+        })
     }
 
-    fn unpin_sampler_key(&mut self, generation: u64, track: u64, instrument_uid: u64) {
-        let key = SamplerLineageKey {
-            generation,
-            track,
-            instrument_uid,
-        };
-        if let Some(entry) = self.samplers.get_mut(&key) {
+    fn unpin_sampler_token(&mut self, token: SamplerPinToken) {
+        if let Some(entry) = self.samplers.get_mut(&token.key)
+            && entry.incarnation == token.incarnation
+        {
             entry.pins = entry.pins.saturating_sub(1);
-        }
-    }
-
-    fn pin_context(&mut self, context: &OsDropContext) {
-        let generation = context.generation;
-        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
-            self.pin_pad_key(generation, target);
-        }
-        if let Some(sampler) = &context.sampler {
-            self.pin_sampler_key(generation, sampler.track, sampler.instrument_uid);
-        }
-        if let AudioDropIntent::ExistingTrack {
-            track, snapshot, ..
-        } = &context.audio
-        {
-            self.pin_audio_key(generation, *track, snapshot.kind());
-        }
-    }
-
-    fn release_context_pins(&mut self, context: &OsDropContext) {
-        let generation = context.generation;
-        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
-            self.unpin_pad_key(generation, target);
-        }
-        if let Some(sampler) = &context.sampler {
-            self.unpin_sampler_key(generation, sampler.track, sampler.instrument_uid);
-        }
-        if let AudioDropIntent::ExistingTrack {
-            track, snapshot, ..
-        } = &context.audio
-        {
-            self.unpin_audio_key(generation, *track, snapshot.kind());
         }
     }
 
@@ -616,7 +639,14 @@ impl OsDropLineage {
         self.begin_generation(generation);
         let key = PadLineageKey::from_state(generation, &state);
         let intent_key = key;
-        let epoch = lineage_record_managed(&mut self.clock, &mut self.pads, key, state, intent_seq);
+        let epoch = lineage_record_managed(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.pads,
+            key,
+            state,
+            intent_seq,
+        );
         self.global_pad_intent.requested = self.global_pad_intent.requested.max(intent_seq);
         self.global_pad_intent.applied = self.global_pad_intent.applied.max(intent_seq);
         let record = self.pad_intents.entry(intent_key).or_default();
@@ -660,7 +690,13 @@ impl OsDropLineage {
             track,
             kind,
         };
-        lineage_observe(&mut self.clock, &mut self.audio, key, snapshot)
+        lineage_observe(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.audio,
+            key,
+            snapshot,
+        )
     }
 
     fn record_audio_managed(
@@ -677,7 +713,14 @@ impl OsDropLineage {
             track,
             kind,
         };
-        lineage_record_managed(&mut self.clock, &mut self.audio, key, snapshot, intent_seq)
+        lineage_record_managed(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.audio,
+            key,
+            snapshot,
+            intent_seq,
+        )
     }
 
     fn audio_reconciles(
@@ -710,7 +753,13 @@ impl OsDropLineage {
             track,
             instrument_uid,
         };
-        lineage_observe(&mut self.clock, &mut self.samplers, key, state)
+        lineage_observe(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.samplers,
+            key,
+            state,
+        )
     }
 
     fn record_sampler_managed(
@@ -727,7 +776,14 @@ impl OsDropLineage {
             track,
             instrument_uid,
         };
-        lineage_record_managed(&mut self.clock, &mut self.samplers, key, state, intent_seq)
+        lineage_record_managed(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.samplers,
+            key,
+            state,
+            intent_seq,
+        )
     }
 
     fn sampler_reconciles(
@@ -749,7 +805,13 @@ impl OsDropLineage {
 
     fn observe_midi(&mut self, generation: u64, state: MidiTempoMeterState) -> u64 {
         self.begin_generation(generation);
-        lineage_observe(&mut self.clock, &mut self.midi, generation, state)
+        lineage_observe(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.midi,
+            generation,
+            state,
+        )
     }
 
     fn record_midi_managed(
@@ -759,7 +821,14 @@ impl OsDropLineage {
         intent_seq: u64,
     ) -> u64 {
         self.begin_generation(generation);
-        lineage_record_managed(&mut self.clock, &mut self.midi, generation, state, intent_seq)
+        lineage_record_managed(
+            &mut self.clock,
+            &mut self.incarnation_clock,
+            &mut self.midi,
+            generation,
+            state,
+            intent_seq,
+        )
     }
 
     fn midi_reconciles(
@@ -774,12 +843,21 @@ impl OsDropLineage {
 }
 
 #[derive(Default)]
+struct ContextPinTokens {
+    pad: Option<PadPinToken>,
+    audio: Option<AudioPinToken>,
+    sampler: Option<SamplerPinToken>,
+}
+
+#[derive(Default)]
 struct PadLoadManager {
     worker: Option<PadLoadWorker>,
     pending: Option<PadLoadPending>,
     drop_classify: DropClassifyManager,
     intent_clock: u64,
     lineage: OsDropLineage,
+    active_pad_gestures: Vec<(u64, PadLineageKey)>,
+    context_pins: HashMap<u64, ContextPinTokens>,
 }
 
 impl PadLoadManager {
@@ -799,20 +877,24 @@ impl PadLoadManager {
         if let Some(worker) = &self.worker {
             worker.queue.cancel_all();
         }
-        if let Some(pending) = self.pending.take() {
-            self.lineage.unpin_pad_key(pending.generation, &pending.target);
+        if let Some(pending) = self.pending.take()
+            && let Some(token) = pending.pin_token
+        {
+            self.lineage.unpin_pad_token(token);
         }
     }
 
     fn take_pending(&mut self) -> Option<PadLoadPending> {
         let pending = self.pending.take()?;
-        self.lineage.unpin_pad_key(pending.generation, &pending.target);
+        if let Some(token) = pending.pin_token {
+            self.lineage.unpin_pad_token(token);
+        }
         Some(pending)
     }
 
-    fn submit(&mut self, job: PadLoadJob, pending: PadLoadPending) -> Result<(), String> {
+    fn submit(&mut self, job: PadLoadJob, mut pending: PadLoadPending) -> Result<(), String> {
         self.ensure_worker()?;
-        self.lineage.pin_pad_key(pending.generation, &pending.target);
+        pending.pin_token = self.lineage.pin_pad_key(pending.generation, &pending.target);
         if let Some(worker) = &self.worker {
             worker.queue.submit(job);
         }
@@ -820,13 +902,71 @@ impl PadLoadManager {
         Ok(())
     }
 
+    fn pin_context_tokens(&mut self, context: &OsDropContext) {
+        let generation = context.generation;
+        let mut tokens = ContextPinTokens::default();
+        if let Some(PadDropIntent::Ready { target, .. }) = &context.pad {
+            tokens.pad = self.lineage.pin_pad_key(generation, target);
+        }
+        if let Some(sampler) = &context.sampler {
+            tokens.sampler = self
+                .lineage
+                .pin_sampler_key(generation, sampler.track, sampler.instrument_uid);
+        }
+        if let AudioDropIntent::ExistingTrack {
+            track, snapshot, ..
+        } = &context.audio
+        {
+            tokens.audio = self
+                .lineage
+                .pin_audio_key(generation, *track, snapshot.kind());
+        }
+        self.context_pins.insert(context.drop_seq, tokens);
+    }
+
+    fn release_context_pins(&mut self, drop_seq: u64) {
+        if let Some(tokens) = self.context_pins.remove(&drop_seq) {
+            if let Some(token) = tokens.pad {
+                self.lineage.unpin_pad_token(token);
+            }
+            if let Some(token) = tokens.audio {
+                self.lineage.unpin_audio_token(token);
+            }
+            if let Some(token) = tokens.sampler {
+                self.lineage.unpin_sampler_token(token);
+            }
+        }
+    }
+
     fn reclaim_stale_classifiers(&mut self, generation: u64) -> usize {
         let dropped = self.drop_classify.take_stale_jobs(generation);
         let count = dropped.len();
         for job in dropped {
-            self.lineage.release_context_pins(&job.context);
+            self.release_context_pins(job.context.drop_seq);
+            self.finish_os_pad_gesture(job.context.drop_seq);
         }
         count
+    }
+
+    fn finish_os_pad_gesture(&mut self, drop_seq: u64) {
+        self.active_pad_gestures.retain(|(seq, _)| *seq != drop_seq);
+    }
+
+    fn retain_active_pad_gestures(&mut self, generation: u64) {
+        self.active_pad_gestures
+            .retain(|(_, key)| key.generation == generation);
+    }
+
+    fn pending_superseded_by_newer_os_pad(&self, pending: &PadLoadPending) -> bool {
+        let key = PadLineageKey::from_state(pending.generation, &pending.target);
+        self.active_pad_gestures.iter().any(|(seq, other)| {
+            *seq > pending.intent_seq
+                && other.generation == key.generation
+                && (other.track != key.track
+                    || other.bank != key.bank
+                    || other.pad != key.pad
+                    || other.instrument_uid != key.instrument_uid)
+        })
     }
 
     fn precheck_os_drop(&mut self, path_count: usize, generation: u64) -> Result<(), String> {
@@ -862,10 +1002,27 @@ impl PadLoadManager {
         if self.drop_classify.outstanding >= MAX_OUTSTANDING_DROPS {
             return Err("too many queued file drops; wait for the current drops".into());
         }
-        let pinned = context.clone();
-        self.drop_classify.submit(paths, context)?;
-        self.lineage.pin_context(&pinned);
-        Ok(())
+        let drop_seq = context.drop_seq;
+        let pad_gesture = context.pad.as_ref().and_then(|intent| match intent {
+            PadDropIntent::Ready { target, .. } => Some((
+                drop_seq,
+                PadLineageKey::from_state(context.generation, target),
+            )),
+            PadDropIntent::Unavailable(_) => None,
+        });
+        self.pin_context_tokens(&context);
+        match self.drop_classify.submit(paths, context) {
+            Ok(()) => {
+                if let Some(gesture) = pad_gesture {
+                    self.active_pad_gestures.push(gesture);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                self.release_context_pins(drop_seq);
+                Err(error)
+            }
+        }
     }
 }
 
@@ -1859,6 +2016,7 @@ impl Studio {
             accepted_epoch,
             from_drop: job_from_drop,
             started,
+            pin_token: None,
             receiver,
         };
         if let Err(error) = self.library.pad_load.submit(job, pending) {
@@ -1971,6 +2129,22 @@ impl Studio {
             self.library.pad_load.cancel_pending();
             self.prune_native_sample_cache();
             self.prune_idle_lineage();
+            return;
+        }
+        if self
+            .library
+            .pad_load
+            .pending
+            .as_ref()
+            .is_some_and(|pending| {
+                !pending.from_drop
+                    && self
+                        .library
+                        .pad_load
+                        .pending_superseded_by_newer_os_pad(pending)
+            })
+        {
+            ctx.request_repaint_after(Duration::from_millis(30));
             return;
         }
         let received = self.library.pad_load.pending.as_ref().map(|pending| {
@@ -2370,6 +2544,23 @@ impl Studio {
         }
     }
 
+    /// Publish the current project generation to the bounded OS-drop
+    /// classifier worker. The reserved `studio.rs` `install_project_at` hook
+    /// must call this synchronously right after `factory.previewer.clear()`
+    /// (and before returning to the event loop) so an already-blocked
+    /// multi-path classifier sees the replacement before its next path call.
+    fn publish_os_drop_generation(&mut self) {
+        let generation = self.factory.previewer.clear_generation;
+        self.library
+            .pad_load
+            .drop_classify
+            .note_current_generation(generation);
+        self.library.pad_load.lineage.begin_generation(generation);
+        self.library
+            .pad_load
+            .retain_active_pad_gestures(generation);
+    }
+
     fn audio_drop_after_import(&mut self, path: &Path) {
         if self.media.contains_key(path) {
             self.import_tempo_notice = Some(path.to_path_buf());
@@ -2394,11 +2585,11 @@ impl Studio {
             self.status = format!("drop unavailable: {error}");
             return;
         }
+        let pointer = ctx.input(|input| input.pointer.latest_pos());
+        let pad_geometry = self.os_drop_pad_at(ctx);
         self.prune_idle_lineage();
         self.sync_os_drop_lineage();
-        let pointer = ctx.input(|input| input.pointer.latest_pos());
         let drop_seq = self.library.pad_load.next_intent_seq();
-        let pad_geometry = self.os_drop_pad_at(ctx);
         let pad = pad_geometry.map(|(track, bank, pad)| {
             match self.pad_swap_target_state(track, bank, pad) {
                 Some(state) => {
@@ -2450,7 +2641,7 @@ impl Studio {
 
     fn poll_os_drop_route(&mut self, ctx: &egui::Context) {
         let generation = self.factory.previewer.clear_generation;
-        self.library.pad_load.lineage.begin_generation(generation);
+        self.publish_os_drop_generation();
         if self.library.pad_load.drop_classify.outstanding > 0 {
             self.library.pad_load.reclaim_stale_classifiers(generation);
         }
@@ -2478,7 +2669,10 @@ impl Studio {
             if let Some(mut worker) = self.library.pad_load.drop_classify.worker.take() {
                 let contexts = worker.drain_contexts();
                 for context in contexts {
-                    self.library.pad_load.lineage.release_context_pins(&context);
+                    self.library.pad_load.release_context_pins(context.drop_seq);
+                    self.library
+                        .pad_load
+                        .finish_os_pad_gesture(context.drop_seq);
                 }
             }
             self.library.pad_load.drop_classify.receiver = None;
@@ -2757,8 +2951,10 @@ impl Studio {
         }
         self.library
             .pad_load
-            .lineage
-            .release_context_pins(&result.context);
+            .release_context_pins(result.context.drop_seq);
+        self.library
+            .pad_load
+            .finish_os_pad_gesture(result.context.drop_seq);
     }
 
     fn apply_library_drop_at(&mut self, target: Option<u64>, item: LibraryItem, position: DeviceInsertPosition) {
@@ -8028,6 +8224,330 @@ mod library_dnd_tests {
             !studio.soundfont_rebuild_pending,
             "cached Factory no-op must skip unnecessary rebuild"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lineage_pin_tokens_are_incarnation_scoped_for_pad_audio_and_sampler() {
+        let mut lineage = OsDropLineage::default();
+        let generation = 1;
+        let target = PadSwapTargetState {
+            track: 1,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+            instrument_uid: 9,
+            expected_pad: PadSwapPadSnapshot {
+                sample: None,
+                layers: None,
+                region: None,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                reversed: false,
+            },
+        };
+        lineage.observe_pad(generation, target.clone());
+        let old_pad = lineage.pin_pad_key(generation, &target).expect("pad pin");
+        lineage
+            .pads
+            .remove(&PadLineageKey::from_state(generation, &target));
+        lineage.observe_pad(generation, target.clone());
+        let new_pad = lineage.pin_pad_key(generation, &target).expect("new pad pin");
+        assert_ne!(old_pad.incarnation, new_pad.incarnation);
+        lineage.unpin_pad_token(old_pad);
+        assert_eq!(lineage.pads.values().next().unwrap().pins, 1);
+        lineage.unpin_pad_token(new_pad);
+        assert_eq!(lineage.pads.values().next().unwrap().pins, 0);
+
+        let audio_key = AudioLineageKey {
+            generation,
+            track: 2,
+            kind: AudioLineageKind::Arrangement,
+        };
+        let snapshot = AudioDestinationSnapshot::Arrangement { clips: vec![(1, 0, 1)] };
+        lineage.observe_audio(generation, 2, AudioLineageKind::Arrangement, snapshot.clone());
+        let old_audio = lineage
+            .pin_audio_key(generation, 2, AudioLineageKind::Arrangement)
+            .expect("audio pin");
+        lineage.audio.remove(&audio_key);
+        lineage.observe_audio(generation, 2, AudioLineageKind::Arrangement, snapshot);
+        let new_audio = lineage
+            .pin_audio_key(generation, 2, AudioLineageKind::Arrangement)
+            .expect("new audio pin");
+        assert_ne!(old_audio.incarnation, new_audio.incarnation);
+        lineage.unpin_audio_token(old_audio);
+        assert_eq!(lineage.audio.values().next().unwrap().pins, 1);
+        lineage.unpin_audio_token(new_audio);
+        assert_eq!(lineage.audio.values().next().unwrap().pins, 0);
+
+        let sampler_key = SamplerLineageKey {
+            generation,
+            track: 3,
+            instrument_uid: 7,
+        };
+        lineage.observe_sampler(generation, 3, 7, SamplerState::default());
+        let old_sampler = lineage
+            .pin_sampler_key(generation, 3, 7)
+            .expect("sampler pin");
+        lineage.samplers.remove(&sampler_key);
+        lineage.observe_sampler(generation, 3, 7, SamplerState::default());
+        let new_sampler = lineage
+            .pin_sampler_key(generation, 3, 7)
+            .expect("new sampler pin");
+        assert_ne!(old_sampler.incarnation, new_sampler.incarnation);
+        lineage.unpin_sampler_token(old_sampler);
+        assert_eq!(lineage.samplers.values().next().unwrap().pins, 1);
+        lineage.unpin_sampler_token(new_sampler);
+        assert_eq!(lineage.samplers.values().next().unwrap().pins, 0);
+    }
+
+    #[test]
+    fn pin_incarnation_survives_rack_absence_undo_and_directory_flood() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("pin-incarnation");
+        let a = dir.join("inc-a.wav");
+        let b = dir.join("inc-b.wav");
+        write_test_wav(&a, 2_400, 48_000);
+        write_test_wav(&b, 2_400, 48_000);
+        let drop_dir = dir.join("directory-drop");
+        fs::create_dir_all(&drop_dir).unwrap();
+        prepare_pad_drop_ui(&mut studio, track);
+        for pad in 0..DRUM_PADS {
+            studio.drum_ui.pad_rects[pad] =
+                Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+        }
+        let pos_a3 = Pos2::new(3.0 * 20.0 + 5.0, 55.0);
+        let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        send_drop_at(&mut studio, &ctx, pos_a3, a.clone());
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+
+        // Remove the rack and let sync observe absence; Undo restores the same
+        // track/instrument IDs so the key is reused by a new incarnation.
+        studio.project.track_mut(track).unwrap().instrument = None;
+        observe_swap(&mut studio);
+        studio.poll_factory(&ctx);
+        assert!(
+            studio.library.pad_load.lineage.pads.is_empty(),
+            "absence removes the pad lineage entry"
+        );
+        studio.history_step(false);
+        prepare_pad_drop_ui(&mut studio, track);
+        for pad in 0..DRUM_PADS {
+            studio.drum_ui.pad_rects[pad] =
+                Rect::from_min_size(Pos2::new(pad as f32 * 20.0, 50.0), Vec2::new(15.0, 20.0));
+        }
+
+        // Admit newer OS B on restored A3; release old stale A first so its
+        // old incarnation token must not decrement B's pin.
+        send_drop_at(&mut studio, &ctx, pos_a3, b.clone());
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b,
+            "classifier reaches restored B path after stale A metadata"
+        );
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        assert!(studio.status.contains("pad target changed while classifying"), "{}", studio.status);
+        let b_ref = SampleRef::File { path: b.clone() };
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("B decoder entered");
+        assert_eq!(
+            studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+            Some(b_ref.clone())
+        );
+
+        // Classify >32 directory drops on distinct pads (no managed pad
+        // intent); the pending B entry must stay pinned and survive eviction.
+        let mut dropped_dirs = 0;
+        for bank in daw_core::drum_rack::DrumBank::ALL {
+            studio.drum_ui.bank = bank;
+            for pad in 0..10 {
+                if bank == daw_core::drum_rack::DrumBank::A && pad == 3 {
+                    continue;
+                }
+                let pos = Pos2::new(pad as f32 * 20.0 + 5.0, 55.0);
+                send_drop_at(&mut studio, &ctx, pos, drop_dir.clone());
+                assert_eq!(
+                    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    drop_dir
+                );
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                dropped_dirs += 1;
+            }
+        }
+        assert!(dropped_dirs > 32);
+        assert!(
+            studio.library.pad_load.lineage.pads.keys().any(|key| {
+                key.bank == daw_core::drum_rack::DrumBank::A as u8 && key.pad == 3
+            }),
+            "pending B entry must remain pinned through directory flood"
+        );
+        pad_release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample(studio, track, 3) == Some(b_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        assert_eq!(pad_sample(&studio, track, 3), Some(b_ref));
+        drop(release_tx);
+        drop(pad_release_tx);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reverse_mixed_library_then_os_gesture_order_is_consistent() {
+        let ctx = eg_test_context();
+        for release_library_decoder_first in [true, false] {
+            let tag = if release_library_decoder_first {
+                "reverse-mixed-decoder-first"
+            } else {
+                "reverse-mixed-classifier-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let a3 = dir.join("reverse-a3.wav");
+            let a4 = dir.join("reverse-a4.wav");
+            write_test_wav(&a3, 2_400, 48_000);
+            write_test_wav(&a4, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.pad_rects[4] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.selected_pad = 2;
+            let (pad_worker, pad_entered_rx, pad_release_tx) = blocked_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let a3_ref = SampleRef::File { path: a3.clone() };
+            assert!(matches!(
+                studio.request_pad_sample_swap(
+                    track,
+                    daw_core::drum_rack::DrumBank::A,
+                    3,
+                    a3_ref.clone(),
+                    false,
+                ),
+                PadSwapOutcome::Pending
+            ));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("older Library A3 decoder entered");
+            // Newer OS A4 gesture arrives while older Library A3 decode is
+            // still blocked; pending A3 remains deferred until A4 classifies.
+            send_drop_at(&mut studio, &ctx, Pos2::new(100.0, 20.0), a4.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), a4);
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|pending| pending.sample.clone()),
+                Some(a3_ref.clone()),
+                "older Library A3 stays pending while newer OS A4 gesture classifies"
+            );
+            let a4_ref = SampleRef::File { path: a4.clone() };
+            if release_library_decoder_first {
+                pad_release_tx.send(()).unwrap();
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(a4_ref.clone())
+                );
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("newer OS A4 decoder entered after cancelled A3 decode returned");
+                pad_release_tx.send(()).unwrap();
+            } else {
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                assert_eq!(
+                    studio.library.pad_load.pending.as_ref().map(|p| p.sample.clone()),
+                    Some(a4_ref.clone())
+                );
+                pad_release_tx.send(()).unwrap();
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("newer OS A4 decoder entered after cancelled A3 decode returned");
+                pad_release_tx.send(()).unwrap();
+            }
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 4)
+                    == Some(a4_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(SampleRef::File { path: dir.join("old-kick.wav") }),
+                "older Library A3 must not apply once newer OS A4 gesture was admitted"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 4),
+                Some(a4_ref)
+            );
+            assert_eq!(
+                studio.drum_ui.selected_pad, 4,
+                "newer OS A4 selection applies in both schedules"
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "blocked on reserved studio.rs install_project_at hook (420-owned): call self.publish_os_drop_generation(); synchronously after self.factory.previewer.clear(); remove ignore when hook lands"]
+    fn project_install_publishes_classifier_generation_before_returning() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-2bd-install-publish-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let old1 = dir.join("old-one.wav");
+        let old2 = dir.join("old-two.wav");
+        let new = dir.join("new-drop.wav");
+        write_test_wav(&old1, 2_400, 48_000);
+        write_test_wav(&old2, 2_400, 48_000);
+        write_test_wav(&new, 2_400, 48_000);
+        let send_batch = |studio: &mut Studio, pos: Pos2, paths: Vec<PathBuf>| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| studio.handle_os_drop(ctx, paths.clone()),
+            );
+        };
+        let (mut studio, _) = audio_drop_studio(View::Arrangement, false);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        send_batch(&mut studio, Pos2::new(900.0, 300.0), vec![old1.clone(), old2.clone()]);
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), old1);
+        let mut replacement = studio.project.clone();
+        replacement.name = "Install Publish Replacement".into();
+        studio.install_project_at(None, replacement, HashMap::new(), Vec::new());
+        assert_eq!(
+            studio
+                .library
+                .pad_load
+                .drop_classify
+                .worker
+                .as_ref()
+                .expect("classifier worker")
+                .queue
+                .generation
+                .load(Ordering::Acquire),
+            studio.factory.previewer.clear_generation,
+            "project install must synchronously publish the new generation before returning"
+        );
+        release_tx.send(()).unwrap();
+        send_batch(&mut studio, Pos2::new(900.0, 300.0), vec![new.clone()]);
+        assert_eq!(
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            new,
+            "stale multi-path tail aborts and new project drop classifies without a poll"
+        );
+        release_tx.send(()).unwrap();
+        pump_os_drop(&mut studio, &ctx, |studio| studio.project.tracks.len() == 1);
+        assert_eq!(clip_sources(&studio.project.tracks[0]), vec![new]);
         let _ = fs::remove_dir_all(dir);
     }
 
