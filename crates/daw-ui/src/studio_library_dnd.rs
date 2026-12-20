@@ -198,13 +198,46 @@ fn execute_pad_load_job_with(
     let _ = job.result.send(result);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+struct PadSwapPadSnapshot {
+    sample: Option<SampleRef>,
+    layers: Option<Box<daw_core::drum_rack::DrumLayers>>,
+    region: Option<daw_core::drum_rack::PadRegion>,
+    fade_in_ms: u32,
+    fade_out_ms: u32,
+    reversed: bool,
+}
+
+impl PadSwapPadSnapshot {
+    fn capture(pad: Option<&DrumPad>) -> Self {
+        match pad {
+            Some(pad) => Self {
+                sample: pad.sample.clone(),
+                layers: pad.layers.clone(),
+                region: pad.region,
+                fade_in_ms: pad.fade_in_ms,
+                fade_out_ms: pad.fade_out_ms,
+                reversed: pad.reversed,
+            },
+            None => Self {
+                sample: None,
+                layers: None,
+                region: None,
+                fade_in_ms: 0,
+                fade_out_ms: 0,
+                reversed: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct PadSwapTargetState {
     track: u64,
     bank: daw_core::drum_rack::DrumBank,
     pad: usize,
     instrument_uid: u64,
-    expected_previous: Option<SampleRef>,
+    expected_pad: PadSwapPadSnapshot,
 }
 
 struct PadLoadPending {
@@ -638,17 +671,18 @@ impl Studio {
         if instrument.bank != DRUM_RACK_BANK || bank.note(pad).is_none() || pad >= DRUM_PADS {
             return None;
         }
-        let expected_previous = instrument
-            .drum_rack
-            .as_ref()
-            .and_then(|rack| rack.pads.get(pad))
-            .and_then(|pad| pad.sample.clone());
+        let expected_pad = PadSwapPadSnapshot::capture(
+            instrument
+                .drum_rack
+                .as_ref()
+                .and_then(|rack| rack.pad(bank, pad)),
+        );
         Some(PadSwapTargetState {
             track: track_id,
             bank,
             pad,
             instrument_uid: instrument.uid,
-            expected_previous,
+            expected_pad,
         })
     }
 
@@ -706,10 +740,11 @@ impl Studio {
         true
     }
 
-    /// Request a DRUM RACK pad sample change. Missing/unsupported files and
-    /// rack-backed tracks are rejected before mutation; a new source is
-    /// decoded on the single bounded worker while the old pad keeps sounding,
-    /// and only a still-current successful decode commits the edit.
+    /// Request a DRUM RACK pad sample change. Unsupported extensions and
+    /// rack-backed tracks are rejected before mutation; metadata checks and
+    /// decoding for supported file extensions run on the single bounded
+    /// worker while the old pad keeps sounding. Only a still-current
+    /// successful decode commits the edit.
     fn request_pad_sample_swap(
         &mut self,
         track_id: u64,
@@ -736,15 +771,11 @@ impl Studio {
             };
             return PadSwapOutcome::Rejected;
         };
-        if let SampleRef::File { path } = &sample {
-            if !path.is_file() {
-                self.status = format!("pad unchanged: file missing: {}", path.display());
-                return PadSwapOutcome::Rejected;
-            }
-            if !is_supported_audio_path(path) {
-                self.status = format!("pad unchanged: unsupported audio file: {}", path.display());
-                return PadSwapOutcome::Rejected;
-            }
+        if let SampleRef::File { path } = &sample
+            && !is_supported_audio_path(path)
+        {
+            self.status = format!("pad unchanged: unsupported audio file: {}", path.display());
+            return PadSwapOutcome::Rejected;
         }
         let generation = self.factory.previewer.clear_generation;
         if self.library.pad_load.pending.as_ref().is_some_and(|pending| {
@@ -1157,6 +1188,15 @@ mod library_dnd_tests {
     }
 
     fn pad_sample(studio: &Studio, track: u64, pad: usize) -> Option<SampleRef> {
+        pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, pad)
+    }
+
+    fn pad_sample_in_bank(
+        studio: &Studio,
+        track: u64,
+        bank: daw_core::drum_rack::DrumBank,
+        pad: usize,
+    ) -> Option<SampleRef> {
         studio
             .project
             .tracks
@@ -1164,8 +1204,26 @@ mod library_dnd_tests {
             .find(|candidate| candidate.id == track)
             .and_then(|track| track.instrument.as_ref())
             .and_then(|instrument| instrument.drum_rack.as_ref())
-            .and_then(|rack| rack.pads.get(pad))
+            .and_then(|rack| rack.pad(bank, pad))
             .and_then(|pad| pad.sample.clone())
+    }
+
+    fn blocked_pad_worker() -> (
+        PadLoadWorker,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (worker, _stats) = PadLoadWorker::spawn_with(move |job| {
+            execute_pad_load_job_with(job, |sample, rate| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                load_native_sample(sample, rate)
+            });
+        })
+        .unwrap();
+        (worker, entered_rx, release_tx)
     }
 
     #[test]
@@ -1592,6 +1650,20 @@ mod library_dnd_tests {
         }
     }
 
+    /// Poll only the pad-load path so unrelated project-sample loads cannot
+    /// set `soundfont_rebuild_pending` during a stale-result assertion.
+    fn pump_pad_load(studio: &mut Studio, ctx: &egui::Context, done: impl Fn(&Studio) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            studio.poll_factory(ctx);
+            if done(studio) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "pad load never settled; status {}", studio.status);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn rack_backed_studio(tag: &str) -> Studio {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new(tag, Tempo::from_bpm(120.0).unwrap());
@@ -1692,11 +1764,13 @@ mod library_dnd_tests {
                 ..Default::default()
             }, |ctx| studio.handle_os_drop(ctx, vec![path.clone()]));
             assert_eq!(studio.project, before, "invalid drop {} must preserve the pad immediately", path.display());
-            let deadline = std::time::Instant::now() + Duration::from_millis(250);
-            while std::time::Instant::now() < deadline {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while studio.library.pad_load.pending.is_some() {
+                assert!(std::time::Instant::now() < deadline, "invalid drop {} never settled", path.display());
                 studio.poll_factory(&ctx);
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_millis(2));
             }
+            studio.poll_factory(&ctx);
             assert_eq!(studio.project, before, "invalid drop {} must stay refused", path.display());
             assert_eq!(
                 pad_sample(&studio, track, 3),
@@ -1892,6 +1966,252 @@ mod library_dnd_tests {
         assert_eq!(studio.project, replacement, "a stale decode must not edit the replacement project");
         assert_eq!(studio.soundfont_rebuild_pending, rebuild_before, "no stale rebuild request");
         assert!(studio.library.pad_load.pending.is_none());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn missing_pad_file_is_validated_on_the_worker_not_by_ui_metadata() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("missing-worker");
+        let missing = dir.join("missing-worker.wav");
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let before = studio.project.clone();
+        let started = std::time::Instant::now();
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(missing)));
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "the request path waited on file metadata: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            studio.library.pad_load.pending.is_some(),
+            "a missing .wav must be submitted to the bounded worker, not rejected by a UI metadata call: {}",
+            studio.status
+        );
+        assert_eq!(studio.project, before, "request submission must not mutate the pad");
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: dir.join("old-kick.wav") })
+        );
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        studio.poll_factory(&ctx);
+        assert_eq!(studio.project, before, "the failed worker decode keeps the working pad");
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: dir.join("old-kick.wav") })
+        );
+        assert!(!studio.soundfont_rebuild_pending);
+        assert!(!studio.dirty);
+        assert!(studio.status.contains("pad unchanged: file missing"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_pad_worker_does_not_block_ui_and_failure_preserves_pad() {
+        let ctx = eg_test_context();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (worker, _stats) = PadLoadWorker::spawn_with(move |job| {
+            execute_pad_load_job_with(job, |_sample, _rate| {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+                Err("file missing: stalled-share.wav".into())
+            });
+        })
+        .unwrap();
+        let (mut studio, track, dir) = drum_rack_studio("blocked-request");
+        studio.library.pad_load.worker = Some(worker);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        let before = studio.project.clone();
+        let candidate = dir.join("stalled-share.wav");
+        let started = std::time::Instant::now();
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(candidate)));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "pad request blocked UI: {elapsed:?}");
+        assert!(studio.library.pad_load.pending.is_some());
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the blocked worker metadata/read entered");
+        assert_eq!(studio.project, before);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: dir.join("old-kick.wav") })
+        );
+        release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        studio.poll_factory(&ctx);
+        assert_eq!(studio.project, before);
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: dir.join("old-kick.wav") })
+        );
+        assert!(!studio.soundfont_rebuild_pending);
+        assert!(!studio.dirty);
+        assert!(studio.status.contains("pad unchanged: file missing"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_pad_swap_does_not_overwrite_a_later_same_bank_pad_edit() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("blocked-same-bank");
+        let slow_x = dir.join("slow-x.wav");
+        write_test_wav(&slow_x, 2_400, 48_000);
+        let (worker, entered_rx, release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(worker);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::B,
+            pad: 2,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(slow_x)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow X entered the worker");
+        let later_y = SampleRef::File { path: dir.join("later-y.wav") };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::B, 2) {
+                slot.sample = Some(later_y.clone());
+                slot.layers = None;
+                slot.region = None;
+                slot.fade_in_ms = 0;
+                slot.fade_out_ms = 0;
+                slot.reversed = false;
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        let after_y = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        studio.poll_factory(&ctx);
+        assert_eq!(
+            studio.project, after_y,
+            "stale Bank B X completion must not overwrite the later same-bank Y edit"
+        );
+        assert_eq!(
+            pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::B, 2),
+            Some(later_y)
+        );
+        assert!(!studio.soundfont_rebuild_pending, "stale completion must not request a rebuild");
+        assert!(studio.status.contains("target changed while loading"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_pad_swap_does_not_discard_an_intervening_layer_edit() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("blocked-layer");
+        let slow_x = dir.join("slow-x.wav");
+        write_test_wav(&slow_x, 2_400, 48_000);
+        let (worker, entered_rx, release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(worker);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::A,
+            pad: 3,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(slow_x)));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow X entered the worker");
+        let layer_ref = SampleRef::File { path: dir.join("layer.wav") };
+        let layers = daw_core::drum_rack::DrumLayers {
+            mode: Default::default(),
+            slots: std::array::from_fn(|index| {
+                (index == 0).then(|| daw_core::drum_rack::DrumLayer {
+                    sample: layer_ref.clone(),
+                    gain: 0.75,
+                    tune_st: 0.0,
+                    start_frame: 0,
+                    min_velocity: 1,
+                    max_velocity: 127,
+                })
+            }),
+        };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 3) {
+                slot.layers = Some(Box::new(layers.clone()));
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        let after_layers = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        studio.poll_factory(&ctx);
+        assert_eq!(
+            studio.project, after_layers,
+            "stale completion must not discard the layered pad edit"
+        );
+        assert_eq!(
+            pad_sample(&studio, track, 3),
+            Some(SampleRef::File { path: dir.join("old-kick.wav") })
+        );
+        let kept_layers = studio
+            .project
+            .tracks
+            .iter()
+            .find(|candidate| candidate.id == track)
+            .and_then(|track| track.instrument.as_ref())
+            .and_then(|instrument| instrument.drum_rack.as_ref())
+            .and_then(|rack| rack.pad(daw_core::drum_rack::DrumBank::A, 3))
+            .and_then(|pad| pad.layers.as_ref());
+        assert!(
+            kept_layers.is_some_and(|layers| layers.slots[0].as_ref().is_some_and(|layer| layer.sample == layer_ref)),
+            "the intervening layer edit stays in the pad"
+        );
+        assert!(!studio.soundfont_rebuild_pending);
+        assert!(studio.status.contains("target changed while loading"), "{}", studio.status);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn blocked_pad_swap_survives_an_unrelated_bank_edit() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("blocked-other-bank");
+        let slow_x = dir.join("slow-x.wav");
+        write_test_wav(&slow_x, 2_400, 48_000);
+        let (worker, entered_rx, release_tx) = blocked_pad_worker();
+        studio.library.pad_load.worker = Some(worker);
+        studio.library.hot_swap = Some(HotSwapTarget::Pad {
+            track,
+            bank: daw_core::drum_rack::DrumBank::B,
+            pad: 2,
+        });
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(slow_x.clone())));
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow X entered the worker");
+        let bank_a_edit = SampleRef::File { path: dir.join("bank-a-edit.wav") };
+        studio.edit_drum_rack(track, true, |rack| {
+            if let Some(slot) = rack.pad_mut(daw_core::drum_rack::DrumBank::A, 2) {
+                slot.sample = Some(bank_a_edit.clone());
+            }
+        });
+        studio.soundfont_rebuild_pending = false;
+        let after_bank_a = studio.project.clone();
+        release_tx.send(()).unwrap();
+        pump_pad_load(&mut studio, &ctx, |studio| studio.library.pad_load.pending.is_none());
+        assert_eq!(
+            pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::B, 2),
+            Some(SampleRef::File { path: slow_x }),
+            "an unrelated Bank A edit must not discard the current Bank B swap"
+        );
+        assert_eq!(
+            pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 2),
+            Some(bank_a_edit),
+            "the unrelated Bank A edit is preserved"
+        );
+        assert_ne!(studio.project, after_bank_a);
+        assert!(studio.soundfont_rebuild_pending);
+        assert!(studio.status.contains("hot-swapped pad 03"), "{}", studio.status);
         let _ = fs::remove_dir_all(dir);
     }
 }

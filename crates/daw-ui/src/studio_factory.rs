@@ -4052,22 +4052,58 @@ mod factory_tests {
             .collect()
     }
 
-    #[test]
-    fn production_per_channel_stems_are_isolated_from_an_active_cue() {
-        let dir = preview_dir("production-stems-cue");
-        let wav = dir.join("fixture.wav");
+    fn stem_fixture(dir: &Path, name: &str, hz: f32, amplitude: f32) -> PathBuf {
+        let path = dir.join(name);
+        let mut interleaved = Vec::with_capacity(9_600);
+        for index in 0..4_800 {
+            let sample = (std::f32::consts::TAU * hz * index as f32 / 48_000.0).sin() * amplitude;
+            interleaved.push(sample);
+            interleaved.push(sample);
+        }
         write_export_wav(
-            &wav,
+            &path,
             48_000,
             None,
             DitherMode::Truncation,
-            std::iter::once(Ok(vec![0.25; 9_600])),
+            std::iter::once(Ok(interleaved)),
         )
         .unwrap();
+        path
+    }
+
+    /// Decode the exported float WAV and report left-channel first-4000-frame
+    /// RMS, peak and zero crossings so silence or identical fixtures fail.
+    fn stem_pcm_stats(bytes: &[u8]) -> (f32, f32, usize) {
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(reader.spec().channels, 2);
+        assert_eq!(reader.spec().sample_rate, 48_000);
+        let left: Vec<f32> = reader
+            .samples::<f32>()
+            .map(|sample| sample.unwrap())
+            .collect::<Vec<_>>()
+            .chunks_exact(2)
+            .map(|channels| channels[0])
+            .take(4_000)
+            .collect();
+        assert_eq!(left.len(), 4_000);
+        let peak = left.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        let rms = (left.iter().map(|sample| sample * sample).sum::<f32>() / left.len() as f32).sqrt();
+        let crossings = left
+            .windows(2)
+            .filter(|pair| pair[0].is_sign_positive() != pair[1].is_sign_positive())
+            .count();
+        (rms, peak, crossings)
+    }
+
+    #[test]
+    fn production_per_channel_stems_are_isolated_from_an_active_cue() {
+        let dir = preview_dir("production-stems-cue");
+        let low = stem_fixture(&dir, "track-low-220.wav", 220.0, 0.4);
+        let high = stem_fixture(&dir, "track-high-660.wav", 660.0, 0.15);
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
         studio.project = Project::new("stems cue proof", Tempo::from_bpm(120.0).unwrap());
-        for track_id in [1, 2] {
+        for (track_id, wav) in [(1, low.clone()), (2, high.clone())] {
             let mut track = Track::new(track_id, format!("Track {track_id}"), TrackKind::Audio);
             track.clips.push(printed_clip(track_id + 10, wav.clone(), 0, PPQ * 2));
             studio.project.tracks.push(track);
@@ -4078,7 +4114,21 @@ mod factory_tests {
         fs::create_dir_all(&baseline_dir).unwrap();
         fs::create_dir_all(&cue_dir).unwrap();
         let baseline = run_production_stems_job(&mut studio, &baseline_dir);
-        assert!(baseline.iter().any(|bytes| bytes.iter().any(|&byte| byte != 0)));
+        assert_ne!(baseline[0], baseline[1], "the two tracks carry distinct exported PCM");
+        let (low_rms, low_peak, low_crossings) = stem_pcm_stats(&baseline[0]);
+        let (high_rms, high_peak, high_crossings) = stem_pcm_stats(&baseline[1]);
+        assert!(
+            low_peak > 0.15 && low_rms > 0.15 && high_peak > 0.05 && high_rms > 0.05,
+            "decoded PCM must be non-silent (low peak {low_peak}, rms {low_rms}; high peak {high_peak}, rms {high_rms})"
+        );
+        assert!(
+            low_rms > high_rms * 2.0,
+            "distinct fixture levels survive export: low rms {low_rms}, high rms {high_rms}"
+        );
+        assert!(
+            high_crossings > low_crossings * 2 && low_crossings > 10,
+            "distinct fixture pitches survive export: low {low_crossings}, high {high_crossings} crossings"
+        );
 
         // A loud cue tone on the dedicated preview output while the production
         // per-channel stem job renders and publishes each requested stem.
@@ -4094,7 +4144,7 @@ mod factory_tests {
         studio.factory.previewer.track = Some(PreviewTrack {
             id: "cue:stem-proof".into(),
             name: "cue proof tone".into(),
-            path: wav.clone(),
+            path: low,
             hint: PreviewSoundHint::default(),
         });
         *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
@@ -4111,6 +4161,9 @@ mod factory_tests {
         studio.error = None;
         let with_cue = run_production_stems_job(&mut studio, &cue_dir);
         assert_eq!(baseline, with_cue, "per-channel stems must be bit-identical with an active cue");
+        let (cue_low_rms, _, _) = stem_pcm_stats(&with_cue[0]);
+        let (cue_high_rms, _, _) = stem_pcm_stats(&with_cue[1]);
+        assert!((cue_low_rms - low_rms).abs() < 1.0e-6 && (cue_high_rms - high_rms).abs() < 1.0e-6);
         assert_eq!(studio.project, before_project, "rendering stems with a cue never edits the project");
         assert!(studio.factory.previewer.is_playing(), "the cue stays active through stem export");
         assert!(
