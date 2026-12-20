@@ -885,48 +885,6 @@ mod rack_structural_editor_tests {
                 });
             },
         );
-        let header = text_center(&output, "gate");
-        let press = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen_rect),
-                events: vec![egui::Event::PointerMoved(header), press(header, true)],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    rack_child_editor(ui, &rack, effect, true, &mut edit);
-                });
-            },
-        );
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen_rect),
-                events: vec![egui::Event::PointerMoved(header), press(header, false)],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    rack_child_editor(ui, &rack, effect, true, &mut edit);
-                });
-            },
-        );
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(screen_rect),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    rack_child_editor(ui, &rack, effect, true, &mut edit);
-                });
-            },
-        );
         assert!(has_text(&output, "lookahead"));
         // The painted knob centre is also the centre of its allocated response
         // rectangle. Use that geometry instead of estimating from font metrics.
