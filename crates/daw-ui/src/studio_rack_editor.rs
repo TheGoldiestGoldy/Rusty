@@ -201,7 +201,13 @@ impl Studio {
                         });
                     }
                     RackEdit::EffectStructural { uid, param, value } => {
-                        if rack.has_mapping(MacroTarget::Native { uid, param }) {
+                        let target = MacroTarget::Native { uid, param };
+                        // Legacy mappings to structural parameters remain saved
+                        // and validated, but never compile into active macro
+                        // destinations. Only an active assignable mapping owns
+                        // the value; keep legacy mappings intact and allow the
+                        // direct structural edit.
+                        if rack.has_mapping(target) && rack.has_assignable_target(target) {
                             return Err("the macro owns this parameter");
                         }
                         let mut found = false;
@@ -1286,8 +1292,20 @@ mod rack_structural_editor_tests {
             },
         );
         assert!(has_text(&output, "lookahead"));
-        let label_pos = text_center(&output, "lookahead");
-        let knob_pos = Pos2::new(label_pos.x, label_pos.y - 24.0);
+        let knob_pos = knob_center_above_label(&output, "lookahead");
+        assert!(screen_rect.contains(knob_pos));
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                events: vec![egui::Event::PointerMoved(knob_pos)],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    rack_child_editor(ui, &rack, effect, false, &mut edit);
+                });
+            },
+        );
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen_rect),
@@ -1295,7 +1313,7 @@ mod rack_structural_editor_tests {
                     egui::Event::PointerMoved(knob_pos),
                     egui::Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
-                        delta: Vec2::new(0.0, 1.0),
+                        delta: Vec2::new(0.0, 3.0),
                         modifiers: egui::Modifiers::NONE,
                     },
                 ],
@@ -1308,5 +1326,232 @@ mod rack_structural_editor_tests {
             },
         );
         assert!(edit.is_none(), "disabled structural knob must not emit an edit");
+    }
+
+    fn legacy_structural_rack(
+        kind: BuiltinEffectKind,
+        param: u16,
+        nested: bool,
+    ) -> (DeviceRack, u64, MacroMapping) {
+        let mut outer = DeviceRack {
+            uid: 10,
+            kind: RackKind::Audio,
+            selector: 0,
+            chains: vec![RackChain::new(11)],
+            macros: Default::default(),
+        };
+        let mut effect = BuiltinEffect::new(kind);
+        effect.uid = if nested { 15 } else { 12 };
+        let mapping = MacroMapping {
+            target: MacroTarget::Native {
+                uid: effect.uid,
+                param,
+            },
+            min: 0.25,
+            max: 0.75,
+        };
+        if nested {
+            let mut inner = DeviceRack {
+                uid: 13,
+                kind: RackKind::Audio,
+                selector: 0,
+                chains: vec![RackChain::new(14)],
+                macros: Default::default(),
+            };
+            inner.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(effect)));
+            inner.macros[0].value = 0.4;
+            inner.macros[0].mappings.push(mapping);
+            outer.chains[0].devices.push(RackDevice::Rack(Box::new(inner)));
+        } else {
+            outer.chains[0]
+                .devices
+                .push(RackDevice::Builtin(Box::new(effect)));
+            outer.macros[0].value = 0.4;
+            outer.macros[0].mappings.push(mapping);
+        }
+        (outer, mapping.target.target_uid(), mapping)
+    }
+
+    trait MacroTargetUid {
+        fn target_uid(self) -> u64;
+    }
+    impl MacroTargetUid for MacroTarget {
+        fn target_uid(self) -> u64 {
+            match self {
+                MacroTarget::Native { uid, .. } | MacroTarget::Plugin { uid, .. } => uid,
+            }
+        }
+    }
+
+    fn assert_structural_edit_and_preserved_mapping(
+        studio: &mut Studio,
+        track_id: u64,
+        rack_uid: u64,
+        uid: u64,
+        param: u16,
+        value: f32,
+        mapping: MacroMapping,
+    ) {
+        studio.fx_rebuild_pending = false;
+        studio.dirty = false;
+        studio
+            .apply_rack_edit(
+                track_id,
+                rack_uid,
+                RackEdit::EffectStructural { uid, param, value },
+            )
+            .expect("legacy inert structural mapping must not block a direct edit");
+        assert!(studio.dirty, "direct structural edit marks the project dirty");
+        assert!(
+            studio.fx_rebuild_pending,
+            "direct structural edit requests a graph rebuild"
+        );
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .expect("edited track");
+        let rack = track
+            .racks
+            .iter()
+            .find(|rack| rack.uid == rack_uid)
+            .expect("edited rack");
+        let (mapping_owner, stored) = if rack.macros[0].mappings.is_empty() {
+            let nested = rack
+                .nested_racks()
+                .next()
+                .expect("nested rack with legacy mapping");
+            (nested, &nested.macros[0].mappings[0])
+        } else {
+            (rack, &rack.macros[0].mappings[0])
+        };
+        assert_eq!(*stored, mapping, "legacy mapping must be preserved");
+        assert_eq!(mapping_owner.macros[0].value, 0.4);
+        let effect = rack.audio_effect(uid).expect("edited effect");
+        match param {
+            60 => assert!(
+                (effect.dynamics.gate_lookahead - value).abs() < 1e-6,
+                "Gate lookahead applies"
+            ),
+            90 => assert!(effect.beat.flanger.through_zero, "Through Zero applies"),
+            other => panic!("unexpected structural param {other}"),
+        }
+        assert!(
+            mapping_owner.macro_destinations(0).is_empty(),
+            "legacy structural mapping remains inert in compiled destinations"
+        );
+    }
+
+    #[test]
+    fn legacy_saved_project_structural_mapping_allows_direct_edit_and_rebuild() {
+        for (kind, param, value, nested) in [
+            (BuiltinEffectKind::Gate, 60_u16, 2.5_f32, false),
+            (BuiltinEffectKind::Flanger, 90_u16, 1.0_f32, false),
+            (BuiltinEffectKind::Gate, 60_u16, 3.0_f32, true),
+        ] {
+            let (rack, uid, mapping) = legacy_structural_rack(kind, param, nested);
+            let mut project = Project::new("legacy structural", Tempo::default());
+            let mut track = Track::new(1, "Audio", TrackKind::Audio);
+            track.device_chain = Some(daw_core::TrackDeviceChain {
+                effects: vec![daw_core::TrackEffectRef::Rack(10)],
+                ..Default::default()
+            });
+            track.racks.push(rack);
+            project.tracks.push(track);
+            let saved = daw_core::project_to_json(&project, false).expect("legacy project saves");
+            let loaded = load_project_bytes(&saved).expect("legacy project loads");
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = loaded.project;
+            studio.selected_track = Some(1);
+            assert_structural_edit_and_preserved_mapping(
+                &mut studio, 1, 10, uid, param, value, mapping,
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_rack_preset_structural_mapping_round_trip_allows_direct_edit_and_rebuild() {
+        for (kind, param, value) in [
+            (BuiltinEffectKind::Gate, 60_u16, 2.25_f32),
+            (BuiltinEffectKind::Flanger, 90_u16, 1.0_f32),
+        ] {
+            let (rack, _, mapping) = legacy_structural_rack(kind, param, false);
+            let preset = daw_core::preset::rack_preset(&rack, "legacy structural rack");
+            let bytes = serde_json::to_vec(&preset).expect("rack preset serializes");
+            let loaded: daw_core::DevicePreset =
+                serde_json::from_slice(&bytes).expect("rack preset loads");
+            assert_eq!(
+                loaded.validate().unwrap(),
+                daw_core::preset::PresetFamily::Rack(RackKind::Audio)
+            );
+            let mut project = Project::new("preset structural", Tempo::default());
+            let mut track = Track::new(1, "Audio", TrackKind::Audio);
+            track.device_chain = Some(daw_core::TrackDeviceChain::default());
+            project.tracks.push(track);
+            let rack_uid = project
+                .insert_rack_preset(1, loaded.rack.as_ref().expect("rack payload"))
+                .expect("legacy rack preset inserts");
+            let saved = daw_core::project_to_json(&project, false).expect("project resaves");
+            let reloaded = load_project_bytes(&saved).expect("resaved project loads");
+            let inserted = &reloaded.project.tracks[0].racks[0];
+            let remapped = inserted.macros[0].mappings[0];
+            let uid = remapped.target.target_uid();
+            assert_ne!(uid, mapping.target.target_uid(), "preset target is remapped");
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = reloaded.project;
+            studio.selected_track = Some(1);
+            assert_structural_edit_and_preserved_mapping(
+                &mut studio, 1, rack_uid, uid, param, value, remapped,
+            );
+        }
+    }
+
+    #[test]
+    fn active_macro_mapping_still_owns_live_parameter_values() {
+        let (rack, uid, _) = legacy_structural_rack(
+            BuiltinEffectKind::Flanger,
+            daw_core::EffectParam::FlangerDelay as u16,
+            false,
+        );
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        let mut track = Track::new(1, "Mapped", TrackKind::Audio);
+        track.device_chain = Some(daw_core::TrackDeviceChain {
+            effects: vec![daw_core::TrackEffectRef::Rack(10)],
+            ..Default::default()
+        });
+        track.racks.push(rack);
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        let before = studio.project.tracks[0].racks[0]
+            .audio_effect(uid)
+            .unwrap()
+            .beat
+            .flanger
+            .delay_ms;
+        let error = studio
+            .apply_rack_edit(
+                1,
+                10,
+                RackEdit::EffectValue {
+                    uid,
+                    param: daw_core::EffectParam::FlangerDelay as u16,
+                    value: 0.5,
+                },
+            )
+            .expect_err("active macro mapping remains protected");
+        assert_eq!(error, "the macro owns this parameter");
+        assert_eq!(
+            studio.project.tracks[0].racks[0]
+                .audio_effect(uid)
+                .unwrap()
+                .beat
+                .flanger
+                .delay_ms,
+            before
+        );
     }
 }

@@ -893,8 +893,11 @@ mod modulation_face {
             state.accum = quantized;
             state.last_raw = raw;
         }
-        let before = quantized;
-        let mut shown = quantized;
+        // Feed the continuous accumulator into the knob so its own clamping
+        // cannot turn reversed wheel/drag movement into lost signed deltas at a
+        // quantized endpoint. The knob still paints the continuous position.
+        let before = state.accum.clamp(0.0, 1.0);
+        let mut shown = before;
         let response = ui
             .push_id(("mod-knob", effect.uid, param), |ui| {
                 eg_knob_wired(ui, &mut shown, 34.0, false, color)
@@ -918,7 +921,7 @@ mod modulation_face {
             }
         } else {
             if delta != 0.0 && delta.is_finite() {
-                let mut next_accum = (state.accum + delta).clamp(0.0, 1.0);
+                let mut next_accum = (before + delta).clamp(0.0, 1.0);
                 let next_raw = info.denormalize(next_accum);
                 if (next_raw - raw).abs() > f32::EPSILON {
                     changed = effect.set_param_value(param, next_raw);
@@ -2565,5 +2568,203 @@ mod beat_fx_panel_tests {
         }
         assert_eq!(daw_core::choice_at(&all, 99.0), daw_core::DelaySync::Bar);
         assert_eq!(daw_core::choice_at(&all, f32::NAN), daw_core::DelaySync::Free);
+    }
+
+    fn wheel_panel_frames(
+        ctx: &egui::Context,
+        effect: &mut BuiltinEffect,
+        pos: Pos2,
+        notches: f32,
+        frames: usize,
+    ) {
+        for _ in 0..frames {
+            let _ = panel_frame(
+                ctx,
+                effect,
+                vec![egui::Event::PointerMoved(pos), wheel_event(notches)],
+            );
+        }
+    }
+
+    #[test]
+    fn stepped_knob_preserves_signed_reversal_across_wheel_endpoints() {
+        for start_mode in [
+            daw_core::AutoPanMode::Pan,
+            daw_core::AutoPanMode::Tremolo,
+        ] {
+            let ctx = eg_test_context();
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+            effect.beat.auto_pan.mode = start_mode;
+            let (output, _) = panel_frame(&ctx, &mut effect, Vec::new());
+            let knob = knob_center(&output, "mode");
+            let toward_other = if start_mode == daw_core::AutoPanMode::Pan {
+                -1.0_f32
+            } else {
+                1.0_f32
+            };
+            let toward_start = -toward_other;
+
+            // 20 detents toward the opposite endpoint, then exactly back:
+            // the return travel must cancel the accumulated input.
+            wheel_panel_frames(&ctx, &mut effect, knob, toward_other, 20);
+            assert_eq!(effect.beat.auto_pan.mode, start_mode);
+            wheel_panel_frames(&ctx, &mut effect, knob, toward_start, 20);
+            assert_eq!(effect.beat.auto_pan.mode, start_mode);
+            wheel_panel_frames(&ctx, &mut effect, knob, toward_other, 6);
+            assert_eq!(
+                effect.beat.auto_pan.mode, start_mode,
+                "{start_mode:?}: six detents after reversing from {start_mode:?} endpoint must stay at {start_mode:?}"
+            );
+
+            // Sustained input in the same direction still crosses the next step.
+            wheel_panel_frames(&ctx, &mut effect, knob, toward_other, 20);
+            assert_ne!(
+                effect.beat.auto_pan.mode, start_mode,
+                "{start_mode:?}: sustained wheel input reaches the other mode"
+            );
+        }
+    }
+
+    #[test]
+    fn stepped_knob_preserves_signed_reversal_across_drag_endpoints() {
+        for start_mode in [
+            daw_core::AutoPanMode::Pan,
+            daw_core::AutoPanMode::Tremolo,
+        ] {
+            let ctx = eg_test_context();
+            let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+            effect.beat.auto_pan.mode = start_mode;
+            let (output, _) = panel_frame(&ctx, &mut effect, Vec::new());
+            let start = knob_center(&output, "mode");
+            let toward_other = if start_mode == daw_core::AutoPanMode::Pan {
+                4.0_f32
+            } else {
+                -4.0_f32
+            };
+            let toward_start = -toward_other;
+            let down = egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = panel_frame(
+                &ctx,
+                &mut effect,
+                vec![egui::Event::PointerMoved(start), down],
+            );
+            let mut pos = start;
+            let mut drag = |effect: &mut BuiltinEffect, delta_y: f32, frames: usize| {
+                for _ in 0..frames {
+                    pos.y += delta_y;
+                    let _ = panel_frame(
+                        &ctx,
+                        effect,
+                        vec![egui::Event::PointerMoved(pos)],
+                    );
+                }
+            };
+            drag(&mut effect, toward_other, 16);
+            assert_eq!(effect.beat.auto_pan.mode, start_mode);
+            drag(&mut effect, toward_start, 16);
+            assert_eq!(effect.beat.auto_pan.mode, start_mode);
+            drag(&mut effect, toward_other, 6);
+            assert_eq!(
+                effect.beat.auto_pan.mode, start_mode,
+                "{start_mode:?}: six drag frames after reversing from {start_mode:?} endpoint must stay at {start_mode:?}"
+            );
+            drag(&mut effect, toward_other, 20);
+            assert_ne!(
+                effect.beat.auto_pan.mode, start_mode,
+                "{start_mode:?}: sustained drag input reaches the other mode"
+            );
+            let up = egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = panel_frame(
+                &ctx,
+                &mut effect,
+                vec![egui::Event::PointerMoved(pos), up],
+            );
+        }
+    }
+
+    #[test]
+    fn disabled_stepped_knob_ignores_wheel_and_drag_until_reenabled() {
+        let ctx = eg_test_context();
+        let mut studio = single_effect_studio(BuiltinEffectKind::AutoPan);
+        studio.midi_take = Some(MidiTake::new(
+            1,
+            0,
+            48_000,
+            daw_core::TempoMap::default(),
+        ));
+        let output = chain_frame(&ctx, &mut studio, Vec::new());
+        let mode = knob_center(&output, "mode");
+        for _ in 0..30 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(mode), wheel_event(-1.0)],
+            );
+        }
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Pan,
+            "disabled stepped knob ignores wheel input"
+        );
+        let down = egui::Event::PointerButton {
+            pos: mode,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(mode), down],
+        );
+        let mut pos = mode;
+        for _ in 0..30 {
+            pos.y += 4.0;
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(pos)],
+            );
+        }
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Pan,
+            "disabled stepped knob ignores drag input"
+        );
+        let up = egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = chain_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), up],
+        );
+        studio.midi_take = None;
+        let _ = chain_frame(&ctx, &mut studio, Vec::new());
+        for _ in 0..30 {
+            let _ = chain_frame(
+                &ctx,
+                &mut studio,
+                vec![egui::Event::PointerMoved(mode), wheel_event(-1.0)],
+            );
+        }
+        assert_eq!(
+            studio.project.tracks[0].effects[0].beat.auto_pan.mode,
+            daw_core::AutoPanMode::Tremolo,
+            "re-enabled stepped knob still accepts sustained wheel input"
+        );
     }
 }
