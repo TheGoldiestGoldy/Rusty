@@ -100,3 +100,35 @@ Fresh independent Sol review of draft PR #228 head `4e580e3db8273c3364172790d1aa
 1. Supervisor: transfer the live modulation-timeline hook (`252-live-modulation-timeline-hook.patch` / `live-modulation-timeline-hook-request.md`), unignore `studio_live_meter_change_updates_modulation_timeline`, and run focused plus full exact-head gates on the combined candidate.
 2. Fresh independent read-only review of the repaired head and hosted CI; merge/install/physical listening remain separate gates.
 3. Existing `DelaySync` echo-time scheduling still follows opening `RackTempo`; 96 kHz parallel-route compensation dropout remains supervisor 05 and untouched.
+
+## Follow-up · Live modulation timeline hook applied and verified (20 December 2026)
+
+The coordinator documented the narrow transfer for the live clock-adoption hook in `05/HANDOFF.md` and `360-transfer-20261220-0006/PAUSE-HANDOFF.md`: only `crates/daw-engine/src/session/clock_update.rs` prebuilt modulation timeline and retired-Arc storage, and `crates/daw-engine/src/graph.rs::apply_session_scene_clock` replacement/retirement hook per `live-modulation-timeline-hook-request.md` / `evidence/252-live-modulation-timeline-hook.patch`. All `DelayLine`, routing, history and other graph/engine regions remain 05-reserved.
+
+### Reconciled main and applied hook
+
+- Merged current `origin/main` `db6b9411336a3630b7ef8ae13a7e631689144397` (PR #229 security workflow/docs/scripts only; no crate overlap) as `447c9aa`; branch now includes current main without rebasing or force.
+- Applied exact hook patch `252-live-modulation-timeline-hook.patch`: `SessionSceneClockUpdate` now carries a prebuilt `Arc<RackTimeline>` and a `MAX_NODES`-capacity `old_modulation_timelines` vector; `AudioGraph::apply_session_scene_clock` replaces each node rack's timeline with an `Arc` clone and pushes any previous timeline into the returned packet for control-thread retirement. No other reserved graph/engine code was edited, and no 05 checkout was touched.
+- Unignored `studio_live_meter_change_updates_modulation_timeline`; it now passes with the hook (`evidence/280-green-live-meter-hook.log` and `284-green-live-meter-after-tests.log`: 1 passed / 0 failed), confirming live 4/4→3/4 opening meter update makes frame 42000 muted at 3/4 phase `.583`.
+
+### Added live/external, allocation and capacity coverage
+
+All in 360-owned `crates/daw-engine/tests/modulation_timeline_rt.rs` (6 tests total, `evidence/281-green-timeline-rt-graph-hooks.log`: 6 passed / 0 failed; ramp cost median `3021.4 ns/frame` / `14.50%` of a 128-frame deadline on that run):
+
+- `external_clock_update_replaces_modulation_timeline_for_live_playback`: real graph + engine external clock update (`SessionSceneClockUpdate::new(...).external(None)`), verifies `external_clock_applied == 7`, update callback is allocation-free, opening 4/4 frame 24000 is audible, and post-update 3/4 frame 42000 is muted.
+- `graph_clock_update_is_allocation_free_and_retires_old_timeline_on_control_thread`: attaches a test-held old `Arc<RackTimeline>`, applies a live `for_meter` update under `assert_no_alloc`, verifies old `Arc` strong count remains 2 during the callback (test + retired packet, not dropped on audio thread), then drops to 1 after `Controller::collect_retired()`, and verifies the audio window flips from audible 4/4 to muted 3/4. The post-retirement render loop is also allocation-free.
+- `full_scene_clock_queue_rejects_update_and_retires_applied_timeline`: fills the single-slot scene-clock queue, verifies a second `schedule_session_scene` returns `QueueError::Full`, the accepted 3/4 update still applies and retires its old timeline, and the queue accepts a later update allocation-free after retirement.
+- `max_node_graph_clock_update_retires_timelines_without_allocation`: builds a graph at exactly `MAX_NODES` (546 = `4 * MAX_TRACKS + 2 + MAX_OUTPUT_PAIRS`), applies two clock updates under `assert_no_alloc`, and collects retired packets; this exercises the preallocated `old_modulation_timelines` capacity at the graph node bound.
+- Existing `studio_external_clock_tests` also pass (`evidence/285-studio-external-clock-tests.log`: 3 passed / 0 failed).
+
+### Exact tested candidate and gates
+
+- Tested source commit `4c987f6301ee16cc87b07897b12fb555b6a8d869` (tree `2e97486a12e7c76d27871356a264bdd036e5c206`), based on merged main `db6b941`; report-only commit follows. Draft PR [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228).
+- Exact candidate gates: format `evidence/293-final-fmt.log` pass; workspace `evidence/290-final-workspace.log` **2,300 passed / 0 failed / 64 ignored across 43 summaries** under private XDG/null audio/Xvfb and `RUST_MIN_STACK=16777216`; strict workspace all-targets Clippy `evidence/291-final-clippy.log` pass; release `rt_no_alloc` `evidence/292-final-rt-release.log` **84 passed / 0 failed / 1 ignored**; scripts tests `evidence/294-final-scripts-tests.log` **28 passed**; license `evidence/295-final-license.log` pass; notices `evidence/296-final-notices.log` empty pass; `git diff --check` `evidence/297-final-diff-check.log` pass; release UI build `evidence/298-final-release-ui.log` pass; copied binary version `evidence/299-final-binary-version.log` **`Rusty v0.1.0-dev (4c987f6301ee)`**; `--check-project` `evidence/300-final-check-project.log` pass.
+- Three original untracked 2026-12-13 checkpoint reports remain untracked and byte-identical. No unrelated work, 05/420/460 edits, self-review, merge, installation, chart publication or physical listening was performed.
+
+### Remaining limitations after this follow-up
+
+- Existing `DelaySync` echo-time scheduling still uses opening `RackTempo`; this slice covers synced modulation LFOs.
+- 96 kHz parallel-route compensation dropout remains assigned to supervisor 05 and was untouched.
+- Fresh independent read-only review, hosted CI, merge, installation and physical listening remain external gates.

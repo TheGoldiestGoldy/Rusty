@@ -2057,6 +2057,12 @@ impl AudioGraph {
             update.transport.clone(),
         ));
         for node in &mut self.nodes {
+            if let Some(previous) = node
+                .effects
+                .replace_modulation_timeline(Arc::clone(&update.modulation_timeline))
+            {
+                update.old_modulation_timelines.push(previous);
+            }
             if matches!(
                 node.source,
                 Source::Metronome { .. } | Source::TimelineMetronome { .. }
