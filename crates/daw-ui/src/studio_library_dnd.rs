@@ -887,6 +887,15 @@ struct ContextPinTokens {
     sampler: Option<SamplerPinToken>,
 }
 
+/// Recorded before Arrangement lays out this pass. The lane under the
+/// pointer may not exist until the import has been painted.
+struct DropHoverPaint {
+    pass: u64,
+    generation: u64,
+    pos: Pos2,
+    stationary: bool,
+}
+
 #[derive(Default)]
 struct PadLoadManager {
     worker: Option<PadLoadWorker>,
@@ -898,6 +907,9 @@ struct PadLoadManager {
     context_pins: HashMap<u64, ContextPinTokens>,
     selection_nav: u64,
     observed_selection: Option<PadSelectionSnapshot>,
+    editor_nav: u64,
+    observed_editor: Option<DropEditorFocus>,
+    hover_paint: Option<DropHoverPaint>,
 }
 
 impl PadLoadManager {
@@ -1144,16 +1156,34 @@ struct MidiTempoMeterSnapshot {
     baseline_epoch: u64,
 }
 
-/// Import helpers select the new clip as a side effect. Keep these fields
-/// together so a completed batch can give focus back to a later user choice
-/// without copying the entire arrangement or piano selection into a worker.
-#[derive(Clone, Copy, PartialEq)]
+/// Keep one snapshot on the UI side, never one per queued worker job.
+/// A group can change while its primary clip or note stays the same.
 struct DropEditorFocus {
-    track: Option<u64>,
-    clip: Option<u64>,
+    view: View,
     detail: Detail,
-    piano_note: Option<PianoNoteId>,
+    edit_focus: EditFocus,
     master: Option<Option<u64>>,
+    tracks: Vec<u64>,
+    piano_insertion: Option<i64>,
+    selection: EditorSelection,
+}
+
+impl DropEditorFocus {
+    fn matches(&self, studio: &Studio) -> bool {
+        self.view == studio.view
+            && self.detail == studio.detail
+            && self.edit_focus == studio.edit_focus
+            && self.master == studio.master_focus
+            && self.tracks == studio.selected_tracks
+            && self.piano_insertion == studio.piano_insertion
+            && self.selection.track == studio.selected_track
+            && self.selection.clip == studio.selected_clip
+            && self.selection.clips == studio.arrangement_selection
+            && self.selection.piano_note == studio.piano_selected
+            && self.selection.piano_notes == studio.piano_selection
+            && self.selection.piano_span == studio.piano_span
+            && self.selection.piano_note_owned == studio.piano_note_owned
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -1168,7 +1198,7 @@ struct OsDropContext {
     /// a later explicit navigation overrides its delayed selection intent.
     selection_nav: u64,
     view: View,
-    focus: DropEditorFocus,
+    editor_nav: u64,
     over_library: bool,
     /// The release may be covered by a higher layer. Reject non-MIDI paths only.
     pointer_covered_target: bool,
@@ -3152,7 +3182,7 @@ impl Studio {
             drop_seq,
             selection_nav,
             view: self.view,
-            focus: self.drop_editor_focus(),
+            editor_nav: self.sync_drop_editor_navigation(),
             over_library,
             pointer_covered_target,
             pad,
@@ -3171,6 +3201,7 @@ impl Studio {
         self.publish_os_drop_generation();
         if self.library.pad_load.drop_classify.outstanding > 0 {
             self.library.pad_load.reclaim_stale_classifiers(generation);
+            self.sync_drop_editor_navigation();
         }
         if self.library.pad_load.drop_classify.outstanding > 0
             || self.library.pad_load.pending.is_some()
@@ -3215,27 +3246,95 @@ impl Studio {
             self.prune_idle_lineage();
         }
         if self.library.pad_load.drop_classify.outstanding > 0 {
+            self.library.pad_load.hover_paint = self.drop_hover_paint(ctx);
             ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            self.library.pad_load.observed_editor = None;
+            self.library.pad_load.hover_paint = None;
         }
+    }
+
+    fn drop_hover_paint(&self, ctx: &egui::Context) -> Option<DropHoverPaint> {
+        if self.view != View::Arrangement {
+            return None;
+        }
+        let pass = ctx.cumulative_pass_nr();
+        let generation = self.factory.previewer.clear_generation;
+        let previous = self.library.pad_load.hover_paint.as_ref()
+            .filter(|paint| paint.pass.checked_add(1) == Some(pass) && paint.generation == generation)
+            .map(|paint| paint.pos);
+        ctx.input(|i| {
+            let pos = i.pointer.hover_pos()?;
+            // egui gives both pointer entry and a repeated position a
+            // zero delta. Only the latter is a stationary observation.
+            let stationary = i.pointer.delta() == Vec2::ZERO && i.raw_scroll_delta == Vec2::ZERO
+                && !i.events.iter().any(|event| match event {
+                    egui::Event::PointerMoved(at) => Some(*at) != previous,
+                    egui::Event::PointerButton { .. } | egui::Event::Touch { .. }
+                    | egui::Event::PointerGone => true,
+                    // Keyboard commands run before polling. Their actual
+                    // selection changes are observed independently.
+                    _ => false,
+                });
+            Some(DropHoverPaint { pass, generation, pos, stationary })
+        })
+    }
+
+    /// Only the actual Arrangement hover assignment can identify a track
+    /// change caused by repaint, including rows with no visible widgets.
+    /// Observe earlier edits first, then carry just this track change into
+    /// both snapshots. Pointer entry, movement and clicks remain navigation.
+    fn select_hovered_arrangement_track(&mut self, ctx: &egui::Context, track: u64) {
+        if self.library.pad_load.hover_paint.as_ref().is_some_and(|paint| {
+            paint.stationary && paint.pass == ctx.cumulative_pass_nr()
+                && paint.generation == self.factory.previewer.clear_generation
+        }) {
+            self.sync_pad_selection_navigation();
+            self.sync_drop_editor_navigation();
+            let manager = &mut self.library.pad_load;
+            if let Some(pad) = &mut manager.observed_selection {
+                pad.selected_track = Some(track);
+            }
+            if let Some(editor) = &mut manager.observed_editor {
+                editor.selection.track = Some(track);
+            }
+        }
+        self.selected_track = Some(track);
     }
 
     fn drop_editor_focus(&self) -> DropEditorFocus {
         DropEditorFocus {
-            track: self.selected_track,
-            clip: self.selected_clip,
+            view: self.view,
             detail: self.detail,
-            piano_note: self.piano_selected,
+            edit_focus: self.edit_focus,
             master: self.master_focus,
+            tracks: self.selected_tracks.clone(),
+            piano_insertion: self.piano_insertion,
+            selection: self.editor_selection(),
         }
+    }
+
+    /// Compare by reference on busy frames. Copy selection only at admission
+    /// or on a change, and count only changes outside managed imports.
+    fn sync_drop_editor_navigation(&mut self) -> u64 {
+        let observed = self.library.pad_load.observed_editor.as_ref();
+        if !observed.is_some_and(|focus| focus.matches(self)) {
+            if observed.is_some() {
+                let nav = &mut self.library.pad_load.editor_nav;
+                *nav = nav.saturating_add(1);
+            }
+            self.library.pad_load.observed_editor = Some(self.drop_editor_focus());
+        }
+        self.library.pad_load.editor_nav
     }
 
     fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
         let generation = result.context.generation;
         let view = result.context.view;
-        let live_focus = self.drop_editor_focus();
-        let preserve_focus = self.view != view
-            || live_focus != result.context.focus
-            || self.sync_pad_selection_navigation() != result.context.selection_nav;
+        let selection_nav = self.sync_pad_selection_navigation();
+        let preserve_focus = self.sync_drop_editor_navigation() != result.context.editor_nav
+            || selection_nav != result.context.selection_nav;
+        let live_focus = self.library.pad_load.observed_editor.take();
         if result.aborted_stale {
             self.status = "drop ignored: project changed while classifying".into();
         }
@@ -3539,12 +3638,47 @@ impl Studio {
         // A MIDI import and a new audio lane use the temporary selection
         // to route later entries. Restore only once, after the complete batch.
         // Imports append tracks/clips and cannot remove the live selection.
-        if preserve_focus {
-            self.selected_track = live_focus.track;
-            self.selected_clip = live_focus.clip;
-            self.detail = live_focus.detail;
-            self.piano_selected = live_focus.piano_note;
-            self.master_focus = live_focus.master;
+        if !preserve_focus && live_focus.as_ref().is_some_and(|prior| prior.selection.clip != self.selected_clip) {
+            // Clear the outgoing clip's notes now. Otherwise the next piano
+            // roll paint clears them and looks like intervening navigation.
+            self.piano_selected = None;
+            self.piano_selection.clear();
+            self.piano_span = None;
+            self.piano_insertion = None;
+            self.piano_note_owned = false;
+            self.piano_keyboard_focus = false;
+        }
+        if let Some(focus) = live_focus.filter(|_| preserve_focus) {
+            self.selected_track = focus.selection.track;
+            self.selected_tracks = focus.tracks;
+            self.piano_insertion = focus.piano_insertion;
+            self.selected_clip = focus.selection.clip;
+            self.arrangement_selection = focus.selection.clips;
+            self.piano_selected = focus.selection.piano_note;
+            self.piano_selection = focus.selection.piano_notes;
+            self.piano_span = focus.selection.piano_span;
+            self.piano_note_owned = focus.selection.piano_note_owned;
+            self.detail = focus.detail;
+            self.edit_focus = focus.edit_focus;
+            self.master_focus = focus.master;
+        } else {
+            // Mirror Studio's end-of-frame cleanup before recording an import's
+            // selection. Otherwise clearing an invalid group or Master focus
+            // during paint looks like user input before the next delivery.
+            if self.view != View::Arrangement
+                || self.arrangement_selection.last().copied() != self.selected_clip
+            {
+                self.arrangement_selection.clear();
+            }
+            if self.master_focus.is_some_and(|was| was != self.selected_track) {
+                self.master_focus = None;
+            }
+        }
+        // Importing can select a new track and clip. Publish that state as
+        // managed so it cannot veto the next queued import's selection.
+        self.library.pad_load.observed_selection = Some(self.pad_selection_snapshot());
+        if self.library.pad_load.drop_classify.outstanding != 0 {
+            self.library.pad_load.observed_editor = Some(self.drop_editor_focus());
         }
         self.library
             .pad_load
@@ -4190,6 +4324,10 @@ mod library_dnd_tests {
     }
 
     fn write_test_wav(path: &Path, frames: usize, rate: u32) {
+        write_test_tone(path, frames, rate, 440.0);
+    }
+
+    fn write_test_tone(path: &Path, frames: usize, rate: u32, hz: f32) {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: rate,
@@ -4198,7 +4336,7 @@ mod library_dnd_tests {
         };
         let mut writer = hound::WavWriter::create(path, spec).unwrap();
         for i in 0..frames {
-            let sample = (std::f32::consts::TAU * 440.0 * i as f32 / rate as f32).sin() * 0.2;
+            let sample = (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin() * 0.2;
             writer.write_sample(sample).unwrap();
         }
         writer.finalize().unwrap();
@@ -5669,6 +5807,808 @@ mod library_dnd_tests {
         });
         assert_eq!(pad_sample(&studio, track, 3), Some(y_ref), "newer Y wins, not older X");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn astra4_rejected_zone_keeps_pending_base_playable_in_live_graph() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-pending-base-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("head.wav");
+        write_test_wav(&wav, 12_000, 48_000);
+        let sample = SampleRef::File { path: wav.clone() };
+        let mut studio = midi_drop_studio("pending base");
+        let mut track = Track::new(1, "Sampler", TrackKind::Midi);
+        let state = SamplerState { sample: Some(sample.clone()), ..Default::default() };
+        let root = state.root_note;
+        track.instrument = Some(BuiltinInstrument::sampler(state));
+        studio.project.tracks.push(track);
+        studio.native_samples.set_rate(48_000);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        studio.native_samples.slots.insert(sample.clone(), NativeSampleSlot::Loading(receiver));
+        let render = |graph: &mut daw_engine::AudioGraph| {
+            graph.note_on(Studio::track_midi_node(1).unwrap(), root, 112);
+            (0..8_192).map(|i| graph.render_frame(i)).collect::<Vec<_>>()
+        };
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        assert!(render(&mut graph).iter().all(|frame| *frame == StereoFrame::ZERO));
+        studio.soundfont_rebuild_pending = false;
+        // The loader finished after the graph was built, before the next UI poll.
+        let original = load_native_sample(&sample, 48_000).unwrap();
+        assert!(sender.send(Ok(original.clone())).is_ok());
+        write_test_tone(&wav, 12_000, 48_000, 220.0);
+        studio.sampler_ui.zone_picker_output = Some(wav.to_str().unwrap().as_bytes().to_vec());
+        studio.choose_sampler_zones(1);
+        assert!(sampler_zones(&studio, 1).is_empty());
+        assert!(studio.status.contains("different name"), "{}", studio.status);
+        studio.poll_native_samples(&eg_test_context());
+        assert!(Arc::ptr_eq(&studio.native_samples.ready(&sample).unwrap().frames, &original.frames));
+        assert!(studio.soundfont_rebuild_pending, "rejected addition lost the ready notification");
+        studio.soundfont_rebuild_pending = false;
+        graph = studio.compiled_graph_with_live(true).unwrap();
+        let frames = render(&mut graph);
+        assert_eq!(detected_note(&frames[1_024..], 48_000), Some(69), "live graph must play the original A4");
+        studio.poll_native_samples(&eg_test_context());
+        assert!(!studio.soundfont_rebuild_pending, "only one notification is needed");
+    }
+
+    #[test]
+    fn astra4_piano_ruler_click_while_classifying_retains_clip_and_paste_line() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-ruler-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("later.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.detail = Detail::Clip;
+        studio.select_arrangement_clip(1, 2, false, false);
+        studio.piano_zoom = 120.0;
+        studio.piano_snap = false;
+        for _ in 0..3 {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        }
+        studio.select_note(PianoNoteId { clip: 2, index: 0 }, false);
+        assert!(studio.piano_copy());
+        let output = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let ruler = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == EG_CARBON
+                && (rect.rect.height() - PIANO_RULER_H).abs() < 0.1
+                && rect.rect.width() > 500.0 => Some(rect.rect),
+            _ => None,
+        }).expect("visible pinned piano ruler");
+        let click = |offset: f32, studio: &mut Studio, frame: &mut eframe::Frame| {
+            let pos = Pos2::new(ruler.left() + PIANO_KEY_W + offset, ruler.center().y);
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = full_frame_step(&ctx, studio, frame,
+                    vec![egui::Event::PointerMoved(pos), event], Vec::new(), None);
+            }
+            let _ = full_frame_step(&ctx, studio, frame, Vec::new(), Vec::new(), None);
+        };
+        click(90.0, &mut studio, &mut frame);
+        let first = studio.piano_insertion.unwrap();
+        assert!(studio.piano_keyboard_focus);
+        let selection = studio.editor_selection();
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        click(210.0, &mut studio, &mut frame);
+        let chosen = studio.piano_insertion.unwrap();
+        assert_ne!(chosen, first);
+        assert_eq!(studio.editor_selection(), selection);
+        release.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        assert!(studio.project.tracks.iter().any(|t| clip_sources(t).contains(&wav)));
+        assert_eq!(studio.selected_clip, Some(2), "drop stole the current MIDI clip");
+        assert_eq!(studio.piano_insertion, Some(chosen));
+        assert_eq!(studio.editor_selection(), selection);
+        assert!(studio.piano_paste());
+        let ClipKind::Midi(notes) = &studio.piano_clip(2).unwrap().kind else { unreachable!() };
+        assert!(notes.notes.iter().any(|note| note.start.ticks() == chosen && note.pitch == 60));
+    }
+
+    #[test]
+    fn astra3_warm_corrupt_zone_never_validates_against_live_base() {
+        warm_zone_selection("corrupt");
+    }
+
+    #[test]
+    fn astra3_warm_changed_zone_must_not_replace_shared_base() {
+        warm_zone_selection("shared");
+    }
+
+    #[test]
+    fn astra3_warm_unreferenced_zone_uses_replacement_pitch_and_frames() {
+        warm_zone_selection("unreferenced");
+    }
+
+    fn warm_zone_selection(case: &str) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-warm-{case}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let path = dir.join("base-A4.wav");
+        write_test_wav(&path, 4_800, 48_000);
+        let sample = SampleRef::File { path: path.clone() };
+        let (mut studio, track) = sampler_drop_studio();
+        studio.native_samples.set_rate(48_000);
+        if case != "unreferenced" {
+            studio.set_sampler_file(track, path.clone());
+        }
+        let old = studio.native_samples.frames(&sample, true).unwrap();
+        assert_eq!(detected_note(&old, 48_000), Some(69));
+        studio.soundfont_rebuild_pending = false;
+        let before = studio.project.clone();
+        if case == "corrupt" {
+            fs::write(&path, b"bad WAV, valid note name").unwrap();
+        } else {
+            // Same path, file size and project rate. The audio now plays A3.
+            write_test_tone(&path, 4_800, 48_000, 220.0);
+        }
+        studio.sampler_ui.zone_picker_output = Some(path.to_str().unwrap().as_bytes().to_vec());
+        studio.choose_sampler_zones(track);
+        let cached = &studio.native_samples.ready(&sample).unwrap().frames;
+        if case == "unreferenced" {
+            let zone = &studio.project.tracks.iter().find(|t| t.id == track).unwrap()
+                .instrument.as_ref().unwrap().sampler.as_ref().unwrap().zones[0];
+            assert_eq!(zone.root_note, 57, "a warm entry must not decide the new root");
+            assert_eq!(detected_note(cached, 48_000), Some(57));
+        } else {
+            assert!(sampler_zones(&studio, track).is_empty(), "{case}: {}", studio.status);
+            assert_eq!(studio.project, before);
+            assert!(Arc::ptr_eq(&old, cached), "keep the base buffer alive");
+            assert!(!studio.soundfont_rebuild_pending, "already-ready conflicts need no rebuild");
+            if case == "shared" {
+                assert!(studio.status.contains("different name"), "{}", studio.status);
+            }
+        }
+    }
+
+    #[test]
+    fn astra3_zone_batch_shares_an_unchanged_base_and_skips_a_changed_zone() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-live-zone-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let base = dir.join("base.wav");
+        let other = dir.join("zone.wav");
+        let (mut studio, track) = sampler_drop_studio();
+        studio.native_samples.set_rate(48_000);
+        for path in [&base, &other] {
+            write_test_wav(path, 4_800, 48_000);
+        }
+        studio.set_sampler_file(track, base.clone());
+        let sample = SampleRef::File { path: base.clone() };
+        let live = studio.native_samples.frames(&sample, true).unwrap();
+        studio.add_sampler_zones(track, std::slice::from_ref(&other));
+        let zone = SampleRef::File { path: other.clone() };
+        let original = studio.native_samples.frames(&zone, true).unwrap();
+        write_test_tone(&other, 4_800, 48_000, 220.0);
+        studio.add_sampler_zones(track, &[other, base]);
+        assert_eq!(sampler_zones(&studio, track), vec![zone.clone(), sample.clone()]);
+        assert!(Arc::ptr_eq(&original, &studio.native_samples.ready(&zone).unwrap().frames));
+        assert!(Arc::ptr_eq(&live, &studio.native_samples.ready(&sample).unwrap().frames));
+        assert!(studio.status.contains("different name"));
+    }
+
+    #[test]
+    fn astra3_delayed_drop_preserves_new_group_with_same_primary() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-group-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("take.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let (mut studio, target) = audio_drop_studio(View::Arrangement, true);
+        let track = target.unwrap();
+        studio.import_audio_cell(track, None, wav.clone());
+        let a = studio.selected_clip.unwrap();
+        studio.import_audio_cell(track, None, wav.clone());
+        let b = studio.selected_clip.unwrap();
+        studio.select_arrangement_clip(track, b, false, false);
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.select_arrangement_clip(track, a, false, false);
+        studio.select_arrangement_clip(track, b, true, false);
+        assert_eq!(studio.arrangement_selection, vec![a, b]);
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        assert_eq!(track_clip_sources(&studio, track).len(), 3);
+        assert_eq!(studio.selected_clip, Some(b), "new clip must not steal primary focus");
+        assert_eq!(studio.selected_arrangement_clips().map(|(_, c)| c.id).collect::<Vec<_>>(), vec![a, b]);
+    }
+
+    #[test]
+    fn astra3_delayed_drop_preserves_new_track_group_with_same_primary() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-tracks-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("take.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let ctx = eg_test_context();
+        let (mut studio, first) = audio_drop_studio(View::Arrangement, true);
+        let a = first.unwrap();
+        studio.add_audio_track();
+        let b = studio.selected_track.unwrap();
+        studio.click_track_header(b, false);
+        let before = studio.selected_clip;
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![wav.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+        studio.click_track_header(a, false);
+        studio.click_track_header(b, true);
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        assert_eq!(track_clip_sources(&studio, b), vec![wav]);
+        assert_eq!(studio.selected_tracks, vec![a, b]);
+        assert_eq!(studio.selected_clip, before);
+    }
+
+    #[test]
+    fn astra3_two_queued_imports_match_sequential_focus_without_navigation() {
+        for view in [View::Arrangement, View::Session] {
+            for new_track in [false, true] {
+                queued_import_focus(view, new_track, false);
+            }
+        }
+    }
+
+    #[test]
+    fn astra5_queued_imports_match_sequential_after_arrangement_cleanup() {
+        queued_midi_then_wav_from(InitialDropSelection::Arrangement);
+    }
+
+    #[test]
+    fn astra5_queued_imports_match_sequential_after_master_cleanup() {
+        queued_midi_then_wav_from(InitialDropSelection::Master);
+    }
+
+    #[test]
+    fn astra5_focusing_same_clip_during_drop_keeps_delete_on_that_clip() {
+        change_edit_focus_during_drop(EditFocus::Clips);
+    }
+
+    #[test]
+    fn astra5_focusing_same_header_during_drop_keeps_channel_shortcuts() {
+        change_edit_focus_during_drop(EditFocus::Channel);
+    }
+
+    fn change_edit_focus_during_drop(destination: EditFocus) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-owner-{destination:?}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let original = dir.join("original.wav");
+        let later = dir.join("later.wav");
+        for file in [&original, &later] {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut studio, target) = audio_drop_studio(View::Arrangement, true);
+        let track = target.unwrap();
+        studio.import_audio_cell(track, None, original.clone());
+        let clip = studio.selected_clip.unwrap();
+        studio.select_arrangement_clip(track, clip, false, false);
+        studio.click_track_header(track, false);
+        if destination == EditFocus::Channel {
+            studio.select_arrangement_clip(track, clip, false, false);
+        }
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let selection = studio.editor_selection();
+        let tracks = studio.selected_tracks.clone();
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![later.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), later);
+        assert_ne!(studio.edit_focus, destination);
+        if destination == EditFocus::Clips {
+            studio.select_arrangement_clip(track, clip, false, false);
+        } else {
+            studio.click_track_header(track, false);
+        }
+        assert_eq!(studio.edit_focus, destination);
+        assert_eq!(studio.editor_selection(), selection);
+        assert_eq!(studio.selected_tracks, tracks);
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        release.send(()).unwrap();
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(track_clip_sources(&studio, track), vec![original.clone(), later.clone()]);
+        assert_eq!(studio.edit_focus, destination);
+        let delete = egui::Event::Key {
+            key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![delete], Vec::new(), None);
+        if destination == EditFocus::Clips {
+            assert_eq!(track_clip_sources(&studio, track), vec![later], "Delete must keep the new import");
+        } else {
+            assert_eq!(track_clip_sources(&studio, track), vec![original, later]);
+            assert_eq!(studio.selected_clip, Some(clip), "header navigation keeps the previous clip");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum InitialDropSelection {
+        Empty,
+        Note,
+        Arrangement,
+        Master,
+        Hover,
+        Header,
+        Move,
+        Click,
+        NewLane,
+        Wide,
+        Scrolled,
+        MasterScroll,
+        MasterScrollTab,
+        MasterHidden,
+        NewLaneRepeat,
+        NewLaneKey,
+        NewLaneEnter,
+        NewLaneMove,
+        NewLaneClick,
+        NewLaneTab,
+    }
+
+    #[test]
+    fn astra8_stationary_pointer_does_not_hide_unrelated_track_changes() {
+        for case in ["outside", "overlay", "other row", "folded"] {
+            let ctx = eg_test_context();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut studio = midi_drop_studio("track change");
+            studio.project.tracks.push(Track::new(1, "Group", TrackKind::Group));
+            let mut child = Track::new(2, "Child", TrackKind::Midi);
+            child.group_id = Some(1);
+            studio.project.tracks.push(child);
+            studio.project.tracks.push(Track::new(3, "Other", TrackKind::Midi));
+            studio.selected_track = Some(1);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            let id = if case == "other row" { 3_u64 } else { 2_u64 };
+            let lane = ctx.read_response(egui::Id::new(("arrangement_track_lane", id))).unwrap().rect;
+            let pos = Pos2::new(if case == "outside" { 2.0 } else { 700.0 }, lane.center().y);
+            if case == "folded" {
+                studio.folded_arrangement_groups.insert(1);
+            }
+            if case == "overlay" {
+                drag_history_window_over(&ctx, &mut studio, &mut frame, pos);
+            }
+            let events = vec![egui::Event::PointerMoved(pos)];
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+            let path = PathBuf::from("hold.invalid");
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![path.clone()], None);
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), path);
+            assert_ne!(studio.selected_track, Some(2), "{case}");
+            let pad = studio.library.pad_load.selection_nav;
+            let editor = studio.library.pad_load.editor_nav;
+            // An independent track-only change between paints cannot have
+            // come from the stationary pointer in any of these positions.
+            studio.selected_track = Some(2);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            assert!(studio.library.pad_load.selection_nav > pad, "{case}");
+            assert!(studio.library.pad_load.editor_nav > editor, "{case}");
+            release.send(()).unwrap();
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        }
+    }
+
+    #[test]
+    fn astra9_parked_over_fully_clipped_tracks_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterScroll);
+    }
+
+    #[test]
+    fn astra9_parked_over_fully_clipped_tracks_and_automation_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterHidden);
+    }
+
+    #[test]
+    fn astra9_tab_after_fully_clipped_hover_keeps_session_selection() {
+        queued_midi_then_wav_from(InitialDropSelection::MasterScrollTab);
+    }
+
+    #[test]
+    fn astra8_stationary_pointer_over_space_past_lane_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::Wide);
+    }
+
+    #[test]
+    fn astra8_stationary_pointer_over_row_under_pinned_ruler_keeps_delete_on_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::Scrolled);
+    }
+
+    #[test]
+    fn astra7_parked_pointer_over_a_new_midi_lane_keeps_delete_on_the_wav() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLane);
+    }
+
+    #[test]
+    fn astra7_repeated_same_position_is_still_a_parked_pointer() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneRepeat);
+    }
+
+    #[test]
+    fn astra7_unrelated_key_does_not_turn_stationary_hover_into_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneKey);
+    }
+
+    #[test]
+    fn astra7_entering_the_editor_over_a_new_lane_preserves_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneEnter);
+    }
+
+    #[test]
+    fn astra7_moving_back_to_first_imported_lane_preserves_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneMove);
+    }
+
+    #[test]
+    fn astra7_clicking_the_new_second_lane_clip_preserves_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneClick);
+    }
+
+    #[test]
+    fn astra7_tab_after_new_lane_hover_keeps_session_selection() {
+        queued_midi_then_wav_from(InitialDropSelection::NewLaneTab);
+    }
+
+    #[test]
+    fn astra6_stationary_hover_keeps_the_same_delete_target_as_sequential_drops() {
+        queued_midi_then_wav_from(InitialDropSelection::Hover);
+        queued_midi_then_wav_from(InitialDropSelection::Header);
+    }
+
+    #[test]
+    fn astra6_moving_to_a_different_lane_during_queued_drops_keeps_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::Move);
+    }
+
+    #[test]
+    fn astra6_clicking_the_original_clip_during_queued_drops_keeps_navigation() {
+        queued_midi_then_wav_from(InitialDropSelection::Click);
+    }
+
+    #[test]
+    fn astra3_queued_midi_then_wav_matches_sequential_editor_in_real_frames() {
+        queued_midi_then_wav_from(InitialDropSelection::Empty);
+        queued_midi_then_wav_from(InitialDropSelection::Note);
+    }
+
+    fn queued_midi_then_wav_from(initial: InitialDropSelection) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-frame-{initial:?}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("later.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let midi = dir.join("first.mid");
+        let master_hidden = matches!(initial, InitialDropSelection::MasterHidden);
+        let master_scroll = master_hidden || matches!(initial,
+            InitialDropSelection::MasterScroll | InitialDropSelection::MasterScrollTab);
+        let mut source = Studio::with_sample_rate(48_000);
+        if master_scroll {
+            source.project.tracks.retain(|track| track.kind == TrackKind::Midi && !track.clips.is_empty());
+            source.project.tracks.truncate(2);
+        }
+        let (bytes, _) = source.midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        let run = |blocked: bool, reselect: bool| {
+            let ctx = eg_test_context();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut studio = midi_drop_studio("fifo");
+            if master_scroll {
+                let height = if master_hidden { 600_f32 } else { 790_f32 };
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_frame_height"), height));
+                studio.project.master.automation = vec![AutomationLane::new(AutomationTarget::MasterVolume); 8];
+            }
+            if matches!(initial, InitialDropSelection::Wide) {
+                studio.zoom = 8.0;
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_frame_width"), 2200_f32));
+            }
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            let new_lane = matches!(initial,
+                InitialDropSelection::NewLane | InitialDropSelection::Wide
+                | InitialDropSelection::NewLaneRepeat | InitialDropSelection::NewLaneKey
+                | InitialDropSelection::NewLaneEnter | InitialDropSelection::NewLaneMove
+                | InitialDropSelection::NewLaneClick | InitialDropSelection::NewLaneTab);
+            let hover = master_scroll || new_lane || matches!(initial,
+                InitialDropSelection::Hover | InitialDropSelection::Header | InitialDropSelection::Scrolled
+                | InitialDropSelection::Move | InitialDropSelection::Click);
+            let lane_point = |track: u64| {
+                let lane = ctx.read_response(egui::Id::new(("arrangement_track_lane", track))).unwrap().rect;
+                Pos2::new(700.0, lane.center().y)
+            };
+            let mut parked = None;
+            if new_lane && !matches!(initial, InitialDropSelection::NewLaneEnter) {
+                // A separate render locates a lane which does not exist in the
+                // tested editor when the desktop delivers the two drops.
+                let probe_ctx = eg_test_context();
+                let mut probe_frame = eframe::Frame::_new_kittest();
+                let mut probe = midi_drop_studio("probe");
+                if matches!(initial, InitialDropSelection::Wide) {
+                    probe.zoom = studio.zoom;
+                    probe_ctx.data_mut(|d| d.insert_temp(egui::Id::new("test_frame_width"), 2200_f32));
+                }
+                probe.import_midi_file(&midi, None);
+                let _ = full_frame_step(&probe_ctx, &mut probe, &mut probe_frame, Vec::new(), Vec::new(), None);
+                let lane = probe_ctx.read_response(egui::Id::new(
+                    ("arrangement_track_lane", probe.project.tracks[1].id))).unwrap().rect;
+                let x = if matches!(initial, InitialDropSelection::Wide) { lane.right() + 20.0 } else { 700.0 };
+                let pos = Pos2::new(x, lane.center().y);
+                assert!(probe_ctx.content_rect().contains(pos));
+                parked = Some(pos);
+                let events = vec![egui::Event::PointerMoved(pos)];
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                assert!(studio.project.tracks.is_empty());
+                assert_eq!(studio.selected_track, None);
+            } else if hover && !new_lane {
+                studio.import_midi_file(&midi, None);
+                let track = studio.selected_track.unwrap();
+                let scrolled = master_scroll || matches!(initial, InitialDropSelection::Scrolled);
+                if scrolled && !master_scroll {
+                    for id in 100..120 {
+                        studio.project.tracks.push(Track::new(id, "Empty", TrackKind::Midi));
+                    }
+                }
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                let pos = if scrolled {
+                    let mouse = if master_hidden {
+                        let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap().rect;
+                        Pos2::new(850.0, ruler.center().y)
+                    } else { Pos2::new(850.0, 300.0) };
+                    for _ in 0..3 {
+                        let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![egui::Event::PointerMoved(mouse)], Vec::new(), None);
+                    }
+                    let distance = if master_scroll {
+                        studio.project.tracks.iter().map(arrangement_row_total_height).sum::<f32>() + 206.0
+                    } else { 205.0 };
+                    let events = vec![egui::Event::PointerMoved(mouse), egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -distance), modifiers: egui::Modifiers::NONE,
+                    }];
+                    let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                    for _ in 0..40 {
+                        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                    }
+                    let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap().rect;
+                    Pos2::new(700.0, ruler.center().y)
+                } else if matches!(initial, InitialDropSelection::Header) {
+                    ctx.read_response(egui::Id::new(("arrangement_track_head", track))).unwrap().rect.center()
+                } else {
+                    lane_point(track)
+                };
+                let events = vec![egui::Event::PointerMoved(pos)];
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                if master_scroll {
+                    assert!(studio.project.tracks.iter().all(|track| ctx.read_response(
+                        egui::Id::new(("arrangement_track_lane", track.id))).is_none()));
+                } else if scrolled {
+                    let hidden = studio.selected_track.unwrap();
+                    assert_eq!(hidden, studio.project.tracks[1].id);
+                    assert!(ctx.read_response(egui::Id::new(("arrangement_track_lane", hidden))).is_none());
+                } else {
+                    assert_eq!(studio.selected_track, Some(track));
+                }
+            } else if matches!(initial, InitialDropSelection::Arrangement) {
+                studio.import_midi_file(&midi, None);
+                let (track, clip) = studio.selected_clip_pair().unwrap();
+                studio.select_arrangement_clip(track.id, clip.id, false, false);
+                assert_eq!(studio.arrangement_selection.last().copied(), studio.selected_clip);
+            } else if matches!(initial, InitialDropSelection::Master) {
+                studio.select_master();
+                assert!(studio.master_selected());
+            } else if matches!(initial, InitialDropSelection::Note) {
+                studio.import_midi_file(&midi, None);
+                let roll = studio.piano_roll(studio.selected_clip_pair().unwrap().1);
+                studio.sync_piano_selection(&roll);
+                let note = *roll.notes.keys().next().unwrap();
+                studio.piano_selected = Some(note);
+                studio.piano_selection.insert(note);
+                // The first import clearing an old paste line is not a user click.
+                studio.piano_insertion = Some(PPQ);
+            }
+            let old = (studio.selected_track, studio.selected_clip);
+            let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![midi.clone()], None);
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
+            if blocked {
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+            }
+            let navigation = |studio: &Studio| {
+                (studio.library.pad_load.selection_nav, studio.library.pad_load.editor_nav)
+            };
+            let admitted = navigation(&studio);
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while studio.library.pad_load.drop_classify.outstanding > usize::from(blocked) {
+                let events = if matches!(initial, InitialDropSelection::NewLaneRepeat) {
+                    vec![egui::Event::PointerMoved(parked.unwrap())]
+                } else if matches!(initial, InitialDropSelection::NewLaneKey) {
+                    vec![egui::Event::Key {
+                        key: egui::Key::Q, physical_key: None, pressed: true, repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                assert!(Instant::now() < deadline);
+            }
+            assert!(studio.project.tracks.iter().any(|t| t.kind == TrackKind::Midi));
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            if !blocked {
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), vec![wav.clone()], None);
+            }
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
+            assert!(studio.arrangement_selection.is_empty());
+            assert!(!studio.master_selected());
+            let painted_nav = navigation(&studio);
+            let first = studio.selected_clip_pair().unwrap().1.id;
+            if new_lane {
+                assert_eq!(first, studio.project.tracks[0].clips[0].id);
+                let active = if parked.is_some() { 1 } else { 0 };
+                assert_eq!(studio.selected_track, Some(studio.project.tracks[active].id));
+            } else if master_scroll {
+                assert_ne!(Some(first), old.1);
+                assert_eq!(studio.project.tracks.len(), 4);
+                let lane = |index: usize| ctx.read_response(egui::Id::new(("automation-lane", MASTER_CHANNEL_KEY, index)));
+                if master_hidden {
+                    assert!((0..8).all(|index| lane(index).is_none()), "all master lanes must also be clipped");
+                } else {
+                    let ruler = ctx.read_response(egui::Id::new("arrangement_seek_ruler")).unwrap();
+                    let last_bottom = lane(0).unwrap().rect.top() - TRACK_ROW_H;
+                    let clip_top = ruler.rect.bottom() + MARKER_STRIP_H;
+                    assert!((clip_top - last_bottom - 10.0).abs() < 1.0, "last {last_bottom}, clip {clip_top}");
+                }
+                assert_eq!(studio.selected_track, Some(studio.project.tracks.last().unwrap().id),
+                    "the last new MIDI track must lie beneath the pinned ruler");
+                assert!(studio.project.tracks.iter().all(|track| ctx.read_response(
+                    egui::Id::new(("arrangement_track_lane", track.id))).is_none()));
+            } else if hover {
+                assert_ne!(Some(first), old.1);
+                assert_eq!(studio.selected_track, old.0, "stationary pointer reselects the old lane");
+            }
+            if reselect {
+                match initial {
+                    InitialDropSelection::Arrangement => {
+                        studio.select_arrangement_clip(old.0.unwrap(), old.1.unwrap(), false, false);
+                    }
+                    InitialDropSelection::Master => studio.select_master(),
+                    InitialDropSelection::NewLaneTab | InitialDropSelection::MasterScrollTab => {
+                        let tab = egui::Event::Key {
+                            key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        };
+                        let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![tab], Vec::new(), None);
+                        assert!(studio.view == View::Session);
+                    }
+                    InitialDropSelection::Move | InitialDropSelection::NewLaneMove | InitialDropSelection::NewLaneEnter => {
+                        let target = if matches!(initial, InitialDropSelection::NewLaneMove) { 0 } else { 1 };
+                        let new_track = studio.project.tracks[target].id;
+                        assert_ne!(Some(new_track), studio.selected_track);
+                        let events = vec![egui::Event::PointerMoved(lane_point(new_track))];
+                        let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                        assert_eq!(studio.selected_track, Some(new_track));
+                    }
+                    InitialDropSelection::Click | InitialDropSelection::NewLaneClick => {
+                        let id = if new_lane { studio.project.tracks[1].clips[0].id } else { old.1.unwrap() };
+                        let clip = ctx.read_response(egui::Id::new(("slate-clip", id))).unwrap().rect;
+                        let pos = Pos2::new(clip.center().x.min(clip.left() + 40.0), clip.center().y);
+                        for pressed in [true, false] {
+                            let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                            }];
+                            let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+                        }
+                        assert_eq!(studio.selected_clip, Some(id));
+                    }
+                    _ => unreachable!(),
+                }
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            }
+            let before = (studio.selected_track, studio.selected_clip, studio.master_focus);
+            if blocked && reselect && hover {
+                let (pad, editor) = navigation(&studio);
+                assert!(editor > admitted.1, "deliberate navigation must advance editor generation");
+                if matches!(initial, InitialDropSelection::Move | InitialDropSelection::NewLaneMove | InitialDropSelection::NewLaneEnter) {
+                    assert!(pad > admitted.0, "deliberate track navigation must advance pad generation");
+                }
+            }
+            release.send(()).unwrap();
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert!(studio.project.tracks.iter().any(|t| clip_sources(t).contains(&wav)));
+            let selected = (studio.selected_track, studio.selected_clip, studio.detail);
+            if matches!(initial, InitialDropSelection::NewLaneTab | InitialDropSelection::MasterScrollTab) {
+                assert!(studio.view == View::Session);
+                assert_eq!(selected, (before.0, before.1, Detail::Mixer));
+            } else if hover {
+                let wav_id = studio.project.tracks.iter().flat_map(|t| &t.clips)
+                    .find(|c| matches!(&c.kind, ClipKind::Audio(a) if a.source == wav)).unwrap().id;
+                assert_eq!(selected.0, before.0, "hovered lane must remain selected");
+                let expected = if reselect { before.1.unwrap() } else { wav_id };
+                let delete = egui::Event::Key {
+                    key: egui::Key::Delete, physical_key: None, pressed: true, repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let other = if new_lane { studio.project.tracks[1].clips[0].id } else { old.1.unwrap() };
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![delete], Vec::new(), None);
+                for id in [other, first, wav_id] {
+                    let remains = studio.project.tracks.iter().flat_map(|t| &t.clips).any(|c| c.id == id);
+                    assert_eq!(remains, id != expected,
+                        "Delete on {selected:?}, expected clip {expected}, checked clip {id}, queued={blocked}, {initial:?}");
+                }
+                assert_eq!(selected.1, Some(expected));
+            } else if reselect {
+                assert_eq!((studio.selected_track, studio.selected_clip, studio.master_focus), before);
+            } else {
+                let (_, clip) = studio.selected_clip_pair().expect("second import selected");
+                assert!(matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == wav));
+            }
+            if hover && blocked {
+                assert_eq!(painted_nav, admitted, "stationary hover changed a navigation counter");
+            }
+            selected
+        };
+        let reselect = matches!(initial,
+            InitialDropSelection::Move | InitialDropSelection::Click | InitialDropSelection::NewLaneMove
+            | InitialDropSelection::NewLaneClick | InitialDropSelection::NewLaneTab | InitialDropSelection::NewLaneEnter
+            | InitialDropSelection::MasterScrollTab);
+        assert_eq!(run(false, reselect), run(true, reselect));
+        if matches!(initial, InitialDropSelection::Arrangement | InitialDropSelection::Master) {
+            // Moving back after the first delivery is genuine navigation.
+            run(true, true);
+        }
+    }
+
+    #[test]
+    fn astra3_navigation_between_queued_results_still_wins() {
+        queued_import_focus(View::Arrangement, true, true);
+    }
+
+    fn queued_import_focus(view: View, new_track: bool, navigate: bool) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-fifo-{navigate}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let a = dir.join("first.wav");
+        let b = dir.join("second.wav");
+        for file in [&a, &b] {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let ctx = eg_test_context();
+        let (mut studio, target) = audio_drop_studio(view, !new_track);
+        let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+        studio.handle_os_drop_at(&ctx, vec![a.clone()], None);
+        studio.handle_os_drop_at(&ctx, vec![b.clone()], None);
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), a);
+        release.send(()).unwrap();
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), b);
+        wait_drop_classifier_outstanding(&mut studio, &ctx, 1);
+        let first = studio.selected_clip.unwrap();
+        if navigate {
+            studio.selected_track = target;
+            studio.selected_clip = None;
+            studio.detail = Detail::Mixer;
+        }
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        let (track, clip) = studio.project.tracks.iter().find_map(|track| {
+            track.all_clips().find(|clip| matches!(&clip.kind, ClipKind::Audio(audio) if audio.source == b))
+                .map(|clip| (track.id, clip.id))
+        }).expect("second import arrived");
+        assert_ne!(first, clip);
+        if navigate {
+            assert_eq!((studio.selected_track, studio.selected_clip, studio.detail), (target, None, Detail::Mixer));
+        } else {
+            assert_eq!((studio.selected_track, studio.selected_clip), (Some(track), Some(clip)),
+                "only user navigation may prevent selecting the second import");
+        }
     }
 
     #[test]
@@ -13935,6 +14875,12 @@ mod library_dnd_tests {
         time: Option<f64>,
     ) -> egui::FullOutput {
         let mut raw = full_frame_raw(events);
+        if let Some(width) = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("test_frame_width"))) {
+            raw.screen_rect.as_mut().unwrap().set_width(width);
+        }
+        if let Some(height) = ctx.data(|d| d.get_temp::<f32>(egui::Id::new("test_frame_height"))) {
+            raw.screen_rect.as_mut().unwrap().set_height(height);
+        }
         raw.time = time;
         raw.dropped_files = dropped
             .into_iter()
