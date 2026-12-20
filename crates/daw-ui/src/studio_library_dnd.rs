@@ -1888,6 +1888,11 @@ impl Studio {
             && self.drum_ui.bank == target.bank
         {
             self.drum_ui.selected_pad = target.pad;
+            // This is a managed assignment, not newer user navigation: refresh
+            // the observed snapshot without advancing selection_nav so a
+            // later pending gesture with the same generation still selects.
+            let snapshot = self.pad_selection_snapshot();
+            self.library.pad_load.observed_selection = Some(snapshot);
         }
         Some(updated.2)
     }
@@ -2170,7 +2175,7 @@ impl Studio {
         self.record_pad_commit(&pending.target, pending.intent_seq);
         let refreshed = !matches!(pending.sample, SampleRef::Factory { .. });
         self.status = match mutation {
-            PadMutation::Changed if select_pad => format!(
+            PadMutation::Changed if pending.latest_from_drop => format!(
                 "pad {:02} now plays {} · undo restores the previous sample",
                 pending.target.pad + 1,
                 pending.sample.label()
@@ -9705,6 +9710,368 @@ mod library_dnd_tests {
                 Some(x_ref)
             );
             drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn managed_os_selection_refresh_preserves_pending_gesture_generation() {
+        let ctx = eg_test_context();
+        for commit_x_first in [true, false] {
+            let tag = if commit_x_first {
+                "managed-select-x-first"
+            } else {
+                "managed-select-y-dispatch-first"
+            };
+            let (mut studio, track, dir) = drum_rack_studio(tag);
+            let x = dir.join("managed-x.wav");
+            let y = dir.join("managed-y.wav");
+            write_test_wav(&x, 2_400, 48_000);
+            write_test_wav(&y, 2_400, 48_000);
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.pad_rects[4] =
+                Rect::from_min_size(Pos2::new(80.0, 10.0), Vec2::new(60.0, 30.0));
+            studio.drum_ui.selected_pad = 5;
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            let x_ref = SampleRef::File { path: x.clone() };
+            let y_ref = SampleRef::File { path: y.clone() };
+
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), x.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), x);
+            send_drop_at(&mut studio, &ctx, Pos2::new(100.0, 20.0), y.clone());
+            // Let X classification finish and Y metadata enter; Y stays held.
+            release_tx.send(()).unwrap();
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), y);
+            studio.poll_factory(&ctx);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("X decoder entered");
+            let nav_before = studio.library.pad_load.selection_nav;
+            assert_eq!(
+                studio.library.pad_load.pending.as_ref().map(|p| p.selection_nav),
+                Some(nav_before)
+            );
+
+            if commit_x_first {
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("X decode result delivered while Y classifier held");
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.drum_ui.selected_pad, 3,
+                    "X drop selects A3 after a successful managed selection"
+                );
+                assert_eq!(
+                    pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                    Some(x_ref.clone())
+                );
+                assert!(studio.library.pad_load.pending.is_none());
+                assert_eq!(studio.library.pad_load.drop_classify.outstanding, 1);
+                assert_eq!(
+                    studio.library.pad_load.active_pad_gestures.len(),
+                    1,
+                    "Y blocker remains active while its classifier is held"
+                );
+                assert_eq!(studio.library.pad_load.selection_nav, nav_before);
+                // The poll immediately after the managed write must observe
+                // A3 as current without counting it as user navigation.
+                studio.poll_factory(&ctx);
+                assert_eq!(
+                    studio.library.pad_load.selection_nav, nav_before,
+                    "managed selection refresh must not advance user navigation generation"
+                );
+                assert_eq!(studio.drum_ui.selected_pad, 3);
+
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                let pending = studio
+                    .library
+                    .pad_load
+                    .pending
+                    .as_ref()
+                    .expect("Y pending after classification");
+                assert_eq!(pending.sample, y_ref);
+                assert_eq!(pending.selection_nav, nav_before);
+                assert!(pending.select_pad);
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Y decoder entered");
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Y decode result delivered");
+            } else {
+                // Y classification dispatches before X commits; its newer
+                // target replaces stale X pending and selects A4.
+                release_tx.send(()).unwrap();
+                wait_drop_classifier_idle(&mut studio, &ctx);
+                let pending = studio
+                    .library
+                    .pad_load
+                    .pending
+                    .as_ref()
+                    .expect("Y pending after newer dispatch");
+                assert_eq!(pending.sample, y_ref);
+                assert_eq!(pending.selection_nav, nav_before);
+                assert!(pending.select_pad);
+                pad_release_tx.send(()).unwrap();
+                pad_entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Y decoder entered after cancelled X decode returned");
+                pad_release_tx.send(()).unwrap();
+                pad_done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("Y decode result delivered");
+            }
+            pump_pad_load(&mut studio, &ctx, |studio| {
+                pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 4)
+                    == Some(y_ref.clone())
+                    && studio.library.pad_load.pending.is_none()
+            });
+            assert_eq!(
+                studio.drum_ui.selected_pad, 4,
+                "Y selects A4 in both schedules"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 4),
+                Some(y_ref)
+            );
+            assert_eq!(
+                studio.library.pad_load.selection_nav, nav_before,
+                "no user navigation occurred"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                if commit_x_first {
+                    Some(x_ref)
+                } else {
+                    Some(SampleRef::File {
+                        path: dir.join("old-kick.wav"),
+                    })
+                }
+            );
+            assert!(studio.library.pad_load.context_pins.is_empty());
+            assert!(studio.library.pad_load.active_pad_gestures.is_empty());
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn pad_selection_generation_distinguishes_stale_and_current_gestures() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("selection-stale-current");
+        let x = dir.join("stale-gen-x.wav");
+        let y = dir.join("current-gen-y.wav");
+        write_test_wav(&x, 2_400, 48_000);
+        write_test_wav(&y, 2_400, 48_000);
+        prepare_pad_drop_ui(&mut studio, track);
+        studio.drum_ui.selected_pad = 5;
+        let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) = barrier_pad_worker();
+        studio.library.pad_load.worker = Some(pad_worker);
+        let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+        let x_ref = SampleRef::File { path: x.clone() };
+        send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), x.clone());
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), x);
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stale-generation X decoder entered");
+        let nav_before = studio.library.pad_load.selection_nav;
+        // Explicit user navigation while X is decoding advances generation.
+        studio.drum_ui.selected_pad = 4;
+        studio.poll_factory(&ctx);
+        assert_eq!(studio.library.pad_load.selection_nav, nav_before + 1);
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stale-generation X decode result delivered");
+        studio.poll_factory(&ctx);
+        assert_eq!(
+            studio.drum_ui.selected_pad, 4,
+            "stale generation must not override explicit navigation"
+        );
+        assert_eq!(
+            pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+            Some(x_ref.clone())
+        );
+        assert_eq!(studio.library.pad_load.selection_nav, nav_before + 1);
+
+        // A new OS drop admitted under the current generation selects its pad.
+        let y_ref = SampleRef::File { path: y.clone() };
+        send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), y.clone());
+        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), y);
+        release_tx.send(()).unwrap();
+        wait_drop_classifier_idle(&mut studio, &ctx);
+        let pending = studio
+            .library
+            .pad_load
+            .pending
+            .as_ref()
+            .expect("current-generation Y pending");
+        assert_eq!(pending.selection_nav, nav_before + 1);
+        pad_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current-generation Y decoder entered");
+        pad_release_tx.send(()).unwrap();
+        pad_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("current-generation Y decode result delivered");
+        pump_pad_load(&mut studio, &ctx, |studio| {
+            pad_sample_in_bank(studio, track, daw_core::drum_rack::DrumBank::A, 3)
+                == Some(y_ref.clone())
+                && studio.library.pad_load.pending.is_none()
+        });
+        assert_eq!(
+            studio.drum_ui.selected_pad, 3,
+            "current generation gesture selects its target pad"
+        );
+        assert_eq!(
+            pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+            Some(y_ref)
+        );
+        assert_eq!(studio.library.pad_load.selection_nav, nav_before + 1);
+        drop(release_tx);
+        drop(pad_release_tx);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn pad_commit_success_copy_follows_latest_gesture_source() {
+        let ctx = eg_test_context();
+
+        // OS drop with selection applied: OS message includes the sample label.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("copy-os-selected");
+            let file = dir.join("copy-os-selected.wav");
+            write_test_wav(&file, 2_400, 48_000);
+            let sample = SampleRef::File { path: file.clone() };
+            let label = sample.label();
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.selected_pad = 5;
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), file.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), file);
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("OS selected decoder entered");
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("OS selected decode result delivered");
+            studio.poll_factory(&ctx);
+            assert_eq!(studio.drum_ui.selected_pad, 3);
+            assert!(
+                studio
+                    .status
+                    .contains(&format!("pad 04 now plays {label} · undo restores the previous sample")),
+                "{}",
+                studio.status
+            );
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // OS drop whose selection is suppressed by newer navigation: sample
+        // still updates and OS copy includes the sample label, not hot-swapped.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("copy-os-suppressed");
+            let file = dir.join("copy-os-suppressed.wav");
+            write_test_wav(&file, 2_400, 48_000);
+            let sample = SampleRef::File { path: file.clone() };
+            let label = sample.label();
+            prepare_pad_drop_ui(&mut studio, track);
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            let (entered_rx, release_tx) = inject_blocked_drop_classifier(&mut studio);
+            send_drop_at(&mut studio, &ctx, Pos2::new(30.0, 20.0), file.clone());
+            assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), file);
+            release_tx.send(()).unwrap();
+            wait_drop_classifier_idle(&mut studio, &ctx);
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("OS suppressed decoder entered");
+            studio.drum_ui.selected_pad = 4;
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("OS suppressed decode result delivered");
+            studio.poll_factory(&ctx);
+            assert_eq!(
+                studio.drum_ui.selected_pad, 4,
+                "newer A4 navigation preserved"
+            );
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(sample)
+            );
+            assert!(
+                studio
+                    .status
+                    .contains(&format!("pad 04 now plays {label} · undo restores the previous sample")),
+                "{}",
+                studio.status
+            );
+            assert!(!studio.status.contains("hot-swapped pad"), "{}", studio.status);
+            drop(release_tx);
+            drop(pad_release_tx);
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        // Library hot-swap source keeps the concise Library copy without label.
+        {
+            let (mut studio, track, dir) = drum_rack_studio("copy-library");
+            let file = dir.join("copy-library-source.wav");
+            write_test_wav(&file, 2_400, 48_000);
+            let sample = SampleRef::File { path: file.clone() };
+            let label = sample.label();
+            prepare_pad_drop_ui(&mut studio, track);
+            studio.drum_ui.selected_pad = 5;
+            studio.library.hot_swap = Some(HotSwapTarget::Pad {
+                track,
+                bank: daw_core::drum_rack::DrumBank::A,
+                pad: 3,
+            });
+            let (pad_worker, pad_entered_rx, pad_release_tx, pad_done_rx) =
+                barrier_pad_worker();
+            studio.library.pad_load.worker = Some(pad_worker);
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(file)));
+            pad_entered_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library decoder entered");
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("Library decode result delivered");
+            studio.poll_factory(&ctx);
+            assert_eq!(studio.drum_ui.selected_pad, 5);
+            assert_eq!(
+                pad_sample_in_bank(&studio, track, daw_core::drum_rack::DrumBank::A, 3),
+                Some(sample)
+            );
+            assert!(
+                studio
+                    .status
+                    .contains("hot-swapped pad 04 · undo restores the previous sample"),
+                "{}",
+                studio.status
+            );
+            assert!(!studio.status.contains("now plays"), "{}", studio.status);
+            assert!(!studio.status.contains(&label), "{}", studio.status);
             drop(pad_release_tx);
             let _ = fs::remove_dir_all(dir);
         }
