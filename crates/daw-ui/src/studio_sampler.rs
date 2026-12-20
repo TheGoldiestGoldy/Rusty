@@ -48,6 +48,9 @@ struct SamplerUi {
     selected_zone: Option<usize>,
     /// Selected slice row in the slice bar.
     selected_slice: Option<usize>,
+    /// Substitute the native chooser output only in full-frame UI tests.
+    #[cfg(test)]
+    zone_picker_output: Option<Vec<u8>>,
 }
 
 impl SamplerUi {
@@ -147,7 +150,22 @@ fn detected_note(frames: &[StereoFrame], rate: u32) -> Option<u8> {
     (0.0..=127.0).contains(&note).then_some(note as u8)
 }
 
-/// Zones for a batch of dropped files. YIN decides the key; a filename note
+/// Zenity appends a newline. Preserve spaces and ordinary punctuation in
+/// filenames and reject a malformed selection instead of opening a lossy path.
+fn sampler_zone_paths(output: &[u8]) -> Result<Vec<PathBuf>, &'static str> {
+    let output = std::str::from_utf8(output).map_err(|_| "choose files with UTF-8 names")?;
+    let output = output.strip_suffix('\n').unwrap_or(output);
+    if output.is_empty() {
+        return Ok(Vec::new());
+    }
+    let paths: Vec<_> = output.split('\u{1f}').map(PathBuf::from).collect();
+    if paths.iter().any(|path| !path.is_absolute()) {
+        return Err("invalid file selection");
+    }
+    Ok(paths)
+}
+
+/// Zones for a batch of chosen or dropped files. YIN decides the key; a filename note
 /// name is the explicit alternative. Files landing on the same key join one
 /// round-robin group, so repeated hits alternate instead of doubling.
 fn zones_from_files(
@@ -174,9 +192,8 @@ fn zones_from_files(
             break;
         }
         let sample = SampleRef::File { path: path.clone() };
-        let note = frames(&sample)
-            .and_then(|frames| detected_note(&frames, rate))
-            .or_else(|| note_name_from_path(path));
+        let Some(decoded) = frames(&sample) else { continue };
+        let note = detected_note(&decoded, rate).or_else(|| note_name_from_path(path));
         let Some(note) = note else { continue };
         let (group, seq_position) = match groups.get_mut(&note) {
             Some((group, position)) => {
@@ -285,8 +302,52 @@ impl Studio {
         self.set_sampler_file(track_id, path);
     }
 
-    /// Add zones for dropped files in one project edit, so the gesture is one
-    /// undo step. Decoding waits here on the UI thread, never on the callback.
+    /// One modal choice captures all paths. The selected track remains the
+    /// owner of the map throughout the choice, independent of pointer motion.
+    fn choose_sampler_zones(&mut self, track_id: u64) {
+        if self.arrangement_frozen_track(track_id) {
+            self.status = "unfreeze the track in arrangement to edit the sampler".into();
+            return;
+        }
+        let Some(instrument) = self.project.tracks.iter()
+            .find(|track| track.id == track_id)
+            .and_then(|track| track.instrument.as_ref())
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)
+        else { return };
+        let used = instrument.sampler.as_ref().map_or(0, |state| state.zones.len());
+        let remaining = MAX_SAMPLER_ZONES.saturating_sub(used);
+        if remaining == 0 {
+            self.status = "sampler: zone map full".into();
+            return;
+        }
+        #[cfg(test)]
+        let output = self.sampler_ui.zone_picker_output.take().unwrap_or_default();
+        #[cfg(not(test))]
+        let output = match Command::new("zenity").args([
+            "--file-selection", "--multiple", "--separator=\u{1f}",
+            "--title=Add sampler zones",
+            "--file-filter=Audio files | *.wav *.flac *.mp3 *.ogg *.m4a *.aiff *.WAV *.FLAC *.MP3 *.OGG *.M4A *.AIFF",
+            "--file-filter=All files | *",
+        ]).output() {
+            Ok(output) if output.status.success() => output.stdout,
+            Ok(output) if output.status.code() == Some(1) => return,
+            _ => {
+                self.error = Some("could not open the sampler file chooser (zenity)".into());
+                return;
+            }
+        };
+        match sampler_zone_paths(&output) {
+            Ok(paths) if paths.is_empty() => {}
+            Ok(paths) if paths.len() > remaining => {
+                self.status = format!("sampler: choose at most {remaining} more files");
+            }
+            Ok(paths) => self.add_sampler_zones(track_id, &paths),
+            Err(message) => self.error = Some(format!("sampler: {message}")),
+        }
+    }
+
+    /// Add all selected zones in one project edit. Decoding still waits on
+    /// the UI thread, never on the audio callback.
     fn add_sampler_zones(&mut self, track_id: u64, paths: &[PathBuf]) {
         if self.arrangement_frozen_track(track_id) {
             self.status = "unfreeze the track in arrangement to edit the sampler".into();
@@ -309,12 +370,16 @@ impl Studio {
             zones_from_files(paths, |sample| cache.frames(sample, true), rate, &existing)
         };
         if zones.is_empty() {
-            self.status = "sampler: no pitch found for the dropped files".into();
+            self.status = "sampler: no playable samples with a detectable pitch or note name".into();
             return;
         }
         let added = zones.len();
         self.edit_sampler(track_id, true, |state| state.zones.extend(zones));
-        self.status = format!("sampler: {added} zone(s) added");
+        self.status = if added < paths.len() {
+            format!("sampler: {added} zones added · {} files skipped", paths.len() - added)
+        } else {
+            format!("sampler: {added} zone(s) added")
+        };
     }
 
     /// Cut the current sample into slices mapped from C1 up. One project edit,
@@ -387,6 +452,7 @@ impl Studio {
         // Zone structure is baked into the graph, so it needs a rebuild.
         let mut rebuild = false;
         let mut load = false;
+        let mut add_zones = false;
         let mut clear = false;
         let mut slice = false;
         let mut key_target: Option<u8> = None;
@@ -688,11 +754,14 @@ impl Studio {
                     });
             }
 
-            // ---- zone map: keys across, velocity up. Drop files here to add
-            // zones; the engine picks them by key, velocity and round robin.
+            // ---- zone map: keys across, velocity up. ADD ZONES keeps the
+            // base sample intact and maps one or more files together.
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("ZONE MAP").font(eg_mono(9.0)).color(EG_ASH));
+                add_zones = chassis_key(ui, "ADD ZONES", false, 78.0)
+                    .help("ADD ZONES", "choose one or more audio files to map by pitch. undo removes the batch.")
+                    .clicked();
                 let (label, tip) = match edited.round_robin {
                     RoundRobinMode::Cycle => ("RR CYCLE", "round robin takes the next zone in a group."),
                     RoundRobinMode::Random => ("RR RANDOM", "round robin takes a seeded random zone in a group."),
@@ -773,7 +842,7 @@ impl Studio {
                 painter.text(
                     map.center(),
                     egui::Align2::CENTER_CENTER,
-                    "DROP FILES HERE TO MAKE ZONES",
+                    "CHOOSE ADD ZONES TO MAP AUDIO FILES",
                     eg_mono(9.0),
                     EG_ASH,
                 );
@@ -995,6 +1064,9 @@ impl Studio {
                 track_id,
                 daw_engine::slicing::SliceMode::Transients { sensitivity: 0.5 },
             );
+        }
+        if add_zones {
+            self.choose_sampler_zones(track_id);
         }
         if load && let Some(path) = Self::pick_path(false, true) {
             self.set_sampler_file(track_id, path);

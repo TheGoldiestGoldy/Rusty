@@ -1144,6 +1144,18 @@ struct MidiTempoMeterSnapshot {
     baseline_epoch: u64,
 }
 
+/// Import helpers select the new clip as a side effect. Keep these fields
+/// together so a completed batch can give focus back to a later user choice
+/// without copying the entire arrangement or piano selection into a worker.
+#[derive(Clone, Copy, PartialEq)]
+struct DropEditorFocus {
+    track: Option<u64>,
+    clip: Option<u64>,
+    detail: Detail,
+    piano_note: Option<PianoNoteId>,
+    master: Option<Option<u64>>,
+}
+
 #[derive(Clone, PartialEq)]
 struct OsDropContext {
     /// Project generation captured when the drop arrived. Project-affecting
@@ -1156,6 +1168,7 @@ struct OsDropContext {
     /// a later explicit navigation overrides its delayed selection intent.
     selection_nav: u64,
     view: View,
+    focus: DropEditorFocus,
     over_library: bool,
     /// The release may be covered by a higher layer. Reject non-MIDI paths only.
     pointer_covered_target: bool,
@@ -3139,6 +3152,7 @@ impl Studio {
             drop_seq,
             selection_nav,
             view: self.view,
+            focus: self.drop_editor_focus(),
             over_library,
             pointer_covered_target,
             pad,
@@ -3205,9 +3219,23 @@ impl Studio {
         }
     }
 
+    fn drop_editor_focus(&self) -> DropEditorFocus {
+        DropEditorFocus {
+            track: self.selected_track,
+            clip: self.selected_clip,
+            detail: self.detail,
+            piano_note: self.piano_selected,
+            master: self.master_focus,
+        }
+    }
+
     fn apply_os_drop_classified(&mut self, result: OsDropClassified) {
         let generation = result.context.generation;
         let view = result.context.view;
+        let live_focus = self.drop_editor_focus();
+        let preserve_focus = self.view != view
+            || live_focus != result.context.focus
+            || self.sync_pad_selection_navigation() != result.context.selection_nav;
         if result.aborted_stale {
             self.status = "drop ignored: project changed while classifying".into();
         }
@@ -3507,6 +3535,16 @@ impl Studio {
                     }
                 }
             }
+        }
+        // A MIDI import and a new audio lane use the temporary selection
+        // to route later entries. Restore only once, after the complete batch.
+        // Imports append tracks/clips and cannot remove the live selection.
+        if preserve_focus {
+            self.selected_track = live_focus.track;
+            self.selected_clip = live_focus.clip;
+            self.detail = live_focus.detail;
+            self.piano_selected = live_focus.piano_note;
+            self.master_focus = live_focus.master;
         }
         self.library
             .pad_load
@@ -5634,6 +5672,172 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn astra2_delayed_existing_audio_preserves_newer_editor_selection() {
+        delayed_drop_preserves_focus("existing");
+    }
+
+    #[test]
+    fn astra2_delayed_new_audio_preserves_newer_editor_selection() {
+        delayed_drop_preserves_focus("new");
+    }
+
+    #[test]
+    fn astra2_delayed_midi_preserves_newer_editor_selection() {
+        delayed_drop_preserves_focus("midi");
+    }
+
+    #[test]
+    fn astra2_delayed_mixed_preserves_focus_and_sequential_destinations() {
+        delayed_drop_preserves_focus("mixed");
+    }
+
+    fn delayed_drop_preserves_focus(case: &str) {
+        let dir = std::env::temp_dir().join(format!("rusty-460-astra2-{case}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("a.wav");
+        let later = dir.join("b.wav");
+        let selected = dir.join("selected.wav");
+        let midi = dir.join("notes.mid");
+        for file in [&wav, &later, &selected] {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        let paths = match case {
+            "midi" => vec![midi],
+            "mixed" => vec![wav.clone(), midi, later.clone()],
+            _ => vec![wav.clone()],
+        };
+        for view in [View::Arrangement, View::Session] {
+            let ctx = eg_test_context();
+            let (mut studio, target) = audio_drop_studio(view, case == "existing");
+            studio.add_audio(selected.clone());
+            let track = studio.selected_track.unwrap();
+            let clip = studio.selected_clip.unwrap();
+            studio.selected_track = target;
+            studio.selected_clip = None;
+            studio.detail = Detail::Channel;
+            let (entered, release) = inject_blocked_drop_classifier(&mut studio);
+            let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
+                studio.handle_os_drop_at(ctx, paths.clone(), None);
+            });
+            assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), paths[0]);
+            studio.selected_track = Some(track);
+            studio.selected_clip = Some(clip);
+            studio.detail = Detail::Mixer;
+            release.send(()).unwrap();
+            release_blocked_classifier_batch(&entered, &release, &paths[1..]);
+            pump_os_drop(&mut studio, &ctx, os_drop_idle);
+            let sources = |id| match view {
+                View::Arrangement => track_clip_sources(&studio, id),
+                View::Session => track_session_sources(&studio, id),
+            };
+            assert_eq!(sources(track), vec![selected.clone()]);
+            if let Some(id) = target {
+                assert_eq!(sources(id), vec![wav.clone()]);
+            }
+            if matches!(case, "new" | "mixed") {
+                let lanes: Vec<_> = studio.project.tracks.iter()
+                    .filter(|t| t.kind == TrackKind::Audio && t.id != track)
+                    .map(|t| sources(t.id)).collect();
+                let mut expected = vec![vec![wav.clone()]];
+                if case == "mixed" {
+                    expected.push(vec![later.clone()]);
+                }
+                assert_eq!(lanes, expected);
+            }
+            if matches!(case, "midi" | "mixed") {
+                assert!(studio.project.tracks.iter().any(|t| t.kind == TrackKind::Midi));
+            }
+            assert_eq!(
+                (studio.selected_track, studio.selected_clip, studio.detail),
+                (Some(track), Some(clip), Detail::Mixer),
+                "{case}: delivery must leave newer editor navigation intact"
+            );
+        }
+    }
+
+    #[test]
+    fn astra2_sampler_rejects_bad_and_oversized_zone_choices_without_edits() {
+        let (mut studio, track) = sampler_drop_studio();
+        let before = studio.project.clone();
+        let too_many = vec!["/tmp/test-A4.wav"; MAX_SAMPLER_ZONES + 1].join("\u{1f}");
+        studio.sampler_ui.zone_picker_output = Some(too_many.into_bytes());
+        studio.choose_sampler_zones(track);
+        assert!(studio.status.contains("at most"));
+        assert_eq!(studio.project, before);
+        assert!(sampler_zone_paths(b"relative.wav").is_err());
+        assert!(sampler_zone_paths(&[0xFF]).is_err());
+        let missing = std::env::temp_dir().join(format!("rusty-missing-{}-A4.wav", std::process::id()));
+        assert!(!missing.exists());
+        studio.sampler_ui.zone_picker_output = Some(missing.to_str().unwrap().as_bytes().to_vec());
+        studio.choose_sampler_zones(track);
+        assert_eq!(studio.project, before, "a note name cannot rescue undecodable audio");
+    }
+
+    #[test]
+    fn astra2_sampler_zone_map_offers_explicit_multi_file_action() {
+        let ctx = eg_test_context();
+        let (mut studio, track) = sampler_drop_studio();
+        let dir = std::env::temp_dir().join(format!("rusty-460-zone-button-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let base = dir.join("base.wav");
+        let a = dir.join("one | take.wav");
+        let b = dir.join("two.wav");
+        for path in [&base, &a, &b] {
+            write_test_wav(path, 4_800, 48_000);
+        }
+        studio.set_sampler_file(track, base.clone());
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let (_, zone) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        assert!(zone.is_positive());
+        let output = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let text_at = |label: &str| output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.pos + text.galley.size() / 2.0;
+                clipped.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        });
+        let button = text_at("ADD ZONES").expect("visible zone map needs an explicit ADD ZONES button");
+        assert!(text_at("DROP FILES HERE TO MAKE ZONES").is_none());
+        assert!(text_at("CHOOSE ADD ZONES TO MAP AUDIO FILES").is_some());
+        let click = |studio: &mut Studio, frame: &mut eframe::Frame| {
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton {
+                    pos: button,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let _ = full_frame_step(&ctx, studio, frame,
+                    vec![egui::Event::PointerMoved(button), event], Vec::new(), None);
+            }
+            let _ = full_frame_step(&ctx, studio, frame, Vec::new(), Vec::new(), None);
+        };
+        let undo_before = studio.history.undo_len();
+        click(&mut studio, &mut frame);
+        assert!(sampler_zones(&studio, track).is_empty(), "cancel leaves the map empty");
+        assert_eq!(studio.history.undo_len(), undo_before);
+        studio.sampler_ui.zone_picker_output =
+            Some(format!("{}\u{1f}{}\n", a.display(), b.display()).into_bytes());
+        click(&mut studio, &mut frame);
+        assert_eq!(sampler_zones(&studio, track), vec![
+            SampleRef::File { path: a }, SampleRef::File { path: b },
+        ], "{}", studio.status);
+        assert_eq!(sampler_sample(&studio, track), Some(SampleRef::File { path: base.clone() }));
+        assert_eq!(studio.history.undo_len(), undo_before + 1);
+        studio.history_step(false);
+        assert_eq!(sampler_sample(&studio, track), Some(SampleRef::File { path: base }));
+        assert!(sampler_zones(&studio, track).is_empty());
+        studio.history_step(true);
+        assert_eq!(sampler_zones(&studio, track).len(), 2);
+    }
+
+    #[test]
     fn delayed_os_audio_drop_keeps_original_lane_and_view() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!("rusty-460-drop-audio-dest-{}", std::process::id()));
@@ -5659,7 +5863,7 @@ mod library_dnd_tests {
         }, |ctx| studio.handle_os_drop(ctx, vec![wav.clone()]));
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), wav);
         studio.selected_track = Some(track_b);
-        studio.view = View::Session;
+        studio.change_view(View::Session);
         release_tx.send(()).unwrap();
         pump_os_drop(&mut studio, &ctx, |studio| {
             studio
@@ -5675,6 +5879,9 @@ mod library_dnd_tests {
         assert!(a.session_slots.is_empty(), "captured Arrangement view is respected");
         assert!(b.clips.is_empty(), "selection change to B must not redirect the drop");
         assert!(studio.view == View::Session, "the user's current view is restored");
+        assert_eq!(studio.selected_track, Some(track_b));
+        assert_eq!(studio.selected_clip, None);
+        assert_eq!(studio.detail, Detail::Mixer);
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -5700,10 +5907,12 @@ mod library_dnd_tests {
             ..Default::default()
         }, |ctx| studio.handle_os_drop(ctx, vec![midi.clone()]));
         assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), midi);
-        studio.view = View::Session;
+        studio.change_view(View::Session);
         release_tx.send(()).unwrap();
         pump_os_drop(&mut studio, &ctx, |studio| !studio.project.tracks.is_empty());
         assert!(studio.view == View::Session, "the user's current view is restored");
+        assert_eq!((studio.selected_track, studio.selected_clip), (None, None));
+        assert_eq!(studio.detail, Detail::Mixer);
         assert!(studio.project.tracks.iter().all(|track| !track.clips.is_empty() && track.session_slots.is_empty()),
             "MIDI drop keeps its captured Arrangement destination");
         let _ = fs::remove_dir_all(dir);
