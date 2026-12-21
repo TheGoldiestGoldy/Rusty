@@ -1,10 +1,11 @@
 # Rusty Agent Report: 2026-12-21 / Queue 10 PR #232 repair
 
-> **Status:** Second independent-review repair committed and pushed to draft PR #232 branch; no merge, install, or new review started.
+> **Status:** Third independent-review repair committed and pushed to draft PR #232 branch; no merge, install, or new review started.
 > **Worktree:** `/home/johnny/.codex/worktrees/rusty75-420-validation/Rustie`
 > **Branch:** `codex/420-expression-complete`
-> **Tested source:** `1a07073d28ed330223d8889ee66692d24357204a`, tree `6caeaaaad2295c3f3ab88a71699d5813bfa1d5f1`
-> **Parent chain preserved:** `cb47905` repair findings → `fb981fc` merge (main `eb27342` into PR branch) → `c501381` first repair → `4ba6821` first repair report → `1a07073` second repair (base main `f701c55055164832e9f74d65a53e01ee02f56b18`)
+> **Tested source:** `fa56054ca332d8eddb016e7dde90e95c2086ebd7`, tree `d5923570a45e950336cf6089d84c5195cc36ed47`
+> **Merged base:** live main `9c204a4a989c7e8ba33f29a05b127686c8ef770a` (Queue 06 PR #234)
+> **Parent chain preserved:** `cb47905` repair findings → `fb981fc` merge (main `eb27342` into PR branch) → `c501381` first repair → `4ba6821` first repair report → `1a07073` second repair (base main `f701c55055164832e9f74d65a53e01ee02f56b18`) → `3e1bf15` second repair report → `1b77395` third repair (F1–F5) → `c202d1a` merge main `9c204a4` → `fa56054` merged gate checks
 
 ## 1. What I implemented
 
@@ -75,3 +76,26 @@ Tested source: `1a07073d28ed330223d8889ee66692d24357204a`, tree `6caeaaaad2295c3
 - Real VST3 fixture against fresh debug worker `f636c0a97044635729dc7f451e3eec5857509ae1d83240af18b9bf482b973177`: pipe exit 0 and `--shared` exit 0; Dual+Single checks including member-channel isolation, 0 late/0 substituted; Xvfb error files 0 bytes (`repair-7fix-vst3-*.log`).
 - `scripts/check-license-compliance.py` pass, notices check empty, 28 script unit tests pass, `git diff --check` clean (`repair-7fix-license.log`, `-notices.log`, `-scripts.log`).
 - Preserved original checkout untouched (`a25ab65…`, 54 dirty entries); Queue06-owned `studio_devices.rs`, `studio_factory.rs`, `studio_library_dnd.rs` untouched; no merge/install/new review.
+
+## 7. Third independent review — five findings on 3e1bf15 (tested source fa56054)
+
+Reviewed prior head `3e1bf1597c473b5acce85612d8edb9d07b691ddc` (tree `4e2b2e513006a177eedbc6867634d4c9121fae4f`) against main `9c204a4a989c7e8ba33f29a05b127686c8ef770a` (Queue 06 PR #234). Red-first regressions were added and failed before fixes (`repair-f1-f5-red.log`: core 299 passed / 2 failed, engine production seek failed with missed blocks 15 vs 0, and three UI tests failed). Final tested source merges main cleanly at `c202d1a` and adds the merged gate fixes in `fa56054` (test expectation/formatting and expression snapshot type alias).
+
+| Finding | Disposition | Regression/evidence |
+| --- | --- | --- |
+| F1 HIGH production Arrangement full-zone seek overflows | Fixed | `AudioGraph::reset` now passes `restore_midi_setup = self.sequencer.is_none()` through `EffectRack::reset_with_midi_setup`/`EffectUnit::reset_with_midi_setup`/`LivePluginEffect::reset_with_midi_setup`: Arrangement relies on its sequencer setup chase only, while Session keeps reset re-queueing. `production_arrangement_full_zone_onset_and_boundary_seeks_fit_worker` configures all 16 channels on the real node before build and keeps Arrangement setup; both seeks pass with **206** initial / **251** boundary events, **0 missed blocks**, 15 intended onsets and only the reset panic. |
+| F2 HIGH mixed ordinary MIDI loses unowned controllers | Fixed | `midi_file.rs` tracks per-curve note expression use and attaches nonzero-channel bend/pressure/CC74 to note curves only while a held note owns them; otherwise events stay in ordinary controller lanes. `finish` drops pre-note snapshots only when no gesture attached. `import_preserves_mixed_owned_and_unowned_controller_events` imports and re-exports owned gestures plus unowned pitch/CC74/pressure before, between and after notes; lane points remain exact, unowned values survive export, and each owned gesture exports exactly once. |
+| F3 HIGH active recording inherits expression across input ports | Fixed | `MidiTake` stores per-channel input-port ownership (`mpe_port`); `prepare_expression_port` neutralizes a channel on port change and adopts the first owner; `note_on_from_port` applies to both Arrangement and Session; take seeding carries the stored route port. `active_midi_take_separates_expression_by_input_port` runs both Arrangement and Session: port A bend 10000 is preserved for port A's pre-note gesture, while port B's new note starts neutral at 8192/0/64. |
+| F4 HIGH delivered CC121 resets not recorded | Fixed | Delivered CC121 resets Studio snapshots and calls `MidiTake::reset_member_expression`, which neutralizes snapshots and appends neutral pitch 8192, pressure 0, timbre 64 points to already-held member notes; retrospective capture mirrors the same reset for CC121 and panic/channel-panic. `delivered_cc121_resets_routed_recording_expression` and `retrospective_capture_cc121_resets_member_expression` verify held-note endpoints and neutral new-note curves. |
+| F5 MEDIUM Glue changes earlier explicit pitch trajectory | Fixed | `glued_curve_mergeable` now checks offset-aware join compatibility: both explicit curves must start at onset, no first-curve point may pass the join, and the first curve's rendered value at the join must equal the second onset value (`expression_value_at`). Otherwise Glue leaves notes unchanged. `glue_rejects_explicit_curves_that_change_pre_join_trajectory` verifies rejection and pre-join `events()` sample equality for a compatible merge; the existing explicit-curve test now uses compatible endpoint 9000 and checks pre-join samples. |
+
+Also corrected the reviewed `stream_params.rs` Session test ordering so graph-reset Panic precedes RPN setup, matching the real reset sequence.
+
+**Final verification (`fa56054`, tree `d5923570…`):**
+- `rusty-cargo +1.97.0` under shared lock with fresh crate invalidation/private XDG+audio env under `xvfb-run -a`, private CLAP fixture `aea279a1…`:
+  - workspace: **2,457 passed / 0 failed / 53 ignored across 43 test summaries**; Xvfb errors 0 bytes (`repair-f1-f5-final-workspace.log`, `repair-f1-f5-final-xvfb-workspace.log`).
+  - strict workspace Clippy `--workspace --all-targets --locked -- -D warnings`: exit 0; release `test -p daw-engine --release --locked --test rt_no_alloc`: **86 passed / 0 failed / 1 ignored**; `build -p daw-plugin-host --locked` exit 0; `fmt --all -- --check` exit 0 (`repair-f1-f5-final-gates.log`).
+  - all F1–F5 regressions plus existing Session/boundary/setup regressions present and passing in workspace log (`repair-f1-f5-final-workspace.log`).
+- Real VST3 fixture against fresh debug worker SHA-256 `4578f28c2c631bec0505a63b33ec3a99f54a2e28607c8f899534ccc06775f6ee`: pipe and `--shared` both exit 0; DualComponent and SingleComponent effect/instrument 0 late / 0 substituted and member-channel pitch/pressure/CC74 isolation passed; Xvfb error files 0 bytes (`repair-f1-f5-final-vst3-pipe.log`, `repair-f1-f5-final-vst3-shared.log`).
+- `scripts/check-license-compliance.py` pass; `scripts/generate-third-party-notices.py --check` exit 0 with empty log; script tests **28 passed**; `git diff --check` empty (`repair-f1-f5-final-license.log`, `-notices.log`, `-scripts.log`, `-diffcheck.log`).
+- Queue06-owned `studio_devices.rs`, `studio_factory.rs`, `studio_library_dnd.rs` are identical to `origin/main` (only merged from main); preserved original expression checkout `a25ab654…` / 54 dirty entries untouched; storage 64.01 GB / 70 GB. No merge, install or independent approval performed; fresh exact-head Astra review, hosted CI, matched install/smoke and physical/owner gates remain.
