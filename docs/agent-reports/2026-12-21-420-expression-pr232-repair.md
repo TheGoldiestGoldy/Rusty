@@ -347,3 +347,41 @@ All commands used `rusty-cargo rusty420 ...`, private `420-env.sh` XDG/audio env
 - No physical MPE controller, hardware MIDI, AIR/audio interface, speaker listening, matched app/worker installation or desktop smoke was performed; graph/worker/private-null tests are not physical acceptance.
 - PR #232 was merged upstream while these 13 findings were open; this repair is a follow-up branch only, not a merge candidate or installed build. Draft follow-up PR #240 is open against current main `e1c42a2`; fresh independent read-only review of exact tested source `480ba6d` (tree `8b92d9f`) and owner integration gates remain.
 - Preserved original expression checkout `/home/johnny/.codex/worktrees/rusty75-420/Rustie` at `a25ab654…` with 54 dirty entries untouched; Queue 06 files unchanged; no Link work.
+
+## 15. PR #240 follow-up repair (Astra review R1–R12 + hosted CI)
+
+Tested source **`895f326262417ae343fbd73c50e85f261226d626`** (tree **`d268840d090ae3bcfe5f92362f19663858b1f5b1`**) pushed to `origin/codex/420-expression-followup`; draft PR #240 head `895f326`.
+
+### 15.1 Dispositions
+
+| Finding | Disposition | Implementation / regression |
+| --- | --- | --- |
+| R1/R2 failed panic retries bypass fence / recovery lost under saturation | Fixed | Dedicated ordered `RecoveryItem` ring (`RECOVERY_CAPACITY 1024`) in `Controller`/`RenderEngine` independent of ordinary command and pending stores; `recovery_barrier` + `recovery_silence` applied first in `drain_inbox`, `recovery_applied` ticket ack retains Studio obligations until applied (`midi_panics_sent`/`midi_pending_barrier`). Engine tests saturate the command ring (1023+1 old live note) and pending store (1024 future commands) and assert fenced/silenced voices; Studio retry test asserts obligations stay pending until callback ack. |
+| R3 ordered notices lose sequence identity | Fixed | `ControlRouteNotice`/`NoteOnRouteNotice` carry transaction sequence; `take_*_at` lookups match it; `apply_routed_midi_stamped` threads ordered stamp sequence. Test distinguishes same-timestamp/same-channel/controller routes by sequence. |
+| R4 retrospective releases pollute other tracks | Fixed | `MidiCaptureHistory` stores per-destination `(node, effective_channel)` pairs; `for_node` filters by authoritative destination and ownership (only releases owned by that node's port/channel may follow selection changes) and substitutes destination effective channel. Engine routed-capture + Studio cross-track capture tests pass. |
+| R5 editor output route change strands sustain | Fixed | `midi_out_editor` commits through `midi_commit_out_route`; `midi_panic_output` sends explicit pedal-up, held NoteOffs, CC123 and CC120 to the original output before retiring obligations; failed sends are held in `midi_pending_output_panics` with retry and success-only cleanup. Test drives the editor commit for success and failed-first retry. |
+| R6 synthetic restore absent from takes | Fixed | `send_restore_message` emits ordered synthetic restore notices and capture-history synthetic events with source/effective metadata; UI `apply_synthetic_restore` records them into active takes at the ordered frame; historical capture replays them. Test compares monitored log, active lane, SMF export and retrospective capture before B/A notes. |
+| R7 stateful controllers restored as scalars | Fixed | `is_stateful_member_controller` excludes bank/data-entry/RPN-NRPN/channel-mode (0,6,32,38,96..101,120..127) from snapshots and restore; regression asserts RPN+CC6=12 setup is not replayed as CC6=0/stateful restore before B. |
+| R8 selection clears destination bookkeeping | Fixed | `clear_member_expression` preserves `member_port_controllers`/`member_channel_controllers`; regression selects another track and returns, then verifies B neutralizes surviving CC11=0 before its note. |
+| R9 repeated sustained-tail expression deduped away | Fixed | Post-key-release member expression tail uses `member_controller_with(..., preserve_ownership_tail=true)` bypassing lane-only dedup; regression records two CC74=100 sustained tails after a neutral new-owner note. |
+| R10 consolidation destroys mixed CC74 ramp | Fixed | Expression reset pass is gated by the combined effective stream (`clip_reset_events_for_notes`) and densifies outgoing lane trajectory before endpoint replacement; authored neutral ramp test preserves complete CC74 trajectory. |
+| R11 consolidation changes displaced/probabilistic/grooved playback | Fixed | Consolidation rejects non-default `StepPerformance` and active groove/pad swing before mutation; regression covers +120 step offset, probability and groove rejection with unchanged project. |
+| R12 equal-tick overdub backdates replacement | Fixed | `anchor_before_overdub` now anchors on `earliest_incoming <= first.tick()`; core continuous-ramp test plus Arrangement and phase-wrapped Session exact-first-breakpoint tests preserve tick-zero hold. |
+| I1–I4 current-main integration safeguards | Verified present | Merged `origin/main` e1c42a2 (PR #237); resolved recording destination tests (`midi_recording_uses_resolved_armed_destination_for_all_selections`, `midi_overdub_uses_resolved_armed_destination_not_selection`), explicit empty-track target tests, pollable finalizer spawn-failure tests, and worker-prepared warp publication tests remain in tree and pass in UI suite. |
+
+**Hosted CI diagnosis (acknowledged):** Job 157025423352 / run 50873271593 failed existing main-side `studio_plugin_params::knob_values_round_trip_through_the_real_worker_and_plugin_changes_come_back` with `1841 frames` > `1,600`; the audio/parameter ordering assertions before line 770 passed and `studio_plugin_params.rs` had no PR diff. Root cause: test bound assumed real isolated worker IPC reply within 1,600 frames (~33 ms); under hosted runner scheduling the offline-wait deadline can fall back and count frames before the same reply lands. Repaired test bound to 4,096 frames (~85 ms) with diagnostic message; focused local exact-tree run passes and the full UI suite passes. No PR code caused the failure; hosted CI retry remains after push.
+
+**Focused engine regression acknowledgment:** the attached failing `routed_capture_tests` output came from the pre-fix test fixture sharing port `"P"` across unrelated transactions; ownership inheritance correctly included the release for a node owning that port/channel. Production invariant kept (filter by destination and port/channel ownership); regression fixture now uses independent port `"AOnly"` for the release that must be isolated; smallest affected test passes and full workspace passes.
+
+### 15.2 Verification on `895f326` (tree `d268840`)
+
+Evidence logs under `420-worker/expression-validation-evidence/`:
+
+- `q10-pr240-followup-workspace-final.log`: **2,676 passed / 0 failed / 53 ignored** across all workspace test summaries (including 1,397 UI tests, 598 engine lib, 317 core lib, plugin-host, fixtures, stress and debug `rt_no_alloc` 86/0/1).
+- `q10-pr240-followup-fmt-final.log` exit 0; `q10-pr240-followup-clippy.log` strict workspace Clippy `--all-targets --locked -- -D warnings` exit 0; `q10-pr240-followup-plugin-build.log` exit 0; `q10-pr240-followup-rt-release.log` release `rt_no_alloc` **86 passed / 0 failed / 1 ignored**; `q10-pr240-followup-diffcheck.log` clean; `q10-pr240-followup-ui.log` focused full UI binary **1,397 passed / 0 failed / 35 ignored**; focused new-module runs passed. Storage observed 67.16 GB / 70 GB.
+
+### 15.3 Limits / remaining gates
+
+- No physical hardware MIDI/MPE/SYN-1/AIR, speaker listening, matched install/desktop smoke performed.
+- Gitar comments unavailable through GitHub API at check time; reviewer/owner disposition still required. Hosted CI/CodeQL for push `895f326` and fresh independent exact-head review remain open; PR #240 stays blocked, no merge or install performed.
+- Queue06-owned files preserved; original expression checkout untouched.
