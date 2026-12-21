@@ -1304,6 +1304,8 @@ enum FactoryRow {
     Sound(u16, u32),
 }
 
+type FactoryLoad = (ContentLibrary, f64, PreviewManifest, Option<String>);
+
 struct FactoryUi {
     library: Option<Arc<ContentLibrary>>,
     /// Generated preview manifest (empty when the install has no previews).
@@ -1311,7 +1313,7 @@ struct FactoryUi {
     /// Why an existing preview manifest could not be read. A missing manifest
     /// is just "not generated yet"; this is a broken preview install path.
     preview_error: Option<String>,
-    loading: Option<mpsc::Receiver<(ContentLibrary, f64, PreviewManifest, Option<String>)>>,
+    loading: Option<mpsc::Receiver<FactoryLoad>>,
     index_ms: f64,
     kind: FactoryKind,
     licence: FactoryLicence,
