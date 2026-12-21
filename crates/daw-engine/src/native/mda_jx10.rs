@@ -995,6 +995,69 @@ mod tests {
     }
 
     #[test]
+    fn member_poly_pressure_reset_clears_only_the_target_channel() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        synth.midi_message(1, 0x90, 60, 100);
+        synth.midi_message(2, 0x90, 60, 100);
+        synth.midi_message(1, 0xA0, 60, 90);
+        synth.midi_message(2, 0xA0, 60, 70);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 1 && voice.member_pressure == 90)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.member_pressure == 70)
+        );
+        synth.midi_message(1, 0xB0, 121, 0);
+        assert_eq!(synth.member_pressure[1], 0);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter(|voice| voice.channel == 1 && voice.note == 60)
+                .all(|voice| voice.member_pressure == 0)
+        );
+        assert_eq!(
+            synth.member_pressure[2], 0,
+            "only channel pressure state is tracked here"
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.note == 60 && voice.member_pressure == 70)
+        );
+    }
+
+    #[test]
+    fn member_bends_on_distinct_channels_stay_independent() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        let bend = |raw: u16| ((raw & 0x7F) as u8, ((raw >> 7) & 0x7F) as u8);
+        let (lsb, msb) = bend(7000);
+        synth.midi_message(1, 0xE0, lsb, msb);
+        let (lsb, msb) = bend(13_000);
+        synth.midi_message(2, 0xE0, lsb, msb);
+        let expected = |raw: u16| {
+            let delta = i32::from(raw) - 8192;
+            let divisor = if delta >= 0 { 8191.0 } else { 8192.0 };
+            let semitones = delta as f32 / divisor * 2.0;
+            2.0_f32.powf(-semitones / 12.0)
+        };
+        assert!((synth.member_bend[1] - expected(7000)).abs() < 1e-5);
+        assert!((synth.member_bend[2] - expected(13_000)).abs() < 1e-5);
+        assert_ne!(synth.member_bend[1], synth.member_bend[2]);
+    }
+
+    #[test]
     fn mono_mode_retriggers_the_held_note_on_release() {
         let mut values = NativeKind::Poly.presets()[0].values.to_vec();
         values[3] = 0.6; // MONO

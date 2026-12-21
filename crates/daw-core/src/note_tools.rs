@@ -732,9 +732,6 @@ fn glued_curve_mergeable(
 }
 
 fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote, offset: i64) -> bool {
-    if note_expression_channel(first) == 0 {
-        return true;
-    }
     let Some(a) = first.expression.as_ref() else {
         return true;
     };
@@ -1385,6 +1382,33 @@ mod tests {
             .filter(|(tick, _)| *tick < 240)
             .collect::<Vec<_>>();
         assert_eq!(after, before, "pre-join hold trajectory changed");
+    }
+
+    #[test]
+    fn glue_rejects_conflicting_master_channel_pressure_trajectories() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 20 }],
+            ..Default::default()
+        });
+        let mut second = note(60, 240, 240);
+        second.expression = Some(NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint {
+                tick: 0,
+                value: 100,
+            }],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), second.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![first, second],
+            "Glue must not ramp master-channel poly pressure before the join"
+        );
     }
 
     #[test]

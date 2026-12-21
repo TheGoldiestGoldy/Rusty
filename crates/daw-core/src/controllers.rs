@@ -354,9 +354,9 @@ impl ControllerLane {
             return out;
         }
         let mut last: Option<u16> = None;
-        let mut emit = |tick: i64, value: f32, out: &mut Vec<ControllerEvent>| {
+        let mut emit = |tick: i64, value: f32, force: bool, out: &mut Vec<ControllerEvent>| {
             let raw = self.target.to_raw(value);
-            if last != Some(raw) {
+            if force || last != Some(raw) {
                 last = Some(raw);
                 out.push(ControllerEvent {
                     tick,
@@ -366,15 +366,19 @@ impl ControllerLane {
             }
         };
         if !self.start_at_first {
-            emit(0, self.value_at(0).unwrap_or(0.0), &mut out);
+            emit(0, self.value_at(0).unwrap_or(0.0), false, &mut out);
         }
         for (i, point) in self.points.iter().enumerate() {
             let at = point.time.ticks();
             if at >= len {
                 break;
             }
-            if at > 0 || self.start_at_first {
-                emit(at, point.value, &mut out);
+            if self.start_at_first {
+                // Imported lanes preserve every authored event, including a
+                // repeated value that restores state after a note-owned curve.
+                emit(at, point.value, true, &mut out);
+            } else if at > 0 {
+                emit(at, point.value, false, &mut out);
             }
             let Some(next) = self.points.get(i + 1) else {
                 break;
@@ -385,7 +389,12 @@ impl ControllerLane {
             let mut tick = at.max(0) + CONTROLLER_RESOLUTION_TICKS;
             let end = next.time.ticks().min(len);
             while tick < end {
-                emit(tick, self.value_at(tick).unwrap_or(point.value), &mut out);
+                emit(
+                    tick,
+                    self.value_at(tick).unwrap_or(point.value),
+                    false,
+                    &mut out,
+                );
                 tick += CONTROLLER_RESOLUTION_TICKS;
             }
         }

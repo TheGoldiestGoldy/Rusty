@@ -246,6 +246,164 @@ impl Studio {
 mod midi_file_ui_tests {
     use super::*;
 
+    fn test_delta(out: &mut Vec<u8>, mut value: u32) {
+        let mut bytes = [0u8; 4];
+        let mut index = 3;
+        bytes[index] = (value & 0x7f) as u8;
+        while {
+            value >>= 7;
+            value > 0
+        } {
+            index -= 1;
+            bytes[index] = ((value & 0x7f) as u8) | 0x80;
+        }
+        out.extend_from_slice(&bytes[index..]);
+    }
+
+    fn test_smf(track: Vec<u8>) -> Vec<u8> {
+        let mut bytes = vec![
+            b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x03, 0xC0, b'M', b'T', b'r', b'k',
+        ];
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        bytes
+    }
+
+    #[test]
+    fn imported_discrete_expression_keeps_gesture_timing_in_arrangement_schedule() {
+        let mut track = Vec::new();
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xB2, 74, 20]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xE2, 0x10, 0x4E]); // bend 10000
+        test_delta(&mut track, 300);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        test_delta(&mut track, 60);
+        track.extend_from_slice(&[0xE2, 0x78, 0x55]); // bend 11000 at tick 360
+        test_delta(&mut track, 10);
+        track.extend_from_slice(&[0xB2, 74, 110]);
+        test_delta(&mut track, 50);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let path = std::env::temp_dir().join(format!("rusty-discrete-import-{}.mid", std::process::id()));
+        fs::write(&path, test_smf(track)).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Discrete Import", Tempo::default());
+        studio.view = View::Arrangement;
+        studio.import_midi_file(&path, None);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let events = studio.compiled_midi_events();
+        let tick_frame = |tick| studio.tick_to_frame(tick);
+        let live = |frame: u64, wanted: daw_engine::live_plugin::LiveMidiMessage| {
+            events.iter().any(|(at, command)| {
+                *at == frame
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message,
+                            ..
+                        } if *message == wanted
+                    )
+            })
+        };
+        assert!(live(tick_frame(300), daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000)));
+        assert!(live(tick_frame(360), daw_engine::live_plugin::LiveMidiMessage::PitchBend(11_000)));
+        assert!(live(tick_frame(300), daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 20)));
+        assert!(live(tick_frame(370), daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 110)));
+        for (frame, command) in &events {
+            if let daw_engine::EngineCommand::LiveMidi {
+                channel: 2,
+                message,
+                ..
+            } = command
+            {
+                match message {
+                    daw_engine::live_plugin::LiveMidiMessage::PitchBend(value) => {
+                        assert!(
+                            matches!(*value, 8192 | 10_000 | 11_000),
+                            "interpolated bend {value} at frame {frame}"
+                        );
+                    }
+                    daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, value) => {
+                        assert!(
+                            matches!(*value, 20 | 110),
+                            "interpolated timbre {value} at frame {frame}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn imported_controller_only_channel_configures_bend_range_and_replay() {
+        let mut track = Vec::new();
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)] {
+            test_delta(&mut track, 0);
+            track.extend_from_slice(&[0xB2, controller, value]);
+        }
+        test_delta(&mut track, 50);
+        track.extend_from_slice(&[0xE2, 0x00, 0x60]); // half-up bend 12288
+        test_delta(&mut track, 50);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        test_delta(&mut track, 100);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let path = std::env::temp_dir().join(format!("rusty-range-import-{}.mid", std::process::id()));
+        fs::write(&path, test_smf(track)).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Range Import", Tempo::default());
+        studio.view = View::Arrangement;
+        studio.midi_mpe_recording = false;
+        studio.import_midi_file(&path, None);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let track = &studio.project.tracks[0];
+        assert_eq!(track.pitch_bend_range, 12);
+        let ClipKind::Midi(midi) = &track.clips[0].kind else { panic!("midi clip") };
+        assert_eq!(midi.midi_channel, Some(2));
+        assert!(note_expression_channels(track)[2], "imported channel 2 must be configured");
+        let setup = studio.pitch_bend_range_setup();
+        let node = Studio::track_midi_node(track.id).unwrap();
+        for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+            assert!(
+                setup.iter().any(|command| matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        node: n,
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(cc, v),
+                    } if *n == node && *cc == controller && *v == value
+                )),
+                "missing channel-2 RPN {controller}={value}"
+            );
+        }
+        let events = studio.compiled_midi_events();
+        let frame = studio.tick_to_frame(50);
+        assert!(events.iter().any(|(at, command)| {
+            *at == frame
+                && matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(12_288),
+                        ..
+                    }
+                )
+        }));
+        let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+        let exported = daw_core::import_midi(&bytes).unwrap();
+        assert!(exported
+            .tracks
+            .iter()
+            .any(|track| track.channel == 2 && track.pitch_bend_range == Some(12)));
+        let _ = fs::remove_file(path);
+    }
+
     #[test]
     fn session_midi_import_never_replaces_an_occupied_slot() {
         let mut studio = Studio::with_sample_rate(48_000);

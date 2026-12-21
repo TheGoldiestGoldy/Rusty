@@ -1169,7 +1169,20 @@ impl Studio {
             })
             .reduce(|a, b| if a == b { a } else { None })
             .flatten();
+        let mut channel_combo: Option<Option<u8>> = None;
+        for clip in &clips {
+            let ClipKind::Midi(midi) = &clip.kind else { continue };
+            let channel = midi.midi_channel;
+            match channel_combo {
+                None => channel_combo = Some(channel),
+                Some(existing) if existing != channel => {
+                    return Err("consolidate clips from the same source channel".into());
+                }
+                Some(_) => {}
+            }
+        }
         let mut merged = MidiClip::default();
+        merged.midi_channel = channel_combo.flatten();
         let mut color = None;
         for clip in &clips {
             let ClipKind::Midi(midi) = &clip.kind else { continue };
@@ -1201,6 +1214,11 @@ impl Studio {
                 // hidden points a left trim left before tick 0.
                 let cropped = lane.crop(0, Some(window));
                 let destination = merged.controller_mut(lane.target);
+                if destination.points.is_empty() {
+                    destination.start_at_first = cropped.start_at_first;
+                } else if destination.start_at_first != cropped.start_at_first {
+                    return Err("consolidate clips with incompatible controller timing".into());
+                }
                 for point in &cropped.points {
                     let mut point = *point;
                     point.time = MusicalTime::from_ticks(point.time.ticks() + offset);
@@ -2196,6 +2214,83 @@ mod consolidate_window_tests {
         let start = lane.value_at(0).unwrap();
         assert!((start - 0.3).abs() < 0.01,
             "the merged clip keeps the trimmed start value, got {start}");
+    }
+
+    #[test]
+    fn midi_consolidate_keeps_imported_channel_and_lane_timing() {
+        let mut studio = merge_studio();
+        for clip in &mut studio.project.tracks[0].clips {
+            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            midi.notes.clear();
+            midi.midi_channel = Some(2);
+            let lane = midi.controller_mut(ControllerTarget::PitchBend);
+            lane.start_at_first = true;
+            lane.set_point(290, ControllerTarget::PitchBend.from_raw(10_000), true);
+        }
+        if let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[1].kind {
+            midi.midi_channel = Some(3);
+        }
+        let before = studio.project.clone();
+        let error = studio.consolidate_midi_selection(1).unwrap_err();
+        assert!(error.contains("same source channel"), "{error}");
+        assert_eq!(studio.project, before, "channel mismatch mutates nothing");
+        if let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[1].kind {
+            midi.midi_channel = Some(2);
+        }
+        studio.consolidate_midi_selection(1).unwrap();
+        let merged = &studio.project.tracks[0].clips[0];
+        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        assert_eq!(midi.midi_channel, Some(2));
+        let lane = midi.controller(ControllerTarget::PitchBend).unwrap();
+        assert!(lane.start_at_first, "imported lane timing mode survived consolidation");
+        assert_eq!(lane.points.first().unwrap().time.ticks(), 290);
+        let events = studio.compiled_midi_events();
+        let at_290 = studio.tick_to_frame(290);
+        let at_zero = studio.tick_to_frame(0);
+        assert!(events.iter().any(|(at, command)| {
+            *at == at_290
+                && matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000),
+                        ..
+                    }
+                )
+        }));
+        assert!(!events.iter().any(|(at, command)| {
+            *at == at_zero
+                && matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000),
+                        ..
+                    }
+                )
+        }));
+        studio.selected_track = Some(1);
+        studio.selected_clip = Some(merged.id);
+        let (bytes, _) = studio.midi_export_bytes(false).unwrap();
+        let exported = daw_core::import_midi(&bytes).unwrap();
+        let member = exported
+            .tracks
+            .iter()
+            .find(|track| track.channel == 2)
+            .expect("channel-2 exported track");
+        let lane = member
+            .clip
+            .controller(ControllerTarget::PitchBend)
+            .expect("exported imported bend lane");
+        assert!(
+            lane.points.iter().any(|point| point.time.ticks() == 290),
+            "points {:?}, merged duration {}",
+            lane.points,
+            merged.duration.ticks()
+        );
+        assert!(!lane.points.iter().any(|point| {
+            point.time.ticks() == 0
+                && ControllerTarget::PitchBend.to_raw(point.value) == 10_000
+        }));
     }
 
     #[test]

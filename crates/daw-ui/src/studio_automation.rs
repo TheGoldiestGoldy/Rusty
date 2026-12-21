@@ -29,6 +29,9 @@ fn note_expression_channels(track: &Track) -> [bool; 16] {
                     if channel < 16 { channels[usize::from(channel)] = true; }
                 }
             }
+            if let Some(channel) = midi.midi_channel.filter(|channel| *channel < 16) {
+                channels[usize::from(channel)] = true;
+            }
         }
     }
     channels

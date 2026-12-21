@@ -61,6 +61,29 @@ fn is_setup_controller(cc: u8) -> bool {
 /// What one (track, channel) yields: name, program, bend range, clip, length.
 type Finished = (Option<String>, Option<u8>, Option<u8>, MidiClip, i64);
 
+/// Append one discrete MIDI-derived gesture while anchoring the prior value
+/// one tick earlier, so linear playback/export interpolation cannot invent
+/// intermediate gestures before the actual MIDI timestamp.
+fn push_discrete_note_point(
+    points: &mut Vec<crate::model::NoteExpressionPoint>,
+    tick: i64,
+    value: u16,
+) {
+    if let Some((last_tick, last_value)) = points.last().map(|p| (p.tick, p.value)) {
+        if tick <= last_tick {
+            push_note_expression_point(points, tick, value);
+            return;
+        }
+        if last_value == value {
+            return;
+        }
+        if tick > 0 {
+            push_note_expression_point(points, tick - 1, last_value);
+        }
+    }
+    push_note_expression_point(points, tick, value);
+}
+
 struct HeldNote {
     start: i64,
     velocity: u8,
@@ -118,7 +141,7 @@ impl Builder {
                     1 => &mut expression.pressure,
                     _ => &mut expression.timbre,
                 };
-                push_note_expression_point(points, point_tick, value);
+                push_discrete_note_point(points, point_tick, value);
                 used = true;
             }
         }
@@ -162,9 +185,6 @@ impl Builder {
             lane
         });
         let value = target.from_raw(raw);
-        if lane.points.last().is_some_and(|p| p.value == value) {
-            return;
-        }
         lane.set_point(tick, value, true);
     }
 
@@ -756,7 +776,7 @@ mod tests {
         );
         let imported = import_midi(&bytes).unwrap();
         assert_eq!(imported.tracks.len(), 2);
-        for (channel, values) in [(1, [50, 51]), (2, [70, 71])] {
+        for (channel, pressure) in [(1, 50), (2, 70)] {
             let track = imported
                 .tracks
                 .iter()
@@ -770,7 +790,8 @@ mod tests {
                     .iter()
                     .map(|point| point.value)
                     .collect::<Vec<_>>(),
-                values
+                [pressure, pressure, pressure + 1],
+                "discrete import keeps the pre-gesture hold anchor"
             );
             assert_eq!(
                 expression
@@ -778,7 +799,7 @@ mod tests {
                     .iter()
                     .map(|point| point.tick)
                     .collect::<Vec<_>>(),
-                [0, PPQ / 2]
+                [0, PPQ / 2 - 1, PPQ / 2]
             );
         }
     }
@@ -860,7 +881,7 @@ mod tests {
                     .iter()
                     .map(|point| point.value)
                     .collect::<Vec<_>>(),
-                [pressure, pressure + 1]
+                [pressure, pressure, pressure + 1]
             );
             assert_eq!(
                 expression
@@ -868,7 +889,7 @@ mod tests {
                     .iter()
                     .map(|point| point.value)
                     .collect::<Vec<_>>(),
-                [timbre, timbre + 1]
+                [timbre, timbre, timbre + 1]
             );
             assert_eq!(
                 expression
@@ -876,7 +897,7 @@ mod tests {
                     .iter()
                     .map(|point| point.tick)
                     .collect::<Vec<_>>(),
-                [0, PPQ / 2]
+                [0, PPQ / 2 - 1, PPQ / 2]
             );
             assert_eq!(
                 expression
@@ -884,7 +905,7 @@ mod tests {
                     .iter()
                     .map(|point| point.tick)
                     .collect::<Vec<_>>(),
-                [0, PPQ / 2]
+                [0, PPQ / 2 - 1, PPQ / 2]
             );
         }
     }
@@ -1277,6 +1298,233 @@ mod tests {
         assert_eq!(
             ControllerTarget::PitchBend.to_raw(bend.value_at(0).unwrap()),
             9_000
+        );
+    }
+
+    #[test]
+    fn import_preserves_discrete_expression_gesture_timing_without_ramps() {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let midi = |delta: u32, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(2),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            midi(
+                0,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(20),
+                },
+            ),
+            midi(
+                0,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(10_000)),
+                },
+            ),
+            midi(
+                300,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(11_000)),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(110),
+                },
+            ),
+            midi(
+                50,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        let note = &track.clip.notes[0];
+        let expression = note.expression.as_ref().unwrap();
+        let events = expression.events(note.duration.ticks());
+        let pitch: Vec<_> = events
+            .iter()
+            .filter_map(|(tick, kind)| match kind {
+                crate::model::NoteExpressionKind::Pitch(value) if *tick < 60 => {
+                    Some((*tick, *value))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            pitch,
+            vec![(0, 10_000)],
+            "inherited bend must hold until the delayed gesture tick"
+        );
+        assert!(events.contains(&(60, crate::model::NoteExpressionKind::Pitch(11_000))));
+        let timbre: Vec<_> = events
+            .iter()
+            .filter_map(|(tick, kind)| match kind {
+                crate::model::NoteExpressionKind::Timbre(value) if *tick < 70 => {
+                    Some((*tick, *value))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            timbre,
+            vec![(0, 20)],
+            "inherited timbre must hold until the delayed gesture tick"
+        );
+        assert!(events.contains(&(70, crate::model::NoteExpressionKind::Timbre(110))));
+        let exported = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Discrete",
+                channel: 2,
+                pitch_bend_range: 12,
+                clips: vec![(0, track.length_ticks.max(1), &track.clip)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&exported).unwrap();
+        let mut output = Vec::new();
+        let mut tick = 0_i64;
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if let TrackEventKind::Midi { message, .. } = event.kind {
+                output.push((tick, message));
+            }
+        }
+        for (tick, message) in &output {
+            match message {
+                MidiMessage::PitchBend { bend } => assert!(
+                    matches!(bend.0.as_int(), 8192 | 10_000 | 11_000),
+                    "unexpected interpolated bend {} at tick {tick}",
+                    bend.0.as_int()
+                ),
+                MidiMessage::Controller { controller, value } => {
+                    assert!(
+                        controller.as_int() != 74 || matches!(value.as_int(), 20 | 110),
+                        "unexpected interpolated timbre {} at tick {tick}",
+                        value.as_int()
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn import_preserves_repeated_unowned_values_across_note_gestures() {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let midi = |delta: u32, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(2),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            midi(
+                0,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(8192)),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            midi(
+                50,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(12_288)),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(8192)),
+                },
+            ),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        let lane = track.clip.controller(ControllerTarget::PitchBend).unwrap();
+        let lane_points: Vec<_> = lane
+            .points
+            .iter()
+            .map(|point| (point.time.ticks(), point.value))
+            .collect();
+        assert_eq!(
+            lane_points,
+            vec![
+                (0, ControllerTarget::PitchBend.from_raw(8192)),
+                (130, ControllerTarget::PitchBend.from_raw(8192)),
+            ],
+            "final unowned neutral bend must survive note-owned gesture"
+        );
+        assert!(
+            track.clip.notes[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pitch
+                .iter()
+                .any(|point| point.value == 12_288)
+        );
+        let controller_events =
+            clip_controller_events(&track.clip.controllers, track.length_ticks.max(1), true);
+        let bends: Vec<_> = controller_events
+            .iter()
+            .filter(|event| event.target == ControllerTarget::PitchBend)
+            .map(|event| (event.tick, event.raw))
+            .collect();
+        assert_eq!(
+            bends,
+            vec![(0, 8192), (130, 8192)],
+            "both authored lane events must emit"
         );
     }
 

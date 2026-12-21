@@ -1883,6 +1883,71 @@ mod tests {
     }
 
     #[test]
+    fn session_voice_keeps_discrete_expression_anchors_without_ramps() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use daw_core::{MidiClip, MidiNote};
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: Some(NoteExpression {
+                    channel: Some(2),
+                    pitch: vec![
+                        NoteExpressionPoint {
+                            tick: 0,
+                            value: 10_000,
+                        },
+                        NoteExpressionPoint {
+                            tick: 59,
+                            value: 10_000,
+                        },
+                        NoteExpressionPoint {
+                            tick: 60,
+                            value: 11_000,
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                step: Default::default(),
+                pitch: 60,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        let messages: Vec<_> = voice
+            .events
+            .iter()
+            .map(|event| (event.tick, event.message))
+            .collect();
+        assert!(messages.contains(&(
+            0,
+            VoiceMessage::Member(2, LiveMidiMessage::PitchBend(10_000))
+        )));
+        assert!(messages.contains(&(
+            60,
+            VoiceMessage::Member(2, LiveMidiMessage::PitchBend(11_000))
+        )));
+        assert!(
+            !messages.iter().any(|(tick, message)| {
+                *tick > 0
+                    && *tick < 60
+                    && matches!(message, VoiceMessage::Member(2, LiveMidiMessage::PitchBend(value)) if *value != 10_000)
+            }),
+            "Session playback interpolated an imported expression gesture: {messages:?}"
+        );
+    }
+
+    #[test]
     fn grooved_session_voice_swings_off_beats_and_keeps_every_note() {
         use daw_core::{GrooveGrid, MidiClip, MidiNote};
         let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());

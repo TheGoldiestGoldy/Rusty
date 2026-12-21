@@ -244,6 +244,8 @@ struct LiveMidiShared {
     /// the generation it last cleared, so every port resets.
     reset: Arc<std::sync::atomic::AtomicU64>,
     capture: Arc<Mutex<MidiCaptureInput>>,
+    /// MPE member-channel recording setting shared with input threads.
+    mpe_recording: Arc<std::sync::atomic::AtomicBool>,
     /// Default destination table, used by test routers and as the fallback
     /// for a selected track on every channel.
     targets: PortTargets,
@@ -255,6 +257,7 @@ impl Default for LiveMidiShared {
             sender: Arc::default(),
             reset: Arc::default(),
             capture: Arc::default(),
+            mpe_recording: Arc::default(),
             targets: Arc::new(Mutex::new([(NO_MIDI_NODE, 0); 16])),
         }
     }
@@ -413,7 +416,17 @@ impl LiveMidiRouter {
             ),
             MidiInputEvent::ControlChange { channel, controller, value } => self.target(channel).map_or(
                 routed(None, false),
-                |(node, _)| routed(Some(node), send(node, channel, LiveMidiMessage::ControlChange(controller, value))),
+                |(node, _)| {
+                    let channel = if controller == 74
+                        && channel > 0
+                        && !self.shared.mpe_recording.load(Ordering::Acquire)
+                    {
+                        0
+                    } else {
+                        channel
+                    };
+                    routed(Some(node), send(node, channel, LiveMidiMessage::ControlChange(controller, value)))
+                },
             ),
             // Not timing-critical: the UI sends it as an engine command.
             MidiInputEvent::ProgramChange { channel, .. } => {
@@ -487,6 +500,9 @@ impl Studio {
     /// Rebuild every open port's per-channel destination table and the
     /// recording target list. Cheap; runs each UI frame.
     fn sync_live_midi(&mut self) {
+        self.midi_live
+            .mpe_recording
+            .store(self.midi_mpe_recording, Ordering::Release);
         let sender = self.driver.as_ref().map(AudioDriver::live_midi_sender);
         if let Ok(mut slot) = self.midi_live.sender.lock() {
             let same = match (slot.as_ref(), sender.as_ref()) {
@@ -1658,16 +1674,22 @@ impl Studio {
                 }
             }
             MidiInputEvent::NoteOff { channel, note } => {
+                let mut port_release = false;
+                let mut unowned_release = false;
                 let released = if session_take {
                     if routed.node.is_some_and(|node| self.midi_held.get(&(channel, note)) == Some(&node)) {
                         self.midi_held.remove(&(channel, note));
                     }
-                    self.midi_take.as_ref().is_some_and(|take| take.holds_port_note(&routed.port, channel, note))
-                } else if self.midi_take.as_ref().is_some_and(|take| {
-                    take.session_held_ports.contains_key(&(channel, note))
-                        && !take.holds_port_note(&routed.port, channel, note)
-                }) {
-                    false
+                    port_release = self.midi_take.as_ref().is_some_and(|take| take.holds_port_note(&routed.port, channel, note));
+                    port_release
+                } else if self.midi_take.is_some() {
+                    port_release = self.midi_take.as_ref().is_some_and(|take| {
+                        take.holds_port_note(&routed.port, channel, note)
+                    });
+                    unowned_release = self.midi_take.as_ref().is_some_and(|take| {
+                        take.has_unowned_note(channel, note)
+                    });
+                    port_release || unowned_release
                 } else {
                     self.midi_held.remove(&(channel, note)).is_some()
                 };
@@ -1675,7 +1697,19 @@ impl Studio {
                     && let Some(take) = self.midi_take.as_mut()
                     && let Some(frame) = frame
                 {
-                    take.note_off(channel, note, frame);
+                    if port_release {
+                        take.note_off_from_port(channel, note, frame, &routed.port);
+                    } else if unowned_release {
+                        take.note_off(channel, note, frame);
+                    }
+                }
+                if released
+                    && !self
+                        .midi_take
+                        .as_ref()
+                        .is_some_and(|take| take.has_note(channel, note))
+                {
+                    self.midi_held.remove(&(channel, note));
                 }
             }
             MidiInputEvent::AllNotesOff { channel } => {
@@ -1685,32 +1719,24 @@ impl Studio {
                         take.reset_member_expression_from_port(channel, frame, &routed.port);
                     }
                 }
-                if session_take {
-                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                        for note in 0..128 {
-                            if take.holds_port_note(&routed.port, channel, note) {
-                                take.note_off(channel, note, frame);
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
+                    for note in 0..128u8 {
+                        if take.holds_port_note(&routed.port, channel, note) {
+                            take.note_off_from_port(channel, note, frame, &routed.port);
+                            if !take.has_note(channel, note) {
                                 self.midi_held.remove(&(channel, note));
                             }
                         }
                     }
-                    return;
-                }
-                let keys = self.midi_held.keys().copied()
-                    .filter(|(ch, note)| {
-                        *ch == channel
-                            && self.midi_take.as_ref().is_none_or(|take| {
-                                take.holds_port_note(&routed.port, *ch, *note)
-                            })
-                    })
-                    .collect::<Vec<_>>();
-                self.midi_sustain_node[usize::from(channel & 15)] = None;
-                for key in keys {
-                    self.midi_held.remove(&key);
-                    if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                        take.note_off(channel, key.1, frame);
+                } else if !session_take {
+                    let keys = self.midi_held.keys().copied()
+                        .filter(|(ch, _)| *ch == channel)
+                        .collect::<Vec<_>>();
+                    for key in keys {
+                        self.midi_held.remove(&key);
                     }
                 }
+                self.midi_sustain_node[usize::from(channel & 15)] = None;
             }
             MidiInputEvent::Sustain { channel, value } => {
                 if let Some(node) = routed.node {
@@ -1740,7 +1766,7 @@ impl Studio {
             MidiInputEvent::PolyPressure { channel, note, value } => {
                 if routed.delivered && let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
                     take.prepare_expression_port(channel, &routed.port);
-                    take.poly_pressure(channel, note, value, frame);
+                    take.poly_pressure_from_port(channel, note, value, frame, &routed.port);
                 }
             }
             MidiInputEvent::ChannelPressure { channel, value } => {
@@ -2690,6 +2716,231 @@ mod midi_input_tests {
     }
 
     #[test]
+    fn interleaved_identical_pitch_ports_stay_independent_in_active_takes() {
+        for session in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Ports", Tempo::default());
+            studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+            studio.selected_track = Some(1);
+            studio.midi_mpe_recording = true;
+            studio.next_id = 10;
+            studio.view = if session { View::Session } else { View::Arrangement };
+            if session {
+                studio.session_record_target = Some(SessionRecordTarget {
+                    track: 1,
+                    scene: 1,
+                    overdub: None,
+                    bars: None,
+                });
+            }
+            let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+            take.mpe_enabled = true;
+            studio.midi_take = Some(take);
+            let node = Studio::track_midi_node(1).unwrap();
+            let routed = |port: &str, event| RoutedMidi {
+                port: Arc::from(port),
+                event,
+                time_ns: 0,
+                node: Some(node),
+                delivered: true,
+            };
+            studio.playhead_frame = 0;
+            studio.apply_routed_midi(routed("Port A", MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 }));
+            studio.playhead_frame = 12_000;
+            studio.apply_routed_midi(routed("Port B", MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 100 }));
+            studio.playhead_frame = 18_000;
+            studio.apply_routed_midi(routed("Port A", MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 40 }));
+            studio.apply_routed_midi(routed("Port B", MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 90 }));
+            studio.playhead_frame = 24_000;
+            studio.apply_routed_midi(routed("Port A", MidiInputEvent::ControlChange { channel: 1, controller: 121, value: 0 }));
+            studio.playhead_frame = 30_000;
+            studio.apply_routed_midi(routed("Port A", MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 30 }));
+            studio.playhead_frame = 36_000;
+            studio.apply_routed_midi(routed("Port A", MidiInputEvent::NoteOff { channel: 1, note: 60 }));
+            studio.playhead_frame = 48_000;
+            studio.apply_routed_midi(routed("Port B", MidiInputEvent::NoteOff { channel: 1, note: 60 }));
+            let (_, clip, _) = studio.midi_take.take().unwrap().finish(48_000);
+            let a = clip.notes.iter().find(|note| note.velocity == 90).expect("port A note survived (session={session})");
+            let b = clip.notes.iter().find(|note| note.velocity == 100).expect("port B note survived (session={session})");
+            assert_eq!((a.pitch, b.pitch), (60, 60));
+            let ae = a.expression.as_ref().unwrap();
+            let be = b.expression.as_ref().unwrap();
+            assert_eq!(ae.channel, Some(1), "first port owns member channel 1 (session={session})");
+            assert_eq!(be.channel, Some(2), "second simultaneous port gets a distinct member channel (session={session})");
+            assert!(ae.pressure.iter().any(|point| point.value == 40));
+            assert!(ae.pressure.iter().any(|point| point.value == 0));
+            assert!(ae.pressure.iter().any(|point| point.value == 30));
+            assert!(be.pressure.iter().any(|point| point.value == 90));
+            assert!(!be.pressure.iter().any(|point| point.value == 40));
+            assert!(!ae.pressure.iter().any(|point| point.value == 90));
+            assert!(b.start.ticks() > a.start.ticks());
+        }
+    }
+
+    #[test]
+    fn retrospective_capture_isolates_identical_pitch_ports() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Ports", Tempo::from_bpm(120.0).unwrap());
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.midi_mpe_recording = true;
+        studio.next_id = 10;
+        studio.sync_live_midi();
+        let targets = Arc::clone(&studio.midi_live.targets);
+        let router = |port: &str| LiveMidiRouter::with_port(
+            studio.midi_live.clone(),
+            Arc::from(port),
+            Arc::clone(&targets),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let mut a = router("Port A");
+        let mut b = router("Port B");
+        a.route(MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 }, 0);
+        b.route(MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 100 }, 0);
+        a.route(MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 40 }, 100_000_000);
+        b.route(MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 90 }, 150_000_000);
+        a.route(MidiInputEvent::ControlChange { channel: 1, controller: 121, value: 0 }, 200_000_000);
+        a.route(MidiInputEvent::NoteOff { channel: 1, note: 60 }, 300_000_000);
+        b.route(MidiInputEvent::NoteOff { channel: 1, note: 60 }, 400_000_000);
+        studio.capture_recent_midi(500_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert_eq!(midi.notes.len(), 2, "both identical-pitch notes survive capture");
+        let a_note = midi.notes.iter().find(|note| note.velocity == 90).unwrap();
+        let b_note = midi.notes.iter().find(|note| note.velocity == 100).unwrap();
+        let ae = a_note.expression.as_ref().unwrap();
+        let be = b_note.expression.as_ref().unwrap();
+        assert_eq!(ae.channel, Some(1));
+        assert_eq!(be.channel, Some(2));
+        assert!(ae.pressure.iter().any(|point| point.value == 40));
+        assert!(ae.pressure.iter().any(|point| point.value == 0));
+        assert!(be.pressure.iter().any(|point| point.value == 90));
+        assert!(!be.pressure.iter().any(|point| point.value == 40));
+        assert!(a_note.duration.ticks() < b_note.duration.ticks());
+    }
+
+    #[test]
+    fn interleaved_port_clip_exports_and_schedules_independent_member_channels() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Ports", Tempo::from_bpm(120.0).unwrap());
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.midi_mpe_recording = true;
+        studio.next_id = 10;
+        studio.view = View::Arrangement;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        studio.midi_take = Some(take);
+        let node = Studio::track_midi_node(1).unwrap();
+        let routed = |port: &str, event| RoutedMidi {
+            port: Arc::from(port),
+            event,
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        };
+        studio.playhead_frame = 0;
+        studio.apply_routed_midi(routed("Port A", MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 }));
+        studio.apply_routed_midi(routed("Port B", MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 }));
+        studio.playhead_frame = 12_000;
+        studio.apply_routed_midi(routed("Port B", MidiInputEvent::PitchBend { channel: 1, value: 12_288 }));
+        studio.playhead_frame = 24_000;
+        studio.apply_routed_midi(routed("Port A", MidiInputEvent::PitchBend { channel: 1, value: 9_000 }));
+        studio.playhead_frame = 36_000;
+        studio.apply_routed_midi(routed("Port B", MidiInputEvent::PitchBend { channel: 1, value: 7_000 }));
+        studio.apply_routed_midi(routed("Port A", MidiInputEvent::PitchBend { channel: 1, value: 13_000 }));
+        studio.playhead_frame = 48_000;
+        studio.apply_routed_midi(routed("Port A", MidiInputEvent::NoteOff { channel: 1, note: 60 }));
+        studio.apply_routed_midi(routed("Port B", MidiInputEvent::NoteOff { channel: 1, note: 64 }));
+        let (_, clip, duration) = studio.midi_take.take().unwrap().finish(48_000);
+        let a = clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let b = clip.notes.iter().find(|note| note.pitch == 64).unwrap();
+        let ae = a.expression.as_ref().unwrap();
+        let be = b.expression.as_ref().unwrap();
+        assert_eq!(ae.channel, Some(1));
+        assert_eq!(be.channel, Some(2));
+        let clip_id = 100;
+        studio.selected_clip = Some(clip_id);
+        studio.project.tracks[0].clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(duration),
+            kind: ClipKind::Midi(clip),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        let events = studio.compiled_midi_events();
+        let live = |channel: u8, want: daw_engine::live_plugin::LiveMidiMessage| {
+            events.iter().any(|(_, command)| matches!(
+                command,
+                daw_engine::EngineCommand::LiveMidi { channel: ch, message, .. }
+                    if *ch == channel && *message == want
+            ))
+        };
+        assert!(live(1, daw_engine::live_plugin::LiveMidiMessage::PitchBend(13_000)));
+        assert!(live(2, daw_engine::live_plugin::LiveMidiMessage::PitchBend(7_000)));
+        assert!(!live(1, daw_engine::live_plugin::LiveMidiMessage::PitchBend(7_000)));
+        assert!(!live(2, daw_engine::live_plugin::LiveMidiMessage::PitchBend(13_000)));
+        assert!(live(1, daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 90)));
+        assert!(live(2, daw_engine::live_plugin::LiveMidiMessage::NoteOn(64, 100)));
+        let (bytes, _) = studio.midi_export_bytes(false).unwrap();
+        let exported = daw_core::import_midi(&bytes).unwrap();
+        let track1 = exported.tracks.iter().find(|track| track.channel == 1).expect("channel 1 track");
+        let track2 = exported.tracks.iter().find(|track| track.channel == 2).expect("channel 2 track");
+        let values = |track: &daw_core::midi_file::ImportedMidiTrack| {
+            track.clip.notes.iter().filter_map(|note| note.expression.as_ref()).flat_map(|expression| expression.pitch.iter().map(|point| point.value)).collect::<Vec<_>>()
+        };
+        assert!(values(track1).contains(&13_000));
+        assert!(!values(track1).contains(&7_000));
+        assert!(values(track2).contains(&7_000));
+        assert!(!values(track2).contains(&13_000));
+    }
+
+    #[test]
+    fn delivered_cc121_resets_poly_pressure_per_channel() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Reset", Tempo::default());
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.midi_mpe_recording = true;
+        studio.next_id = 10;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        studio.midi_take = Some(take);
+        let node = Studio::track_midi_node(1).unwrap();
+        let routed = |event| RoutedMidi {
+            port: Arc::from("Port A"),
+            event,
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        };
+        studio.playhead_frame = 0;
+        for channel in [1, 2] {
+            studio.apply_routed_midi(routed(MidiInputEvent::NoteOn { channel, note: 60, velocity: 90 + channel }));
+            studio.apply_routed_midi(routed(MidiInputEvent::PolyPressure { channel, note: 60, value: 60 + channel * 10 }));
+        }
+        studio.playhead_frame = 12_000;
+        studio.apply_routed_midi(routed(MidiInputEvent::ControlChange { channel: 1, controller: 121, value: 0 }));
+        studio.playhead_frame = 24_000;
+        for channel in [1, 2] {
+            studio.apply_routed_midi(routed(MidiInputEvent::NoteOff { channel, note: 60 }));
+        }
+        let (_, clip, _) = studio.midi_take.take().unwrap().finish(24_000);
+        let first = clip.notes.iter().find(|note| note.expression.as_ref().is_some_and(|e| e.channel == Some(1))).unwrap();
+        let second = clip.notes.iter().find(|note| note.expression.as_ref().is_some_and(|e| e.channel == Some(2))).unwrap();
+        let a = first.expression.as_ref().unwrap();
+        let b = second.expression.as_ref().unwrap();
+        assert!(a.pressure.last().unwrap().value == 0, "channel 1 poly pressure reset");
+        assert!(b.pressure.last().unwrap().value == 80, "channel 2 poly pressure untouched");
+    }
+
+    #[test]
     fn parses_note_on_off_velocity_zero_and_panic() {
         assert_eq!(decode_midi_message(&[0x92, 60, 110]), Some(
             MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 110 }));
@@ -3410,6 +3661,28 @@ mod virtual_midi_input_tests {
 mod live_midi_router_tests {
     use super::*;
 
+    #[derive(Debug, Default)]
+    struct MidiRecorder {
+        messages: Arc<Mutex<Vec<(u8, u8, u8, u8)>>>,
+    }
+
+    impl daw_engine::instruments::Instrument for MidiRecorder {
+        fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+        fn note_on(&mut self, _note: u8, _velocity: u8) {}
+        fn note_off(&mut self, _note: u8) {}
+        fn pitch_bend(&mut self, _value: u16) {}
+        fn control_change(&mut self, _controller: u8, _value: u8) {}
+        fn program_change(&mut self, _program: u8) {}
+        fn all_notes_off(&mut self) {}
+        fn reset(&mut self) {}
+        fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+            self.messages
+                .lock()
+                .unwrap()
+                .push((channel, command, data1, data2));
+        }
+    }
+
     fn engine_sender() -> LiveMidiSender {
         let mut builder = GraphBuilder::new(48_000);
         builder.add_node(NodeSpec::midi(2)).add_node(NodeSpec::midi(3))
@@ -3523,6 +3796,108 @@ mod live_midi_router_tests {
         shared.reset.fetch_add(1, Ordering::Release);
         assert_eq!(first.route(off, 3).node, None);
         assert_eq!(second.route(off, 4).node, None);
+    }
+
+    #[test]
+    fn disabled_mpe_routes_ordinary_cc74_to_legacy_channel_zero() {
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("CC74", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.midi_mpe_recording = false;
+        studio.sync_live_midi();
+        let node = Studio::track_midi_node(1).unwrap();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node_spec = NodeSpec::midi(node);
+        node_spec.source = Source::SoundFont {
+            instrument: Box::new(MidiRecorder {
+                messages: Arc::clone(&messages),
+            }),
+        };
+        builder.add_node(node_spec).add_node(NodeSpec::master(9));
+        builder.route(node, 9, 1.0);
+        let (controller_engine, mut engine) =
+            daw_engine::create_engine(builder.build().unwrap());
+        let shared = studio.midi_live.clone();
+        *shared.sender.lock().unwrap() = Some(controller_engine.live_midi_sender());
+        let targets = Arc::new(Mutex::new([(NO_MIDI_NODE, 0u64); 16]));
+        targets.lock().unwrap()[2] = (node, 1);
+        let mut router = LiveMidiRouter::with_port(
+            shared,
+            "Port A".into(),
+            Arc::clone(&targets),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let time = live_clock_ns();
+        let routed = router.route(
+            MidiInputEvent::ControlChange {
+                channel: 2,
+                controller: 74,
+                value: 64,
+            },
+            time,
+        );
+        assert!(routed.delivered);
+        let mut block = [0.0_f32; 512];
+        engine.process_interleaved_at(&mut block, 2, time + 10_000_000);
+        let log = messages.lock().unwrap().clone();
+        assert!(
+            log.contains(&(0, 0xB0, 74, 64)),
+            "disabled-MPE live CC74 must hit the legacy channel-0 filter: {log:?}"
+        );
+        assert!(
+            !log.iter()
+                .any(|(channel, command, data1, _)| *channel == 2 && *command == 0xB0 && *data1 == 74),
+            "channel-2 member timbre must stay unused when MPE is disabled: {log:?}"
+        );
+
+        // Recording stores an ordinary lane and playback schedules channel 0.
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = false;
+        studio.next_id = 10;
+        studio.midi_take = Some(take);
+        studio.playhead_frame = 0;
+        studio.apply_routed_midi(RoutedMidi {
+            port: Arc::from("Port A"),
+            event: MidiInputEvent::ControlChange {
+                channel: 2,
+                controller: 74,
+                value: 64,
+            },
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        });
+        let (_, clip, duration) = studio.midi_take.take().unwrap().finish(48_000);
+        assert!(clip.controller(ControllerTarget::Cc(74)).is_some());
+        studio.project.tracks[0].clips.push(Clip {
+            id: 100,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(duration),
+            kind: ClipKind::Midi(clip),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        let events = studio.compiled_midi_events();
+        assert!(
+            events.iter().any(|(_, command)| matches!(
+                command,
+                daw_engine::EngineCommand::LiveMidi {
+                    channel: 0,
+                    message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 64),
+                    ..
+                }
+            )),
+            "ordinary recorded CC74 must replay on legacy channel 0"
+        );
     }
 }
 

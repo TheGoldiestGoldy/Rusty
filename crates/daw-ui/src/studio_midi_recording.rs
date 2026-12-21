@@ -2,6 +2,8 @@
 // Non-destructive realtime MIDI take capture. Each message is stored at the
 // project frame it played at, from the stamp the MIDI input thread gave it
 // (`Studio::midi_event_frame`), so UI frame timing does not move notes.
+type NoteKey = (u8, u8, Option<Arc<str>>);
+
 struct MidiTake {
     track_id: u64,
     start_tick: i64,
@@ -11,10 +13,13 @@ struct MidiTake {
     timing: Option<RecordingPlan>,
     session_loop_offset: i64,
     session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
-    held: HashMap<(u8, u8), (u64, u8)>,
-    /// Input port that owns each currently held note (also used by Session).
-    session_held_ports: HashMap<(u8, u8), Arc<str>>,
-    expression: HashMap<(u8, u8), daw_core::model::NoteExpression>,
+    /// Held notes keyed by (source channel, pitch, input port). Each value is
+    /// (start frame, velocity, effective playback member channel).
+    held: HashMap<NoteKey, (u64, u8, u8)>,
+    expression: HashMap<NoteKey, daw_core::model::NoteExpression>,
+    /// Effective member channel assigned to each active (source channel, port)
+    /// group, keeping simultaneous port notes independent in playback/export.
+    group_channels: HashMap<(u8, Option<Arc<str>>), u8>,
     mpe_enabled: bool,
     mpe_pitch: [u16; 16],
     mpe_pressure: [u8; 16],
@@ -35,7 +40,7 @@ impl MidiTake {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             session_loop_offset: 0,
             session_overdub: None,
-            held: HashMap::new(), session_held_ports: HashMap::new(), expression: HashMap::new(),
+            held: HashMap::new(), expression: HashMap::new(), group_channels: HashMap::new(),
             mpe_enabled: false, mpe_pitch: [8192; 16], mpe_pressure: [0; 16], mpe_timbre: [64; 16],
             mpe_port: std::array::from_fn(|_| None), port_states: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
@@ -188,16 +193,16 @@ impl MidiTake {
         let held: Vec<_> = self
             .held
             .iter()
-            .filter(|((holder, pitch), (start, _))| {
+            .filter(|((holder, _pitch, owner), (start, _, _))| {
                 *holder == channel
                     && frame >= *start
-                    && port.is_none_or(|owner| {
-                        self.session_held_ports
-                            .get(&(*holder, *pitch))
-                            .is_some_and(|saved| saved.as_ref() == owner.as_ref())
+                    && port.is_none_or(|port| {
+                        owner
+                            .as_ref()
+                            .is_some_and(|saved| saved.as_ref() == port.as_ref())
                     })
             })
-            .map(|(key, (start, _))| (*key, self.ticks_at(*start)))
+            .map(|(key, (start, _, _))| (key.clone(), self.ticks_at(*start)))
             .collect();
         for (key, start_tick) in held {
             if let Some(expression) = self.expression.get_mut(&key) {
@@ -229,15 +234,48 @@ impl MidiTake {
             .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
     }
 
-    fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
+    fn allocate_channel(&mut self, channel: u8, port: &Option<Arc<str>>) -> u8 {
+        if !(1..16).contains(&channel) {
+            return channel;
+        }
+        let group = (channel, port.clone());
+        if let Some(&effective) = self.group_channels.get(&group) {
+            return effective;
+        }
+        let used: Vec<u8> = self.group_channels.values().copied().collect();
+        let effective = if !used.contains(&channel) {
+            channel
+        } else {
+            (1..16)
+                .find(|candidate| !used.contains(candidate))
+                .unwrap_or(channel)
+        };
+        self.group_channels.insert(group, effective);
+        effective
+    }
+
+    fn note_on_with_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+    ) {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
-        self.note_off(channel, pitch, frame);
-        self.held.insert((channel, pitch), (frame, velocity));
+        let key: NoteKey = (channel, pitch, port.clone());
+        self.note_off_key(&key, frame);
+        let effective = if self.mpe_enabled && (1..16).contains(&channel) {
+            self.allocate_channel(channel, &port)
+        } else {
+            channel
+        };
+        self.held.insert(key.clone(), (frame, velocity, effective));
         if self.mpe_enabled && (1..16).contains(&channel) {
             use daw_core::model::{NoteExpression, NoteExpressionPoint};
             let index = usize::from(channel);
-            self.expression.insert((channel, pitch), NoteExpression {
-                channel: Some(channel),
+            self.expression.insert(key, NoteExpression {
+                channel: Some(effective),
                 pitch: vec![NoteExpressionPoint { tick: 0, value: self.mpe_pitch[index] }],
                 pressure: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_pressure[index]) }],
                 timbre: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_timbre[index]) }],
@@ -245,12 +283,41 @@ impl MidiTake {
         }
     }
 
+    #[cfg(test)]
+    fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
+        self.note_on_with_port(channel, pitch, velocity, frame, None);
+    }
+
+    #[cfg(test)]
     fn poly_pressure(&mut self, channel: u8, pitch: u8, value: u8, frame: u64) -> bool {
+        self.poly_pressure_for_port(channel, pitch, value, frame, None)
+    }
+
+    fn poly_pressure_from_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        value: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) -> bool {
+        self.poly_pressure_for_port(channel, pitch, value, frame, Some(Arc::clone(port)))
+    }
+
+    fn poly_pressure_for_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        value: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+    ) -> bool {
         let member = channel > 0;
         if member && !self.mpe_enabled {
             return false;
         }
-        let Some((start, _)) = self.held.get(&(channel, pitch)).copied() else {
+        let key: NoteKey = (channel, pitch, port);
+        let Some((start, _, _)) = self.held.get(&key).copied() else {
             return false;
         };
         if frame < start || self.timing.is_some_and(|plan| !plan.includes(frame)) {
@@ -259,7 +326,7 @@ impl MidiTake {
         let tick = self.ticks_at(frame).saturating_sub(self.ticks_at(start));
         let points = &mut self
             .expression
-            .entry((channel, pitch))
+            .entry(key)
             .or_insert_with(|| daw_core::model::NoteExpression {
                 channel: member.then_some(channel),
                 ..Default::default()
@@ -319,16 +386,16 @@ impl MidiTake {
         let held: Vec<_> = self
             .held
             .iter()
-            .filter(|((ch, pitch), (start, _))| {
+            .filter(|((ch, _pitch, owner), (start, _, _))| {
                 *ch == channel
                     && frame >= *start
-                    && port.is_none_or(|owner| {
-                        self.session_held_ports
-                            .get(&(*ch, *pitch))
-                            .is_some_and(|saved| saved.as_ref() == owner.as_ref())
+                    && port.is_none_or(|port| {
+                        owner
+                            .as_ref()
+                            .is_some_and(|saved| saved.as_ref() == port.as_ref())
                     })
             })
-            .map(|(key, (start, _))| (*key, self.ticks_at(*start)))
+            .map(|(key, (start, _, _))| (key.clone(), self.ticks_at(*start)))
             .collect();
         for (key, start_tick) in held {
             let Some(expression) = self.expression.get_mut(&key) else { continue };
@@ -341,43 +408,76 @@ impl MidiTake {
         }
     }
 
-    fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
-        self.session_held_ports.remove(&(channel, pitch));
-        let Some((start, velocity)) = self.held.remove(&(channel, pitch)) else {
+    fn note_off_key(&mut self, key: &NoteKey, frame: u64) {
+        let Some((start, velocity, _effective)) = self.held.remove(key) else {
             return;
         };
+        let (channel, pitch, owner) = key;
+        let active = self
+            .held
+            .keys()
+            .any(|(ch, _, port)| *ch == *channel && *port == *owner);
+        if !active {
+            self.group_channels.remove(&(*channel, owner.clone()));
+        }
         let start_tick = self.ticks_at(start);
         let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
         let duration = end_tick.saturating_sub(start_tick).max(1);
         let expression = self
             .expression
-            .remove(&(channel, pitch))
+            .remove(key)
             .map(|expression| expression.cropped(0, duration));
         self.notes.push(MidiNote { expression,
             step: Default::default(),
-            pitch, velocity, muted: false,
+            pitch: *pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start_tick),
             duration: MusicalTime::from_ticks(duration),
         });
     }
 
+    fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
+        let key: NoteKey = (channel, pitch, None);
+        self.note_off_key(&key, frame);
+    }
+
+    fn note_off_from_port(&mut self, channel: u8, pitch: u8, frame: u64, port: &Arc<str>) {
+        let key: NoteKey = (channel, pitch, Some(Arc::clone(port)));
+        self.note_off_key(&key, frame);
+    }
+
     fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
         self.prepare_expression_port(channel, &port);
-        self.note_on(channel, pitch, velocity, frame);
-        if self.held.get(&(channel, pitch)) == Some(&(frame, velocity)) {
-            self.session_held_ports.insert((channel, pitch), port);
-        }
+        self.note_on_with_port(channel, pitch, velocity, frame, Some(port));
     }
 
     fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
-        self.session_held_ports.get(&(channel, pitch)).is_some_and(|held| held.as_ref() == port)
+        self.held
+            .keys()
+            .any(|(ch, p, owner)| {
+                *ch == channel
+                    && *p == pitch
+                    && owner
+                        .as_ref()
+                        .is_some_and(|saved| saved.as_ref() == port)
+            })
+    }
+
+    fn has_unowned_note(&self, channel: u8, pitch: u8) -> bool {
+        self.held
+            .contains_key(&(channel, pitch, None))
+    }
+
+    fn has_note(&self, channel: u8, pitch: u8) -> bool {
+        self.held
+            .keys()
+            .any(|(ch, p, _)| *ch == channel && *p == pitch)
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
         let frame = self.timing.map_or(frame, |plan| plan.clamp_end(frame));
-        let keys = self.held.keys().copied().collect::<Vec<_>>();
-        for (channel, note) in keys {
-            self.note_off(channel, note, frame);
+        let keys = self.held.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            self.note_off_key(&key, frame);
         }
         self.notes.sort_by_key(|note| note.start.ticks());
         let duration = self.ticks_at(frame).max(

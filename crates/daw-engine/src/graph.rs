@@ -6700,6 +6700,12 @@ mod soundfont_graph_routing_tests {
                 events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
                 events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
             }
+            for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+                events.push((
+                    480,
+                    live(0, LiveMidiMessage::ControlChange(controller, value)),
+                ));
+            }
             let mut setup = Vec::new();
             for channel in 0..16u8 {
                 for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
@@ -6736,6 +6742,20 @@ mod soundfont_graph_routing_tests {
                 panics, 1,
                 "overflow panic at pre-boundary seek {seek_frame}"
             );
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    assert!(
+                        events.iter().any(|event| {
+                            event.kind == 6
+                                && event.channel == channel
+                                && event.note == controller
+                                && event.velocity == value
+                                && event.offset == 0
+                        }),
+                        "missing RPN {controller}={value} on channel {channel} at seek {seek_frame}"
+                    );
+                }
+            }
             let new_offset = (240 - seek_frame) as u8;
             let old_onsets = events
                 .iter()

@@ -1035,7 +1035,14 @@ pub struct LivePluginEffect {
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_reset: [bool; LIVE_MIDI_CAPACITY],
     pending_midi_superseded: [bool; LIVE_MIDI_CAPACITY],
+    pending_midi_droppable: [bool; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
+    /// Known non-default controller state since construction/reset so clean
+    /// rest messages can be reclaimed when a packet reaches capacity.
+    cc_dirty: [u128; 16],
+    bend_dirty: [bool; 16],
+    pressure_dirty: [bool; 16],
+    sustain_dirty: [bool; 16],
     /// Graph-reset controller rests at offset zero are superseded by the
     /// Arrangement chase state emitted immediately afterwards.
     reset_rest_window: bool,
@@ -1227,26 +1234,29 @@ impl LivePluginEffect {
                 }
             }
         }
+        let droppable = matches!(event.kind, 3 | 4 | 6 | 7) && self.track_controller_state(&event);
         let mut index = usize::from(self.pending_midi_count);
         if index >= LIVE_MIDI_CAPACITY {
-            // Reclaim only graph-reset rests already superseded at the same
-            // offset by a later chase value (in-place, bounded, no alloc).
+            // Reclaim only superseded graph-reset rests and verified clean
+            // rest messages (in-place, bounded, no allocation).
             let len = usize::from(self.pending_midi_count);
             let mut write = 0;
             for read in 0..len {
-                if self.pending_midi_superseded[read] {
+                if self.pending_midi_superseded[read] || self.pending_midi_droppable[read] {
                     continue;
                 }
                 if write != read {
                     self.pending_midi[write] = self.pending_midi[read];
                     self.pending_midi_reset[write] = self.pending_midi_reset[read];
                     self.pending_midi_superseded[write] = self.pending_midi_superseded[read];
+                    self.pending_midi_droppable[write] = self.pending_midi_droppable[read];
                 }
                 write += 1;
             }
             for slot in write..len {
                 self.pending_midi_reset[slot] = false;
                 self.pending_midi_superseded[slot] = false;
+                self.pending_midi_droppable[slot] = false;
             }
             self.pending_midi_count = write as u8;
             index = write;
@@ -1256,15 +1266,66 @@ impl LivePluginEffect {
             self.pending_midi[LIVE_MIDI_CAPACITY - 1] = LiveMidiEvent { kind: 2, ..event };
             self.pending_midi_reset[LIVE_MIDI_CAPACITY - 1] = false;
             self.pending_midi_superseded[LIVE_MIDI_CAPACITY - 1] = false;
+            self.pending_midi_droppable[LIVE_MIDI_CAPACITY - 1] = false;
             self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.pending_midi[index] = event;
         self.pending_midi_reset[index] = is_reset_rest;
         self.pending_midi_superseded[index] = false;
+        self.pending_midi_droppable[index] = droppable;
         // `index < LIVE_MIDI_CAPACITY <= u8::MAX`, so the count neither
         // wraps nor overflows in debug builds when the packet is saturated.
         self.pending_midi_count = index as u8 + 1;
+    }
+
+    /// Track whether a controller event changes known non-default state.
+    /// Returns true when the event is a rest message equal to already-known
+    /// rest state, making it safe to reclaim under packet pressure. RPN and
+    /// mode-message controllers are never classified as droppable.
+    fn track_controller_state(&mut self, event: &LiveMidiEvent) -> bool {
+        let channel = usize::from(event.channel & 15);
+        match event.kind {
+            3 => {
+                let rest = event.velocity == 0;
+                let prior = self.sustain_dirty[channel];
+                self.sustain_dirty[channel] = !rest;
+                rest && !prior
+            }
+            4 => {
+                let rest = event.note == 0 && event.velocity == 64;
+                let prior = self.bend_dirty[channel];
+                self.bend_dirty[channel] = !rest;
+                rest && !prior
+            }
+            7 => {
+                let rest = event.velocity == 0;
+                let prior = self.pressure_dirty[channel];
+                self.pressure_dirty[channel] = !rest;
+                rest && !prior
+            }
+            6 => {
+                let cc = event.note;
+                if matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127) {
+                    return false;
+                }
+                let target = daw_core::ControllerTarget::Cc(cc);
+                let mut rest_raw = target.to_raw(target.default_value());
+                if event.channel > 0 && cc == 74 {
+                    rest_raw = 64;
+                }
+                let rest = u16::from(event.velocity) == rest_raw;
+                let bit = 1_u128 << cc;
+                let prior = self.cc_dirty[channel] & bit != 0;
+                if rest {
+                    self.cc_dirty[channel] &= !bit;
+                } else {
+                    self.cc_dirty[channel] |= bit;
+                }
+                rest && !prior
+            }
+            _ => false,
+        }
     }
 
     /// Set parameter `id` to a normalized value at the current frame. The
@@ -1722,6 +1783,7 @@ impl LivePluginEffect {
                     };
                     self.pending_midi_reset[0] = false;
                     self.pending_midi_superseded[0] = false;
+                    self.pending_midi_droppable[0] = false;
                     self.pending_midi_count = 1;
                 }
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
@@ -1885,7 +1947,12 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_reset: [false; LIVE_MIDI_CAPACITY],
         pending_midi_superseded: [false; LIVE_MIDI_CAPACITY],
+        pending_midi_droppable: [false; LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
+        cc_dirty: [0; 16],
+        bend_dirty: [false; 16],
+        pressure_dirty: [false; 16],
+        sustain_dirty: [false; 16],
         reset_rest_window: false,
         rpn_msb: [127; 16],
         rpn_lsb: [127; 16],

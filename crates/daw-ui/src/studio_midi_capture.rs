@@ -91,17 +91,10 @@ impl MidiTake {
                 self.note_on_from_port(event.channel, note, velocity, frame, Arc::clone(&event.port));
             }
             LiveMidiMessage::NoteOff(note) => {
-                if !self.held.contains_key(&(event.channel, note)) {
+                if !self.holds_port_note(&event.port, event.channel, note) {
                     return false;
                 }
-                if self
-                    .session_held_ports
-                    .get(&(event.channel, note))
-                    .is_some_and(|owner| owner.as_ref() != event.port.as_ref())
-                {
-                    return false;
-                }
-                self.note_off(event.channel, note, frame);
+                self.note_off_from_port(event.channel, note, frame, &event.port);
             }
             LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic => {
                 let global = event.message == LiveMidiMessage::Panic;
@@ -118,25 +111,21 @@ impl MidiTake {
                 }
                 let notes = self
                     .held
-                    .iter()
-                    .filter(|((channel, _), _)| {
-                        *channel == event.channel
-                            || global
-                    })
-                    .map(|(key, _)| *key)
-                    .filter(|key| {
+                    .keys()
+                    .filter(|(channel, _, owner)| {
                         global
-                            || self
-                                .session_held_ports
-                                .get(key)
-                                .is_none_or(|owner| owner.as_ref() == event.port.as_ref())
+                            || (*channel == event.channel
+                                && owner
+                                    .as_ref()
+                                    .is_some_and(|saved| saved.as_ref() == event.port.as_ref()))
                     })
+                    .cloned()
                     .collect::<Vec<_>>();
                 if notes.is_empty() {
                     return false;
                 }
-                for (channel, note) in notes {
-                    self.note_off(channel, note, frame);
+                for key in notes {
+                    self.note_off_key(&key, frame);
                 }
             }
             LiveMidiMessage::Sustain(value) => {
@@ -176,7 +165,13 @@ impl MidiTake {
                 }
             }
             LiveMidiMessage::PolyPressure(note, value) => {
-                return self.poly_pressure(event.channel, note, value, frame);
+                return self.poly_pressure_from_port(
+                    event.channel,
+                    note,
+                    value,
+                    frame,
+                    &event.port,
+                );
             }
             LiveMidiMessage::ChannelPressure(value) => {
                 if self.mpe_enabled && event.channel > 0 {
