@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "15e486416072a400b8106fd7c19fbc1c50d9eedb4cae938f174860a9471c187e",
-  "as_of": "2026-12-21T22:13:08+00:00",
+  "snapshot_sha256": "99a399e8239785a7b92ce8a0be18fd1d7b452ab20fcc5691ab1207afb822777a",
+  "as_of": "2026-12-21T22:45:03+00:00",
   "main": "cc8ed18170ec16e1550b217f3f01670e056b59dc",
   "legend": [
     [
@@ -378,6 +378,10 @@
     ],
     [
       "Dec 21 22:13",
+      "#6BE3C1"
+    ],
+    [
+      "Dec 21 22:45",
       "#FF9B54"
     ]
   ],
@@ -398,7 +402,7 @@
       "title": "Open the AIR through direct ALSA",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -421,7 +425,7 @@
       "title": "Measure and repair tracking clicks",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "15": 75
@@ -444,7 +448,7 @@
       "title": "Stream Session clips and recorded takes",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -455,7 +459,7 @@
       "title": "Use peak files and enforce the media budget",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -466,7 +470,7 @@
       "title": "Qualify streaming under load and during export",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -477,7 +481,7 @@
       "title": "Calibrate recorded input and monitor drift",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 75
@@ -488,7 +492,7 @@
       "title": "Recover direct audio devices without losing a take",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "0": 50,
@@ -500,7 +504,7 @@
       "title": "Route physical channels in ALSA and JACK",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "1": 25,
@@ -524,7 +528,7 @@
       "title": "Finish the plug-in editor host split",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "0": 25,
@@ -537,7 +541,7 @@
       "title": "Plug-in transport and dynamic latency",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "2": 50,
@@ -552,7 +556,7 @@
       "title": "Finish shared-memory IPC for both formats",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "2": 50,
@@ -564,7 +568,7 @@
       "title": "Set the measured plug-in bridge delay",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "15": 75
@@ -575,7 +579,7 @@
       "title": "Finish plug-in manager and chain editing",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "16": 75
@@ -612,7 +616,7 @@
       "title": "Integrate tempo and meter maps",
       "now": 100,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "credited",
       "segments": {
         "17": 10,
@@ -625,7 +629,7 @@
       "title": "Record and edit automation gestures",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "34": 75
@@ -636,7 +640,7 @@
       "title": "Repair the existing export pull request",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "0": 25,
@@ -649,7 +653,7 @@
       "title": "Verify freeze, codecs and aligned stems",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "0": 25,
@@ -674,7 +678,7 @@
       "title": "Collect project media and relink missing assets",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "18": 25,
@@ -686,7 +690,7 @@
       "title": "Finish backup recovery, templates and history",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "44": 75
@@ -697,7 +701,7 @@
       "title": "Deliver non-destructive stretch and pitch",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "44": 10,
@@ -712,7 +716,7 @@
       "title": "Edit warp markers and detect loop tempo",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "57": 50,
@@ -724,7 +728,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "29": 25,
@@ -736,7 +740,7 @@
       "title": "Finish mixer controls, meters and solo",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "39": 75
@@ -747,7 +751,7 @@
       "title": "Route sidechains to external plug-ins",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "35": 75
@@ -758,7 +762,7 @@
       "title": "Host LV2 audio, MIDI and parameters",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "30": 70,
@@ -770,7 +774,7 @@
       "title": "Complete LV2 state, editors and export",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "40": 75
@@ -781,7 +785,7 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "63": 25
@@ -792,7 +796,7 @@
       "title": "Save device presets and compare A and B",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "38": 75
@@ -803,7 +807,7 @@
       "title": "Build parallel racks and macro mapping",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "45": 25,
@@ -815,7 +819,7 @@
       "title": "Deliver multi-zone sampler editing",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "63": 50,
@@ -827,7 +831,7 @@
       "title": "Expand drum pads, routing and steps",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "48": 25,
@@ -838,8 +842,8 @@
       "id": "360",
       "title": "Ship modulation effects",
       "now": 75,
-      "delta": 25,
-      "updated": true,
+      "delta": 0,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "26": 25,
@@ -852,7 +856,7 @@
       "title": "Ship dynamics and transient effects",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "65": 25,
@@ -864,7 +868,7 @@
       "title": "Ship spatial and analysis devices",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "45": 60,
@@ -897,7 +901,7 @@
       "title": "Map controllers and external MIDI",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "33": 75
@@ -920,7 +924,7 @@
       "title": "Complete Session launching and follow actions",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "39": 75
@@ -931,7 +935,7 @@
       "title": "Record Session into slots and Arrangement",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "issue",
       "segments": {
         "43": 25,
@@ -944,7 +948,7 @@
       "title": "Index the user library and search it",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "reviewed",
       "segments": {
         "69": 75
@@ -954,8 +958,8 @@
       "id": "460",
       "title": "Finish cue preview and library hot-swap",
       "now": 50,
-      "delta": 50,
-      "updated": true,
+      "delta": 0,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "93": 50
@@ -1089,7 +1093,7 @@
       "title": "Prepare site and launch material",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "partial",
       "segments": {
         "0": 50,
