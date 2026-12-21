@@ -581,6 +581,67 @@ mod backup_tests {
     }
 
     #[test]
+    fn failed_project_replacement_preserves_current_persistence_identity() {
+        let root = profile("install-failure");
+        let mut studio = studio_in(&root);
+        studio.project = project_named("Saved Song", 1);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.project_path = Some(root.join("Saved Song.rusty"));
+        studio.template_instance = Some(root.join("Templates/.instances/current"));
+        fs::create_dir_all(studio.template_instance.as_ref().unwrap()).unwrap();
+        studio.media_transport = Some((48_000, Arc::new(MediaTransport::new(48_000))));
+        let permits: Vec<_> = (0..STUDIO_MEDIA_OWNERSHIP_LIMIT)
+            .filter_map(|_| studio.media_ownership.try_acquire())
+            .collect();
+        assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
+        let saved_project = studio.project.clone();
+        let saved_path = studio.project_path.clone();
+        let saved_instance = studio.template_instance.clone();
+        let saved_dirty = studio.dirty;
+        studio.perform_new_project(NewProjectTarget::Blank);
+        assert_eq!(studio.project, saved_project, "failed install replaced the project");
+        assert_eq!(studio.project_path, saved_path, "failed install detached the saved path");
+        assert_eq!(studio.template_instance, saved_instance);
+        assert_eq!(studio.dirty, saved_dirty);
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("audio cleanup is still running")),
+            "{:?}",
+            studio.error
+        );
+
+        let template = TemplateEntry {
+            slug: "Install-failure".into(),
+            name: "Install failure".into(),
+            project: root.join("Templates/Install-failure/Install-failure.rusty"),
+        };
+        fs::create_dir_all(template.project.parent().unwrap()).unwrap();
+        fs::write(&template.project, bytes_of(&studio.project)).unwrap();
+        let instances_dir = root.join("Templates/.instances");
+        let instance_count = || {
+            fs::read_dir(&instances_dir)
+                .map(|entries| entries.filter_map(Result::ok).count())
+                .unwrap_or(0)
+        };
+        let before_instances = instance_count();
+        let error = studio.instantiate_template(&template).unwrap_err();
+        assert!(error.contains("audio cleanup is still running"), "{error}");
+        assert_eq!(studio.project, saved_project);
+        assert_eq!(studio.project_path, saved_path);
+        assert_eq!(studio.template_instance, saved_instance);
+        assert_eq!(instance_count(), before_instances, "failed template left its media instance");
+
+        drop(permits);
+        studio.perform_new_project(NewProjectTarget::Blank);
+        assert!(studio.project_path.is_none(), "successful new project kept the old path");
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        drop(studio);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn a_template_refuses_to_save_when_its_media_is_missing_and_leaves_no_folder() {
         let root = profile("template-missing");
         let mut studio = studio_in(&root);

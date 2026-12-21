@@ -728,8 +728,20 @@ impl Boot {
                 .map(|n| n.to_string_lossy().to_uppercase())
                 .unwrap_or_default();
             let missing = loaded.missing.len();
-            self.studio
-                .install_project(loaded.path, loaded.project, loaded.media, loaded.missing);
+            if !self.studio.install_project(
+                loaded.path,
+                loaded.project,
+                loaded.media,
+                loaded.missing,
+            ) {
+                let error = self
+                    .studio
+                    .error
+                    .take()
+                    .unwrap_or_else(|| "could not open the project".into());
+                self.seq.fail(stage, error);
+                return;
+            }
             if let Some(reason) = loaded.read_only {
                 let mut shown = reason.clone();
                 for warning in &loaded.warnings {
@@ -1022,8 +1034,9 @@ impl Boot {
         }
         if self.initial_demo {
             // The explicit example path: a fresh unsaved demo song.
-            studio.install_unsaved_project(Studio::demo_project());
-            studio.status = "demo song · save as to keep your changes".into();
+            if studio.install_unsaved_project(Studio::demo_project()) {
+                studio.status = "demo song · save as to keep your changes".into();
+            }
         } else {
             studio.open_default_template_if_set();
         }

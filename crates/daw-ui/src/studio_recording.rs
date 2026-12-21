@@ -3933,6 +3933,9 @@ impl Studio {
     }
 
     fn playback_output_missing_for_recording(&self) -> bool {
+        if self.pending_driver_handover.is_some() {
+            return true;
+        }
         if !(self.playing && self.driver.is_none()) {
             return false;
         }
@@ -3947,8 +3950,14 @@ impl Studio {
     }
 
     /// Ordinary recording needs an active output transport clock. During a
-    /// deferred full restart `playing` stays true while the output is absent.
+    /// deferred full restart `playing` stays true while the output is absent,
+    /// and during a checked handover the old driver is already stopping.
     fn recording_output_clock_available(&mut self) -> bool {
+        if self.pending_driver_handover.is_some() {
+            self.error = Some("waiting for audio output handover before recording.".into());
+            self.status = "recording not started".into();
+            return false;
+        }
         if self.playback_output_missing_for_recording() {
             self.error = Some("waiting for audio output to reopen before recording.".into());
             self.status = "recording not started".into();
@@ -9469,6 +9478,23 @@ mod recorder_tests {
     impl Drop for RejectHandoverStopGuard {
         fn drop(&mut self) {
             TEST_REJECT_HANDOVER_STOP.with(|reject| reject.set(self.previous));
+        }
+    }
+
+    struct HandoverAckTimeoutGuard {
+        previous: u64,
+    }
+
+    impl HandoverAckTimeoutGuard {
+        fn enable(ms: u64) -> Self {
+            let previous = TEST_HANDOVER_ACK_TIMEOUT_MS.with(|timeout| timeout.replace(ms));
+            Self { previous }
+        }
+    }
+
+    impl Drop for HandoverAckTimeoutGuard {
+        fn drop(&mut self) {
+            TEST_HANDOVER_ACK_TIMEOUT_MS.with(|timeout| timeout.set(self.previous));
         }
     }
 
@@ -15061,17 +15087,15 @@ mod recorder_tests {
                 .expect("fallback full restart job missing");
             let handover_origin = job
                 .expected_restart_origin
+                .clone()
                 .expect("fallback full restart must freeze a saved-map origin");
+            let handover_frame = handover_origin.resolve(&studio.project.tempo_map, studio.sample_rate);
             assert!(
-                handover_origin > saved_origin,
+                handover_frame > saved_origin,
                 "{tag}: handover origin did not advance past the initial snapshot"
             );
             assert!(matches!(job.purpose, PublicationRebuildPurpose::FullRestart));
-            assert_eq!(
-                job.expected_restart_origin,
-                Some(handover_origin),
-                "{tag}: worker did not freeze at the audible handover origin"
-            );
+            assert_eq!(job.expected_playhead, handover_frame);
             assert!(
                 studio.driver.is_none(),
                 "{tag}: full-restart handover left an active playback driver"
@@ -15081,7 +15105,7 @@ mod recorder_tests {
                 "{tag}: parked stream was not retained for the handover"
             );
             assert_eq!(
-                studio.playhead_frame, handover_origin,
+                studio.playhead_frame, handover_frame,
                 "{tag}: handover did not freeze at the prepared origin"
             );
             assert_eq!(
@@ -15128,7 +15152,7 @@ mod recorder_tests {
                 "{tag}: frozen handover position advanced during fallback preparation"
             );
             assert_eq!(
-                studio.playhead_frame, handover_origin,
+                studio.playhead_frame, handover_frame,
                 "{tag}: fallback preparation rewound the handover origin"
             );
             assert_eq!(studio.external_clock.revision, clock_revision);
@@ -15138,8 +15162,10 @@ mod recorder_tests {
                     .publication_rebuild_job
                     .as_ref()
                     .unwrap()
-                    .expected_restart_origin,
-                Some(handover_origin)
+                    .expected_restart_origin
+                    .as_ref()
+                    .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
+                Some(handover_frame)
             );
             let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
             daw_engine::media::test_gates::clear_warp_underruns();
@@ -15169,10 +15195,10 @@ mod recorder_tests {
             assert!(studio.playing);
             let driver = studio.driver.as_ref().expect("restarted driver acquired");
             assert_eq!(
-                studio.playhead_frame, handover_origin,
+                studio.playhead_frame, handover_frame,
                 "{tag}: deferred restart rewound past the audible handover origin"
             );
-            assert_eq!(studio.pending_arrangement_seek, Some(handover_origin));
+            assert_eq!(studio.pending_arrangement_seek, Some(handover_frame));
             assert!(
                 studio.external_clock.applied.is_none(),
                 "{tag}: followed map leaked into the saved-map restart"
@@ -15303,19 +15329,21 @@ mod recorder_tests {
         let job = studio.publication_rebuild_job.as_ref().expect("full restart job");
         let origin = job
             .expected_restart_origin
+            .clone()
             .expect("saved-map restart origin");
+        let origin_frame = origin.resolve(&studio.project.tempo_map, studio.sample_rate);
         assert!(
-            origin > saved_origin,
-            "followed handover origin {origin} did not advance past {saved_origin}"
+            origin_frame > saved_origin,
+            "followed handover origin {origin_frame} did not advance past {saved_origin}"
         );
-        assert_eq!(job.expected_playhead, origin);
-        assert_eq!(studio.playhead_frame, origin);
+        assert_eq!(job.expected_playhead, origin_frame);
+        assert_eq!(studio.playhead_frame, origin_frame);
         assert!(
             studio.external_clock.applied.is_none(),
             "followed map leaked into the saved-map restart transaction"
         );
         assert!(studio.driver.is_none() && studio.parked_driver.is_some());
-        assert_eq!(streamed_test_playheads(&source), vec![origin]);
+        assert_eq!(streamed_test_playheads(&source), vec![origin_frame]);
 
         // Invalidate once through a valid media-budget change.
         studio.settings.media_budget_mb = 513;
@@ -15340,10 +15368,15 @@ mod recorder_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let job = studio.publication_rebuild_job.as_ref().expect("retry job");
-        assert_eq!(job.expected_restart_origin, Some(origin));
-        assert_eq!(job.expected_playhead, origin);
-        assert_eq!(studio.playhead_frame, origin);
-        assert_eq!(streamed_test_playheads(&source), vec![origin, origin]);
+        assert_eq!(
+            job.expected_restart_origin
+                .as_ref()
+                .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
+            Some(origin_frame)
+        );
+        assert_eq!(job.expected_playhead, origin_frame);
+        assert_eq!(studio.playhead_frame, origin_frame);
+        assert_eq!(streamed_test_playheads(&source), vec![origin_frame, origin_frame]);
 
         // Invalidate twice through a project change before releasing it.
         studio.project.tracks[0].volume = 0.6;
@@ -15366,10 +15399,18 @@ mod recorder_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let job = studio.publication_rebuild_job.as_ref().expect("second retry job");
-        assert_eq!(job.expected_restart_origin, Some(origin));
-        assert_eq!(job.expected_playhead, origin);
-        assert_eq!(studio.playhead_frame, origin);
-        assert_eq!(streamed_test_playheads(&source), vec![origin, origin, origin]);
+        assert_eq!(
+            job.expected_restart_origin
+                .as_ref()
+                .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
+            Some(origin_frame)
+        );
+        assert_eq!(job.expected_playhead, origin_frame);
+        assert_eq!(studio.playhead_frame, origin_frame);
+        assert_eq!(
+            streamed_test_playheads(&source),
+            vec![origin_frame, origin_frame, origin_frame]
+        );
 
         let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
         drop(gate);
@@ -15391,8 +15432,8 @@ mod recorder_tests {
         }
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.playing);
-        assert_eq!(studio.playhead_frame, origin);
-        assert_eq!(studio.pending_arrangement_seek, Some(origin));
+        assert_eq!(studio.playhead_frame, origin_frame);
+        assert_eq!(studio.pending_arrangement_seek, Some(origin_frame));
         let driver = studio.driver.as_ref().expect("restarted driver");
         let telemetry = Arc::clone(driver.telemetry());
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -15408,7 +15449,7 @@ mod recorder_tests {
         assert!(capture.wait_samples(4096, Duration::from_secs(2)));
         let samples = capture.samples();
         let channels = usize::from(driver.info().channels).max(1);
-        let expected_value = (origin as f32 + 1.0) / 1_000_000.0;
+        let expected_value = (origin_frame as f32 + 1.0) / 1_000_000.0;
         let first_left = samples
             .chunks_exact(channels)
             .map(|frame| frame[0])
@@ -15416,7 +15457,7 @@ mod recorder_tests {
             .expect("restarted playback produced no audio");
         assert!(
             (first_left - expected_value).abs() < 1e-7,
-            "decoded onset {first_left} does not match source frame {origin} ({expected_value})"
+            "decoded onset {first_left} does not match source frame {origin_frame} ({expected_value})"
         );
         drop(capture);
         drop(studio);
@@ -15464,8 +15505,9 @@ mod recorder_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let job = studio.publication_rebuild_job.as_ref().expect("handover job");
-        let origin = job.expected_restart_origin.expect("handover origin");
-        assert!(origin > 0);
+        let origin = job.expected_restart_origin.clone().expect("handover origin");
+        let origin_frame = origin.resolve(&studio.project.tempo_map, studio.sample_rate);
+        assert!(origin_frame > 0);
         // Release the gated worker immediately so the parked stream stays
         // silent only briefly before the restarted playback resumes.
         drop(gate);
@@ -15488,7 +15530,7 @@ mod recorder_tests {
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.playing);
         let driver = studio.driver.as_ref().expect("restarted driver");
-        assert_eq!(studio.pending_arrangement_seek, Some(origin));
+        assert_eq!(studio.pending_arrangement_seek, Some(origin_frame));
         let telemetry = Arc::clone(driver.telemetry());
         let deadline = Instant::now() + Duration::from_secs(5);
         while telemetry
@@ -15526,12 +15568,12 @@ mod recorder_tests {
         }
         assert_eq!(indices.first().copied(), Some(0), "old side did not begin at frame 0");
         assert!(
-            indices.iter().any(|index| *index < origin),
-            "capture missing old-side frames before {origin}"
+            indices.iter().any(|index| *index < origin_frame),
+            "capture missing old-side frames before {origin_frame}"
         );
         assert!(
-            indices.iter().any(|index| *index >= origin),
-            "capture missing new-side frames from {origin}"
+            indices.iter().any(|index| *index >= origin_frame),
+            "capture missing new-side frames from {origin_frame}"
         );
         assert_eq!(repeated, 0, "handover repeated source frames");
         assert_eq!(missing, 0, "handover skipped source frames");
@@ -17139,7 +17181,11 @@ mod recorder_tests {
                 .unwrap();
             let work = Studio::prepare_live_media_work(snapshot).unwrap();
             write_test_stereo_wav(&later, rate, 48_000);
-            let prepared = studio.apply_prepared_live_media(work, None);
+            let ownership = studio
+                .media_ownership
+                .try_acquire()
+                .expect("test ownership permit");
+            let prepared = studio.apply_prepared_live_media(work, ownership);
             studio.prepared_live_media_override = Some(prepared);
             let decoders_before = studio.media_loader.decoder_calls();
             let mut graph = studio.compiled_graph().unwrap();
@@ -21371,7 +21417,7 @@ mod recorder_tests {
             }
             for _ in 0..12 {
                 let started = Instant::now();
-                assert!(studio.spawn_publication_rebuild(
+                let outcome = studio.spawn_publication_rebuild(
                     false,
                     studio.project.tempo_map.clone(),
                     false,
@@ -21379,7 +21425,14 @@ mod recorder_tests {
                     None,
                     None,
                     None,
-                ));
+                );
+                assert!(
+                    matches!(
+                        outcome,
+                        PublicationSpawnOutcome::Prepared | PublicationSpawnOutcome::Deferred
+                    ),
+                    "unexpected spawn outcome: {outcome:?}"
+                );
                 assert!(
                     started.elapsed() < Duration::from_millis(150),
                     "saturated supersede blocked UI: {:?}",
@@ -21641,15 +21694,17 @@ mod recorder_tests {
                 }
                 "superseded" => {
                     let tempo_map = studio.project.tempo_map.clone();
-                    assert!(studio.spawn_publication_rebuild(
-                        false,
-                        tempo_map,
-                        false,
-                        PublicationRebuildPurpose::FullRestart,
-                        None,
-                        None,
-                        None,
-                    ));
+                    assert!(studio
+                        .spawn_publication_rebuild(
+                            false,
+                            tempo_map,
+                            false,
+                            PublicationRebuildPurpose::FullRestart,
+                            None,
+                            None,
+                            None,
+                        )
+                        .is_prepared());
                     if let Some(job) = studio.publication_rebuild_job.take() {
                         studio.defer_retirement_job(publication_retirement_job(job));
                     }
@@ -21671,6 +21726,507 @@ mod recorder_tests {
             gate.release();
             drop(studio);
         }
+    }
+
+    #[test]
+    fn handover_state_blocks_recording_and_unacked_stop_recovers() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) =
+            two_armed_audio_studio(rate, "handover-recording-guard");
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        studio.pending_driver_handover = Some(PendingDriverHandover {
+            ticket: u32::MAX,
+            telemetry,
+            playback_instance: studio.playback_instance,
+            transport_revision: studio.transport_context_revision,
+            sample_rate: rate,
+            started_at: Instant::now(),
+            warning: None,
+            preserve_error: None,
+            preserve_status: None,
+        });
+        assert!(studio.playback_output_missing_for_recording());
+        let before_project = studio.project.clone();
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none(), "record started during handover stop");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("waiting for audio output handover before recording")),
+            "{:?}",
+            studio.error
+        );
+        assert_eq!(studio.project, before_project);
+        studio.project.tracks[1].armed = false;
+        studio.error = None;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none(), "single-track record started during handover");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("waiting for audio output handover before recording")),
+            "{:?}",
+            studio.error
+        );
+        let mut midi = Track::new(50, "Keys", TrackKind::Midi);
+        midi.armed = true;
+        studio.project.tracks.push(midi);
+        studio.project.tracks[0].armed = false;
+        studio.error = None;
+        studio.start_midi_take(50);
+        assert!(studio.midi_take.is_none(), "MIDI record started during handover");
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("waiting for audio output handover before recording")),
+            "{:?}",
+            studio.error
+        );
+        studio.project = before_project;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.pending_driver_handover = None;
+        let fanout = FakeFanoutGuard::enable();
+        studio.error = None;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        studio.stop_playback();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "take cleanup timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(studio);
+        drop(fanout);
+
+        // An unacknowledged handover stop has a bounded terminal outcome
+        // instead of polling forever while callbacks continue.
+        let (mut studio, _dir, _devices) =
+            two_armed_audio_studio(rate, "handover-ack-timeout");
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let _timeout = HandoverAckTimeoutGuard::enable(50);
+        studio.pending_driver_handover = Some(PendingDriverHandover {
+            ticket: u32::MAX,
+            telemetry,
+            playback_instance: studio.playback_instance,
+            transport_revision: studio.transport_context_revision,
+            sample_rate: rate,
+            started_at: Instant::now(),
+            warning: None,
+            preserve_error: None,
+            preserve_status: None,
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        studio.poll_publication_live_rebuild();
+        assert!(!studio.playing, "unacked handover kept logical playback alive");
+        assert!(studio.driver.is_none() && studio.parked_driver.is_none());
+        assert!(studio.pending_driver_handover.is_none());
+        let error = studio.error.clone().expect("timeout must be reported");
+        assert!(error.contains("did not acknowledge the handover stop"), "{error}");
+        drop(studio);
+    }
+
+    #[test]
+    fn restart_origin_binds_its_source_clock_and_converts_once() {
+        use daw_core::time::{Tempo, TempoMap};
+        let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let origin = RestartOrigin::new(96_000, 48_000, &map);
+        assert_eq!(origin.resolve(&map, 48_000), 96_000, "identity stays exact");
+        assert_eq!(origin.resolve(&map, 96_000), 192_000, "upward rate doubles frames");
+        let downward = RestartOrigin::new(192_000, 96_000, &map);
+        assert_eq!(downward.resolve(&map, 48_000), 96_000, "downward rate halves frames");
+        let mut slower = map.clone();
+        let _ = slower.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        assert_eq!(
+            origin.resolve(&slower, 48_000),
+            192_000,
+            "the same musical position takes twice as long at half tempo"
+        );
+        assert_eq!(origin.resolve(&slower, 96_000), 384_000);
+
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "restart-origin-rate");
+        studio.backend = Backend::Alsa;
+        studio.settings.preferred_sample_rate = None;
+        let bound = RestartOrigin::new(96_000, rate, &studio.project.tempo_map);
+        studio.switch_sample_rate(96_000);
+        assert_eq!(studio.sample_rate, 96_000);
+        assert_eq!(
+            bound.resolve(&studio.project.tempo_map, studio.sample_rate),
+            192_000,
+            "bound origin must convert from its 48 kHz source clock"
+        );
+        let outcome = studio.spawn_publication_rebuild_inner(
+            false,
+            studio.project.tempo_map.clone(),
+            false,
+            PublicationRebuildPurpose::FullRestart,
+            None,
+            None,
+            None,
+            Some(bound),
+        );
+        assert!(outcome.is_prepared(), "{outcome:?}");
+        let job = studio.publication_rebuild_job.as_ref().expect("restart job");
+        assert_eq!(
+            job.expected_playhead, 192_000,
+            "rate-changing restart kept the old raw frame"
+        );
+        assert_eq!(
+            job.expected_restart_origin
+                .as_ref()
+                .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
+            Some(192_000)
+        );
+        assert_eq!(studio.playhead_frame, 192_000);
+        drop(studio);
+    }
+
+    #[test]
+    fn saturated_reacquisition_stays_requested_until_a_worker_owns_it() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "saturated-reacquire");
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let permits: Vec<_> = (0..STUDIO_MEDIA_OWNERSHIP_LIMIT)
+            .filter_map(|_| studio.media_ownership.try_acquire())
+            .collect();
+        assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
+        assert!(studio.schedule_publication_full_restart(None, None, None));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.pending_driver_handover.is_some() {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "handover acknowledgement timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..3 {
+            studio.poll_publication_live_rebuild();
+            assert!(studio.publication_rebuild_job.is_none());
+            assert!(
+                studio.publication_rebuild_needed,
+                "deferred admission cleared the reacquisition request"
+            );
+            assert_eq!(
+                studio.deferred_publication_refresh,
+                Some(DeferredPublicationRefresh::FullRestart)
+            );
+        }
+        drop(permits);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                Instant::now() < deadline,
+                "reacquisition after saturation timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.playing && studio.driver.is_some(), "output was not reacquired");
+        studio.stop_playback();
+        drop(studio);
+    }
+
+    #[test]
+    fn obsolete_disconnected_refresh_reconciles_newer_queued_take() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices, _source, held) =
+            resident_publication_studio(rate, "obsolete-disconnect-queued");
+        let fanout = prepare_blocked_queued_publication(&mut studio, rate, false);
+        assert!(studio.pending_queued_resume.is_some());
+        let old_instance = studio.playback_instance.wrapping_sub(1);
+        {
+            let job = studio.publication_rebuild_job.as_mut().expect("blocked job");
+            job.purpose = PublicationRebuildPurpose::LiveRefresh;
+            job.expected_playback_instance = Some(old_instance);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            drop(sender);
+            job.receiver = receiver;
+        }
+        studio.error = None;
+        studio.poll_publication_live_rebuild();
+        assert!(
+            studio
+                .publication_rebuild_job
+                .as_ref()
+                .is_some_and(|job| matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)),
+            "obsolete disconnected refresh left the newer queued take without a worker: \
+             pending={} job={} needed={} deferred={:?} failure={} error={:?}",
+            studio.pending_queued_resume.is_some(),
+            studio.publication_rebuild_job.is_some(),
+            studio.publication_rebuild_needed,
+            studio.deferred_publication_refresh,
+            studio.publication_failure.is_some(),
+            studio.error,
+        );
+        studio.cancel_pending_queued_recording(None);
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(Instant::now() < deadline, "queued reconciliation cleanup timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.recorder.is_none(), "canceled queued take started");
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn ownership_follows_detached_preparation_worker_until_it_exits() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "ownership-worker");
+        let source = dir.dir.join("ownership-worker.wav");
+        write_test_stereo_wav(&source, rate, 160_000);
+        studio.media_loader =
+            MediaLoader::new(dir.dir.join("ownership-worker-cache"), true).with_resident_threshold(0);
+        studio.decode_cached(&source).unwrap();
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Streamed(_)));
+        let mut media_track = Track::new(30, "Streamed", TrackKind::Audio);
+        media_track.clips.push(Clip {
+            id: 90,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(media_track);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.settings.media_budget_mb = 512;
+        assert!(
+            !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire),
+            "another media preparation gate is active"
+        );
+        let gate = PrepGateGuard::media(&source, 1);
+        let outcome = studio.spawn_publication_rebuild(
+            false,
+            studio.project.tempo_map.clone(),
+            false,
+            PublicationRebuildPurpose::LiveRefresh,
+            None,
+            None,
+            None,
+        );
+        assert!(outcome.is_prepared(), "{outcome:?}");
+        assert_eq!(
+            studio.media_ownership.outstanding(),
+            1,
+            "one admitted preparation"
+        );
+        assert_eq!(
+            studio
+                .publication_rebuild_job
+                .as_ref()
+                .expect("prepared job")
+                .ownership
+                .shared_owners(),
+            2,
+            "worker must share the job's admission permit"
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "preparation worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            studio.media_ownership.outstanding(),
+            1,
+            "worker shares the admitted permit while blocked"
+        );
+        let job = studio.publication_rebuild_job.take().expect("prepared job");
+        studio.defer_retirement_job(publication_retirement_job(job));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.media_ownership.outstanding() > 1 {
+            assert!(
+                Instant::now() < deadline,
+                "retirement did not release the receiver-side permit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            studio.media_ownership.outstanding(),
+            1,
+            "detached worker lost its ownership permit before exiting"
+        );
+        gate.release();
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.media_ownership.outstanding() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "detached worker ownership did not release after exit"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn synchronous_replacement_admits_bounded_ownership_and_drop_retires_deferred_jobs() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "sync-ownership");
+        let permits: Vec<_> = (0..STUDIO_MEDIA_OWNERSHIP_LIMIT)
+            .filter_map(|_| studio.media_ownership.try_acquire())
+            .collect();
+        assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
+        let error = match studio.prepare_live_media(false) {
+            Ok(_) => panic!("saturated ownership unexpectedly prepared media"),
+            Err(error) => error,
+        };
+        assert!(error.contains("audio cleanup is still running"), "{error}");
+        drop(permits);
+        let prepared = studio.prepare_live_media(false).expect("ownership free");
+        drop(prepared);
+        let marker = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&marker);
+        studio
+            .deferred_retirements
+            .push(Box::new(move || flag.store(true, Ordering::Release)));
+        drop(studio);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "Studio drop discarded deferred retirement");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn metronome_changes_invalidate_queued_recording_plan() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices, _source, held) =
+            resident_publication_studio(rate, "metronome-plan");
+        let fanout = prepare_blocked_queued_publication(&mut studio, rate, false);
+        assert!(studio.pending_queued_resume.is_some());
+        let revision = studio.recording_plan_revision;
+        let enabled = studio.project.metronome_enabled;
+        studio.set_metronome_enabled(!enabled);
+        assert!(
+            studio.pending_queued_resume.is_none(),
+            "UI metronome change left a queued take bound to the old plan"
+        );
+        assert!(studio.recording_plan_revision > revision);
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("recording plan changed")),
+            "{:?}",
+            studio.error
+        );
+        let revision = studio.recording_plan_revision;
+        studio.midi_transport_action(TransportAction::Metronome);
+        assert!(
+            studio.recording_plan_revision > revision,
+            "mapped MIDI metronome change did not advance the plan revision"
+        );
+        assert_eq!(studio.project.metronome_enabled, enabled);
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(Instant::now() < deadline, "metronome cleanup timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn retirement_worker_survives_injected_panic() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        assert!(retire_off_ui(|| panic!("injected retirement panic")).is_ok());
+        let marker = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&marker);
+        assert!(retire_off_ui(move || flag.store(true, Ordering::Release)).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !marker.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "retirement worker did not recover after an injected panic"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let later = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&later);
+        assert!(retire_off_ui(move || flag.store(true, Ordering::Release)).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !later.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "retirement worker was permanently disabled");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn deferred_restart_prepares_for_the_playback_view() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "restart-view");
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        studio.playback_view = View::Session;
+        studio.view = View::Arrangement;
+        clear_snapshot_session_flags();
+        assert!(studio.schedule_publication_full_restart(None, None, None));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_none() {
+            studio.poll_publication_live_rebuild();
+            assert!(
+                Instant::now() < deadline,
+                "handover restart never prepared: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let flags = snapshot_session_flags();
+        assert_eq!(
+            flags.last().copied(),
+            Some(true),
+            "deferred FullRestart prepared Arrangement media for Session playback: {flags:?}"
+        );
+        if let Some(job) = studio.publication_rebuild_job.take() {
+            studio.defer_retirement_job(publication_retirement_job(job));
+        }
+        drop(studio);
     }
 }
 

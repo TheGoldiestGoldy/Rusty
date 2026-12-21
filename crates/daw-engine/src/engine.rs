@@ -602,6 +602,9 @@ pub struct Controller {
     retired_captures: Consumer<TrackCapture>,
     recovery: Producer<RecoveryItem>,
     recovery_ticket: u64,
+    /// Renderer-guaranteed handover stop requests bypass both ordinary bounded
+    /// command queues. Capacity one matches the single pending handover.
+    handover_stops: Producer<u32>,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
     /// `(id, state key)` of the last graph sent, so the next live swap
@@ -897,6 +900,14 @@ impl Controller {
 
     /// For UI actions. Applies on or after the next hardware block boundary.
     pub fn immediate(&mut self, command: EngineCommand) -> Result<(), QueueError> {
+        if let EngineCommand::StopWithAck { ticket } = command {
+            return self.handover_stops.push(ticket).map_err(|_| {
+                self.telemetry
+                    .queue_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                QueueError::Full
+            });
+        }
         self.schedule(ScheduledCommand {
             at_engine_frame: 0,
             command,
@@ -1142,6 +1153,8 @@ pub struct RenderEngine {
     retired_captures: Producer<TrackCapture>,
     capture: Option<TrackCapture>,
     recovery: Consumer<RecoveryItem>,
+    handover_stops: Consumer<u32>,
+    pending_handover_stop: Option<u32>,
     live_midi: Consumer<TimedLiveMidi>,
     live_midi_fence: u64,
     live_clock: LiveClock,
@@ -1228,6 +1241,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let (capture_queue, captures) = RingBuffer::new(1);
     let (retired_capture_queue, retired_captures) = RingBuffer::new(2);
     let (recovery_queue, recovery) = RingBuffer::new(RECOVERY_CAPACITY);
+    let (handover_stop_queue, handover_stops) = RingBuffer::new(1);
     // Start the live clock's epoch here, not on the audio thread.
     let _ = live_clock_ns();
     let live_clock = LiveClock::new(graph.sample_rate());
@@ -1251,6 +1265,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         retired_captures,
         recovery: recovery_queue,
         recovery_ticket: 1,
+        handover_stops: handover_stop_queue,
         epoch: 0,
         telemetry: Arc::clone(&telemetry),
     };
@@ -1274,6 +1289,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         retired_captures: retired_capture_queue,
         capture: None,
         recovery,
+        handover_stops,
+        pending_handover_stop: None,
         live_midi,
         live_midi_fence: 0,
         live_clock,
@@ -1578,6 +1595,9 @@ impl RenderEngine {
         self.adopt_replacement_graph();
         self.adopt_replacement_sequencer();
         self.drain_recovery();
+        while let Ok(ticket) = self.handover_stops.pop() {
+            self.pending_handover_stop = Some(ticket);
+        }
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
         while let Ok((epoch, queued)) = self.commands.pop() {
             if epoch < self.epoch {
@@ -1631,6 +1651,24 @@ impl RenderEngine {
                     continue;
                 }
             };
+            if !arrangement && event.at_engine_frame == 0 {
+                match event.command {
+                    // Apply at the ring position instead of the droppable
+                    // pending store. Due commands queued before this stop are
+                    // dispatched first; later commands are inserted after it.
+                    EngineCommand::Stop => {
+                        self.dispatch_due();
+                        self.apply_command(EngineCommand::Stop);
+                        continue;
+                    }
+                    EngineCommand::StopWithAck { ticket } => {
+                        self.dispatch_due();
+                        self.apply_command(EngineCommand::StopWithAck { ticket });
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             self.insert_pending(event, arrangement);
         }
     }
@@ -2630,6 +2668,11 @@ impl RenderEngine {
     }
 
     fn next_block(&mut self, limit: usize, apply_monitor: bool) -> usize {
+        if let Some(ticket) = self.pending_handover_stop.take() {
+            // The checked handover stop is the callback boundary: it is
+            // guaranteed independent of both ordinary bounded queues.
+            self.apply_command(EngineCommand::StopWithAck { ticket });
+        }
         self.dispatch_due();
         self.dispatch_session_scene();
         if let Some((playback_start, end)) = self
@@ -3711,7 +3754,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_with_ack_publishes_handover_frame_and_rejects_when_queue_full() {
+    fn stop_with_ack_bypasses_full_command_ring_and_pending_store() {
         let (mut ui, mut engine) = fixture();
         ui.immediate(EngineCommand::Play).unwrap();
         let mut out = [0.0; 8];
@@ -3727,20 +3770,116 @@ mod tests {
         assert_eq!(ui.telemetry().project_frame.load(Ordering::Relaxed), 4);
         assert!(!engine.playing());
 
+        // Pending store saturated: the dedicated handover slot still stops
+        // before rendering and publishes the exact boundary frame.
         let (mut ui, mut engine) = fixture();
-        for _ in 0..COMMAND_RING_CAPACITY {
-            ui.immediate(EngineCommand::Play).unwrap();
-        }
-        assert_eq!(
-            ui.immediate(EngineCommand::StopWithAck { ticket: 9 }),
-            Err(QueueError::Full)
-        );
+        ui.immediate(EngineCommand::Play).unwrap();
         let mut out = [0.0; 8];
         engine.process_interleaved(&mut out, 2);
-        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0; 8];
+        engine.process_interleaved(&mut drain, 2);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.immediate(EngineCommand::StopWithAck { ticket: 11 })
+            .unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 11);
+        assert_eq!(ui.telemetry().stop_ack_frame.load(Ordering::Relaxed), 8);
+        assert_eq!(silent, [0.0; 8]);
+        assert!(!engine.playing());
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+
+        // Command ring saturated: the handover slot is independent of the
+        // ordinary ring and still stops the renderer.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.playing());
+        for _ in 0..COMMAND_RING_CAPACITY {
+            ui.immediate(EngineCommand::ResetClipMeters).unwrap();
+        }
+        ui.immediate(EngineCommand::StopWithAck { ticket: 9 })
+            .unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 9);
+        assert_eq!(silent, [0.0; 8]);
+        assert!(!engine.playing());
+        assert_eq!(
+            ui.telemetry().queue_overflows.load(Ordering::Relaxed),
+            0,
+            "dedicated handover slot must not overflow the command ring"
+        );
+
+        // One pending handover slot: a second request is explicitly rejected.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::StopWithAck { ticket: 21 })
+            .unwrap();
+        assert_eq!(
+            ui.immediate(EngineCommand::StopWithAck { ticket: 22 }),
+            Err(QueueError::Full)
+        );
+        assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
+        let mut out = [1.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 21);
+        assert_eq!(out, [0.0; 8]);
+    }
+
+    #[test]
+    fn immediate_stop_keeps_ring_order_with_later_commands() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Stop).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
         assert!(
             engine.playing(),
-            "rejected StopWithAck must not stop playback"
+            "a Stop before Play must not stop after it"
+        );
+        ui.immediate(EngineCommand::Play).unwrap();
+        ui.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            !engine.playing(),
+            "a Stop after Play must win in ring order"
+        );
+    }
+
+    #[test]
+    fn ordinary_stop_bypasses_full_pending_store() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.playing());
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0; 8];
+        engine.process_interleaved(&mut drain, 2);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.immediate(EngineCommand::Stop).unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(silent, [0.0; 8]);
+        assert!(!engine.playing());
+        assert_eq!(
+            ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+            0,
+            "ordinary stop must not be dropped by a full pending store"
         );
     }
 

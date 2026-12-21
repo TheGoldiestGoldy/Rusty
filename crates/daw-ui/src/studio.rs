@@ -341,9 +341,10 @@ pub struct Studio {
     /// Explicit toolbar Return destination (frame, transport revision) kept
     /// across a deferred restart so advancing telemetry cannot replace it.
     explicit_restart_destination: Option<(u64, u64)>,
-    /// Authoritative saved-map restart frame supplied by a publication job.
-    /// start_playback_inner uses it without re-translating a followed map.
-    pre_resolved_restart_origin: Option<u64>,
+    /// Authoritative saved-map restart coordinate supplied by a publication
+    /// job, bound to its source clock/map. start_playback_inner resolves it
+    /// once for the destination clock without re-translating a followed map.
+    pre_resolved_restart_origin: Option<RestartOrigin>,
     /// Renderer stop acknowledgement in flight for a FullRestart handover.
     pending_driver_handover: Option<PendingDriverHandover>,
     /// Monotonic ticket for checked renderer stop acknowledgements.
@@ -4183,7 +4184,7 @@ impl Studio {
             self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
         }
         if let Some(origin) = pre_resolved_origin {
-            self.playhead_frame = origin;
+            self.playhead_frame = origin.resolve(&self.project.tempo_map, self.sample_rate);
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
@@ -4499,7 +4500,7 @@ impl Studio {
         self.restart_stream_now_with_origin(None);
     }
 
-    fn restart_stream_now_with_origin(&mut self, origin: Option<u64>) {
+    fn restart_stream_now_with_origin(&mut self, origin: Option<RestartOrigin>) {
         if self.session_performance.is_some()
             || self.audio_capture_active()
             || self
@@ -4512,8 +4513,8 @@ impl Studio {
         }
         if self.playing {
             if let Some(origin) = origin {
+                self.playhead_frame = origin.resolve(&self.project.tempo_map, self.sample_rate);
                 self.pre_resolved_restart_origin = Some(origin);
-                self.playhead_frame = origin;
                 self.explicit_restart_destination = None;
             } else if let Some((frame, revision)) = self.explicit_restart_destination.take()
                 && revision == self.transport_context_revision
