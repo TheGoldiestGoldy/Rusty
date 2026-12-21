@@ -953,6 +953,10 @@
             [
               158,
               10
+            ],
+            [
+              159,
+              10
             ]
           ]
         },
@@ -1916,10 +1920,15 @@
       "20 DEC 14:36 · #225 DROP WIRING",
       "#848cdb",
       "2026-12-20T14:36:05+00:00"
+    ],
+    [
+      "20 DEC 23:50 · #230 Undo",
+      "#748ac7",
+      "2026-12-20T23:50:21+00:00"
     ]
   ],
   "asof": "20 DEC 2026  /  LISBON",
-  "note": "Dec 8 launch snapshot + GitHub evidence. #225 tests desktop drops, History jumps and project-switch reset; independent Undo and installed testing remain open.",
+  "note": "Dec 8 launch roster + GitHub evidence. #230 separates pad-load, fader and MIDI Undo. Direct drag targeting and installed listening remain open.",
   "session_display_colors": [
     "#6f6a66",
     "#bc6db4",
@@ -2079,10 +2088,11 @@
     "#67d070",
     "#db8ada",
     "#3ca8c3",
+    "#848cdb",
     "#ff6a32"
   ],
   "ember_session_indexes": [
-    158
+    159
   ],
-  "rendered_at": "2026-12-20T14:50:22.448047+00:00"
+  "rendered_at": "2026-12-20T23:51:16.310792+00:00"
 }
