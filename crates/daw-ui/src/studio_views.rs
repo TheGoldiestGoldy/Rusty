@@ -487,12 +487,17 @@ fn arrangement_track_height(track: &Track) -> f32 {
     if track.kind == TrackKind::Audio { AUDIO_TRACK_ROW_H + 20.0 } else { TRACK_ROW_H + 20.0 }
 }
 
+#[derive(Clone)]
 struct InputMeterDisplay {
     track_id: u64,
     label: &'static str,
     color: Color32,
     peak: f32,
     error: Option<String>,
+}
+
+fn lane_input_meter(meters: &[InputMeterDisplay], track_id: u64) -> Option<&InputMeterDisplay> {
+    meters.iter().find(|meter| meter.track_id == track_id)
 }
 
 fn input_meter_fraction(peak: f32) -> f32 {
@@ -645,8 +650,7 @@ fn timeline_seek_frame(
 }
 
 impl Studio {
-    fn visible_input_meter(&self) -> Option<InputMeterDisplay> {
-        let track_id = self.recorder.as_ref().map(|take| take.track_id).or(self.selected_track)?;
+    fn input_meter_for_track(&self, track_id: u64) -> Option<InputMeterDisplay> {
         if !self.project.tracks.iter().any(|track| track.id == track_id && track.kind == TrackKind::Audio) {
             return None;
         }
@@ -657,6 +661,36 @@ impl Studio {
             TrackInputStatus::Unavailable(error) => ("input unavailable", RECORDING_RED, 0.0, Some(error.to_owned())),
         };
         Some(InputMeterDisplay { track_id, label, color, peak, error })
+    }
+
+    fn visible_input_meter(&self) -> Option<InputMeterDisplay> {
+        let selected_audio = self.selected_track.filter(|id| {
+            self.project
+                .tracks
+                .iter()
+                .any(|track| track.id == *id && track.kind == TrackKind::Audio)
+        });
+        let track_id = selected_audio
+            .or_else(|| self.recorder.as_ref().map(|take| take.track_id))
+            .or(self.selected_track)?;
+        self.input_meter_for_track(track_id)
+    }
+
+    fn visible_input_meters(&self) -> Vec<InputMeterDisplay> {
+        let mut track_ids = Vec::new();
+        if let Some(take) = &self.recorder {
+            track_ids.push(take.track_id);
+            track_ids.extend(take.preview.secondary_track_ids());
+        }
+        if let Some(selected) = self.selected_track {
+            track_ids.push(selected);
+        }
+        track_ids.sort_unstable();
+        track_ids.dedup();
+        track_ids
+            .into_iter()
+            .filter_map(|track_id| self.input_meter_for_track(track_id))
+            .collect()
     }
 
     fn recording_track_display(&self) -> Option<RecordingTrackDisplay> {
@@ -748,9 +782,7 @@ impl Studio {
                     let transport = Vec2::new(metrics.transport_key, 40.0);
                     if eg_key(ui, "home", transport, "|◀", false, EgKeyStyle::Toggle)
                         .help("RETURN", "back to the start of the song. key: home.").clicked() {
-                        self.playhead_frame = 0;
-                        self.oled.reset_motion();
-                        action = Some("refresh");
+                        action = self.return_to_start_action();
                     }
                     if eg_key(ui, "stop", transport, "■", false, EgKeyStyle::Toggle)
                         .help("STOP", "stop playback and recording.").clicked() { action = Some("stop"); }
@@ -1248,6 +1280,20 @@ impl Studio {
         self.menu_action(action);
     }
 
+    fn return_to_start_action(&mut self) -> Option<&'static str> {
+        if self.transport_take_active() {
+            self.error = Some(
+                "stop the current take before returning to the start: moving the transport while armed would misalign the recording."
+                    .into(),
+            );
+            None
+        } else {
+            self.playhead_frame = 0;
+            self.oled.reset_motion();
+            Some("refresh")
+        }
+    }
+
     /// Apply one top-bar or Edit menu action. The Edit menu's note entries go
     /// through the same piano commands as the keyboard.
     fn menu_action(&mut self, action: Option<&str>) {
@@ -1676,7 +1722,7 @@ impl Studio {
         ui.add_space(4.0);
         let keyboard_clip_request = self.midi_lane_keyboard_request(ui.ctx());
         let recording = self.audio_take_active();
-        if recording {
+        if self.transport_take_active() {
             ui.colored_label(RECORDING_RED,
                 "seeking is disabled during a take. stop recording before moving the playhead.");
         }
@@ -1684,7 +1730,7 @@ impl Studio {
         let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
             .map_or(120.0, |t| t.bpm());
         let seconds_per_beat = 60.0 / tempo;
-        let input_meter = self.visible_input_meter();
+        let input_meters = self.visible_input_meters();
         let take = self.recording_track_display();
         let recording_end = take.as_ref().map_or(0.0, |take| {
             take.start_frame.saturating_add(take.frames) as f64 / f64::from(self.sample_rate)
@@ -2510,8 +2556,13 @@ impl Studio {
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
                             Vec2::new(TRACK_HEADER_W - 26.0, 17.0));
-                        paint_input_meter(ui, meter_rect, track.id, input_meter.as_ref(),
-                            active_take.map(|take| take.elapsed.as_str()));
+                        paint_input_meter(
+                            ui,
+                            meter_rect,
+                            track.id,
+                            lane_input_meter(&input_meters, track.id),
+                            active_take.map(|take| take.elapsed.as_str()),
+                        );
                     }
 
                     if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {

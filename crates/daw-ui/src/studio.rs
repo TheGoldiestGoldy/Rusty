@@ -992,7 +992,7 @@ impl Studio {
 
     fn seek_to_frame(&mut self, frame: u64) {
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.transport_take_active() {
             self.error = Some(
                 "stop the current take before seeking: moving the transport while armed would misalign the recording."
                     .into(),
@@ -1019,7 +1019,12 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
-            self.restart_for_edit();
+            // A draining take has already handed its writers to the
+            // background finalizer; update the cursor without rebuilding the
+            // output/monitor stream on the UI thread.
+            if !self.recorder_is_finalizing() {
+                self.restart_for_edit();
+            }
         }
         self.oled.reset_motion();
         self.status = format!("seek: {}", self.time_display());
@@ -4039,7 +4044,7 @@ impl Studio {
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
         if self.session_performance.is_some()
-            || self.recorder.is_some()
+            || self.audio_capture_active()
             || self
                 .midi_take
                 .as_ref()
