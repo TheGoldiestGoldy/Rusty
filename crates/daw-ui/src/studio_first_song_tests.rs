@@ -946,10 +946,12 @@ mod first_song_tests {
         let (sender, receiver) = std::sync::mpsc::channel();
         preview.begin_finalization(1, receiver, None, None).unwrap();
         preview.control.lock().unwrap().queued = Some(QueuedRecordIntent {
-            generation: 1,
+            context_generation: studio.recording_context_generation,
             cursor_frame: 0,
             was_playing: false,
             transport_revision: studio.transport_context_revision,
+            view: studio.view,
+            playback_view: studio.playback_view,
             project_name: studio.project.name.clone(),
             project_path: studio.project_path.clone(),
             targets: Vec::new(),

@@ -32,48 +32,84 @@ impl Studio {
     }
 
     fn recording_plan(&self) -> Option<RecordingPlan> {
+        self.recording_plan_for(self.playhead_frame, self.playback_tempo_map())
+    }
+
+    fn recording_plan_for(
+        &self,
+        playhead_frame: u64,
+        tempo_map: &daw_core::TempoMap,
+    ) -> Option<RecordingPlan> {
+        let frame_at = |tick| {
+            tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
+                .unwrap_or(0)
+        };
         let punch = self
             .project
             .punch_range
             .filter(|range| range.active())
-            .map(|range| {
-                (
-                    self.playback_frame_at(range.start.ticks()),
-                    self.playback_frame_at(range.end.ticks()),
-                )
-            })
+            .map(|range| (frame_at(range.start.ticks()), frame_at(range.end.ticks())))
             .filter(|&(start, end)| start < end);
         if punch.is_none() && self.count_in_bars() == 0 {
             return None;
         }
-        let start = punch.map_or(self.playhead_frame, |(start, _)| start);
-        Some(self.plan_at(start, punch.map(|(_, end)| end)))
+        let start = punch.map_or(playhead_frame, |(start, _)| start);
+        Some(self.plan_at_for(
+            playhead_frame,
+            start,
+            punch.map(|(_, end)| end),
+            tempo_map,
+        ))
     }
 
     /// Audio takes: an active punch keeps its linear window. Otherwise an
     /// active Arrangement loop records one take per pass, starting at the
     /// loop start after a count-in or a pre-roll.
     fn audio_recording_plan(&self) -> Option<RecordingPlan> {
+        self.audio_recording_plan_for(self.playhead_frame, self.playback_tempo_map())
+    }
+
+    fn audio_recording_plan_for(
+        &self,
+        playhead_frame: u64,
+        tempo_map: &daw_core::TempoMap,
+    ) -> Option<RecordingPlan> {
         if self.project.punch_range.is_some_and(|range| range.active()) {
-            return self.recording_plan();
+            return self.recording_plan_for(playhead_frame, tempo_map);
         }
         let Some(range) = self.project.arrangement_loop.filter(|range| range.active()) else {
-            return self.recording_plan();
+            return self.recording_plan_for(playhead_frame, tempo_map);
         };
-        let start = self.playback_frame_at(range.start.ticks());
-        let end = self.playback_frame_at(range.end.ticks());
+        let frame_at = |tick| {
+            tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
+                .unwrap_or(0)
+        };
+        let start = frame_at(range.start.ticks());
+        let end = frame_at(range.end.ticks());
         if end <= start {
-            return self.recording_plan();
+            return self.recording_plan_for(playhead_frame, tempo_map);
         }
-        let mut plan = self.plan_at(start, None);
+        let mut plan = self.plan_at_for(playhead_frame, start, None, tempo_map);
         plan.loop_pass = Some((start, end));
         Some(plan)
     }
 
     fn plan_at(&self, start: u64, end: Option<u64>) -> RecordingPlan {
+        self.plan_at_for(self.playhead_frame, start, end, self.playback_tempo_map())
+    }
+
+    fn plan_at_for(
+        &self,
+        playhead_frame: u64,
+        start: u64,
+        end: Option<u64>,
+        tempo_map: &daw_core::TempoMap,
+    ) -> RecordingPlan {
         let bars = self.count_in_bars();
-        let tick = self.playback_tick_at(start);
-        let bpm = self.playback_tempo_map().bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
+        let tick = tick_at_project_frame(tempo_map, self.sample_rate, start);
+        let bpm = tempo_map.bpm_at(MusicalTime::from_ticks(tick)).unwrap_or(120.0);
         let changes = &self.project.meter_changes;
         let initial = self.project.time_signature;
         let (bar, offset) = daw_core::meter::bar_and_offset_of_tick(changes, initial, tick);
@@ -89,14 +125,19 @@ impl Studio {
             gain,
             playback_click: self.project.metronome_enabled,
         });
+        let frame_at = |tick| {
+            tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
+                .unwrap_or(0)
+        };
         let play_from = if let Some(count) = count_in {
             start.saturating_sub(count.frames())
-        } else if self.playhead_frame < start {
-            self.playhead_frame
+        } else if playhead_frame < start {
+            playhead_frame
         } else {
             let previous = daw_core::meter::bar_and_offset_of_tick(changes, initial, (tick - offset - 1).max(0)).0;
             let previous_meter = daw_core::meter::meter_at(changes, initial, previous);
-            self.playback_frame_at(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
+            frame_at(tick.saturating_sub(daw_core::meter::bar_ticks(previous_meter)).max(0))
         };
         RecordingPlan {
             play_from,
@@ -105,6 +146,23 @@ impl Studio {
             count_in,
             loop_pass: None,
             session_ticket: 0,
+        }
+    }
+
+    /// The graph compile playhead a queued recording will use after it is
+    /// resumed: the resolved recording plan's `play_from`, translated from any
+    /// adopted followed map back to the saved project map by playback start.
+    fn queued_recording_compile_origin(&self, cursor_frame: u64) -> u64 {
+        let plan = self.audio_recording_plan_for(cursor_frame, self.playback_tempo_map());
+        let raw_origin = plan.map_or(cursor_frame, |plan| plan.play_from);
+        if let Some(applied) = &self.external_clock.applied {
+            let tick = tick_at_project_frame(applied, self.sample_rate, raw_origin);
+            self.project
+                .tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
+                .unwrap_or(raw_origin)
+        } else {
+            raw_origin
         }
     }
 

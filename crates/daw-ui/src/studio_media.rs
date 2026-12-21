@@ -24,10 +24,13 @@ static TEST_WARPED_PREP_GATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::ne
 static TEST_WARPED_PREP_WAITING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-static TEST_WARPED_PREP_CALLS: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(0);
+static TEST_WARPED_PREP_CALLS: std::sync::Mutex<Vec<PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 static TEST_STREAMED_PREP_PLACEMENTS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_STREAMED_PREP_PLAYHEADS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
@@ -191,6 +194,8 @@ struct LiveMediaSnapshot {
     clips: HashMap<AssetId, Vec<LiveMediaClip>>,
     assets: HashMap<AssetId, (PathBuf, Arc<AudioAsset>)>,
     media_entries: Vec<(PathBuf, AssetId, bool)>,
+    unresolved_clips: HashMap<PathBuf, Vec<LiveMediaClip>>,
+    unresolved_frozen: Vec<(PathBuf, u64)>,
     budget: usize,
     streaming_enabled: bool,
     loader: MediaLoader,
@@ -205,6 +210,7 @@ struct PreparedLiveMediaWork {
     loader: MediaLoader,
     prepared: PreparedLiveMedia,
     replacements: HashMap<AssetId, Arc<AudioAsset>>,
+    loaded_media: Vec<(PathBuf, PreparedAudio)>,
     created_transport: Option<(u32, Arc<MediaTransport>)>,
     clear_other_rate: bool,
 }
@@ -235,7 +241,10 @@ fn new_streamed_warped_voice(
 ) -> Result<daw_engine::WarpedLaneClip, String> {
     #[cfg(test)]
     {
-        TEST_WARPED_PREP_CALLS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        TEST_WARPED_PREP_CALLS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(path.to_path_buf());
         wait_test_warped_prep_gate(path);
     }
     daw_engine::WarpedLaneClip::new_streamed(
@@ -312,6 +321,10 @@ fn prepare_streamed_clips_for(
             }
         }
         drop(placements);
+        TEST_STREAMED_PREP_PLAYHEADS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((path.to_path_buf(), playhead_frame));
         wait_test_media_prep_gate(path);
     }
     let error = |error| format!("{}: {error}", path.display());
@@ -472,28 +485,30 @@ impl Studio {
         &self,
         session: bool,
         tempo_map: &daw_core::TempoMap,
+        playhead_frame: u64,
     ) -> Result<LiveMediaSnapshot, String> {
         let mut clips = HashMap::<AssetId, Vec<LiveMediaClip>>::new();
+        let mut unresolved_clips = HashMap::<PathBuf, Vec<LiveMediaClip>>::new();
+        let mut unresolved_frozen = Vec::new();
         for track in &self.project.tracks {
             if !session && let Some(frozen) = &track.frozen {
                 let path = self.frozen_media_path(frozen);
-                let Some(media) = self.media.get(&path) else {
-                    continue;
-                };
-                clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
-                    id: track.id,
-                    placement: Self::frozen_placement(media.frames()),
-                    warp: None,
-                });
+                if let Some(media) = self.media.get(&path) {
+                    clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
+                        id: track.id,
+                        placement: Self::frozen_placement(media.frames()),
+                        warp: None,
+                    });
+                } else {
+                    unresolved_frozen.push((path, track.id));
+                }
                 continue;
             }
             if track.kind != TrackKind::Audio {
                 continue;
             }
             for clip in track.playback_clips(session) {
-                if let ClipKind::Audio(audio) = &clip.kind
-                    && let Some(media) = self.media.get(&audio.source)
-                {
+                if let ClipKind::Audio(audio) = &clip.kind {
                     let item = if session || clip.session_capture.is_some() {
                         LiveMediaClip::Session {
                             clip: Box::new(clip.clone()),
@@ -515,7 +530,14 @@ impl Studio {
                             }),
                         }
                     };
-                    clips.entry(media.asset.id()).or_default().push(item);
+                    if let Some(media) = self.media.get(&audio.source) {
+                        clips.entry(media.asset.id()).or_default().push(item);
+                    } else {
+                        unresolved_clips
+                            .entry(audio.source.clone())
+                            .or_default()
+                            .push(item);
+                    }
                 }
             }
         }
@@ -556,6 +578,8 @@ impl Studio {
             clips,
             assets,
             media_entries,
+            unresolved_clips,
+            unresolved_frozen,
             budget: self.settings.media_budget_bytes(),
             streaming_enabled: self.media_loader.streaming_enabled(),
             loader: self.media_loader.worker_clone(),
@@ -563,7 +587,7 @@ impl Studio {
                 .media_transport
                 .as_ref()
                 .map(|(rate, transport)| (*rate, Arc::clone(transport))),
-            playhead_frame: self.playhead_frame,
+            playhead_frame,
             loop_start,
             tempo_map: tempo_map.clone(),
             other_rate_assets,
@@ -575,9 +599,11 @@ impl Studio {
     fn prepare_live_media_work(snapshot: LiveMediaSnapshot) -> Result<PreparedLiveMediaWork, String> {
         let LiveMediaSnapshot {
             sample_rate,
-            clips,
+            mut clips,
             mut assets,
-            media_entries,
+            mut media_entries,
+            mut unresolved_clips,
+            unresolved_frozen,
             budget,
             streaming_enabled,
             mut loader,
@@ -588,6 +614,43 @@ impl Studio {
             other_rate_assets,
         } = snapshot;
         let mut prepared = PreparedLiveMedia::default();
+        let mut loaded_media = Vec::new();
+        let mut unresolved_paths: Vec<PathBuf> = unresolved_clips
+            .keys()
+            .cloned()
+            .chain(unresolved_frozen.iter().map(|(path, _)| path.clone()))
+            .collect();
+        unresolved_paths.sort_unstable();
+        unresolved_paths.dedup();
+        for path in unresolved_paths {
+            #[cfg(test)]
+            wait_test_media_prep_gate(&path);
+            let Ok(asset) = loader.load(&path, sample_rate) else {
+                // Preserve the referenced missing state. Prepared compilation
+                // will not try to discover or load it again on the UI thread.
+                continue;
+            };
+            let prepared_audio = PreparedAudio::from_asset(asset);
+            let id = prepared_audio.asset.id();
+            let frames = prepared_audio.frames();
+            let asset_arc = Arc::clone(&prepared_audio.asset);
+            let resident = matches!(asset_arc.as_ref(), AudioAsset::Resident(_));
+            loaded_media.push((path.clone(), prepared_audio));
+            assets
+                .entry(id)
+                .or_insert_with(|| (path.clone(), Arc::clone(&asset_arc)));
+            media_entries.push((path.clone(), id, resident));
+            if let Some(mut group) = unresolved_clips.remove(&path) {
+                clips.entry(id).or_default().append(&mut group);
+            }
+            for (_, track_id) in unresolved_frozen.iter().filter(|(target, _)| target == &path) {
+                clips.entry(id).or_default().push(LiveMediaClip::Arrangement {
+                    id: *track_id,
+                    placement: Self::frozen_placement(frames),
+                    warp: None,
+                });
+            }
+        }
         let mut created_transport = None;
         let will_stream = clips
             .keys()
@@ -620,6 +683,7 @@ impl Studio {
                 loader,
                 prepared,
                 replacements: HashMap::new(),
+                loaded_media,
                 created_transport,
                 clear_other_rate: false,
             });
@@ -724,6 +788,7 @@ impl Studio {
             loader,
             prepared,
             replacements,
+            loaded_media,
             created_transport,
             clear_other_rate,
         })
@@ -735,6 +800,7 @@ impl Studio {
             loader,
             prepared,
             replacements,
+            loaded_media,
             created_transport,
             clear_other_rate,
         } = work;
@@ -754,6 +820,13 @@ impl Studio {
                 *media = replacement.clone();
             }
         }
+        for (path, prepared_audio) in loaded_media {
+            let prepared_audio = prepared_replacements
+                .get(&prepared_audio.asset.id())
+                .cloned()
+                .unwrap_or(prepared_audio);
+            self.commit_prepared_media(&path, prepared_audio);
+        }
         if clear_other_rate {
             self.media_other_rate = None;
         }
@@ -764,7 +837,7 @@ impl Studio {
     /// `live_media_snapshot` + `prepare_live_media_work` on a worker instead.
     fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
         let tempo_map = self.project.tempo_map.clone();
-        let snapshot = self.live_media_snapshot(session, &tempo_map)?;
+        let snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
         let work = Self::prepare_live_media_work(snapshot)?;
         Ok(self.apply_prepared_live_media(work))
     }

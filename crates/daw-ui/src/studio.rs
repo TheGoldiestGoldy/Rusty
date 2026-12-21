@@ -251,6 +251,12 @@ struct PendingEmptyLaneSeek {
     position: Pos2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredPublicationRefresh {
+    Monitor,
+    FullRestart,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -297,6 +303,7 @@ pub struct Studio {
     media_transport: Option<(u32, Arc<MediaTransport>)>,
     publication_rebuild_job: Option<PublicationRebuildJob>,
     publication_rebuild_needed: bool,
+    deferred_publication_refresh: Option<DeferredPublicationRefresh>,
     prepared_live_media_override: Option<PreparedLiveMedia>,
     pending_queued_resume: Option<QueuedRecordIntent>,
     /// Decoded media at the previous sample rate, kept so switching back
@@ -503,6 +510,9 @@ pub struct Studio {
     /// Increments only for explicit user transport moves (seek/Return), not
     /// natural playback advancement. Queued recording compares this context.
     transport_context_revision: u64,
+    /// Increments when the recording context changes (view or a competing
+    /// capture start). Queued recording intents bind to this generation.
+    recording_context_generation: u64,
     pending_arrangement_seek: Option<u64>,
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
@@ -1059,6 +1069,7 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
+        let queued_canceled = self.note_explicit_transport_change();
         if self.playing
             && self.playback_view == View::Arrangement
             && let Some(driver) = self.driver.as_mut()
@@ -1087,7 +1098,6 @@ impl Studio {
                 self.restart_for_edit();
             }
         }
-        let queued_canceled = self.note_explicit_transport_change();
         self.oled.reset_motion();
         self.status = if queued_canceled {
             format!("seek: {} • queued recording canceled", self.time_display())
@@ -1320,6 +1330,7 @@ impl Studio {
             media_transport: None,
             publication_rebuild_job: None,
             publication_rebuild_needed: false,
+            deferred_publication_refresh: None,
             prepared_live_media_override: None,
             pending_queued_resume: None,
             media_other_rate: None,
@@ -1457,6 +1468,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             transport_context_revision: 0,
+            recording_context_generation: 0,
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
@@ -2252,8 +2264,20 @@ impl Studio {
             .collect::<Vec<_>>();
         let stream_live = plugin_mode == PluginGraphMode::Realtime;
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
+        let prepared_override = if stream_live {
+            self.prepared_live_media_override.take()
+        } else {
+            None
+        };
+        let preserve_prepared_missing = prepared_override.is_some();
         let mut resident_pcm = HashMap::new();
         for path in paths {
+            if preserve_prepared_missing && !self.media.contains_key(&path) {
+                // A prepared publication graph must not discover and load new
+                // media synchronously on the UI thread. Missing paths stay
+                // referenced and silent until a later worker preparation.
+                continue;
+            }
             // Skip missing media: its clip stays referenced and silent.
             let Ok(()) = self.decode_cached(&path) else {
                 continue;
@@ -2272,7 +2296,7 @@ impl Studio {
             return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
-            match self.prepared_live_media_override.take() {
+            match prepared_override {
                 Some(prepared) => prepared,
                 None => self.prepare_live_media(session)?,
             }
@@ -4060,7 +4084,7 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
-        self.pending_queued_resume = None;
+        self.cancel_pending_queued_recording(None);
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -4087,7 +4111,7 @@ impl Studio {
 
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
-        self.pending_queued_resume = None;
+        self.cancel_pending_queued_recording(None);
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4116,6 +4140,17 @@ impl Studio {
     /// new graph is swapped in live (short crossfade, transport keeps
     /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
     fn restart_for_edit(&mut self) {
+        if self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.pending_queued_resume.is_some()
+        {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
         if self.playing && self.recorder.is_none() && self.live_rebuild() {
             return;
         }
@@ -4136,6 +4171,33 @@ impl Studio {
             self.error = Some("finish recording before restarting the output clock".into());
             return;
         }
+        if self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.pending_queued_resume.is_some()
+        {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
+        self.restart_stream_now();
+    }
+
+    /// Rebuild/restart with already prepared publication media or after the
+    /// publication queue is idle. Does not schedule another deferred refresh.
+    fn restart_stream_now(&mut self) {
+        if self.session_performance.is_some()
+            || self.audio_capture_active()
+            || self
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.timing.is_some())
+        {
+            self.error = Some("finish recording before restarting the output clock".into());
+            return;
+        }
         if self.playing {
             let visible = self.view;
             self.view = self.playback_view;
@@ -4143,7 +4205,7 @@ impl Studio {
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if !self.midi_connections.is_empty()
+        } else if self.midi_monitor_connections_present()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
         {
@@ -4852,8 +4914,10 @@ impl Studio {
         self.media_transport = None;
         self.publication_rebuild_job = None;
         self.publication_rebuild_needed = false;
+        self.deferred_publication_refresh = None;
         self.prepared_live_media_override = None;
         self.pending_queued_resume = None;
+        self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();

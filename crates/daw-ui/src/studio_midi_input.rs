@@ -455,6 +455,22 @@ fn decode_midi_message(bytes: &[u8]) -> Option<MidiInputEvent> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_MIDI_CONNECTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+impl Studio {
+    fn midi_monitor_connections_present(&self) -> bool {
+        #[cfg(test)]
+        if TEST_FORCE_MIDI_CONNECTION.with(|forced| forced.get()) {
+            return true;
+        }
+        !self.midi_connections.is_empty()
+    }
+}
+
 impl Studio {
     fn midi_input_ports() -> Vec<MidiPortEntry> {
         MidiInput::new("Rusty MIDI port listing").ok().map_or_else(Vec::new, |input| {
@@ -769,10 +785,17 @@ impl Studio {
     /// When stopped, keep the audio callback running for keyboard notes, but
     /// do NOT play audio clips or advance the transport timeline.
     fn start_midi_monitor(&mut self) {
-        if self.midi_connections.is_empty() || self.playing {
+        if !self.midi_monitor_connections_present() || self.playing {
             return;
         }
         self.park_driver();
+        if self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.pending_queued_resume.is_some()
+        {
+            self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
+            return;
+        }
         self.start_monitor_driver();
     }
 
