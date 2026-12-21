@@ -857,7 +857,7 @@ mod device_rack_studio_tests {
             id,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
-            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote { expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::ZERO,
@@ -1311,7 +1311,7 @@ mod device_rack_studio_tests {
                 id: 20,
                 start: MusicalTime::ZERO,
                 duration: MusicalTime::from_ticks(PPQ),
-                kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+                kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote { expression: None,
                     step: Default::default(),
                     pitch: 60,
                     start: MusicalTime::ZERO,

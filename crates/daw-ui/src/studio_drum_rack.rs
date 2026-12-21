@@ -1881,7 +1881,7 @@ mod drum_rack_ui_tests {
         let track = studio.project.track_mut(track_id).unwrap();
         track.solo = true;
         let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
-        midi.notes.push(MidiNote {
+        midi.notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch: 36,
             velocity: 120,
@@ -1907,7 +1907,7 @@ mod drum_rack_ui_tests {
         });
         let clip = &mut studio.project.track_mut(id).unwrap().clips[0];
         let ClipKind::Midi(midi) = &mut clip.kind else { panic!("MIDI clip") };
-        midi.notes = vec![MidiNote {
+        midi.notes = vec![MidiNote { expression: None,
             step: Default::default(),
             pitch: DrumBank::D.note(0).unwrap(), velocity: 127, muted: false,
             start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ / 4),

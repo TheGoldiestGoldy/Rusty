@@ -641,8 +641,14 @@ impl EffectRack {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_midi_setup(true);
+    }
+
+    /// Reset every rack unit; `restore_midi_setup` controls whether live
+    /// bridges re-queue remembered RPN bend-range setup after the reset.
+    pub(crate) fn reset_with_midi_setup(&mut self, restore_midi_setup: bool) {
         for unit in &mut self.units {
-            unit.unit.reset();
+            unit.unit.reset_with_midi_setup(restore_midi_setup);
             if let Some(tap) = &mut unit.analysis_tap {
                 tap.discontinuity();
             }
@@ -953,7 +959,7 @@ impl EffectUnit {
             Self::Live(plugin) => plugin.process(frame),
         }
     }
-    fn reset(&mut self) {
+    fn reset_with_midi_setup(&mut self, restore_midi_setup: bool) {
         match self {
             Self::Eq3(eq) => eq.reset(),
             Self::Eq8(eq) => eq.reset(),
@@ -971,7 +977,7 @@ impl EffectUnit {
             Self::AutoPan(unit) => unit.reset(),
             Self::Utility(utility) => utility.reset(),
             Self::Spatial(device, _) => device.reset(),
-            Self::Live(plugin) => plugin.reset(),
+            Self::Live(plugin) => plugin.reset_with_midi_setup(restore_midi_setup),
         }
     }
     fn retarget(&mut self, values: &Values) {

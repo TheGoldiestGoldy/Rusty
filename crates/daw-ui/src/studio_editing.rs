@@ -1339,7 +1339,7 @@ mod editing_tests {
     use super::*;
 
     fn note(start: i64, duration: i64) -> MidiNote {
-        MidiNote {
+        MidiNote { expression: None,
             step: Default::default(),
             pitch: 60,
             start: MusicalTime::from_ticks(start),

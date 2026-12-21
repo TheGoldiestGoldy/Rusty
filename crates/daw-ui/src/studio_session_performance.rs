@@ -667,7 +667,7 @@ mod session_performance_tests {
         track.volume = 0.25;
         track.session_slots.insert(1, Clip {
             id: 2, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
-            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 60, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
                 velocity: 127, muted: false,
@@ -1316,7 +1316,7 @@ mod session_performance_tests {
                 id: scene + 1,
                 start: MusicalTime::ZERO,
                 duration,
-                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                     step: Default::default(),
                     pitch, start: MusicalTime::ZERO, duration, velocity: 127, muted: false,
                 }])),

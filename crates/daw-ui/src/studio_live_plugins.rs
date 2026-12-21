@@ -82,7 +82,7 @@ fn read_live_block<R: Read + AsRawFd>(
 use daw_core::model::ClapLiveInsert;
 use daw_core::plugin_state::{FORMAT_CLAP, FORMAT_VST3};
 use daw_engine::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
+    LIVE_BLOCK, LIVE_MIDI_COUNT_BYTES, LIVE_MIDI_EVENT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiMessage, LivePluginEffect, PluginTiming,
     live_plugin_pair, validate_worker_ready_magic, validate_worker_ready_version,
 };
 use daw_engine::plugin_editor::{
@@ -974,9 +974,17 @@ fn prepare_live_plugin_with_transport(
                     + if block.has_sidechain { AUDIO_BYTES } else { 0 };
                 if instrument {
                     let notes_at = send_size;
-                    encoded[notes_at] = block.midi_count;
-                    for (index, event) in block.midi.iter().enumerate() {
-                        let offset = notes_at + 1 + index * LIVE_MIDI_EVENT_BYTES;
+                    encoded[notes_at..notes_at + LIVE_MIDI_COUNT_BYTES]
+                        .copy_from_slice(&block.midi_count.to_le_bytes());
+                    for (index, event) in block
+                        .midi
+                        .iter()
+                        .take(usize::from(block.midi_count))
+                        .enumerate()
+                    {
+                        let offset = notes_at
+                            + LIVE_MIDI_COUNT_BYTES
+                            + index * LIVE_MIDI_EVENT_BYTES;
                         encoded[offset..offset + LIVE_MIDI_EVENT_BYTES]
                             .copy_from_slice(&event.to_wire());
                     }
@@ -1407,7 +1415,7 @@ mod live_clap_tests {
         worker.write_all(&wrong[..8]).unwrap();
         let error = read_live_worker_ready(&mut parent, timeout).unwrap_err();
         assert!(error.contains("version 3"), "{error}");
-        assert!(error.contains("required version 4"), "{error}");
+        assert!(error.contains("required version 5"), "{error}");
         worker.set_nonblocking(true).unwrap();
         assert!(
             matches!(std::io::Read::read(&mut worker, &mut probe), Err(ref e)

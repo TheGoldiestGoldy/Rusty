@@ -241,7 +241,7 @@ mod groove_ui_tests {
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(4 * PPQ),
             kind: ClipKind::Midi(MidiClip {
-                notes: (0..16).map(|i| MidiNote {
+                notes: (0..16).map(|i| MidiNote { expression: None,
                     step: Default::default(),
                     pitch: 42,
                     start: MusicalTime::from_ticks(i * PPQ / 4),
@@ -360,7 +360,7 @@ mod groove_ui_tests {
             track.clips[0].start = MusicalTime::ZERO;
             let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
             midi.notes.clear();
-            midi.notes.push(MidiNote {
+            midi.notes.push(MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 36,
                 velocity: 120,
@@ -402,7 +402,7 @@ mod groove_ui_tests {
         track.clips[0].start = MusicalTime::ZERO;
         let ClipKind::Midi(midi) = &mut track.clips[0].kind else { panic!("midi clip") };
         midi.notes.clear();
-        midi.notes.push(MidiNote {
+        midi.notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch,
             velocity: 120,

@@ -101,7 +101,7 @@ mod studio_stress_tests {
                 } else {
                     ClipKind::Midi(MidiClip::new(
                         (0..8)
-                            .map(|step| MidiNote {
+                            .map(|step| MidiNote { expression: None,
                                 step: Default::default(),
                                 pitch: 36 + ((step * 5 + index) % 16) as u8,
                                 start: MusicalTime::from_ticks(step as i64 * PPQ / 2),

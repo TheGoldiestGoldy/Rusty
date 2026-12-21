@@ -214,7 +214,7 @@ impl Studio {
         let ClipKind::Midi(midi) = &self.piano_clip(id.clip)?.kind else {
             return None;
         };
-        midi.notes.get(id.index).copied()
+        midi.notes.get(id.index).cloned()
     }
 
     /// Gather the complete edit before writing anything. An error on one
@@ -911,7 +911,7 @@ impl Studio {
             notes.push(PianoPhraseNote {
                 clip: id.clip,
                 offset: note.start.ticks().saturating_sub(span.start),
-                note: *note,
+                note: note.clone(),
             });
         }
         if notes.is_empty() {
@@ -993,7 +993,7 @@ impl Studio {
                 );
                 return false;
             }
-            let mut note = entry.note;
+            let mut note = entry.note.clone();
             note.start = MusicalTime::from_ticks(local);
             groups.entry(entry.clip).or_default().push(note);
         }
@@ -1117,7 +1117,7 @@ impl Studio {
                 ("length ×2", "double the target note lengths.", PianoTool::ScaleLength(2, 1)),
                 ("length ×½", "halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
                 ("reverse", "reverse target notes within their phrase's time span.", PianoTool::Reverse),
-                ("glue", "merge touching or overlapping target notes of the same pitch.", PianoTool::Glue),
+                ("glue", "merge touching or overlapping target notes of the same pitch and channel.", PianoTool::Glue),
             ] {
                 if button(ui, title, help) {
                     edit = Some(PianoEdit::Transform(tool));
@@ -1780,7 +1780,7 @@ mod piano_tool_tests {
     const TRIMMED: PianoNoteId = PianoNoteId { clip: 4, index: 3 };
 
     fn test_note(pitch: u8, tick: i64, length: i64) -> MidiNote {
-        MidiNote {
+        MidiNote { expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(tick),

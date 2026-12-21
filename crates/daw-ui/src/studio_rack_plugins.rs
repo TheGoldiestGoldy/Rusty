@@ -33,15 +33,19 @@ impl RackPluginBuild<'_> {
         instrument: bool,
     ) -> Result<NodeSpec, String> {
         let mut node = if instrument {
-            let mut midi = NodeSpec::midi(id);
-            if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
-                midi.apply_pitch_bend_range(track.pitch_bend_range);
-            }
-            midi
+            NodeSpec::midi(id)
         } else {
             NodeSpec::returns(id)
         };
+        let apply_range = |node: &mut NodeSpec| {
+            if instrument && track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
+                for channel in 0..16 {
+                    node.apply_pitch_bend_range_on_channel(channel, track.pitch_bend_range);
+                }
+            }
+        };
         if self.mode == PluginGraphMode::Disabled || !insert.enabled {
+            apply_range(&mut node);
             return Ok(node);
         }
         if let Some(reason) = self.manager.blocked_reason(&insert.bundle) {
@@ -51,6 +55,7 @@ impl RackPluginBuild<'_> {
                     track.name
                 ));
             }
+            apply_range(&mut node);
             return Ok(node);
         }
         let key = rack_live_adoption_key(insert, track.id, id, self.rate, instrument);
@@ -89,6 +94,10 @@ impl RackPluginBuild<'_> {
                 *self.error = Some(format!("rack plug-in on '{}': {error}", track.name));
             }
         }
+        // The live rack instrument now exists on `node.effects`; deliver the
+        // configured RPN range after installing it instead of into the
+        // temporary MidiSine that is discarded on the successful path.
+        apply_range(&mut node);
         Ok(node)
     }
 
@@ -270,7 +279,7 @@ mod rack_plugin_studio_tests {
             ..Default::default()
         });
         let spacing = PPQ / 8;
-        let note = |pitch, velocity, index| daw_core::MidiNote {
+        let note = |pitch, velocity, index| daw_core::MidiNote { expression: None,
             step: Default::default(),
             pitch,
             velocity,

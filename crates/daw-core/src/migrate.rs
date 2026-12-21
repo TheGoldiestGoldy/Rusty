@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 19;
+pub const CURRENT_SCHEMA_VERSION: u32 = 20;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -75,6 +75,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             16 => v16_to_v17(value),
             17 => v17_to_v18(value),
             18 => v18_to_v19(value),
+            19 => v19_to_v20(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -92,6 +93,11 @@ fn v16_to_v17(value: Value) -> Value {
 /// Version 18 adds the `Beats` warp mode. Older clips never name it, and the
 /// legacy `warped` flag is not converted, so the migration is an identity.
 fn v17_to_v18(value: Value) -> Value {
+    value
+}
+
+/// Version 20 adds optional per-note expression. Older notes load empty.
+fn v19_to_v20(value: Value) -> Value {
     value
 }
 
@@ -301,10 +307,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     if let Ok(mut project) = serde_json::from_slice::<Project>(bytes)
         && project.schema_version == CURRENT_SCHEMA_VERSION
     {
-        project
-            .tracks
-            .iter()
-            .try_for_each(|track| track.validate_warp_maps())?;
+        project.tracks.iter().try_for_each(|track| {
+            track.validate_warp_maps()?;
+            track.validate_note_expression()
+        })?;
         project.validate_racks().map_err(rack_error)?;
         let warnings = sampler_warnings(&mut project);
         repair_project_device_uids(&mut project);
@@ -323,10 +329,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
         // ignored, and the caller keeps the original file untouched.
         let mut project: Project = serde_json::from_value(value)
             .map_err(|error| format!("Project from a newer Rusty cannot be read: {error}"))?;
-        project
-            .tracks
-            .iter()
-            .try_for_each(|track| track.validate_warp_maps())?;
+        project.tracks.iter().try_for_each(|track| {
+            track.validate_warp_maps()?;
+            track.validate_note_expression()
+        })?;
         project.validate_racks().map_err(rack_error)?;
         let warnings = sampler_warnings(&mut project);
         repair_project_device_uids(&mut project);
@@ -342,10 +348,10 @@ pub fn load_project_bytes(bytes: &[u8]) -> Result<LoadedProject, String> {
     let value = migrate(value, file_version)?;
     let mut project: Project =
         serde_json::from_value(value).map_err(|error| format!("Invalid project: {error}"))?;
-    project
-        .tracks
-        .iter()
-        .try_for_each(|track| track.validate_warp_maps())?;
+    project.tracks.iter().try_for_each(|track| {
+        track.validate_warp_maps()?;
+        track.validate_note_expression()
+    })?;
     project.validate_racks().map_err(rack_error)?;
     let warnings = sampler_warnings(&mut project);
     repair_project_device_uids(&mut project);
@@ -396,10 +402,10 @@ fn sampler_warnings(project: &mut Project) -> Vec<String> {
 }
 
 pub fn project_to_json(project: &Project, pretty: bool) -> Result<Vec<u8>, String> {
-    project
-        .tracks
-        .iter()
-        .try_for_each(|track| track.validate_warp_maps())?;
+    project.tracks.iter().try_for_each(|track| {
+        track.validate_warp_maps()?;
+        track.validate_note_expression()
+    })?;
     project.validate_racks().map_err(str::to_owned)?;
     project.validate_samplers()?;
     let value = serde_json::to_value(project).map_err(|error| error.to_string())?;

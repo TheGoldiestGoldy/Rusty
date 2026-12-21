@@ -233,7 +233,61 @@ impl PluginNotePorts {
     }
 }
 
-fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) {
+#[derive(Clone, Copy)]
+struct ClapMidiChannel {
+    rpn_msb: u8,
+    rpn_lsb: u8,
+    bend_range: u8,
+    bend: u16,
+    timbre: u8,
+    pressure: u8,
+    bend_seen: bool,
+    timbre_seen: bool,
+    pressure_seen: bool,
+    /// Nonzero polyphonic pressure per note key on this channel; CC121 must
+    /// emit a targeted neutral pressure for each held key that used it.
+    poly_pressure: [u8; 128],
+}
+
+impl Default for ClapMidiChannel {
+    fn default() -> Self {
+        Self {
+            rpn_msb: 127,
+            rpn_lsb: 127,
+            bend_range: 2,
+            bend: 8192,
+            timbre: 64,
+            pressure: 0,
+            bend_seen: false,
+            timbre_seen: false,
+            pressure_seen: false,
+            poly_pressure: [0; 128],
+        }
+    }
+}
+
+impl ClapMidiChannel {
+    fn tuning(self) -> f64 {
+        let delta = i32::from(self.bend) - 8192;
+        let divisor = if delta >= 0 { 8191.0 } else { 8192.0 };
+        f64::from(delta) / divisor * f64::from(self.bend_range)
+    }
+
+    fn reset_expression(&mut self) {
+        let bend_range = self.bend_range;
+        *self = Self {
+            bend_range,
+            ..Self::default()
+        };
+    }
+}
+
+fn deliver_midi(
+    events: &mut EventBuffer,
+    event: LiveMidiEvent,
+    raw_midi: bool,
+    states: &mut [ClapMidiChannel; 16],
+) {
     let time = u32::from(event.offset);
     let channel = event.channel;
     let message = event.message();
@@ -264,18 +318,161 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
     }
 
     let target = Pckn::new(0u16, u16::from(channel), u16::from(event.note), 0u32);
+    let mut channel_target = Pckn::match_all();
+    channel_target.port_index = 0u16.into();
+    channel_target.channel = u16::from(channel).into();
+    let state = &mut states[usize::from(channel)];
+    let member_channel = channel > 0;
     match message {
         LiveMidiMessage::NoteOn(_, velocity) => {
+            state.poly_pressure[usize::from(event.note)] = 0;
             events.push(&NoteOnEvent::new(time, target, f64::from(velocity) / 127.0));
+            if member_channel {
+                if state.bend_seen {
+                    events.push(&NoteExpressionEvent::new(
+                        time,
+                        target,
+                        NoteExpressionType::Tuning,
+                        state.tuning(),
+                    ));
+                }
+                if state.timbre_seen {
+                    events.push(&NoteExpressionEvent::new(
+                        time,
+                        target,
+                        NoteExpressionType::Brightness,
+                        f64::from(state.timbre) / 127.0,
+                    ));
+                }
+                if state.pressure_seen {
+                    events.push(&NoteExpressionEvent::new(
+                        time,
+                        target,
+                        NoteExpressionType::Pressure,
+                        f64::from(state.pressure) / 127.0,
+                    ));
+                }
+            }
         }
-        LiveMidiMessage::PolyPressure(_, value) => events.push(&NoteExpressionEvent::new(
-            time,
-            target,
-            NoteExpressionType::Pressure,
-            f64::from(value) / 127.0,
-        )),
-        LiveMidiMessage::NoteOff(_) => events.push(&NoteOffEvent::new(time, target, 0.0)),
+        LiveMidiMessage::PolyPressure(key, value) => {
+            state.poly_pressure[usize::from(key)] = value;
+            events.push(&NoteExpressionEvent::new(
+                time,
+                target,
+                NoteExpressionType::Pressure,
+                f64::from(value) / 127.0,
+            ));
+        }
+        LiveMidiMessage::PitchBend(value) if member_channel => {
+            if state.bend_seen || value != 8192 {
+                state.bend = value.min(16_383);
+                state.bend_seen = true;
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Tuning,
+                    state.tuning(),
+                ));
+            }
+        }
+        LiveMidiMessage::PitchBend(_) => {}
+        // Reset All Controllers also governs supported master-channel
+        // polyphonic pressure, not only member channels 1..15.
+        LiveMidiMessage::ControlChange(121, _) => {
+            let had_bend = state.bend_seen;
+            let had_timbre = state.timbre_seen;
+            let had_pressure = state.pressure_seen;
+            let poly_notes = state.poly_pressure;
+            state.reset_expression();
+            if had_bend {
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Tuning,
+                    0.0,
+                ));
+            }
+            if had_timbre {
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Brightness,
+                    f64::from(state.timbre) / 127.0,
+                ));
+            }
+            if had_pressure {
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Pressure,
+                    0.0,
+                ));
+            }
+            for note in 0..128u8 {
+                if poly_notes[usize::from(note)] == 0 {
+                    continue;
+                }
+                let note_target = Pckn::new(0u16, u16::from(channel), u16::from(note), 0u32);
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    note_target,
+                    NoteExpressionType::Pressure,
+                    0.0,
+                ));
+            }
+        }
+        LiveMidiMessage::ControlChange(controller, value) if member_channel => match controller {
+            101 => state.rpn_msb = value,
+            100 => state.rpn_lsb = value,
+            6 if (state.rpn_msb, state.rpn_lsb) == (0, 0) => {
+                state.bend_range = value.min(127);
+                if state.bend_seen {
+                    events.push(&NoteExpressionEvent::new(
+                        time,
+                        channel_target,
+                        NoteExpressionType::Tuning,
+                        state.tuning(),
+                    ));
+                }
+            }
+            74 if state.timbre_seen || value != 64 => {
+                state.timbre = value;
+                state.timbre_seen = true;
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Brightness,
+                    f64::from(value) / 127.0,
+                ));
+            }
+            _ => {}
+        },
+        LiveMidiMessage::ControlChange(..) => {}
+        LiveMidiMessage::ChannelPressure(value) if member_channel => {
+            if state.pressure_seen || value != 0 {
+                state.pressure = value;
+                state.pressure_seen = true;
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Pressure,
+                    f64::from(value) / 127.0,
+                ));
+            }
+        }
+        LiveMidiMessage::ChannelPressure(_) => {}
+        LiveMidiMessage::NoteOff(_) => {
+            state.poly_pressure[usize::from(event.note)] = 0;
+            events.push(&NoteOffEvent::new(time, target, 0.0));
+        }
         LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
+            if message == LiveMidiMessage::Panic {
+                for state in states.iter_mut() {
+                    state.reset_expression();
+                }
+            } else {
+                states[usize::from(channel)].reset_expression();
+            }
             let mut target = Pckn::match_all();
             target.port_index = 0u16.into();
             if message == LiveMidiMessage::ChannelPanic {
@@ -283,10 +480,7 @@ fn deliver_midi(events: &mut EventBuffer, event: LiveMidiEvent, raw_midi: bool) 
             }
             events.push(&NoteChokeEvent::new(time, target));
         }
-        LiveMidiMessage::Sustain(_)
-        | LiveMidiMessage::PitchBend(_)
-        | LiveMidiMessage::ControlChange(..)
-        | LiveMidiMessage::ChannelPressure(_) => {}
+        LiveMidiMessage::Sustain(_) => {}
     }
 }
 
@@ -989,6 +1183,7 @@ fn audio_loop(
     let mut key_encoded = [0_u8; BYTES];
     let mut midi_bytes = [0_u8; LIVE_MIDI_PACKET_BYTES];
     let mut midi_events = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
+    let mut midi_states = [ClapMidiChannel::default(); 16];
     let mut param_events = Vec::with_capacity(LIVE_PARAM_CAPACITY);
     let mut touched = Vec::new();
     let mut gestures = Vec::new();
@@ -1179,7 +1374,7 @@ fn audio_loop(
                 let count =
                     LiveMidiEvent::decode_packet_into(&job.midi_packet(), &mut midi_events)?;
                 for event in &midi_events[..count] {
-                    deliver_midi(&mut in_events, *event, raw_midi);
+                    deliver_midi(&mut in_events, *event, raw_midi, &mut midi_states);
                 }
             }
             let packet = job.param_packet();
@@ -1438,7 +1633,7 @@ fn audio_loop(
                     .map_err(|e| format!("Read live instrument note packet: {e}"))?;
                 let count = LiveMidiEvent::decode_packet_into(&midi_bytes, &mut midi_events)?;
                 for event in &midi_events[..count] {
-                    deliver_midi(&mut in_events, *event, raw_midi);
+                    deliver_midi(&mut in_events, *event, raw_midi, &mut midi_states);
                 }
             }
             crate::stream_params::read_events(opcode, &mut input, &mut param_events)?;
@@ -1815,6 +2010,7 @@ mod midi_tests {
     fn clap_poly_pressure_addresses_only_the_target_key_and_channel() {
         use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
         let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
         deliver_midi(
             &mut buffer,
             LiveMidiEvent {
@@ -1825,6 +2021,7 @@ mod midi_tests {
                 velocity: 93,
             },
             false,
+            &mut states,
         );
         assert_eq!(buffer.iter().count(), 1);
         let event = buffer.iter().next().unwrap();
@@ -1840,8 +2037,107 @@ mod midi_tests {
     }
 
     #[test]
+    fn cc121_neutralizes_master_channel_poly_pressure_without_touching_members() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for event in [
+            live_event(0, 0, 1, 60, 100),
+            live_event(0, 0, 8, 60, 90),
+            live_event(0, 1, 1, 60, 100),
+            live_event(0, 1, 8, 60, 70),
+        ] {
+            deliver_midi(&mut buffer, event, false, &mut states);
+        }
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(10, 0, 6, 121, 0),
+            false,
+            &mut states,
+        );
+        let events: Vec<_> = buffer.iter().collect();
+        assert_eq!(
+            events.len(),
+            1,
+            "master CC121 must emit one neutral key pressure"
+        );
+        let expression = events[0].as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(expression.as_raw().channel, 0);
+        assert_eq!(expression.as_raw().key, 60);
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Pressure)
+        );
+        assert!(expression.value().abs() < 1e-9);
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(20, 1, 8, 60, 70),
+            false,
+            &mut states,
+        );
+        let expression = buffer
+            .iter()
+            .next()
+            .unwrap()
+            .as_event::<NoteExpressionEvent>()
+            .unwrap();
+        assert_eq!(expression.as_raw().channel, 1);
+        assert!((expression.value() - 70.0 / 127.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cc121_neutralizes_poly_pressure_on_the_target_channel_only() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for event in [
+            live_event(0, 1, 1, 60, 100),
+            live_event(0, 1, 8, 60, 90),
+            live_event(0, 2, 1, 60, 100),
+            live_event(0, 2, 8, 60, 70),
+        ] {
+            deliver_midi(&mut buffer, event, false, &mut states);
+        }
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(10, 1, 6, 121, 0),
+            false,
+            &mut states,
+        );
+        let events: Vec<_> = buffer.iter().collect();
+        assert_eq!(events.len(), 1, "CC121 must neutralize channel 1 pressure");
+        let expression = events[0].as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(expression.as_raw().channel, 1);
+        assert_eq!(expression.as_raw().key, 60);
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Pressure)
+        );
+        assert!(expression.value().abs() < 1e-9);
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(20, 2, 8, 60, 70),
+            false,
+            &mut states,
+        );
+        let expression = buffer
+            .iter()
+            .next()
+            .unwrap()
+            .as_event::<NoteExpressionEvent>()
+            .unwrap();
+        assert_eq!(expression.as_raw().channel, 2);
+        assert!((expression.value() - 70.0 / 127.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn sends_clap_midi_expression_with_channel_and_frame_offset() {
         let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
         for (kind, note, velocity) in [(0, 71, 0), (3, 64, 127), (4, 1, 65), (5, 0, 0)] {
             deliver_midi(
                 &mut buffer,
@@ -1853,6 +2149,7 @@ mod midi_tests {
                     velocity,
                 },
                 true,
+                &mut states,
             );
         }
         let messages = buffer
@@ -1872,6 +2169,406 @@ mod midi_tests {
                 (17, [0xb5, 123, 0]),
                 (17, [0xb5, 120, 0]),
             ]
+        );
+    }
+
+    fn live_event(offset: u8, channel: u8, kind: u8, note: u8, velocity: u8) -> LiveMidiEvent {
+        LiveMidiEvent {
+            offset,
+            channel,
+            kind,
+            note,
+            velocity,
+        }
+    }
+
+    #[test]
+    fn member_channel_expression_is_targeted_and_channel_isolated() {
+        use clack_host::events::event_types::{
+            NoteExpressionEvent, NoteExpressionType, NoteOnEvent,
+        };
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        // Channel 1 sets RPN bend range 12 before the bend is seen: no output yet.
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            deliver_midi(
+                &mut buffer,
+                live_event(0, 1, 6, controller, value),
+                false,
+                &mut states,
+            );
+        }
+        assert_eq!(buffer.iter().count(), 0);
+        // Channel 1: half-up bend with range 12 = +6 semitones, CC74 = 100, pressure = 65.
+        deliver_midi(&mut buffer, live_event(5, 1, 4, 0, 96), false, &mut states);
+        deliver_midi(
+            &mut buffer,
+            live_event(6, 1, 6, 74, 100),
+            false,
+            &mut states,
+        );
+        deliver_midi(&mut buffer, live_event(7, 1, 7, 0, 65), false, &mut states);
+        // Channel 2: default range 2, bend 4096 = -1 semitone, CC74 = 30, pressure = 20.
+        deliver_midi(&mut buffer, live_event(8, 2, 4, 0, 32), false, &mut states);
+        deliver_midi(&mut buffer, live_event(9, 2, 6, 74, 30), false, &mut states);
+        deliver_midi(&mut buffer, live_event(10, 2, 7, 0, 20), false, &mut states);
+        // Master channel 0 channel-wide expression remains legacy/no-op.
+        deliver_midi(&mut buffer, live_event(11, 0, 4, 0, 96), false, &mut states);
+        deliver_midi(
+            &mut buffer,
+            live_event(12, 0, 6, 74, 100),
+            false,
+            &mut states,
+        );
+        deliver_midi(&mut buffer, live_event(13, 0, 7, 0, 65), false, &mut states);
+
+        let live: Vec<_> = buffer.iter().collect();
+        assert_eq!(live.len(), 6);
+        let expected_live = [
+            (5, 1, NoteExpressionType::Tuning, 6.0),
+            (6, 1, NoteExpressionType::Brightness, 100.0 / 127.0),
+            (7, 1, NoteExpressionType::Pressure, 65.0 / 127.0),
+            (8, 2, NoteExpressionType::Tuning, -1.0),
+            (9, 2, NoteExpressionType::Brightness, 30.0 / 127.0),
+            (10, 2, NoteExpressionType::Pressure, 20.0 / 127.0),
+        ];
+        for (event, (time, channel, kind, value)) in live.iter().zip(expected_live) {
+            let expression = event.as_event::<NoteExpressionEvent>().unwrap();
+            assert_eq!(event.header().time(), time);
+            assert_eq!(expression.as_raw().channel, channel);
+            assert_eq!(expression.as_raw().key, -1);
+            assert_eq!(expression.as_raw().note_id, -1);
+            assert_eq!(expression.as_raw().port_index, 0);
+            assert_eq!(expression.expression_type(), Some(kind));
+            assert!((expression.value() - value).abs() < 0.002);
+        }
+
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(20, 1, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        deliver_midi(
+            &mut buffer,
+            live_event(21, 2, 1, 60, 90),
+            false,
+            &mut states,
+        );
+        let notes: Vec<_> = buffer.iter().collect();
+        assert_eq!(notes.len(), 8);
+        for (base, (time, channel, tuning, timbre, pressure, velocity)) in [
+            (0, (20, 1, 6.0, 100.0 / 127.0, 65.0 / 127.0, 100.0)),
+            (4, (21, 2, -1.0, 30.0 / 127.0, 20.0 / 127.0, 90.0)),
+        ] {
+            let on = notes[base].as_event::<NoteOnEvent>().unwrap();
+            assert_eq!(notes[base].header().time(), time);
+            assert_eq!(on.as_raw().channel, channel);
+            assert_eq!(on.as_raw().key, 60);
+            assert_eq!(on.as_raw().note_id, 0);
+            assert!((on.velocity() - velocity / 127.0).abs() < 1e-12);
+            let expected = [
+                (NoteExpressionType::Tuning, tuning),
+                (NoteExpressionType::Brightness, timbre),
+                (NoteExpressionType::Pressure, pressure),
+            ];
+            for (offset, (kind, value)) in expected.into_iter().enumerate() {
+                let event = &notes[base + 1 + offset];
+                assert_eq!(event.header().time(), time);
+                let expression = event.as_event::<NoteExpressionEvent>().unwrap();
+                assert_eq!(expression.as_raw().channel, channel);
+                assert_eq!(expression.as_raw().key, 60);
+                assert_eq!(expression.as_raw().note_id, 0);
+                assert_eq!(expression.expression_type(), Some(kind));
+                assert!((expression.value() - value).abs() < 0.002);
+            }
+        }
+
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(30, 0, 8, 60, 70),
+            false,
+            &mut states,
+        );
+        let poly = buffer.iter().next().unwrap();
+        let expression = poly.as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Pressure)
+        );
+        assert_eq!(expression.as_raw().channel, 0);
+        assert!((expression.value() - 70.0 / 127.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn neutral_member_controllers_do_not_mark_state_seen() {
+        use clack_host::events::event_types::NoteOnEvent;
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (time, kind, data1, data2) in [
+            (0, 4, 0, 64),
+            (1, 6, 74, 64),
+            (2, 7, 0, 0),
+            (3, 6, 1, 0),
+            (4, 6, 121, 0),
+        ] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, 1, kind, data1, data2),
+                false,
+                &mut states,
+            );
+        }
+        assert_eq!(buffer.iter().count(), 0);
+        deliver_midi(
+            &mut buffer,
+            live_event(5, 1, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        assert_eq!(buffer.iter().count(), 1);
+        assert!(
+            buffer
+                .iter()
+                .next()
+                .unwrap()
+                .as_event::<NoteOnEvent>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn panic_channel_panic_and_cc121_preserve_configured_member_bend_range() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            deliver_midi(
+                &mut buffer,
+                live_event(0, 1, 6, controller, value),
+                false,
+                &mut states,
+            );
+        }
+        let bend = |buffer: &mut EventBuffer, states: &mut [ClapMidiChannel; 16], time: u8| {
+            deliver_midi(buffer, live_event(time, 1, 4, 0, 96), false, states);
+            let expression = buffer
+                .iter()
+                .next()
+                .unwrap()
+                .as_event::<NoteExpressionEvent>()
+                .unwrap();
+            assert_eq!(
+                expression.expression_type(),
+                Some(NoteExpressionType::Tuning)
+            );
+            assert!((expression.value() - 6.0).abs() < 0.002);
+            buffer.clear();
+        };
+        for (time, channel, panic) in [(10, 0, 2), (20, 1, 5)] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, channel, panic, 0, 0),
+                false,
+                &mut states,
+            );
+            buffer.clear();
+            bend(&mut buffer, &mut states, time + 5);
+        }
+        deliver_midi(
+            &mut buffer,
+            live_event(30, 1, 6, 121, 0),
+            false,
+            &mut states,
+        );
+        let reset: Vec<_> = buffer.iter().collect();
+        assert_eq!(reset.len(), 1, "CC121 emits one neutral tuning update");
+        let expression = reset[0].as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Tuning)
+        );
+        assert!(
+            expression.value().abs() < 1e-6,
+            "CC121 reset must be neutral"
+        );
+        buffer.clear();
+        bend(&mut buffer, &mut states, 40);
+    }
+
+    #[test]
+    fn panic_channel_panic_and_reset_all_controllers_clear_only_targeted_state() {
+        use clack_host::events::event_types::{NoteChokeEvent, NoteExpressionEvent, NoteOnEvent};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        let touch = |buffer: &mut EventBuffer,
+                     states: &mut [ClapMidiChannel; 16],
+                     channel: u8,
+                     time: u8| {
+            deliver_midi(buffer, live_event(time, channel, 4, 0, 96), false, states);
+            deliver_midi(
+                buffer,
+                live_event(time + 1, channel, 6, 74, 100),
+                false,
+                states,
+            );
+            deliver_midi(
+                buffer,
+                live_event(time + 2, channel, 7, 0, 65),
+                false,
+                states,
+            );
+            buffer.clear();
+        };
+        touch(&mut buffer, &mut states, 1, 0);
+        touch(&mut buffer, &mut states, 2, 4);
+
+        // Channel panic clears only its channel.
+        deliver_midi(&mut buffer, live_event(10, 1, 5, 0, 0), false, &mut states);
+        let choke = buffer.iter().next().unwrap();
+        let choke = choke.as_event::<NoteChokeEvent>().unwrap();
+        assert_eq!(choke.as_raw().channel, 1);
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(11, 1, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        assert_eq!(
+            buffer.iter().count(),
+            1,
+            "channel 1 retained stale expression"
+        );
+        assert!(
+            buffer
+                .iter()
+                .next()
+                .unwrap()
+                .as_event::<NoteOnEvent>()
+                .is_some()
+        );
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(12, 2, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        assert_eq!(
+            buffer.iter().count(),
+            4,
+            "channel 2 lost its independent state"
+        );
+        buffer.clear();
+
+        // Reset All Controllers emits resets for the seen channel only and clears it.
+        deliver_midi(
+            &mut buffer,
+            live_event(20, 2, 6, 121, 0),
+            false,
+            &mut states,
+        );
+        let resets: Vec<_> = buffer.iter().collect();
+        assert_eq!(resets.len(), 3);
+        let expected_reset = [
+            (
+                clack_host::events::event_types::NoteExpressionType::Tuning,
+                0.0,
+            ),
+            (
+                clack_host::events::event_types::NoteExpressionType::Brightness,
+                64.0 / 127.0,
+            ),
+            (
+                clack_host::events::event_types::NoteExpressionType::Pressure,
+                0.0,
+            ),
+        ];
+        for (event, (kind, value)) in resets.iter().zip(expected_reset) {
+            let expression = event.as_event::<NoteExpressionEvent>().unwrap();
+            assert_eq!(expression.as_raw().channel, 2);
+            assert_eq!(expression.expression_type(), Some(kind));
+            assert!((expression.value() - value).abs() < 1e-12);
+        }
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(21, 2, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        assert_eq!(
+            buffer.iter().count(),
+            1,
+            "reset channel 2 retained stale expression"
+        );
+        buffer.clear();
+
+        // Global panic resets every channel.
+        touch(&mut buffer, &mut states, 1, 30);
+        touch(&mut buffer, &mut states, 2, 34);
+        deliver_midi(&mut buffer, live_event(40, 0, 2, 0, 0), false, &mut states);
+        let choke = buffer.iter().next().unwrap();
+        let choke = choke.as_event::<NoteChokeEvent>().unwrap();
+        assert_eq!(choke.as_raw().channel, -1);
+        buffer.clear();
+        deliver_midi(
+            &mut buffer,
+            live_event(41, 1, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        deliver_midi(
+            &mut buffer,
+            live_event(42, 2, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        let notes: Vec<_> = buffer.iter().collect();
+        assert_eq!(notes.len(), 2);
+        assert!(
+            notes
+                .iter()
+                .all(|event| event.as_event::<NoteOnEvent>().is_some())
+        );
+    }
+    #[test]
+    fn retriggered_note_keeps_fresh_poly_pressure_expression() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (time, kind, note, value) in [
+            (0, 1, 60, 100),
+            (1, 8, 60, 80),
+            (2, 0, 60, 0),
+            (3, 1, 60, 100),
+            (4, 8, 60, 80),
+        ] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, 1, kind, note, value),
+                false,
+                &mut states,
+            );
+        }
+        let pressures: Vec<_> = buffer
+            .iter()
+            .filter_map(|event| event.as_event::<NoteExpressionEvent>())
+            .filter(|expression| expression.expression_type() == Some(NoteExpressionType::Pressure))
+            .map(|expression| expression.value())
+            .collect();
+        assert_eq!(
+            pressures.len(),
+            2,
+            "fresh voice pressure must not be deduplicated"
+        );
+        assert!(
+            pressures
+                .iter()
+                .all(|value| (*value - 80.0 / 127.0).abs() < 1e-12)
         );
     }
 }

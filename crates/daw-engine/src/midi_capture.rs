@@ -21,16 +21,22 @@ pub enum CapturePosition {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct CapturedMidi {
     pub time_ns: u64,
     pub channel: u8,
     pub message: LiveMidiMessage,
     pub position: CapturePosition,
+    /// Input port that produced this event; per-port expression must not
+    /// bleed across interleaved controllers.
+    pub port: Arc<str>,
+    /// Live effective member channel assigned when the event was delivered,
+    /// so retrospective reconstruction keeps independent port ownership.
+    pub effective_channel: Option<u8>,
 }
 
 impl CapturedMidi {
-    pub fn is_release(self) -> bool {
+    pub fn is_release(&self) -> bool {
         matches!(
             self.message,
             LiveMidiMessage::NoteOff(_) | LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic
@@ -73,7 +79,7 @@ impl MidiCaptureHistory {
                     // A release can close a note after selection or arming changes.
                     && (event.is_release() || targets.contains(&node))
             })
-            .map(|(event, _)| *event)
+            .map(|(event, _)| event.clone())
             .collect()
     }
 
@@ -92,6 +98,8 @@ mod tests {
             channel: 0,
             message: LiveMidiMessage::NoteOn(60, 100),
             position: CapturePosition::Stopped,
+            port: Arc::from("Test"),
+            effective_channel: None,
         }
     }
 

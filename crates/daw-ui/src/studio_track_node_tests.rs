@@ -117,7 +117,7 @@ mod session_lane_tests {
             id,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+            kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote { expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::ZERO,

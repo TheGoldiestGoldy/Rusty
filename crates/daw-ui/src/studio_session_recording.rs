@@ -244,13 +244,7 @@ impl Studio {
         }
         self.prepare_recording_rate();
         let plan = self.session_record_plan(slot);
-        let mut take = MidiTake::new(
-            slot.track,
-            plan.start,
-            self.sample_rate,
-            self.playback_tempo_map().clone(),
-        );
-        take.timing = Some(plan);
+        let mut take = self.initial_midi_take(slot.track, plan.start, Some(plan));
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
                 let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {
@@ -371,14 +365,26 @@ impl Studio {
             for note in &mut midi.notes {
                 let start = phase_at(note.start.ticks());
                 note.start = MusicalTime::from_ticks(start);
-                note.duration = MusicalTime::from_ticks(note.duration.ticks().min(length - start));
+                let length = note.duration.ticks().min(length - start).max(1);
+                note.duration = MusicalTime::from_ticks(length);
+                if let Some(expression) = &note.expression {
+                    note.expression = Some(expression.cropped(0, length));
+                }
             }
             existing.notes.extend(midi.notes);
             existing.notes.sort_by_key(|note| note.start.ticks());
             for lane in midi.controllers {
-                let destination = existing.controller_mut(lane.target);
+                let destination =
+                    existing.controller_mut_for_channel(lane.target, lane.midi_channel);
+                if destination.points.is_empty() {
+                    destination.start_at_first = lane.start_at_first || phase != 0;
+                }
                 for point in lane.points {
-                    destination.set_point(phase_at(point.time.ticks()), point.value, point.step);
+                    destination.set_point(
+                        phase_at(point.time.ticks()),
+                        point.value,
+                        point.step,
+                    );
                 }
             }
             self.selected_track = Some(slot.track);
@@ -436,10 +442,18 @@ impl Studio {
             self.project.time_signature.numerator,
             self.project.time_signature.denominator,
         );
+        let pitch_bend_range = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map_or(daw_core::DEFAULT_PITCH_BEND_RANGE, |track| {
+                track.pitch_bend_range
+            });
         let export = [daw_core::ExportMidiTrack {
             name: "midi take",
             channel: 0,
-            pitch_bend_range: daw_core::DEFAULT_PITCH_BEND_RANGE,
+            pitch_bend_range,
             clips: vec![(0, duration.max(1), midi)],
         }];
         let bytes = daw_core::export_midi(bpm, signature, &export)?;
@@ -625,6 +639,7 @@ mod session_recording_tests {
         take.note_off(0, 67, 302_000);
         take.controller(ControllerTarget::Cc(1), 111, 296_000);
         studio.midi_take = Some(take);
+
         studio.session_record_target = Some(SessionRecordTarget {
             overdub: Some(original.id),
             ..destination(None)
@@ -1110,14 +1125,18 @@ mod session_recording_tests {
         take.finish(96_000).1
     }
 
-    fn recovered_notes(directory: &std::path::Path) -> Vec<u8> {
+    fn recovered_import(directory: &std::path::Path) -> daw_core::ImportedMidi {
         let files: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "mid"))
             .collect();
         assert_eq!(files.len(), 1, "{files:?}");
-        let imported = daw_core::midi_file::import_midi(&fs::read(&files[0]).unwrap()).unwrap();
+        daw_core::import_midi(&fs::read(&files[0]).unwrap()).unwrap()
+    }
+
+    fn recovered_notes(directory: &std::path::Path) -> Vec<u8> {
+        let imported = recovered_import(directory);
         let mut pitches: Vec<u8> = imported
             .tracks
             .iter()
@@ -1125,6 +1144,41 @@ mod session_recording_tests {
             .collect();
         pitches.sort_unstable();
         pitches
+    }
+
+    #[test]
+    fn session_recovered_midi_take_keeps_recorded_track_bend_range() {
+        let scratch = ScratchDir::new("midi-range");
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = Some(scratch.path.clone()));
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.project.tracks[0].pitch_bend_range = 12;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 100, 0);
+        take.member_expression(1, 0, 9000, 0);
+        take.member_expression(1, 2, 70, 0);
+        take.note_off(1, 60, 24_000);
+        let clip = take.finish(48_000).1;
+        let slot = SessionRecordTarget {
+            scene: 99,
+            ..destination(Some(1))
+        };
+        studio.finish_session_midi_take(slot, clip, 4 * PPQ, 0);
+        let imported = recovered_import(&scratch.path);
+        let track = imported
+            .tracks
+            .iter()
+            .find(|track| track.clip.notes.iter().any(|note| note.pitch == 60))
+            .expect("recovered note track");
+        assert_eq!(
+            track.pitch_bend_range,
+            Some(12),
+            "unplaced session take must export the recorded track's configured bend range"
+        );
+        let expression = track.clip.notes[0].expression.as_ref().unwrap();
+        assert_eq!(expression.channel, Some(1));
+        assert!(!expression.pitch.is_empty());
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = None);
     }
 
     #[test]

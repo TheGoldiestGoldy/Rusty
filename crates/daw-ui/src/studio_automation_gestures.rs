@@ -697,7 +697,7 @@ mod automation_gesture_tests {
             id: 10,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
@@ -810,7 +810,7 @@ mod automation_gesture_tests {
             id: 10,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(2 * PPQ),
-            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,

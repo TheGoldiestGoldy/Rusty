@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::model::{NoteExpression, NoteExpressionPoint, push_note_expression_point};
 use crate::{MidiNote, MusicalTime, PPQ, ScaleDefinition};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -334,6 +335,9 @@ pub fn quantize_on_grid(
         };
         note.start = MusicalTime::from_ticks(new_start);
         note.duration = MusicalTime::from_ticks(length);
+        if let Some(expression) = &note.expression {
+            note.expression = Some(expression.cropped(0, length));
+        }
     }
 }
 
@@ -350,7 +354,11 @@ pub fn legato(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>) {
             onset = Some(start);
         }
         if let Some(end) = next {
-            notes[index].duration = MusicalTime::from_ticks(end.saturating_sub(start));
+            let length = end.saturating_sub(start).max(1);
+            notes[index].duration = MusicalTime::from_ticks(length);
+            if let Some(expression) = &notes[index].expression {
+                notes[index].expression = Some(expression.cropped(0, length));
+            }
         }
     }
 }
@@ -360,6 +368,9 @@ pub fn set_length(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>, t
     for (index, note) in notes.iter_mut().enumerate() {
         if is_selected(selection, index) {
             note.duration = MusicalTime::from_ticks(length);
+            if let Some(expression) = &note.expression {
+                note.expression = Some(expression.cropped(0, length));
+            }
         }
     }
 }
@@ -375,14 +386,16 @@ pub fn scale_length(
     }
     for (index, note) in notes.iter_mut().enumerate() {
         if is_selected(selection, index) {
-            let ticks = note
-                .duration
-                .ticks()
+            let old = note.duration.ticks().max(1);
+            let ticks = old
                 .saturating_mul(numerator)
                 .checked_div(denominator)
                 .unwrap_or(1)
                 .max(1);
             note.duration = MusicalTime::from_ticks(ticks);
+            if let Some(expression) = &note.expression {
+                note.expression = Some(expression.scaled_to(old, ticks));
+            }
         }
     }
 }
@@ -458,11 +471,17 @@ pub fn flam(
                 * (1.0 - f32::from(velocity_decay_percent.clamp(0, 100)) / 100.0).powi(step as i32))
             .round()
             .clamp(1.0, 127.0) as u8;
+            let duration = note.duration.ticks().min(spacing_ticks).max(1);
+            let expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(0, duration));
             additions.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
-                duration: MusicalTime::from_ticks(note.duration.ticks().min(spacing_ticks).max(1)),
+                duration: MusicalTime::from_ticks(duration),
                 velocity,
-                ..*note
+                expression,
+                ..note.clone()
             });
         }
     }
@@ -512,10 +531,16 @@ pub fn arpeggiate(
             ArpeggioPattern::Random => (next_random(&mut rng) % pitches.len() as u64) as usize,
         };
         let start = first_start.saturating_add(rate * position as i64);
+        let duration = gate.min(end.saturating_sub(start).max(1));
+        let expression = pitches[pitch_index]
+            .expression
+            .as_ref()
+            .map(|expression| expression.cropped(0, duration));
         result.push(MidiNote {
             start: MusicalTime::from_ticks(start),
-            duration: MusicalTime::from_ticks(gate.min(end.saturating_sub(start).max(1))),
-            ..pitches[pitch_index]
+            duration: MusicalTime::from_ticks(duration),
+            expression,
+            ..pitches[pitch_index].clone()
         });
     }
     Some(result)
@@ -537,10 +562,16 @@ pub fn chop(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>, piec
         let mut start = note.start.ticks();
         for piece in 0..pieces {
             let length = base + i64::from(piece < extra);
+            let offset = start.saturating_sub(note.start.ticks());
+            let expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(offset, offset.saturating_add(length)));
             notes.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
                 duration: MusicalTime::from_ticks(length),
-                ..note
+                expression,
+                ..note.clone()
             });
             start = start.saturating_add(length);
         }
@@ -631,12 +662,134 @@ pub fn randomize(
     }
 }
 
+fn note_expression_channel(note: &MidiNote) -> u8 {
+    note.expression
+        .as_ref()
+        .and_then(|expression| expression.channel)
+        .unwrap_or(0)
+}
+
+fn merge_expression_curve(
+    first: &[NoteExpressionPoint],
+    second: &[NoteExpressionPoint],
+) -> Vec<NoteExpressionPoint> {
+    let mut points: Vec<_> = first.iter().chain(second.iter()).cloned().collect();
+    points.sort_by_key(|point| point.tick);
+    let mut merged = Vec::new();
+    for point in points {
+        push_note_expression_point(&mut merged, point.tick, point.value);
+    }
+    merged
+}
+
+fn expression_value_at(points: &[NoteExpressionPoint], tick: i64) -> Option<u16> {
+    if let Some(exact) = points.iter().find(|point| point.tick == tick) {
+        return Some(exact.value);
+    }
+    if let Some(next) = points.iter().find(|point| point.tick > tick) {
+        let prev = points.iter().rfind(|point| point.tick < tick)?;
+        let span = i128::from(next.tick) - i128::from(prev.tick);
+        if span <= 0 {
+            return Some(prev.value);
+        }
+        let offset = i128::from(tick) - i128::from(prev.tick);
+        let delta = i128::from(next.value) - i128::from(prev.value);
+        return Some(
+            (i128::from(prev.value) + delta * offset / span).clamp(0, i128::from(u16::MAX)) as u16,
+        );
+    }
+    points.last().map(|point| point.value)
+}
+
+fn glued_curve_mergeable(
+    first: &[NoteExpressionPoint],
+    second: &[NoteExpressionPoint],
+    offset: i64,
+) -> bool {
+    if first.is_empty() {
+        // A neutral first curve adds no stored point; a second curve shifted
+        // to its onset stays unambiguous because events() synthesizes the
+        // neutral onset at tick 0.
+        return true;
+    }
+    let starts_at_onset =
+        |points: &[NoteExpressionPoint]| points.first().is_some_and(|point| point.tick == 0);
+    if !starts_at_onset(first) || !starts_at_onset(second) {
+        return false;
+    }
+    // The merged curve must keep every point of the first note before the
+    // join unchanged. A first curve that reaches beyond the join cannot be
+    // merged without interleaving; at the join boundary the first note's
+    // value must equal the second note's onset value, otherwise linear
+    // interpolation would alter the pre-join trajectory.
+    if first.iter().any(|point| point.tick > offset) {
+        return false;
+    }
+    let Some(second_onset) = second.first() else {
+        return false;
+    };
+    expression_value_at(first, offset) == Some(second_onset.value)
+}
+
+fn expression_is_neutral(expression: &crate::model::NoteExpression) -> bool {
+    expression.pitch.iter().all(|point| point.value == 8192)
+        && expression.pressure.iter().all(|point| point.value == 0)
+        && expression.timbre.iter().all(|point| point.value == 64)
+}
+
+fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote, offset: i64) -> bool {
+    let (a, b) = match (first.expression.as_ref(), second.expression.as_ref()) {
+        (None, None) => return true,
+        // A missing expression starts its half neutral. Keeping an explicit
+        // curve across that boundary would let its last value leak into the
+        // second note, so non-neutral presence mismatches stay unmerged.
+        (Some(a), None) => return expression_is_neutral(a),
+        (None, Some(b)) => return expression_is_neutral(b),
+        (Some(a), Some(b)) => (a, b),
+    };
+    glued_curve_mergeable(&a.pitch, &b.pitch, offset)
+        && glued_curve_mergeable(&a.pressure, &b.pressure, offset)
+        && glued_curve_mergeable(&a.timbre, &b.timbre, offset)
+}
+
+fn merge_glued_expression(first: &mut MidiNote, second: &MidiNote, offset: i64, length: i64) {
+    let shifted = second.expression.as_ref().map(|expression| {
+        let shift = |points: &[NoteExpressionPoint]| {
+            points
+                .iter()
+                .map(|point| NoteExpressionPoint {
+                    tick: point.tick.saturating_add(offset),
+                    value: point.value,
+                })
+                .collect::<Vec<_>>()
+        };
+        NoteExpression {
+            channel: expression.channel,
+            pitch: shift(&expression.pitch),
+            pressure: shift(&expression.pressure),
+            timbre: shift(&expression.timbre),
+        }
+    });
+    let merged = match (first.expression.take(), shifted) {
+        (None, None) => None,
+        (Some(expression), None) | (None, Some(expression)) => Some(expression),
+        (Some(a), Some(b)) => Some(NoteExpression {
+            channel: a.channel.or(b.channel),
+            pitch: merge_expression_curve(&a.pitch, &b.pitch),
+            pressure: merge_expression_curve(&a.pressure, &b.pressure),
+            timbre: merge_expression_curve(&a.timbre, &b.timbre),
+        }),
+    };
+    first.expression = merged.map(|expression| expression.cropped(0, length));
+}
+
 pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>) {
     let mut order = selected_indices(notes, selection);
     order.sort_by_key(|&index| {
         (
             notes[index].pitch,
             notes[index].muted,
+            note_expression_channel(&notes[index]),
             notes[index].start,
             index,
         )
@@ -647,12 +800,27 @@ pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usiz
         if let Some(first) = previous
             && notes[first].pitch == notes[index].pitch
             && notes[first].muted == notes[index].muted
+            && note_expression_channel(&notes[first]) == note_expression_channel(&notes[index])
             && note_end(&notes[first]) >= notes[index].start.ticks()
         {
             let end = note_end(&notes[first]).max(note_end(&notes[index]));
-            notes[first].duration =
-                MusicalTime::from_ticks(end.saturating_sub(notes[first].start.ticks()));
-            notes[first].velocity = notes[first].velocity.max(notes[index].velocity);
+            let length = end.saturating_sub(notes[first].start.ticks()).max(1);
+            let offset = notes[index]
+                .start
+                .ticks()
+                .saturating_sub(notes[first].start.ticks());
+            let second = notes[index].clone();
+            if !can_merge_glued_expression(&notes[first], &second, offset) {
+                // Missing/delayed member curves cannot be represented by
+                // simply merging stored points without changing note state.
+                // Leave both notes independent instead of leaking a bend or
+                // introducing a cross-join ramp.
+                previous = Some(index);
+                continue;
+            }
+            notes[first].duration = MusicalTime::from_ticks(length);
+            notes[first].velocity = notes[first].velocity.max(second.velocity);
+            merge_glued_expression(&mut notes[first], &second, offset, length);
             remove[index] = true;
         } else {
             previous = Some(index);
@@ -708,6 +876,7 @@ pub fn chord_stamp(
     pitches
         .into_iter()
         .map(|pitch| MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: (pitch - octave_shift) as u8,
             start,
@@ -756,6 +925,7 @@ pub fn euclidean_notes(pattern: EuclideanNotePattern) -> Vec<MidiNote> {
         .enumerate()
         .filter(|(_, hit)| *hit)
         .map(|(index, _)| MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: pattern.pitch,
             start: MusicalTime::from_ticks(
@@ -804,6 +974,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, duration: i64) -> MidiNote {
         MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
@@ -859,7 +1030,7 @@ mod tests {
     #[test]
     fn quantize_parts_and_humanize_use_endpoint_tempo_without_crossing() {
         let input = [note(60, 700, 500), note(64, 945, 5)];
-        let mut notes = input;
+        let mut notes = input.clone();
         let settings = QuantizeSettings {
             grid_ticks: 960,
             part: QuantizePart::Ends,
@@ -884,13 +1055,13 @@ mod tests {
             humanize_after_ms: 10.0,
             ..settings
         };
-        let mut humanized = input;
+        let mut humanized = input.clone();
         quantize_at_tempo(&mut humanized, Some(&BTreeSet::from([0])), settings, |_| {
             180.0
         });
         assert!(humanized[0].start.ticks().abs_diff(960) <= 29);
         assert_eq!(humanized[1], input[1]);
-        let mut a = input;
+        let mut a = input.clone();
         let mut b = input;
         quantize(&mut a, None, settings);
         quantize(&mut b, None, settings);
@@ -1011,6 +1182,325 @@ mod tests {
     }
 
     #[test]
+    fn glue_rejects_missing_and_delayed_member_curves_that_would_leak_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let member =
+            |pitch: Vec<NoteExpressionPoint>, pressure: Vec<NoteExpressionPoint>| NoteExpression {
+                channel: Some(1),
+                pitch,
+                pressure,
+                ..Default::default()
+            };
+        let mut bent = note(60, 0, 240);
+        bent.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 0,
+                value: 9000,
+            }],
+            Vec::new(),
+        ));
+        let mut pressure_only = note(60, 240, 240);
+        pressure_only.expression = Some(member(
+            Vec::new(),
+            vec![NoteExpressionPoint { tick: 0, value: 60 }],
+        ));
+        let mut notes = vec![bent.clone(), pressure_only.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![bent.clone(), pressure_only],
+            "bent note + same-channel pressure-only note must not silently lose the neutral pitch onset"
+        );
+
+        let mut delayed = note(60, 0, 240);
+        delayed.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            Vec::new(),
+        ));
+        let mut notes = vec![bent.clone(), delayed.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![bent, delayed],
+            "bent note + same-channel delayed pitch point must not introduce a cross-join ramp"
+        );
+
+        let neutral = note(60, 0, 240);
+        let mut neutral_with_expression = neutral;
+        neutral_with_expression.expression = Some(NoteExpression {
+            channel: Some(1),
+            ..Default::default()
+        });
+        let mut delayed_second = note(60, 240, 240);
+        delayed_second.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            Vec::new(),
+        ));
+        let mut notes = vec![neutral_with_expression, delayed_second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes.len(),
+            1,
+            "neutral first note + delayed second merges safely"
+        );
+        let pitch = &notes[0].expression.as_ref().unwrap().pitch;
+        assert_eq!(pitch.len(), 1);
+        assert_eq!(pitch[0].tick, 360);
+        assert_eq!(pitch[0].value, 10_000);
+    }
+
+    #[test]
+    fn glue_rejects_explicit_curves_that_change_pre_join_trajectory() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 9000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut conflicting = note(60, 240, 240);
+        conflicting.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 10_000,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 11_000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), conflicting.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![first.clone(), conflicting],
+            "Glue must not change the first note's pitch trajectory before the join"
+        );
+
+        let mut compatible = note(60, 240, 240);
+        compatible.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 9000,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 10_000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), compatible];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        let expected = first.expression.as_ref().unwrap().events(480);
+        let actual = notes[0].expression.as_ref().unwrap().events(480);
+        assert_eq!(
+            actual
+                .iter()
+                .filter(|(tick, _)| *tick < 240)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .filter(|(tick, _)| *tick < 240)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn glue_preserves_equal_value_boundary_anchor() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![NoteExpressionPoint {
+                tick: 0,
+                value: 8192,
+            }],
+            ..Default::default()
+        });
+        let mut second = note(60, 240, 240);
+        second.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 12_288,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        let merged = notes[0].expression.as_ref().unwrap();
+        assert_eq!(
+            merged.pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 12_288
+                },
+            ],
+            "the equal-value join anchor must survive to preserve the earlier hold"
+        );
+        let before = first
+            .expression
+            .as_ref()
+            .unwrap()
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        let after = merged
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        assert_eq!(after, before, "pre-join hold trajectory changed");
+    }
+
+    #[test]
+    fn glue_rejects_conflicting_master_channel_pressure_trajectories() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 20 }],
+            ..Default::default()
+        });
+        let mut second = note(60, 240, 240);
+        second.expression = Some(NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint {
+                tick: 0,
+                value: 100,
+            }],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), second.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![first, second],
+            "Glue must not ramp master-channel poly pressure before the join"
+        );
+    }
+
+    #[test]
+    fn glue_preserves_member_channels_and_merges_same_channel_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let expression = |channel, from, to| NoteExpression {
+            channel: Some(channel),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: from,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: to,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut first = note(60, 0, 240);
+        first.expression = Some(expression(1, 8192, 9000));
+        let mut second = note(60, 240, 240);
+        second.expression = Some(expression(1, 9000, 11_000));
+        let mut notes = vec![first.clone(), second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].duration.ticks(), 480);
+        let merged = notes[0].expression.as_ref().unwrap();
+        assert_eq!(merged.channel, Some(1));
+        assert_eq!(
+            merged.pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 9000,
+                },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 11_000,
+                },
+            ]
+        );
+        let original_before_join = first
+            .expression
+            .as_ref()
+            .unwrap()
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        let merged_before_join = merged
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        assert_eq!(merged_before_join, original_before_join);
+
+        let mut channel_one = note(60, 0, 240);
+        channel_one.expression = Some(expression(1, 8192, 9000));
+        let mut channel_two = note(60, 120, 240);
+        channel_two.expression = Some(expression(2, 8000, 7000));
+        let mut separate = vec![channel_one.clone(), channel_two.clone()];
+        glue_adjacent(&mut separate, None);
+        assert_eq!(separate, vec![channel_one.clone(), channel_two]);
+
+        let mut overlapping = vec![channel_one, {
+            let mut later = note(60, 120, 240);
+            later.expression = Some(expression(1, 7000, 6000));
+            later
+        }];
+        let before_overlap = overlapping.clone();
+        glue_adjacent(&mut overlapping, None);
+        assert_eq!(
+            overlapping, before_overlap,
+            "overlapping explicit curves that reach past the join stay separate"
+        );
+    }
+
+    #[test]
     fn scale_transpose_wraps_by_degrees_and_randomize_is_reproducible() {
         let scale = ScaleDefinition::new(crate::PitchClass::C, crate::ScaleMode::Major);
         let mut notes = [note(60, 0, 100)];
@@ -1021,7 +1511,7 @@ mod tests {
         transpose_in_scale(&mut notes, None, -8, scale);
         assert_eq!(notes[0].pitch, 60);
         let mut a = [note(60, 0, 100), note(64, 20, 100)];
-        let mut b = a;
+        let mut b = a.clone();
         let options = RandomizeOptions {
             pitch_range: Some((60, 72)),
             velocity_amount: 8,
@@ -1156,6 +1646,202 @@ mod tests {
         );
         assert_eq!(velocities_random(&[0], 150, 200, 0), [(0, 127)]);
         assert_eq!(ticks_for_ms(60.0, 120.0), 115);
+    }
+
+    #[test]
+    fn expression_curves_crop_and_scale_with_note_edits() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut original = note(60, 0, 960);
+        original.expression = Some(NoteExpression {
+            channel: Some(2),
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 960,
+                },
+            ],
+            pressure: vec![
+                NoteExpressionPoint { tick: 0, value: 10 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 20,
+                },
+            ],
+            timbre: vec![
+                NoteExpressionPoint { tick: 0, value: 30 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 40,
+                },
+            ],
+        });
+
+        let mut chopped = vec![original.clone()];
+        chop(&mut chopped, None, 4);
+        assert_eq!(chopped.len(), 4);
+        assert_eq!(
+            chopped[1].expression.as_ref().unwrap().pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 240,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 480,
+                },
+            ]
+        );
+        assert_eq!(
+            chopped[3]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pressure
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 240,
+                value: 20,
+            }
+        );
+
+        let mut scaled = vec![original.clone()];
+        scale_length(&mut scaled, None, 2, 1);
+        assert_eq!(scaled[0].duration.ticks(), 1920);
+        assert_eq!(
+            scaled[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .timbre
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 1920,
+                value: 40,
+            }
+        );
+
+        let mut flammed = vec![original.clone()];
+        flam(&mut flammed, None, 1, 120, 0, FlamDirection::After);
+        assert_eq!(flammed.len(), 2);
+        assert_eq!(flammed[1].duration.ticks(), 120);
+        assert_eq!(
+            flammed[1]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pitch
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 120,
+                value: 120,
+            }
+        );
+
+        let arpeggiated = arpeggiate(&[original.clone()], 240, 50, ArpeggioPattern::Up, 1).unwrap();
+        assert_eq!(arpeggiated[0].duration.ticks(), 120);
+        assert_eq!(
+            arpeggiated[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pressure
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 120,
+                value: 11,
+            }
+        );
+
+        let mut shortened = vec![original];
+        set_length(&mut shortened, None, 480);
+        assert_eq!(
+            shortened[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .timbre
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 480,
+                value: 35,
+            }
+        );
+    }
+
+    #[test]
+    fn glue_preserves_master_pressure_trajectory_across_absent_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        fn pressure_trajectory(notes: &[MidiNote]) -> Vec<u8> {
+            let end = notes
+                .iter()
+                .map(|note| note.start.ticks().max(0) + note.duration.ticks().max(0))
+                .max()
+                .unwrap_or(0) as usize;
+            let mut out = vec![0_u8; end];
+            for note in notes {
+                let start = note.start.ticks().max(0) as usize;
+                let duration = note.duration.ticks().max(0);
+                let events = note
+                    .expression
+                    .as_ref()
+                    .map_or_else(Vec::new, |expression| expression.events(duration));
+                let mut pressure = 0_u8;
+                let mut index = 0;
+                for offset in 0..duration {
+                    while index < events.len() && events[index].0 <= offset {
+                        if let crate::model::NoteExpressionKind::Pressure(value) = events[index].1 {
+                            pressure = value;
+                        }
+                        index += 1;
+                    }
+                    if let Some(slot) = out.get_mut(start + offset as usize) {
+                        *slot = pressure;
+                    }
+                }
+            }
+            out
+        }
+        let pressure = |value| {
+            Some(NoteExpression {
+                channel: None,
+                pressure: vec![NoteExpressionPoint { tick: 0, value }],
+                ..Default::default()
+            })
+        };
+        let first = MidiNote {
+            expression: pressure(90),
+            ..note(60, 0, 240)
+        };
+        let second = note(60, 240, 240);
+        let before = pressure_trajectory(&[first.clone(), second.clone()]);
+        let mut notes = vec![first, second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            pressure_trajectory(&notes),
+            before,
+            "explicit pressure must not continue into an unexpressed second note"
+        );
+
+        let first = note(60, 0, 240);
+        let second = MidiNote {
+            expression: pressure(90),
+            ..note(60, 240, 240)
+        };
+        let before = pressure_trajectory(&[first.clone(), second.clone()]);
+        let mut notes = vec![first, second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            pressure_trajectory(&notes),
+            before,
+            "an unexpressed first note must stay neutral before an explicit second note"
+        );
     }
 
     #[test]

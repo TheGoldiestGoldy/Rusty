@@ -1946,6 +1946,7 @@ fn legacy_nine_shapes_stamp_and_names_are_preserved_and_compared() {
             let legacy_notes: Vec<MidiNote> = legacy_pitches
                 .iter()
                 .map(|&pitch| MidiNote {
+                    expression: None,
                     step: Default::default(),
                     pitch,
                     start: MusicalTime::ZERO,

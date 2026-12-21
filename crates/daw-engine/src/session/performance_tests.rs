@@ -288,6 +288,7 @@ fn starting_a_capture_with_an_already_playing_midi_note_fails_closed() {
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(PPQ),
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 60,
             start: MusicalTime::ZERO,
