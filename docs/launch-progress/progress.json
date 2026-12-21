@@ -731,6 +731,10 @@
             [
               157,
               40
+            ],
+            [
+              160,
+              10
             ]
           ]
         },
@@ -1925,10 +1929,15 @@
       "20 DEC 23:50 · #230 Undo",
       "#748ac7",
       "2026-12-20T23:50:21+00:00"
+    ],
+    [
+      "21 DEC 01:53 · #228 MOD SYNC",
+      "#7f94e1",
+      "2026-12-21T01:53:31+00:00"
     ]
   ],
-  "asof": "20 DEC 2026  /  LISBON",
-  "note": "Dec 8 launch roster + GitHub evidence. #230 separates pad-load, fader and MIDI Undo. Direct drag targeting and installed listening remain open.",
+  "asof": "21 DEC 2026  /  LISBON",
+  "note": "Dec 8 launch roster + GitHub evidence. #228 verifies modulation timing in live playback and export. 96 kHz dropout and installed listening remain open.",
   "session_display_colors": [
     "#6f6a66",
     "#bc6db4",
@@ -2089,10 +2098,11 @@
     "#db8ada",
     "#3ca8c3",
     "#848cdb",
+    "#748ac7",
     "#ff6a32"
   ],
   "ember_session_indexes": [
-    159
+    160
   ],
-  "rendered_at": "2026-12-20T23:51:16.310792+00:00"
+  "rendered_at": "2026-12-21T01:54:19.304685+00:00"
 }
