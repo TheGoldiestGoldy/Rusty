@@ -4066,8 +4066,7 @@ impl Studio {
         }
     }
 
-    /// UI-side playback upkeep each frame. Arrangement events play from the
-    /// engine's sequencer, so only Session launches need the UI thread.
+    /// Reconcile deferred live edits once no external clock update is pending.
     fn flush_pending_edits(&mut self, pointer_down: bool) {
         if self.fx_rebuild_pending || self.schedule_refresh_pending {
             self.observe_clock_adoption();
@@ -4082,6 +4081,8 @@ impl Studio {
         }
     }
 
+    /// UI-side playback upkeep each frame. Arrangement events play from the
+    /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
         self.flush_live_meter();
         self.automation_write_frame();
