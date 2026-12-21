@@ -301,6 +301,32 @@ impl JackRoute {
             .join(", ")
     }
 
+    /// Channel-ordered JACK source peers for route compatibility checks.
+    pub fn peer_channels(&self) -> Vec<Vec<String>> {
+        let routes = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        routes.iter().map(|(_, peers)| peers.clone()).collect()
+    }
+
+    /// Whether two saved routes describe the same channel-to-peer mapping.
+    /// Port names belong to their old stream; peers and channel order are the
+    /// properties `restore` reproduces on a fresh stream.
+    pub fn same_peer_mapping(&self, other: &Self) -> bool {
+        self.peer_channels() == other.peer_channels()
+    }
+
+    /// Construct a saved-route fixture from channel-ordered peer lists. The
+    /// generated application port names are placeholders: `restore` uses the
+    /// expected peers and channel order, never the previous stream's ports.
+    #[doc(hidden)]
+    pub fn from_channel_peers(channels: &[Vec<String>]) -> Self {
+        let routes = channels
+            .iter()
+            .enumerate()
+            .map(|(index, peers)| (format!("saved:in_{index}"), peers.clone()))
+            .collect();
+        Self(Arc::new(Mutex::new(routes)))
+    }
+
     /// An empty manual patch is valid while waiting for the user, but
     /// should never be advertised as a working stereo output.
     pub fn unpatched_channels(&self) -> usize {
@@ -756,6 +782,25 @@ mod tests {
             graph.stream_clients(false),
             BTreeSet::from([own, own_second]),
         );
+    }
+
+    #[test]
+    fn saved_route_peer_mappings_compare_by_channel_order_not_old_port_names() {
+        let one = JackRoute::from_channel_peers(&[
+            vec!["system:capture_1".into()],
+            vec!["system:capture_2".into()],
+        ]);
+        let same = JackRoute::from_channel_peers(&[
+            vec!["system:capture_1".into()],
+            vec!["system:capture_2".into()],
+        ]);
+        let swapped = JackRoute::from_channel_peers(&[
+            vec!["system:capture_2".into()],
+            vec!["system:capture_1".into()],
+        ]);
+        assert!(one.same_peer_mapping(&same));
+        assert!(!one.same_peer_mapping(&swapped));
+        assert_eq!(one.peer_channels()[0], ["system:capture_1"]);
     }
 
     #[test]

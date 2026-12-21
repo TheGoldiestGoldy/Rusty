@@ -74,6 +74,33 @@ impl PreparedAudio {
         self.asset.frame_count()
     }
 
+    /// Build the control-thread media wrapper from an already loaded asset.
+    /// Recording finalizers call this off the UI thread after hashing and
+    /// decoding complete; moving the prepared value back is generation-checked.
+    fn from_asset(asset: Arc<AudioAsset>) -> Self {
+        let peaks = match asset.as_ref() {
+            AudioAsset::Resident(asset) => {
+                let step = (asset.frames.len() / 1200).max(1);
+                asset
+                    .frames
+                    .chunks(step)
+                    .map(|block| {
+                        block.iter().fold(0.0_f32, |peak, frame| {
+                            peak.max(frame.left.abs()).max(frame.right.abs())
+                        })
+                    })
+                    .collect()
+            }
+            AudioAsset::Streamed(_) => Arc::from([]),
+        };
+        Self {
+            asset,
+            peaks,
+            peak_windows: RefCell::default(),
+            resident_pcm: RefCell::default(),
+        }
+    }
+
     /// Resident-only editing consumers can read from the validated asset
     /// without pinning a full copy in the Arrangement cache.
     fn resident_frames(&self) -> Result<Arc<[StereoFrame]>, String> {
@@ -462,6 +489,9 @@ pub struct Studio {
     playhead_frame: u64,
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
+    /// Increments only for explicit user transport moves (seek/Return), not
+    /// natural playback advancement. Queued recording compares this context.
+    transport_context_revision: u64,
     pending_arrangement_seek: Option<u64>,
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
@@ -1000,14 +1030,16 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
-        if self.playing && self.playback_view == View::Arrangement {
+        if self.playing
+            && self.playback_view == View::Arrangement
+            && let Some(driver) = self.driver.as_mut()
+        {
             let revision = self.arrangement_seek_revision.wrapping_add(1);
-            if self.driver.as_mut().is_none_or(|driver| {
-                driver
-                    .controller()
-                    .seek_arrangement(frame, revision)
-                    .is_err()
-            }) {
+            if driver
+                .controller()
+                .seek_arrangement(frame, revision)
+                .is_err()
+            {
                 self.error =
                     Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
@@ -1026,8 +1058,13 @@ impl Studio {
                 self.restart_for_edit();
             }
         }
+        let queued_canceled = self.note_explicit_transport_change();
         self.oled.reset_motion();
-        self.status = format!("seek: {}", self.time_display());
+        self.status = if queued_canceled {
+            format!("seek: {} • queued recording canceled", self.time_display())
+        } else {
+            format!("seek: {}", self.time_display())
+        };
     }
 
     /// The engine rebased its timeline at `frame` (play, seek, live swap).
@@ -1386,6 +1423,7 @@ impl Studio {
             playhead_frame: 0,
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
+            transport_context_revision: 0,
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
@@ -1635,27 +1673,7 @@ impl Studio {
     }
 
     fn prepare_audio_asset(asset: Arc<AudioAsset>) -> PreparedAudio {
-        let peaks = match asset.as_ref() {
-            AudioAsset::Resident(asset) => {
-                let step = (asset.frames.len() / 1200).max(1);
-                asset
-                    .frames
-                    .chunks(step)
-                    .map(|block| {
-                        block.iter().fold(0.0_f32, |peak, frame| {
-                            peak.max(frame.left.abs()).max(frame.right.abs())
-                        })
-                    })
-                    .collect()
-            }
-            AudioAsset::Streamed(_) => Arc::from([]),
-        };
-        PreparedAudio {
-            asset,
-            peaks,
-            peak_windows: RefCell::default(),
-            resident_pcm: RefCell::default(),
-        }
+        PreparedAudio::from_asset(asset)
     }
 
     fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
@@ -1697,12 +1715,17 @@ impl Studio {
                 path.display()
             ));
         }
-        // The path now holds different audio: drop its old tempo analysis.
+        self.commit_prepared_media(path, prepared);
+        Ok(())
+    }
+
+    /// Insert an asset prepared off the UI thread after generation and project
+    /// checks pass. The path may have held different audio before.
+    fn commit_prepared_media(&mut self, path: &Path, prepared: PreparedAudio) {
         if let Some(replaced) = self.media.get(path) {
             self.tempo_analyses.forget(replaced.asset.id());
         }
         self.media.insert(path.to_path_buf(), prepared);
-        Ok(())
     }
 
     /// Imports into the selected AUDIO lane, if any. A user-created empty

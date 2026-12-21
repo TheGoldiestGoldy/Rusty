@@ -244,20 +244,17 @@ impl Studio {
             }
         }
         let dropped = recording.dropped.load(Ordering::Relaxed);
-        let capture_fault = recording.clock.group_fault.load(Ordering::Acquire);
-        let discontinuity = recording.clock.fault_is_discontinuity();
-        let fault_frame = recording.clock.fault_frame.load(Ordering::Acquire);
-        let end_frame = recording.clock.end_frame.load(Ordering::Acquire);
-        let capture_fault_message = capture_fault.then(|| {
-            if discontinuity {
-                format!(
-                    "recording input stopped after an XRUN/discontinuity at frame {fault_frame}; the contiguous prefix was saved; latched end frame {end_frame}."
-                )
-            } else {
-                format!(
-                    "recording buffer overran at frame {fault_frame}; the contiguous prefix was saved; latched end frame {end_frame}. review the takes before using them."
-                )
-            }
+        let fault_metrics = recording.clock.fault_metrics();
+        let capture_fault = fault_metrics.is_some();
+        let total_wav_frames = published
+            .iter()
+            .map(|(_, frames)| *frames)
+            .sum::<u64>();
+        let capture_fault_message = fault_metrics.map(|metrics| {
+            CaptureFaultPosition::from_lane(metrics, total_wav_frames, start_frame as i64).message(
+                "the loop take",
+                "the contiguous prefix was saved; review the takes before using them.",
+            )
         });
         if published.is_empty() {
             if let Some(message) = &capture_fault_message {
@@ -278,8 +275,8 @@ impl Studio {
                 passes.base.display(),
                 if capture_fault { " • capture warning" } else { "" }
             );
-            if let Some(message) = capture_fault_message {
-                problems.push(message);
+            if let Some(message) = &capture_fault_message {
+                problems.push(message.clone());
             }
             if !problems.is_empty() {
                 self.error = Some(problems.join(" "));
@@ -366,9 +363,17 @@ impl Studio {
         } else if tapped.is_some_and(TrackCaptureStatus::interrupted) {
             problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
         }
-        self.error = (!problems.is_empty()).then(|| problems.join(" "));
+        let warning = (!problems.is_empty()).then(|| problems.join(" "));
+        self.error = warning.clone();
         if self.playing {
             self.restart_for_edit();
+        }
+        if let Some(warning) = warning {
+            self.error = Some(match self.error.take() {
+                Some(existing) if existing.contains(&warning) => existing,
+                Some(existing) => format!("{existing} {warning}"),
+                None => warning,
+            });
         }
     }
 

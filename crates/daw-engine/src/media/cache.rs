@@ -321,6 +321,32 @@ impl MediaLoader {
         self.decoder_calls
     }
 
+    /// Build a fresh loader with the same cache/residency policy for a
+    /// background recording finalizer. Assets loaded by the worker are
+    /// returned to the control thread and merged after generation validation.
+    pub fn worker_clone(&self) -> Self {
+        Self {
+            cache_dir: self.cache_dir.clone(),
+            streaming: self.streaming,
+            resident_seconds: self.resident_seconds,
+            assets: HashMap::new(),
+            decoder_calls: 0,
+            largest_candidate_pcm: 0,
+        }
+    }
+
+    /// Absorb a worker loader's sharing table and counters after the control
+    /// thread accepts its prepared recordings.
+    pub fn merge_worker(&mut self, worker: Self) {
+        self.decoder_calls = self.decoder_calls.saturating_add(worker.decoder_calls);
+        self.largest_candidate_pcm = self.largest_candidate_pcm.max(worker.largest_candidate_pcm);
+        for (id, weak) in worker.assets {
+            if weak.strong_count() > 0 {
+                self.assets.insert(id, weak);
+            }
+        }
+    }
+
     pub fn streaming_enabled(&self) -> bool {
         self.streaming
     }

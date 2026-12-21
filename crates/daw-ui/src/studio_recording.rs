@@ -90,6 +90,7 @@ fn aligned_start_frame(arm_frame: u64, first_buffer_frames: u64, output_delay_fr
 impl Drop for ActiveRecording {
     fn drop(&mut self) {
         self.clock.request_stop();
+        self.clock.begin_teardown();
         self.input_stream.take();
         if let Some(tap) = &self.tap {
             tap.stop();
@@ -126,6 +127,7 @@ struct QueuedRecordIntent {
     generation: u64,
     cursor_frame: u64,
     was_playing: bool,
+    transport_revision: u64,
     project_name: String,
     project_path: Option<PathBuf>,
     targets: Vec<QueuedCaptureTarget>,
@@ -148,6 +150,120 @@ struct TransportRecordControl {
     help: &'static str,
 }
 
+/// Explicit result of publishing one finalized take. Restart eligibility and
+/// capture integrity never depend on transient UI error text.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PublicationOutcome {
+    committed: bool,
+    capture_clean: bool,
+    restart_eligible: bool,
+    warning: Option<String>,
+}
+
+impl PublicationOutcome {
+    fn clean() -> Self {
+        Self {
+            committed: true,
+            capture_clean: true,
+            restart_eligible: true,
+            warning: None,
+        }
+    }
+
+    fn warning(message: String) -> Self {
+        Self {
+            committed: true,
+            capture_clean: false,
+            restart_eligible: false,
+            warning: Some(message),
+        }
+    }
+
+    fn failed() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureFaultKind {
+    Overflow,
+    Discontinuity,
+    DeviceFailure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureFaultMetrics {
+    kind: CaptureFaultKind,
+    captured_frames: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CaptureFaultPosition {
+    metrics: CaptureFaultMetrics,
+    wav_frames: u64,
+    leading_padding: u64,
+    project_frame: i64,
+}
+
+impl CaptureFaultPosition {
+    fn from_lane(
+        metrics: CaptureFaultMetrics,
+        wav_frames: u64,
+        origin_frame: i64,
+    ) -> Self {
+        let leading_padding = wav_frames.saturating_sub(metrics.captured_frames);
+        let project_frame = origin_frame
+            .saturating_add(i64::try_from(leading_padding).unwrap_or(i64::MAX))
+            .saturating_add(i64::try_from(metrics.captured_frames).unwrap_or(i64::MAX));
+        Self {
+            metrics,
+            wav_frames,
+            leading_padding,
+            project_frame,
+        }
+    }
+
+    fn detail(self) -> String {
+        format!(
+            "captured frames: {}; WAV extent: {} frames; leading padding: {}; project position: frame {}",
+            self.metrics.captured_frames,
+            self.wav_frames,
+            self.leading_padding,
+            self.project_frame,
+        )
+    }
+
+    fn cause_clause(self, target: &str) -> String {
+        match self.metrics.kind {
+            CaptureFaultKind::Overflow => format!("recording buffer overran on {target}"),
+            CaptureFaultKind::Discontinuity => {
+                format!("recording input stopped after an XRUN/discontinuity on {target}")
+            }
+            CaptureFaultKind::DeviceFailure => {
+                format!("recording input device was lost or the capture backend failed on {target}")
+            }
+        }
+    }
+
+    fn message(self, target: &str, suffix: &str) -> String {
+        format!(
+            "{}; {}. {suffix}",
+            self.cause_clause(target),
+            self.detail(),
+        )
+    }
+}
+
+fn described_capture_fault(
+    metrics: CaptureFaultMetrics,
+    label: &str,
+    wav_frames: u64,
+    origin_frame: i64,
+) -> String {
+    CaptureFaultPosition::from_lane(metrics, wav_frames, origin_frame)
+        .message(label, "kept the contiguous prefix; review the take before using it.")
+}
+
 struct FinalizationChannel {
     generation: u64,
     receiver: std::sync::mpsc::Receiver<Result<FinalizedGroup, String>>,
@@ -156,8 +272,41 @@ struct FinalizationChannel {
 
 struct FinalizedGroup {
     generation: u64,
-    primary: Result<FinalizedRecording, String>,
-    secondary: Vec<Result<FinalizedRecording, String>>,
+    loader: MediaLoader,
+    primary: FinalizedLaneOutcome,
+    secondary: Vec<FinalizedLaneOutcome>,
+}
+
+enum FinalizedLaneOutcome {
+    Ready {
+        path: PathBuf,
+        frames: u64,
+        prepared: PreparedAudio,
+    },
+    Empty {
+        path: PathBuf,
+    },
+    WriterFailed {
+        path: PathBuf,
+        error: String,
+        partial_exists: bool,
+    },
+    PublishFailed {
+        path: PathBuf,
+        error: String,
+        partial_exists: bool,
+    },
+    PrepareFailed {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+struct FinalizerPreparation {
+    sample_rate: u32,
+    loader: MediaLoader,
+    primary_path: PathBuf,
+    secondary_paths: Vec<PathBuf>,
 }
 
 struct FinalizerWork {
@@ -167,12 +316,127 @@ struct FinalizerWork {
     stop: Arc<AtomicBool>,
     primary: Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>,
     secondary: Vec<Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>>,
+    preparation: Option<FinalizerPreparation>,
+}
+
+#[cfg(test)]
+type PublicationTestGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(test)]
+static TEST_PUBLICATION_GATE: Mutex<Option<(PathBuf, PublicationTestGate)>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+fn wait_test_publication_gate(path: &Path) {
+    let gate = {
+        let guard = TEST_PUBLICATION_GATE.lock().unwrap();
+        guard
+            .as_ref()
+            .filter(|(target, _)| target == path)
+            .map(|(_, gate)| Arc::clone(gate))
+    };
+    if let Some(gate) = gate {
+        let (lock, cvar) = &*gate;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = cvar.wait(released).unwrap();
+        }
+    }
+}
+
+fn prepare_finalized_lane(
+    loader: &mut MediaLoader,
+    sample_rate: u32,
+    path: &Path,
+    result: Result<FinalizedRecording, String>,
+    group_mode: bool,
+) -> FinalizedLaneOutcome {
+    let partial = partial_path(path);
+    #[cfg(test)]
+    wait_test_publication_gate(path);
+    match result {
+        Err(error) => FinalizedLaneOutcome::WriterFailed {
+            path: path.to_path_buf(),
+            error,
+            partial_exists: partial.exists(),
+        },
+        Ok(take) if take.frames() == 0 => {
+            let _ = fs::remove_file(&partial);
+            FinalizedLaneOutcome::Empty {
+                path: path.to_path_buf(),
+            }
+        }
+        Ok(take) => {
+            let frames = take.frames();
+            if group_mode {
+                match fs::symlink_metadata(path) {
+                    Ok(_) => {
+                        return FinalizedLaneOutcome::PublishFailed {
+                            path: path.to_path_buf(),
+                            error: format!("destination already exists at {}", path.display()),
+                            partial_exists: partial.exists(),
+                        };
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        return FinalizedLaneOutcome::PublishFailed {
+                            path: path.to_path_buf(),
+                            error: format!("cannot inspect destination {}: {error}", path.display()),
+                            partial_exists: partial.exists(),
+                        };
+                    }
+                }
+            }
+            if let Err(error) = take.verify_path(&partial) {
+                return FinalizedLaneOutcome::PublishFailed {
+                    path: path.to_path_buf(),
+                    error: format!("verify the finalized take {}: {error}", partial.display()),
+                    partial_exists: partial.exists(),
+                };
+            }
+            if let Err(error) = finalize_take(&partial, path) {
+                return FinalizedLaneOutcome::PublishFailed {
+                    path: path.to_path_buf(),
+                    error,
+                    partial_exists: partial.exists(),
+                };
+            }
+            let asset = match loader.load_recording(path, sample_rate, take) {
+                Ok(asset) => asset,
+                Err(error) => {
+                    return FinalizedLaneOutcome::PrepareFailed {
+                        path: path.to_path_buf(),
+                        error: format!("{}: {error}", path.display()),
+                    };
+                }
+            };
+            let prepared = PreparedAudio::from_asset(asset);
+            if prepared.frames() != frames {
+                return FinalizedLaneOutcome::PrepareFailed {
+                    path: path.to_path_buf(),
+                    error: format!(
+                        "finalized take has {} frames, expected {frames}: {}",
+                        prepared.frames(),
+                        path.display()
+                    ),
+                };
+            }
+            FinalizedLaneOutcome::Ready {
+                path: path.to_path_buf(),
+                frames,
+                prepared,
+            }
+        }
+    }
 }
 
 impl FinalizerWork {
     fn run(mut self) -> FinalizedGroup {
         // Close the capture stream before signalling stop so no producer can
-        // write after the writers drain the queued frames.
+        // write after the writers drain the queued frames. Mark teardown
+        // first so backend errors caused by closing the stream are not
+        // mistaken for a capture failure.
+        self.clock.begin_teardown();
         drop(self.stream.take());
         self.clock.latch_end_after_stream_closed();
         self.stop.store(true, Ordering::Release);
@@ -182,8 +446,30 @@ impl FinalizerWork {
             .drain(..)
             .map(join_take_worker)
             .collect::<Vec<_>>();
+        let preparation = self
+            .preparation
+            .take()
+            .expect("preparation is consumed once by the finalizer");
+        let group_mode = !preparation.secondary_paths.is_empty();
+        let mut loader = preparation.loader;
+        let primary = prepare_finalized_lane(
+            &mut loader,
+            preparation.sample_rate,
+            &preparation.primary_path,
+            primary,
+            group_mode,
+        );
+        let secondary = preparation
+            .secondary_paths
+            .into_iter()
+            .zip(secondary)
+            .map(|(path, result)| {
+                prepare_finalized_lane(&mut loader, preparation.sample_rate, &path, result, group_mode)
+            })
+            .collect();
         FinalizedGroup {
             generation: self.generation,
+            loader,
             primary,
             secondary,
         }
@@ -195,6 +481,8 @@ impl Drop for FinalizerWork {
         // The finalizer thread failed to start: still stop and drain the
         // writers so no producer or join handle is leaked.
         if self.stream.is_some() || self.primary.is_some() || !self.secondary.is_empty() {
+            self.clock.request_stop();
+            self.clock.begin_teardown();
             drop(self.stream.take());
             self.clock.latch_end_after_stream_closed();
             self.stop.store(true, Ordering::Release);
@@ -214,6 +502,7 @@ fn join_take_worker(
         .unwrap_or_else(|| Err("recording writer thread crashed".into()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_group_finalizer(
     generation: u64,
     clock: Arc<CaptureClock>,
@@ -221,6 +510,7 @@ fn spawn_group_finalizer(
     stop: Arc<AtomicBool>,
     primary: Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>,
     secondary: Vec<Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>>,
+    preparation: FinalizerPreparation,
 ) -> (
     std::sync::mpsc::Receiver<Result<FinalizedGroup, String>>,
     Option<std::thread::JoinHandle<()>>,
@@ -233,6 +523,7 @@ fn spawn_group_finalizer(
         stop,
         primary,
         secondary,
+        preparation: Some(preparation),
     };
     let handle = std::thread::Builder::new()
         .name("rustie-take-finalizer".into())
@@ -278,6 +569,44 @@ struct PreparedGroupCommit {
     start_frame: u64,
     source_trim: u64,
     dropped: u64,
+}
+
+struct PublicationLane {
+    label: String,
+    track_id: u64,
+    path: PathBuf,
+    frames: u64,
+    start_frame: u64,
+    source_trim: u64,
+    dropped: u64,
+    prepared: Option<PreparedAudio>,
+}
+
+struct AddedTrackRollback {
+    next_id: u64,
+    selected_track: Option<u64>,
+    selected_clip: Option<u64>,
+    dirty: bool,
+    status: String,
+    track_count: usize,
+}
+
+impl Studio {
+    fn rollback_added_audio_track(
+        &mut self,
+        snapshot: &AddedTrackRollback,
+        track_id: u64,
+    ) {
+        if self.project.tracks.len() > snapshot.track_count {
+            self.project.tracks.retain(|track| track.id != track_id);
+            self.track_monitors.remove(&track_id);
+        }
+        self.next_id = snapshot.next_id;
+        self.selected_track = snapshot.selected_track;
+        self.selected_clip = snapshot.selected_clip;
+        self.dirty = snapshot.dirty;
+        self.status = snapshot.status.clone();
+    }
 }
 
 #[derive(Clone)]
@@ -394,6 +723,16 @@ impl CapturePreview {
             .secondary
             .iter_mut()
             .map(|lane| lane.worker.take())
+            .collect()
+    }
+
+    fn secondary_paths(&self) -> Vec<PathBuf> {
+        self.control
+            .lock()
+            .unwrap()
+            .secondary
+            .iter()
+            .map(|lane| lane.path.clone())
             .collect()
     }
 
@@ -812,11 +1151,32 @@ impl PinnedCaptureStream {
 
     fn restore_jack_route(&self, previous: Option<&daw_engine::driver::JackRoute>) -> Result<(), String> {
         if let Some(previous) = previous {
+            #[cfg(test)]
+            if matches!(self, Self::Test) {
+                let _ = previous;
+                return Ok(());
+            }
             let current = self.jack_route().ok_or("cannot reopen the previous jack capture route")?;
             current.restore(previous, true)?;
         }
         Ok(())
     }
+}
+
+fn validate_shared_jack_routes(routes: &[(u64, Vec<Vec<String>>)]) -> Result<(), String> {
+    let mut first: Option<(u64, &Vec<Vec<String>>)> = None;
+    for (track_id, peers) in routes {
+        if let Some((first_track, first_peers)) = first {
+            if *peers != *first_peers {
+                return Err(format!(
+                    "armed tracks {first_track} and {track_id} have different saved JACK capture patch mappings. reconnect them to one patched source set, or use matching mappings."
+                ));
+            }
+        } else {
+            first = Some((*track_id, peers));
+        }
+    }
+    Ok(())
 }
 
 struct PulseCaptureStream {
@@ -916,6 +1276,7 @@ const CAPTURE_FRAME_MASK: u64 = !CAPTURE_STOPPED_BIT;
 const CAPTURE_FAULT_NONE: u32 = 0;
 const CAPTURE_FAULT_OVERFLOW: u32 = 1;
 const CAPTURE_FAULT_DISCONTINUITY: u32 = 2;
+const CAPTURE_FAULT_DEVICE_FAILURE: u32 = 3;
 
 struct CaptureClock {
     live_origin_ns: u64,
@@ -923,6 +1284,9 @@ struct CaptureClock {
     timed_first_offset: AtomicU64,
     timed_finished: AtomicBool,
     origin: std::time::Instant,
+    /// Intentional stream teardown suppresses error callbacks caused by
+    /// closing the backend stream after the take endpoint is latched.
+    teardown: AtomicBool,
     armed_ns: AtomicU64,
     first_capture: AtomicU64,
     first_callback: AtomicU64,
@@ -957,6 +1321,7 @@ impl Default for CaptureClock {
             timed_first_offset: AtomicU64::new(0),
             timed_finished: AtomicBool::new(false),
             origin: Instant::now(),
+            teardown: AtomicBool::new(false),
             armed_ns: AtomicU64::new(u64::MAX),
             first_capture: AtomicU64::new(u64::MAX),
             first_callback: AtomicU64::new(0),
@@ -1050,8 +1415,27 @@ impl CaptureClock {
         }
     }
 
-    fn fault_is_discontinuity(&self) -> bool {
-        self.fault_cause.load(Ordering::Acquire) == CAPTURE_FAULT_DISCONTINUITY
+    fn fault_kind(&self) -> Option<CaptureFaultKind> {
+        if !self.group_fault.load(Ordering::Acquire) {
+            return None;
+        }
+        match self.fault_cause.load(Ordering::Acquire) {
+            CAPTURE_FAULT_OVERFLOW => Some(CaptureFaultKind::Overflow),
+            CAPTURE_FAULT_DISCONTINUITY => Some(CaptureFaultKind::Discontinuity),
+            CAPTURE_FAULT_DEVICE_FAILURE => Some(CaptureFaultKind::DeviceFailure),
+            _ => None,
+        }
+    }
+
+    fn fault_metrics(&self) -> Option<CaptureFaultMetrics> {
+        Some(CaptureFaultMetrics {
+            kind: self.fault_kind()?,
+            captured_frames: self.fault_frame.load(Ordering::Acquire),
+        })
+    }
+
+    fn begin_teardown(&self) {
+        self.teardown.store(true, Ordering::Release);
     }
 
     fn latch_fault(&self, track_id: u64, cause: u32) {
@@ -1093,6 +1477,20 @@ impl CaptureClock {
         if self.committed_frames() > 0 {
             self.latch_fault(0, CAPTURE_FAULT_DISCONTINUITY);
         }
+    }
+
+    /// Device-loss or backend failure callback. Errors after intentional
+    /// stream teardown are ignored; a genuine pre-teardown failure latches
+    /// the committed common prefix independently of UI polling order.
+    fn note_device_failure(&self) {
+        if self.teardown.load(Ordering::Acquire) {
+            return;
+        }
+        // Latch the prefix first: any observer that sees `failed` (or the
+        // device fault kind) must already see the authoritative fault state
+        // even if Stop/finalization races this callback.
+        self.latch_fault(0, CAPTURE_FAULT_DEVICE_FAILURE);
+        self.failed.store(true, Ordering::Release);
     }
 
     /// The native PipeWire writer owns the reader and drains its bounded
@@ -1304,7 +1702,7 @@ fn capture_window(
                 let late = position.max(0) as u64;
                 if late > u64::from(gate.rate) * CAPTURE_STALL_TIMEOUT.as_secs().max(1) {
                     // A missing device interval must not create an arbitrarily large WAV.
-                    clock.failed.store(true, Ordering::Release);
+                    clock.note_device_failure();
                     slice = 0..0;
                 } else {
                     clock.timed_first_offset.store(late, Ordering::Release);
@@ -1602,7 +2000,7 @@ where
             }
         })();
         if let Err(error) = result {
-            clock.failed.store(true, Ordering::Release);
+            clock.note_device_failure();
             let _ = ready.try_send(Err(error));
         }
     }).map_err(|e| format!("start recording clock: {e}"))?;
@@ -1676,7 +2074,7 @@ where
             if error.kind() == cpal::ErrorKind::Xrun {
                 clock.note_xrun();
             } else {
-                clock.failed.store(true, Ordering::Release);
+                clock.note_device_failure();
             }
         },
         None,
@@ -1794,6 +2192,7 @@ struct CaptureSession {
 
 fn abort_capture_session(parts: CaptureSession, path: &Path) {
     parts.clock.request_stop();
+    parts.clock.begin_teardown();
     drop(parts.stream);
     parts.clock.latch_end_after_stream_closed();
     parts.stopped.store(true, Ordering::Release);
@@ -1983,6 +2382,20 @@ impl FanoutCaptureInput {
         wait_capture_ready(&mut self.ready, &self.clock)
     }
 
+    fn restore_jack_route(
+        &self,
+        previous: Option<&daw_engine::driver::JackRoute>,
+    ) -> Result<(), String> {
+        if let Some(previous) = previous {
+            let stream = self
+                .stream
+                .as_ref()
+                .ok_or("the shared input stream is unavailable for JACK route restoration")?;
+            stream.restore_jack_route(Some(previous))?;
+        }
+        Ok(())
+    }
+
     fn prepare_takes(
         self,
         paths: &[PathBuf],
@@ -2014,6 +2427,7 @@ impl FanoutCaptureInput {
                 // Close the shared stream first; then every writer can drain
                 // and exit without publishing a partial take.
                 clock.request_stop();
+                clock.begin_teardown();
                 drop(stream);
                 clock.latch_end_after_stream_closed();
                 stopped.store(true, Ordering::Release);
@@ -2131,6 +2545,8 @@ impl PreparedGroupCapture {
     /// Drop the capture stream, stop every writer and remove unpublished
     /// partials after a failed start.
     fn abort(mut self) {
+        self.clock.request_stop();
+        self.clock.begin_teardown();
         drop(self.stream);
         self.stop.store(true, Ordering::Release);
         for lane in self.lanes.drain(..) {
@@ -2949,6 +3365,38 @@ impl Studio {
                 session_ticket: 0,
             });
         }
+        // Preserve saved JACK peer mappings before retiring the per-track
+        // probes. All armed routes must describe one shared channel mapping;
+        // silently opening fresh default connections is never acceptable.
+        let mut restore_routes: Vec<(u64, daw_engine::driver::JackRoute)> = Vec::new();
+        if source.id.host() == cpal::HostId::Jack {
+            for plan in &plans {
+                if let Some(route) = self
+                    .audio_health
+                    .jack_capture_to_restore
+                    .get(&plan.track_id)
+                    .cloned()
+                {
+                    restore_routes.push((plan.track_id, route));
+                } else if let Some(route) = self
+                    .input_probes
+                    .get(&plan.track_id)
+                    .and_then(|probe| probe.input.as_ref().ok())
+                    .and_then(|input| input.stream.jack_route().cloned())
+                {
+                    restore_routes.push((plan.track_id, route));
+                }
+            }
+            let mappings = restore_routes
+                .iter()
+                .map(|(track_id, route)| (*track_id, route.peer_channels()))
+                .collect::<Vec<_>>();
+            if let Err(error) = validate_shared_jack_routes(&mappings) {
+                self.error = Some(error);
+                return;
+            }
+        }
+        let primary_route = restore_routes.first().map(|(_, route)| route.clone());
         // Retire probes on this clock before opening the one shared stream so
         // an exclusive ALSA/JACK probe cannot contend with the take.
         self.input_probes.retain(|_, probe| probe.source_id != source.id);
@@ -2965,18 +3413,34 @@ impl Studio {
         // Prepare input and every writer before releasing playback, so slow
         // device opening cannot consume the opening attack or start/pause a
         // transport after a failed preflight.
-        let input = FanoutCaptureInput::open(&source, configs, self.sample_rate, self.buffer_frames)
-            .and_then(|mut input| {
-                input.wait_ready()?;
-                Ok(input)
-            });
-        let input = match input {
+        let input = match FanoutCaptureInput::open(
+            &source,
+            configs,
+            self.sample_rate,
+            self.buffer_frames,
+        ) {
             Ok(input) => input,
             Err(error) => {
                 self.error = Some(error);
                 return;
             }
         };
+        if let Err(error) = input.restore_jack_route(primary_route.as_ref()) {
+            self.error = Some(format!(
+                "could not restore the saved JACK capture route for shared recording: {error}"
+            ));
+            return;
+        }
+        let mut input = input;
+        if let Err(error) = input.wait_ready() {
+            self.error = Some(error);
+            return;
+        }
+        for plan in &plans {
+            self.audio_health
+                .jack_capture_to_restore
+                .remove(&plan.track_id);
+        }
         let prepared = match input.prepare_takes(&paths, self.sample_rate) {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -3189,14 +3653,14 @@ impl Studio {
         }
         let input_name = &source.label;
         let track_id = target.unwrap_or(self.next_id);
+        if target.is_none() && self.project.tracks.len() >= MAX_TRACKS {
+            self.error = Some("maximum 48 tracks and groups".into());
+            return;
+        }
         let path = match next_take_path(track_id) {
             Ok(path) => path,
             Err(error) => { self.error = Some(error); return; }
         };
-        if target.is_none() {
-            self.add_audio_track();
-            if self.selected_track != Some(track_id) { return; }
-        }
         if slot.is_none() {
             // Retire competing probes on the same exclusive input before the
             // armed target opens or reuses its stream.
@@ -3247,6 +3711,28 @@ impl Studio {
         });
         match recording {
             Ok(parts) => {
+                let added_track = target.is_none();
+                let added_snapshot = added_track.then(|| AddedTrackRollback {
+                    next_id: self.next_id,
+                    selected_track: self.selected_track,
+                    selected_clip: self.selected_clip,
+                    dirty: self.dirty,
+                    status: self.status.clone(),
+                    track_count: self.project.tracks.len(),
+                });
+                if added_track {
+                    self.add_audio_track();
+                    if self.selected_track != Some(track_id) {
+                        if let Some(snapshot) = &added_snapshot {
+                            self.rollback_added_audio_track(snapshot, track_id);
+                        }
+                        abort_capture_session(parts, &path);
+                        if self.error.is_none() {
+                            self.error = Some("cannot add an audio track for the take".into());
+                        }
+                        return;
+                    }
+                }
                 if let Some(target) = slot {
                     let plan = self.session_record_plan(target);
                     let input = TimedHardwareInput {
@@ -3257,6 +3743,9 @@ impl Studio {
                         gate_offset: std::sync::OnceLock::new(),
                     };
                     if !self.begin_session_take(plan, None, Some(input)) {
+                        if let Some(snapshot) = &added_snapshot {
+                            self.rollback_added_audio_track(snapshot, track_id);
+                        }
                         abort_capture_session(parts, &path);
                         return;
                     }
@@ -3270,6 +3759,9 @@ impl Studio {
                         channels,
                         vec![channels],
                     ) {
+                        if let Some(snapshot) = &added_snapshot {
+                            self.rollback_added_audio_track(snapshot, track_id);
+                        }
                         abort_capture_session(parts, &path);
                         if self.error.is_none() {
                             self.error = Some("cannot start the transport for audio recording".into());
@@ -3280,6 +3772,9 @@ impl Studio {
                     // Capture and its writer are ready before playback is
                     // released, so slow input opening cannot eat the attack.
                     if !self.start_recording_transport() {
+                        if let Some(snapshot) = &added_snapshot {
+                            self.rollback_added_audio_track(snapshot, track_id);
+                        }
                         abort_capture_session(parts, &path);
                         if self.error.is_none() {
                             self.error = Some("cannot start the transport for audio recording".into());
@@ -3572,6 +4067,18 @@ impl Studio {
             .is_some_and(|recording| recording.preview.has_queued())
     }
 
+    /// Explicit user seek/Return advances the transport context separately
+    /// from natural playback movement and cancels any retained queued take.
+    fn note_explicit_transport_change(&mut self) -> bool {
+        self.transport_context_revision = self.transport_context_revision.wrapping_add(1);
+        let mut canceled = false;
+        if let Some(recording) = self.recorder.as_ref() {
+            let mut control = recording.preview.control.lock().unwrap();
+            canceled = control.queued.take().is_some();
+        }
+        canceled
+    }
+
     /// Visible top-bar Record key state. Active capture advertises Stop;
     /// finalizing capture advertises only queueing the next take, and a
     /// retained intent says it is already queued. The same helper drives the
@@ -3716,12 +4223,26 @@ impl Studio {
         let stream = recording.input_stream.take();
         let stop = Arc::clone(&recording.stop);
         let primary = recording.worker.take();
+        let secondary_paths = recording.preview.secondary_paths();
         let secondary = recording.preview.take_secondary_workers();
         let generation = recording.clock.generation;
         let clock = Arc::clone(&recording.clock);
         let preview = Arc::clone(&recording.preview);
-        let (receiver, handle) =
-            spawn_group_finalizer(generation, clock, stream, stop, primary, secondary);
+        let preparation = FinalizerPreparation {
+            sample_rate: self.sample_rate,
+            loader: self.media_loader.worker_clone(),
+            primary_path: recording.path.clone(),
+            secondary_paths,
+        };
+        let (receiver, handle) = spawn_group_finalizer(
+            generation,
+            clock,
+            stream,
+            stop,
+            primary,
+            secondary,
+            preparation,
+        );
         if let Err(error) = preview.begin_finalization(generation, receiver, handle) {
             self.error = Some(format!("could not start take finalization: {error}"));
             self.status = "recording finalization failed".into();
@@ -3770,7 +4291,13 @@ impl Studio {
         let prior_error = self.error.take();
         match recording.preview.wait_finalization() {
             Ok(group) if group.generation == recording.clock.generation => {
-                self.publish_finalized_group(&recording, group.primary, group.secondary, slot);
+                self.media_loader.merge_worker(group.loader);
+                let _ = self.publish_prepared_finalized_group(
+                    &recording,
+                    group.primary,
+                    group.secondary,
+                    slot,
+                );
             }
             Ok(_) => {
                 self.error = Some(
@@ -3805,6 +4332,7 @@ impl Studio {
         recording.clock.request_stop();
         // Drop the capture stream before stopping the workers, guaranteeing
         // no more writes into the queue after the reader drains it.
+        recording.clock.begin_teardown();
         recording.input_stream.take();
         recording.clock.latch_end_after_stream_closed();
         if let Some(tap) = &recording.tap {
@@ -3849,6 +4377,745 @@ impl Studio {
         }
     }
 
+    fn restart_after_publication(&mut self, warning: Option<String>) {
+        if self.playing && self.current_audio_driver().is_some() {
+            self.restart_for_edit();
+        }
+        if let Some(warning) = warning {
+            self.error = Some(match self.error.take() {
+                Some(existing) if existing.contains(&warning) => existing,
+                Some(existing) => format!("{existing} {warning}"),
+                None => warning,
+            });
+        }
+    }
+
+    fn publication_outcome(warning: Option<String>) -> PublicationOutcome {
+        match warning {
+            Some(warning) => PublicationOutcome::warning(warning),
+            None => PublicationOutcome::clean(),
+        }
+    }
+
+    fn publish_prepared_finalized_group(
+        &mut self,
+        recording: &ActiveRecording,
+        primary: FinalizedLaneOutcome,
+        secondary: Vec<FinalizedLaneOutcome>,
+        slot: Option<SessionRecordTarget>,
+    ) -> PublicationOutcome {
+        if secondary.is_empty() {
+            self.publish_prepared_single_take(recording, primary, slot)
+        } else {
+            self.publish_prepared_group_take(recording, primary, secondary)
+        }
+    }
+
+    fn publish_prepared_single_take(
+        &mut self,
+        recording: &ActiveRecording,
+        outcome: FinalizedLaneOutcome,
+        slot: Option<SessionRecordTarget>,
+    ) -> PublicationOutcome {
+        let dropped = recording.dropped.load(Ordering::Relaxed);
+        let fault_metrics = recording.clock.fault_metrics();
+        let tapped = recording.tap.as_deref();
+        let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
+        #[cfg(feature = "native-pipewire")]
+        let native_interrupted = recording
+            .native
+            .as_ref()
+            .is_some_and(|take| take.interrupted.load(Ordering::Acquire));
+        let label = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == recording.track_id)
+            .map_or_else(
+                || format!("track {}", recording.track_id),
+                |track| format!("'{}'", track.name),
+            );
+        match outcome {
+            FinalizedLaneOutcome::Ready {
+                path,
+                frames,
+                prepared,
+            } => {
+                let timing = recording.timing;
+                let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
+                let first_buffer_frames = if first_capture == u64::MAX {
+                    0
+                } else {
+                    ns_to_frames(
+                        first_capture.saturating_sub(recording.armed_ns),
+                        self.sample_rate,
+                    )
+                };
+                let calibrated_start = recording
+                    .calibration
+                    .filter(|_| first_capture != u64::MAX)
+                    .map(|calibration| {
+                        calibration.start(
+                            recording.clock.live_origin_ns.saturating_add(first_capture),
+                        )
+                    });
+                let start_frame = calibrated_start
+                    .map(|frame| frame.max(0) as u64)
+                    .unwrap_or_else(|| {
+                        tapped
+                            .and_then(TrackCaptureStatus::first_frame)
+                            .unwrap_or_else(|| {
+                                timing.map_or_else(
+                                    || {
+                                        aligned_start_frame(
+                                            recording.arm_frame,
+                                            first_buffer_frames,
+                                            recording.output_delay_frames,
+                                        )
+                                    },
+                                    |plan| plan.start,
+                                )
+                            })
+                    });
+                let source_trim =
+                    calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
+                let origin_frame = calibrated_start.unwrap_or_else(|| {
+                    timing.map_or(start_frame as i64, |plan| plan.start as i64)
+                });
+                let fault_position = fault_metrics
+                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin_frame));
+                let mut warnings = Vec::new();
+                if let Some(position) = fault_position {
+                    warnings.push(position.message(
+                        &label,
+                        "kept the contiguous prefix; review the take before using it.",
+                    ));
+                } else if dropped > 0 {
+                    warnings.push(format!(
+                        "recording buffer overran: {dropped} frames were lost. the wav was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
+                    ));
+                }
+                if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
+                    warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                } else if interrupted {
+                    warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                }
+                #[cfg(feature = "native-pipewire")]
+                if native_interrupted {
+                    warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                }
+                if let Some(slot) = slot {
+                    let Some(plan) = timing else {
+                        self.status = format!("wav take saved at {}", path.display());
+                        self.error = Some(
+                            "the slot take has no timing plan. import the saved wav to use it."
+                                .into(),
+                        );
+                        return PublicationOutcome::failed();
+                    };
+                    if start_frame != plan.start {
+                        self.status = format!("wav take saved at {}", path.display());
+                        self.error = Some(
+                            "the track tap missed the slot's start. import the saved wav to use it."
+                                .into(),
+                        );
+                        return PublicationOutcome::failed();
+                    }
+                    let duration = self.session_take_duration(slot, plan, frames);
+                    self.commit_prepared_media(&path, prepared);
+                    let inserted = self.insert_session_recording(
+                        slot,
+                        ClipKind::Audio(AudioClip::new(path.clone())),
+                        duration,
+                    );
+                    if inserted {
+                        self.status = if fault_position.is_some() {
+                            "recorded common-prefix audio into the slot • capture warning".into()
+                        } else {
+                            format!("recorded audio into the slot • {dropped} dropped input frames")
+                        };
+                    } else {
+                        self.status = format!("wav take saved at {}", path.display());
+                    }
+                    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+                    if let Some(message) = &warning {
+                        self.error = Some(if inserted {
+                            message.clone()
+                        } else {
+                            match self.error.take() {
+                                Some(existing) => format!("{existing} {message}"),
+                                None => message.clone(),
+                            }
+                        });
+                    } else if interrupted || dropped > 0 {
+                        self.error = Some(if inserted {
+                            "audio capture was interrupted. review the saved take.".into()
+                        } else {
+                            match self.error.take() {
+                                Some(existing) => format!(
+                                    "{existing} audio capture was interrupted. review the saved take."
+                                ),
+                                None => "audio capture was interrupted. review the saved take."
+                                    .into(),
+                            }
+                        });
+                    }
+                    return if inserted {
+                        Self::publication_outcome(warning)
+                    } else {
+                        PublicationOutcome::failed()
+                    };
+                }
+                if source_trim >= frames {
+                    self.error = Some("the corrected take ends before the project starts".into());
+                    self.status = format!("wav take saved at {}", path.display());
+                    return PublicationOutcome::failed();
+                }
+                if self.clip_count() >= MAX_CLIPS {
+                    self.error = Some(format!(
+                        "arrangement clip limit reached. free a slot and import the saved take at {}",
+                        path.display()
+                    ));
+                    self.status = format!("wav take saved • {dropped} dropped input frames");
+                    return PublicationOutcome::failed();
+                }
+                if !self.arrangement_tracks_unfrozen([recording.track_id]) {
+                    self.status = format!("wav take saved at {}", path.display());
+                    self.error = Some(format!(
+                        "the take track is frozen; unfreeze it and import the saved take at {}",
+                        path.display()
+                    ));
+                    return PublicationOutcome::failed();
+                }
+                if !self
+                    .project
+                    .tracks
+                    .iter()
+                    .any(|track| track.id == recording.track_id)
+                {
+                    self.error = Some(format!(
+                        "the take track was removed; saved take at {}",
+                        path.display()
+                    ));
+                    self.status = format!("wav take saved at {}", path.display());
+                    return PublicationOutcome::failed();
+                }
+                let (start_ticks, ticks, placement_offset_ns) =
+                    self.tap_take_placement(start_frame, frames - source_trim);
+                let id = self.take_next_id();
+                self.begin_recording_history_pass();
+                for route in recording.preview.routes() {
+                    if let Some(track) = self.project.track_mut(route.track_id) {
+                        track.record_input = route.input;
+                        track.record_input_id = route.input_id;
+                        if let Some(channels) = route.channels {
+                            track.record_input_channels = channels;
+                        }
+                    }
+                }
+                self.commit_prepared_media(&path, prepared);
+                if let Some(track) = self.project.track_mut(recording.track_id) {
+                    let mut audio = AudioClip::new(path.clone());
+                    audio.placement_offset_ns = placement_offset_ns;
+                    audio.source_offset_frames = source_trim;
+                    track.clips.push(Clip {
+                        id,
+                        start: MusicalTime::from_ticks(start_ticks),
+                        duration: MusicalTime::from_ticks(ticks),
+                        kind: ClipKind::Audio(audio),
+                        scale_override: None,
+                        envelopes: Vec::new(),
+                        session_capture: None,
+                        take_id: None,
+                        groove: None,
+                        color: None,
+                    });
+                    self.finish_recording_history_pass();
+                    self.selected_track = Some(recording.track_id);
+                    self.selected_clip = Some(id);
+                    self.detail = Detail::Clip;
+                    self.dirty = true;
+                    self.status = if fault_position.is_some() {
+                        format!(
+                            "saved common-prefix wav take ({:.2}s, {} frames) to {} • capture warning",
+                            frames as f64 / self.sample_rate as f64,
+                            frames,
+                            path.display()
+                        )
+                    } else {
+                        format!(
+                            "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
+                            frames as f64 / self.sample_rate as f64,
+                            frames,
+                            path.display(),
+                            dropped
+                        )
+                    };
+                    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+                    self.error = warning.clone();
+                    let padding = recording.clock.timed_first_offset.load(Ordering::Acquire);
+                    if padding > 0 {
+                        self.status
+                            .push_str(&format!(" • {padding} leading frames filled with silence"));
+                    }
+                    if tapped.is_none() {
+                        let first_callback = recording.clock.first_callback.load(Ordering::Relaxed);
+                        eprintln!(
+                            "Rusty recording finished: frames={frames}; dropped={dropped}; rate={}Hz; start_frame={start_frame}; arm_frame={}; first_capture_after_arm_ms={:.2}; first_callback_after_arm_ms={:.2}; predicted_output_delay_ms={:.2}",
+                            self.sample_rate,
+                            recording.arm_frame,
+                            recording.alignment.first_buffer_ms(self.sample_rate),
+                            first_callback.saturating_sub(recording.armed_ns) as f64 / 1_000_000.0,
+                            recording.alignment.output_delay_ms(self.sample_rate),
+                        );
+                    }
+                    self.restart_after_publication(warning.clone());
+                    return Self::publication_outcome(warning);
+                }
+                PublicationOutcome::failed()
+            }
+            FinalizedLaneOutcome::Empty { path } => {
+                let detail = if let Some(metrics) = fault_metrics {
+                    let origin_frame = recording
+                        .timing
+                        .map_or(recording.start_frame as i64, |plan| plan.start as i64);
+                    described_capture_fault(metrics, &label, 0, origin_frame)
+                } else if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
+                    "track capture stopped because plug-in delay compensation changed before the first sample.".into()
+                } else {
+                    "recording had no input samples; nothing was added".into()
+                };
+                let _ = path;
+                self.error = Some(detail);
+                self.status = "empty recording discarded".into();
+                PublicationOutcome::failed()
+            }
+            FinalizedLaneOutcome::WriterFailed {
+                path: _,
+                error,
+                partial_exists,
+            } => {
+                let detail = if partial_exists {
+                    format!("unfinalized audio remains at {}.", partial_path(&recording.path).display())
+                } else {
+                    "no take file was created.".into()
+                };
+                self.error = Some(format!("recording writer failed: {error}. {detail}"));
+                eprintln!(
+                    "Rusty recording writer failed: captured_frames={}; dropped={dropped}; rate={}Hz; {error}",
+                    recording.clock.committed_frames(),
+                    self.sample_rate
+                );
+                self.status = "recording failed; partial take not imported".into();
+                PublicationOutcome::failed()
+            }
+            FinalizedLaneOutcome::PublishFailed {
+                path: _,
+                error,
+                partial_exists: _,
+            } => {
+                self.error = Some(error);
+                self.status = "recording not added to the project".into();
+                PublicationOutcome::failed()
+            }
+            FinalizedLaneOutcome::PrepareFailed { path, error } => {
+                self.status = format!("wav take saved at {}", path.display());
+                self.error = Some(format!("could not prepare the saved take: {error}"));
+                PublicationOutcome::failed()
+            }
+        }
+    }
+
+    fn fail_prepared_group(
+        &mut self,
+        mut problems: Vec<String>,
+        candidates: Vec<PublicationLane>,
+        recovery_notes: Vec<String>,
+        preserved_media: bool,
+        fault_message: Option<String>,
+    ) {
+        let mut notes = Vec::new();
+        for candidate in &candidates {
+            notes.push(format!(
+                "{}: recovery media at {}",
+                candidate.label,
+                candidate.path.display()
+            ));
+        }
+        let preserved = preserved_media || !candidates.is_empty();
+        notes.extend(recovery_notes);
+        if !notes.is_empty() {
+            problems.push(format!("Recovery media: {}", notes.join("; ")));
+        }
+        if let Some(message) = fault_message {
+            problems.push(message);
+        }
+        self.error = Some(problems.join(" "));
+        self.status = if preserved {
+            "recording not added; recovery media preserved".into()
+        } else {
+            "recording not added to the project".into()
+        };
+    }
+
+    fn publish_prepared_group_take(
+        &mut self,
+        recording: &ActiveRecording,
+        primary: FinalizedLaneOutcome,
+        secondary: Vec<FinalizedLaneOutcome>,
+    ) -> PublicationOutcome {
+        let secondary_meta = recording.preview.take_secondary();
+        if secondary_meta.len() != secondary.len() {
+            self.error = Some(
+                "recording finalization lost a track result; saved partials were preserved"
+                    .into(),
+            );
+            self.status = "recording failed; results not imported".into();
+            return PublicationOutcome::failed();
+        }
+        let total = 1 + secondary.len();
+        let timing = recording.timing;
+        let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
+        let first_buffer_frames = if first_capture == u64::MAX {
+            0
+        } else {
+            ns_to_frames(
+                first_capture.saturating_sub(recording.armed_ns),
+                self.sample_rate,
+            )
+        };
+        let fault_metrics = recording.clock.fault_metrics();
+        let fault_track = recording.clock.fault_track.load(Ordering::Acquire);
+        let fault_label = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == fault_track)
+            .map_or_else(
+                || format!("track {fault_track}"),
+                |track| format!("'{}'", track.name),
+            );
+        let mut problems = Vec::new();
+        let mut recovery_notes = Vec::new();
+        let mut preserved_media = false;
+        let mut candidates = Vec::new();
+        let mut bounds: Vec<(String, Option<u64>)> = Vec::with_capacity(total);
+        let mut lane_positions: Vec<(String, Option<CaptureFaultPosition>)> =
+            Vec::with_capacity(total);
+        let mut dropped_total = 0_u64;
+        let primary_meta = (
+            recording.track_id,
+            recording.path.clone(),
+            recording.calibration,
+            recording.output_delay_frames,
+            recording.arm_frame,
+            recording.dropped.load(Ordering::Relaxed),
+        );
+        let mut metas = std::iter::once(primary_meta).chain(secondary_meta.into_iter().map(
+            |lane| {
+                (
+                    lane.track_id,
+                    lane.path,
+                    lane.calibration,
+                    lane.output_delay_frames,
+                    lane.arm_frame,
+                    lane.dropped.load(Ordering::Relaxed),
+                )
+            },
+        ));
+        let mut outcomes = std::iter::once(primary).chain(secondary);
+        for (meta, outcome) in metas.by_ref().zip(outcomes.by_ref()) {
+            let (track_id, meta_path, calibration, output_delay_frames, arm_frame, dropped) = meta;
+            let label = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == track_id)
+                .map_or_else(
+                    || format!("track {track_id}"),
+                    |track| format!("'{}'", track.name),
+                );
+            dropped_total = dropped_total.saturating_add(dropped);
+            match outcome {
+                FinalizedLaneOutcome::Ready {
+                    path,
+                    frames,
+                    prepared,
+                } => {
+                    let calibrated_start = calibration
+                        .filter(|_| first_capture != u64::MAX)
+                        .map(|calibration| {
+                            calibration.start(
+                                recording.clock.live_origin_ns.saturating_add(first_capture),
+                            )
+                        });
+                    let start_frame = calibrated_start
+                        .map(|frame| frame.max(0) as u64)
+                        .unwrap_or_else(|| {
+                            timing.map_or_else(
+                                || {
+                                    aligned_start_frame(
+                                        arm_frame,
+                                        first_buffer_frames,
+                                        output_delay_frames,
+                                    )
+                                },
+                                |plan| plan.start,
+                            )
+                        });
+                    let source_trim =
+                        calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
+                    let origin_frame = calibrated_start.unwrap_or_else(|| {
+                        timing.map_or(start_frame as i64, |plan| plan.start as i64)
+                    });
+                    bounds.push((label.clone(), Some(frames)));
+                    lane_positions.push((
+                        label.clone(),
+                        fault_metrics.map(|metrics| {
+                            CaptureFaultPosition::from_lane(metrics, frames, origin_frame)
+                        }),
+                    ));
+                    if source_trim >= frames {
+                        problems.push(format!(
+                            "{label}: the corrected take ends before the project starts"
+                        ));
+                        recovery_notes.push(format!(
+                            "{label}: recovery media at {}",
+                            path.display()
+                        ));
+                        preserved_media = true;
+                        continue;
+                    }
+                    let _ = &meta_path;
+                    candidates.push(PublicationLane {
+                        label,
+                        track_id,
+                        path,
+                        frames,
+                        start_frame,
+                        source_trim,
+                        dropped,
+                        prepared: Some(prepared),
+                    });
+                }
+                FinalizedLaneOutcome::Empty { path } => {
+                    let _ = path;
+                    bounds.push((label.clone(), Some(0)));
+                    lane_positions.push((label.clone(), None));
+                    problems.push(format!(
+                        "{label}: recording had no input samples; nothing was added"
+                    ));
+                }
+                FinalizedLaneOutcome::WriterFailed {
+                    path,
+                    error,
+                    partial_exists,
+                } => {
+                    bounds.push((label.clone(), None));
+                    lane_positions.push((label.clone(), None));
+                    problems.push(format!("{label}: recording writer failed: {error}"));
+                    let note = if partial_exists {
+                        format!(
+                            "{label}: recording writer failed: {error}; unfinalized audio remains at {}",
+                            partial_path(&path).display()
+                        )
+                    } else {
+                        format!("{label}: recording writer failed: {error}")
+                    };
+                    recovery_notes.push(note);
+                    preserved_media |= partial_exists;
+                }
+                FinalizedLaneOutcome::PublishFailed {
+                    path,
+                    error,
+                    partial_exists,
+                } => {
+                    bounds.push((label.clone(), None));
+                    lane_positions.push((label.clone(), None));
+                    problems.push(format!("{label}: {error}"));
+                    let note = if partial_exists {
+                        format!(
+                            "{label}: {error}; unfinalized recovery audio remains at {}",
+                            partial_path(&path).display()
+                        )
+                    } else {
+                        format!("{label}: {error}")
+                    };
+                    recovery_notes.push(note);
+                    preserved_media |= partial_exists;
+                }
+                FinalizedLaneOutcome::PrepareFailed { path, error } => {
+                    bounds.push((label.clone(), None));
+                    lane_positions.push((label.clone(), None));
+                    problems.push(format!(
+                        "{label}: could not prepare the saved take: {error}; saved at {}",
+                        path.display()
+                    ));
+                    recovery_notes.push(format!(
+                        "{label}: recovery media at {}",
+                        path.display()
+                    ));
+                    preserved_media = true;
+                }
+            }
+        }
+        let group_fault_message = fault_metrics.map(|metrics| {
+            let lane_bounds = bounds
+                .iter()
+                .map(|(label, frames)| match frames {
+                    Some(frames) => format!("{label}={frames} frames"),
+                    None => format!("{label}=failed"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let lane_extents = lane_positions
+                .iter()
+                .map(|(label, position)| match position {
+                    Some(position) => format!("{label}: {}", position.detail()),
+                    None => format!("{label}: project position unavailable"),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let cause = match metrics.kind {
+                CaptureFaultKind::Overflow => format!(
+                    "shared capture overrun stopped the group on {fault_label}; captured frames: {}",
+                    metrics.captured_frames
+                ),
+                CaptureFaultKind::Discontinuity => format!(
+                    "input XRUN/discontinuity stopped the group; captured frames: {}",
+                    metrics.captured_frames
+                ),
+                CaptureFaultKind::DeviceFailure => format!(
+                    "capture device/backend failure stopped the group; captured frames: {}",
+                    metrics.captured_frames
+                ),
+            };
+            format!(
+                "{cause}; lane WAV/project extents: {lane_extents}; common valid prefix bounds: {lane_bounds}. review the takes before using them."
+            )
+        });
+        if problems.is_empty() {
+            if self.clip_count() + total > MAX_CLIPS {
+                let needed = self.clip_count() + total - MAX_CLIPS;
+                problems.push(format!(
+                    "arrangement clip limit reached; free {needed} slot{} before recording",
+                    if needed == 1 { "" } else { "s" }
+                ));
+            }
+            for candidate in &candidates {
+                match self
+                    .project
+                    .tracks
+                    .iter()
+                    .find(|track| track.id == candidate.track_id)
+                {
+                    None => problems.push(format!(
+                        "{}: track was removed; saved take at {}",
+                        candidate.label,
+                        candidate.path.display()
+                    )),
+                    Some(track) if track.frozen.is_some() => problems.push(format!(
+                        "unfreeze {} before adding its take; saved take at {}",
+                        candidate.label,
+                        candidate.path.display()
+                    )),
+                    Some(_) => {}
+                }
+            }
+        }
+        if !problems.is_empty() {
+            self.fail_prepared_group(
+                problems,
+                candidates,
+                recovery_notes,
+                preserved_media,
+                group_fault_message,
+            );
+            return PublicationOutcome::failed();
+        }
+        let added = candidates.len();
+        self.begin_recording_history_pass();
+        for route in recording.preview.routes() {
+            if let Some(track) = self.project.track_mut(route.track_id) {
+                track.record_input = route.input;
+                track.record_input_id = route.input_id;
+                if let Some(channels) = route.channels {
+                    track.record_input_channels = channels;
+                }
+            }
+        }
+        let mut first_clip = None;
+        for lane in &mut candidates {
+            let (start_ticks, ticks, placement_offset_ns) =
+                self.tap_take_placement(lane.start_frame, lane.frames - lane.source_trim);
+            let id = self.take_next_id();
+            if first_clip.is_none() {
+                first_clip = Some((lane.track_id, id));
+            }
+            if let Some(prepared) = lane.prepared.take() {
+                self.commit_prepared_media(&lane.path, prepared);
+            }
+            let mut audio = AudioClip::new(lane.path.clone());
+            audio.placement_offset_ns = placement_offset_ns;
+            audio.source_offset_frames = lane.source_trim;
+            if let Some(track) = self.project.track_mut(lane.track_id) {
+                track.clips.push(Clip {
+                    id,
+                    start: MusicalTime::from_ticks(start_ticks),
+                    duration: MusicalTime::from_ticks(ticks),
+                    kind: ClipKind::Audio(audio),
+                    scale_override: None,
+                    envelopes: Vec::new(),
+                    session_capture: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                });
+            }
+            eprintln!(
+                "Rusty multi-track take finished: track={}; frames={}; dropped={}; rate={}Hz; start_frame={}; generation={}",
+                lane.track_id,
+                lane.frames,
+                lane.dropped,
+                self.sample_rate,
+                lane.start_frame,
+                recording.clock.generation,
+            );
+        }
+        self.finish_recording_history_pass();
+        if let Some((track_id, clip_id)) = first_clip {
+            self.selected_track = Some(track_id);
+            self.selected_clip = Some(clip_id);
+        }
+        self.detail = Detail::Clip;
+        self.dirty = true;
+        let mut warnings = Vec::new();
+        if let Some(message) = group_fault_message {
+            warnings.push(message);
+        }
+        for lane in &candidates {
+            if lane.dropped > 0 {
+                warnings.push(format!(
+                    "{}: recording buffer overran: {} frames were lost; later audio may be shifted earlier on the timeline; review the take before using it.",
+                    lane.label, lane.dropped
+                ));
+            }
+        }
+        if warnings.is_empty() {
+            self.status = format!(
+                "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
+            );
+        } else {
+            self.status = format!(
+                "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
+            );
+        }
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        self.error = warning.clone();
+        self.restart_after_publication(warning.clone());
+        Self::publication_outcome(warning)
+    }
+
     fn publish_finalized_group(
         &mut self,
         recording: &ActiveRecording,
@@ -3870,10 +5137,8 @@ impl Studio {
         slot: Option<SessionRecordTarget>,
     ) {
         let dropped = recording.dropped.load(Ordering::Relaxed);
-        let capture_fault = recording.clock.group_fault.load(Ordering::Acquire);
-        let discontinuity = recording.clock.fault_is_discontinuity();
-        let fault_frame = recording.clock.fault_frame.load(Ordering::Acquire);
-        let end_frame = recording.clock.end_frame.load(Ordering::Acquire);
+        let fault_metrics = recording.clock.fault_metrics();
+        let capture_fault = fault_metrics.is_some();
         let tapped = recording.tap.as_deref();
         let interrupted = tapped.is_some_and(TrackCaptureStatus::interrupted);
         #[cfg(feature = "native-pipewire")]
@@ -3901,6 +5166,11 @@ impl Studio {
                     }, |plan| plan.start)
                 }));
                 let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
+                let origin_frame = calibrated_start.unwrap_or_else(|| {
+                    recording.timing.map_or(start_frame as i64, |plan| plan.start as i64)
+                });
+                let fault_position = fault_metrics
+                    .map(|metrics| CaptureFaultPosition::from_lane(metrics, frames, origin_frame));
                 #[cfg(feature = "native-pipewire")]
                 let native_start = recording.native.as_ref().and_then(|take| take.first_frame());
                 #[cfg(feature = "native-pipewire")]
@@ -3952,12 +5222,11 @@ impl Studio {
                     } else {
                         self.status = format!("wav take saved at {}", path.display());
                     }
-                    if capture_fault {
-                        let warning = if discontinuity {
-                            format!("audio capture was interrupted by an input XRUN/discontinuity at frame {fault_frame}; the contiguous prefix was saved; latched end frame {end_frame}. review the saved take.")
-                        } else {
-                            format!("recording buffer overran at frame {fault_frame}; the contiguous prefix was saved; latched end frame {end_frame}. review the saved take.")
-                        };
+                    if let Some(position) = fault_position {
+                        let warning = position.message(
+                            "the slot",
+                            "the contiguous prefix was saved; review the saved take.",
+                        );
                         self.error = Some(if inserted {
                             warning
                         } else {
@@ -4047,31 +5316,37 @@ impl Studio {
                             "saved wav take ({:.2}s, {} frames) to {} • {} dropped input frames",
                             frames as f64 / self.sample_rate as f64, frames, path.display(), dropped)
                     };
-                    if capture_fault {
-                        let label = self
-                            .project
-                            .tracks
-                            .iter()
-                            .find(|track| track.id == recording.track_id)
-                            .map_or_else(
-                                || format!("track {}", recording.track_id),
-                                |track| format!("'{}'", track.name),
-                            );
-                        self.error = Some(if discontinuity {
-                            format!("recording input stopped after an XRUN/discontinuity at frame {fault_frame} on {label}; kept the contiguous prefix ({frames} frames); latched end frame {end_frame}. review the take before using it.")
-                        } else {
-                            format!("recording buffer overran at frame {fault_frame} on {label}; kept the contiguous prefix ({frames} frames); latched end frame {end_frame}. review the take before using it.")
-                        });
+                    let label = self
+                        .project
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == recording.track_id)
+                        .map_or_else(
+                            || format!("track {}", recording.track_id),
+                            |track| format!("'{}'", track.name),
+                        );
+                    let mut warnings = Vec::new();
+                    if let Some(position) = fault_position {
+                        warnings.push(position.message(
+                            &label,
+                            "kept the contiguous prefix; review the take before using it.",
+                        ));
                     } else if dropped > 0 {
-                        self.error = Some(format!(
+                        warnings.push(format!(
                             "recording buffer overran: {dropped} frames were lost. the wav was preserved, but later audio may be shifted earlier on the timeline; review the take before using it."
                         ));
                     }
                     if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                        self.error = Some("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped because plug-in delay compensation changed. the contiguous portion was saved.".into());
                     } else if interrupted {
-                        self.error = Some("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
+                        warnings.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous portion was saved.".into());
                     }
+                    #[cfg(feature = "native-pipewire")]
+                    if native_interrupted {
+                        warnings.push("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
+                    }
+                    let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+                    self.error = warning.clone();
                     let padding = recording.clock.timed_first_offset.load(Ordering::Acquire);
                     if padding > 0 {
                         self.status.push_str(&format!(" • {padding} leading frames filled with silence"));
@@ -4089,20 +5364,31 @@ impl Studio {
                         alignment.output_delay_ms(self.sample_rate),
                     );
                     }
-                    if self.playing && self.current_audio_driver().is_some() { self.restart_for_edit(); }
-                    #[cfg(feature = "native-pipewire")]
-                    if native_interrupted {
-                        self.error = Some("Native capture was interrupted. Rusty saved the contiguous portion of the take.".into());
-                    }
+                    self.restart_after_publication(warning);
                 }
             }
             Ok(_) => {
                 let _ = fs::remove_file(&partial);
-                self.error = Some(if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
-                    "track capture stopped because plug-in delay compensation changed before the first sample."
+                let detail = if let Some(metrics) = fault_metrics {
+                    let origin_frame = recording
+                        .timing
+                        .map_or(recording.start_frame as i64, |plan| plan.start as i64);
+                    let label = self
+                        .project
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == recording.track_id)
+                        .map_or_else(
+                            || format!("track {}", recording.track_id),
+                            |track| format!("'{}'", track.name),
+                        );
+                    described_capture_fault(metrics, &label, 0, origin_frame)
+                } else if tapped.is_some_and(TrackCaptureStatus::latency_changed) {
+                    "track capture stopped because plug-in delay compensation changed before the first sample.".into()
                 } else {
-                    "recording had no input samples; nothing was added"
-                }.into());
+                    "recording had no input samples; nothing was added".into()
+                };
+                self.error = Some(detail);
                 self.status = "empty recording discarded".into();
             }
             Err(e) => {
@@ -4261,7 +5547,10 @@ impl Studio {
         let mut recovery: Vec<(String, PathBuf, Result<FinalizedRecording, String>)> = Vec::new();
         let mut candidates: Vec<GroupCandidate> = Vec::new();
         let mut bounds: Vec<(String, Option<u64>)> = Vec::with_capacity(total);
+        let mut lane_positions: Vec<(String, Option<CaptureFaultPosition>)> =
+            Vec::with_capacity(total);
         let mut dropped_total = 0_u64;
+        let group_fault_metrics = recording.clock.fault_metrics();
         for lane in lanes {
             let label = self
                 .project
@@ -4294,6 +5583,15 @@ impl Studio {
                             |plan| plan.start,
                         ));
                     let source_trim = calibrated_start.map_or(0, |frame| frame.min(0).unsigned_abs());
+                    let origin_frame = calibrated_start.unwrap_or_else(|| {
+                        timing.map_or(start_frame as i64, |plan| plan.start as i64)
+                    });
+                    lane_positions.push((
+                        label.clone(),
+                        group_fault_metrics.map(|metrics| {
+                            CaptureFaultPosition::from_lane(metrics, frames, origin_frame)
+                        }),
+                    ));
                     if source_trim >= frames {
                         problems.push(format!(
                             "{label}: the corrected take ends before the project starts"
@@ -4315,22 +5613,20 @@ impl Studio {
                 }
                 Ok(_) => {
                     let _ = fs::remove_file(&partial);
+                    lane_positions.push((label.clone(), None));
                     problems.push(format!(
                         "{label}: recording had no input samples; nothing was added"
                     ));
                 }
                 Err(error) => {
+                    lane_positions.push((label.clone(), None));
                     problems.push(format!("{label}: recording writer failed: {error}"));
                     recovery.push((label, lane.path, Err(error)));
                 }
             }
         }
-        let group_fault = recording.clock.group_fault.load(Ordering::Acquire);
-        let group_fault_message = if group_fault {
+        let group_fault_message = group_fault_metrics.map(|metrics| {
             let fault_track = recording.clock.fault_track.load(Ordering::Acquire);
-            let fault_frame = recording.clock.fault_frame.load(Ordering::Acquire);
-            let end_frame = recording.clock.end_frame.load(Ordering::Acquire);
-            let discontinuity = recording.clock.fault_is_discontinuity();
             let fault_label = self
                 .project
                 .tracks
@@ -4348,18 +5644,32 @@ impl Studio {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            Some(if discontinuity {
-                format!(
-                    "input XRUN/discontinuity stopped the group at project frame {fault_frame}; common valid prefix bounds: {lane_bounds}; latched end frame {end_frame}."
-                )
-            } else {
-                format!(
-                    "shared capture overrun stopped the group at project frame {fault_frame} on {fault_label}; common valid prefix bounds: {lane_bounds}; latched end frame {end_frame}."
-                )
-            })
-        } else {
-            None
-        };
+            let lane_extents = lane_positions
+                .iter()
+                .map(|(label, position)| match position {
+                    Some(position) => format!("{label}: {}", position.detail()),
+                    None => format!("{label}: project position unavailable"),
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let cause = match metrics.kind {
+                CaptureFaultKind::Overflow => format!(
+                    "shared capture overrun stopped the group on {fault_label}; captured frames: {}",
+                    metrics.captured_frames
+                ),
+                CaptureFaultKind::Discontinuity => format!(
+                    "input XRUN/discontinuity stopped the group; captured frames: {}",
+                    metrics.captured_frames
+                ),
+                CaptureFaultKind::DeviceFailure => format!(
+                    "capture device/backend failure stopped the group; captured frames: {}",
+                    metrics.captured_frames
+                ),
+            };
+            format!(
+                "{cause}; lane WAV/project extents: {lane_extents}; common valid prefix bounds: {lane_bounds}. review the takes before using them."
+            )
+        });
 
         if problems.is_empty() {
             // Validate the complete destination set and every target before
@@ -4608,7 +5918,8 @@ impl Studio {
                 ));
             }
         }
-        if warnings.is_empty() {
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        if warning.is_none() {
             self.status = format!(
                 "saved {added} wav takes from {total} armed tracks • {dropped_total} dropped input frames"
             );
@@ -4616,11 +5927,9 @@ impl Studio {
             self.status = format!(
                 "saved {added} common-prefix wav takes from {total} armed tracks • capture warning"
             );
-            self.error = Some(warnings.join(" "));
+            self.error = warning.clone();
         }
-        if self.playing && self.current_audio_driver().is_some() {
-            self.restart_for_edit();
-        }
+        self.restart_after_publication(warning);
     }
 
     fn tap_take_placement(&self, start_frame: u64, frames: u64) -> (i64, i64, i64) {
@@ -4662,15 +5971,15 @@ impl Studio {
             let queued = recording.preview.take_queued();
             let generation = recording.clock.generation;
             let prior_error = self.error.take();
-            let published = match completed {
+            let outcome = match completed {
                 Ok(group) if group.generation == generation => {
-                    self.publish_finalized_group(
+                    self.media_loader.merge_worker(group.loader);
+                    self.publish_prepared_finalized_group(
                         &recording,
                         group.primary,
                         group.secondary,
                         slot,
-                    );
-                    true
+                    )
                 }
                 Ok(_) => {
                     self.error = Some(
@@ -4678,14 +5987,14 @@ impl Studio {
                             .into(),
                     );
                     self.status = "recording failed; result ignored".into();
-                    false
+                    PublicationOutcome::failed()
                 }
                 Err(error) => {
                     self.error = Some(format!(
                         "recording finalizer failed: {error}. partial takes may remain on disk."
                     ));
                     self.status = "recording failed; partial takes not imported".into();
-                    false
+                    PublicationOutcome::failed()
                 }
             };
             if let Some(prior) = prior_error {
@@ -4695,8 +6004,8 @@ impl Studio {
                 });
             }
             if let Some(intent) = queued {
-                if !published || self.error.is_some() {
-                    let existing = self.error.take();
+                if !outcome.restart_eligible {
+                    let existing = self.error.take().or(outcome.warning);
                     self.error = Some(match existing {
                         Some(error) => format!("{error} queued recording canceled."),
                         None => "queued recording canceled after the previous take failed.".into(),
@@ -4711,6 +6020,12 @@ impl Studio {
         let Some(recording) = self.recorder.as_ref() else {
             return;
         };
+        if recording.clock.failed.load(Ordering::Acquire)
+            || recording.clock.fault_kind() == Some(CaptureFaultKind::DeviceFailure)
+        {
+            self.stop_after_capture_failure("capture device stopped delivering audio");
+            return;
+        }
         if recording.clock.group_fault.load(Ordering::Acquire) {
             self.finish_recording();
             return;
@@ -4745,10 +6060,6 @@ impl Studio {
                     recording.start_frame = start;
                 }
             }
-            return;
-        }
-        if recording.clock.failed.load(Ordering::Acquire) {
-            self.stop_after_capture_failure("capture device stopped delivering audio");
             return;
         }
         let rate = self.sample_rate;
@@ -4917,6 +6228,7 @@ impl Studio {
             generation,
             cursor_frame: self.playhead_frame,
             was_playing: self.playing,
+            transport_revision: self.transport_context_revision,
             project_name: self.project.name.clone(),
             project_path: self.project_path.clone(),
             targets,
@@ -4938,6 +6250,14 @@ impl Studio {
         }
         if let Some(previous) = self.error.take() {
             self.error = Some(format!("{previous} queued recording canceled."));
+            self.status = "queued recording canceled".into();
+            return;
+        }
+        if self.transport_context_revision != intent.transport_revision {
+            self.error = Some(
+                "queued recording canceled: a later seek or Return changed the transport position."
+                    .into(),
+            );
             self.status = "queued recording canceled".into();
             return;
         }
@@ -5181,16 +6501,31 @@ impl Studio {
                     if !self.arrangement_tracks_unfrozen([track_id]) {
                         return;
                     }
-                    if arm_selected
-                        && !self.project.track_mut(track_id).is_some_and(|track| track.armed)
-                    {
-                        self.toggle_arm(track_id);
+                    let was_armed = self
+                        .project
+                        .tracks
+                        .iter()
+                        .any(|track| track.id == track_id && track.armed);
+                    let rollback = (arm_selected && !was_armed).then(|| {
+                        (track_id, self.dirty, self.status.clone())
+                    });
+                    if let Some((id, _, _)) = rollback {
+                        self.toggle_arm(id);
                     }
                     if self.selected_track != Some(track_id) {
                         self.selected_track = Some(track_id);
                         self.selected_clip = None;
                     }
                     self.start_midi_take();
+                    if self.midi_take.is_none()
+                        && let Some((id, dirty, status)) = rollback
+                    {
+                        if let Some(track) = self.project.track_mut(id) {
+                            track.armed = false;
+                        }
+                        self.dirty = dirty;
+                        self.status = status;
+                    }
                 }
                 RecordDispatch::Audio {
                     targets,
@@ -5199,18 +6534,36 @@ impl Studio {
                     if !self.arrangement_tracks_unfrozen(targets.iter().copied()) {
                         return;
                     }
-                    if arm_selected && let Some(&target_id) = targets.first() {
+                    let rollback = if arm_selected && let Some(&target_id) = targets.first() {
                         let was_armed = self
                             .project
                             .tracks
                             .iter()
                             .any(|track| track.id == target_id && track.armed);
                         if !was_armed {
+                            let snapshot = (
+                                target_id,
+                                self.dirty,
+                                self.status.clone(),
+                            );
                             self.toggle_arm(target_id);
+                            Some(snapshot)
+                        } else {
+                            None
                         }
-                    }
+                    } else {
+                        None
+                    };
                     self.start_recording();
-                    if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
+                    if self.recorder.is_none() {
+                        if let Some((id, dirty, status)) = rollback {
+                            if let Some(track) = self.project.track_mut(id) {
+                                track.armed = false;
+                            }
+                            self.dirty = dirty;
+                            self.status = status;
+                        }
+                    } else if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
                         && !self.project.track_mut(id).is_some_and(|track| track.armed)
                     {
                         self.toggle_arm(id);
@@ -5224,6 +6577,7 @@ impl Studio {
 #[cfg(test)]
 mod recorder_tests {
     use super::*;
+    use daw_engine::driver::JackRoute;
 
     #[test]
     fn track_post_mixer_take_matches_pdc_output_and_reopens_at_the_exact_sample() {
@@ -7541,19 +8895,41 @@ mod recorder_tests {
             frames + 64,
         );
         let (_left, _right, bytes) = fixture_bytes(rate, 1, frames);
+        let padding = 5_u64;
+        let start_frame = 48_000_u64;
+        manual.clock.timed_first_offset.store(padding, Ordering::Release);
         manual.feed_blocks(&bytes, &[128, 129], 0);
         manual.clock.latch_group_fault(2, frames as u64);
-        manual.install(&mut studio);
+        manual.install_at(&mut studio, start_frame, None);
+        studio.recorder.as_mut().unwrap().timing = Some(RecordingPlan {
+            play_from: start_frame,
+            start: start_frame,
+            end: None,
+            count_in: None,
+            loop_pass: None,
+            session_ticket: 0,
+        });
         studio.finish_recording();
         let error = studio.error.clone().expect("group fault must be reported");
+        assert!(error.contains("shared capture overrun stopped the group"), "{error}");
+        assert!(error.contains("captured frames: 512"), "{error}");
+        assert!(error.contains("lane WAV/project extents"), "{error}");
+        assert!(
+            error.contains(
+                "'Rhythm': captured frames: 512; WAV extent: 517 frames; leading padding: 5; project position: frame 48517"
+            ),
+            "{error}"
+        );
         assert!(error.contains("common valid prefix bounds"), "{error}");
-        assert!(error.contains("'Rhythm'=512 frames"), "{error}");
-        assert!(error.contains("'Lead'=512 frames"), "{error}");
-        assert!(error.contains("latched end frame 512"), "{error}");
+        assert!(error.contains("'Rhythm'=517 frames"), "{error}");
+        assert!(error.contains("'Lead'=517 frames"), "{error}");
         assert!(studio.status.contains("common-prefix"), "{}", studio.status);
         for (index, track) in studio.project.tracks.iter().enumerate() {
             assert_eq!(track.clips.len(), 1);
-            assert_eq!(read_mono_bits(&paths[index], rate).len(), frames);
+            assert_eq!(
+                read_mono_bits(&paths[index], rate).len(),
+                frames + padding as usize
+            );
         }
     }
 
@@ -7692,8 +9068,9 @@ mod recorder_tests {
             elapsed >= Duration::from_millis(100),
             "drop returned before the transferred finalizer writer was released: {elapsed:?}"
         );
-        let wav = hound::WavReader::open(partial_path(&path)).unwrap();
+        let wav = hound::WavReader::open(&path).unwrap();
         assert_eq!(wav.duration() as u64, frames as u64);
+        assert!(!partial_path(&path).exists(), "finalizer publishes the prepared file");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7905,7 +9282,6 @@ mod recorder_tests {
         studio.playhead_frame = 1234;
         studio.toggle_recording();
         assert!(studio.recorder.is_some(), "{:?}", studio.error);
-        assert_eq!(studio.recorder.as_ref().unwrap().start_frame, 1234);
         let mut sink = take_fake_fanout_sink();
         let (_, _, bytes) = fixture_bytes(rate, 1, frames);
         pulseaudio::RecordSink::write(&mut sink, &bytes);
@@ -9101,10 +10477,9 @@ mod recorder_tests {
         clock.latch_group_fault(1, 64);
         studio.finish_recording();
         let error = studio.error.clone().expect("single capture fault must be reported");
-        assert!(error.contains("recording buffer overran at frame 64"), "{error}");
-        assert!(error.contains("'Rhythm'"), "{error}");
-        assert!(error.contains("kept the contiguous prefix (64 frames)"), "{error}");
-        assert!(error.contains("latched end frame 64"), "{error}");
+        assert!(error.contains("recording buffer overran on 'Rhythm'"), "{error}");
+        assert!(error.contains("captured frames: 64; WAV extent: 64 frames; leading padding: 0; project position: frame 64"), "{error}");
+        assert!(error.contains("kept the contiguous prefix"), "{error}");
         assert!(studio.status.contains("common-prefix"), "{}", studio.status);
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
         assert_eq!(studio.history.undo_len(), 1);
@@ -9227,7 +10602,7 @@ mod recorder_tests {
         assert_eq!(clock.xruns.load(Ordering::Relaxed), 2);
         assert!(clock.group_fault.load(Ordering::Acquire));
         assert!(clock.is_stopped());
-        assert!(clock.fault_is_discontinuity());
+        assert_eq!(clock.fault_kind(), Some(CaptureFaultKind::Discontinuity));
         assert_eq!(clock.fault_frame.load(Ordering::Acquire), 2);
         assert_eq!(clock.end_frame.load(Ordering::Acquire), 2);
         // Successful callback recovery delivers later input; it is ignored
@@ -9256,7 +10631,7 @@ mod recorder_tests {
         pulseaudio::RecordSink::write(&mut sink, &bytes);
         assert_eq!(clock.committed_frames(), frames as u64);
         clock.note_xrun();
-        assert!(clock.fault_is_discontinuity());
+        assert_eq!(clock.fault_kind(), Some(CaptureFaultKind::Discontinuity));
         assert_eq!(clock.fault_frame.load(Ordering::Acquire), frames as u64);
         assert_eq!(clock.end_frame.load(Ordering::Acquire), frames as u64);
         // The recovered callback produces PCM after the discontinuity. It
@@ -9280,9 +10655,11 @@ mod recorder_tests {
         }
         let error = studio.error.clone().expect("group XRUN must be reported");
         assert!(
-            error.contains("input XRUN/discontinuity stopped the group at project frame 128"),
+            error.contains("input XRUN/discontinuity stopped the group; captured frames: 128"),
             "{error}"
         );
+        assert!(error.contains("WAV extent: 128 frames"), "{error}");
+        assert!(error.contains("leading padding: 0; project position: frame "), "{error}");
         assert!(error.contains("queued recording canceled"), "{error}");
         assert!(!error.contains("recording buffer overran"), "{error}");
         assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
@@ -9418,7 +10795,8 @@ mod recorder_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         let error = studio.error.clone().expect("overflow and queued cancel must be reported");
-        assert!(error.contains("recording buffer overran at frame 2"), "{error}");
+        assert!(error.contains("recording buffer overran on 'Rhythm'"), "{error}");
+        assert!(error.contains("captured frames: 2; WAV extent: 2 frames; leading padding: 0; project position: frame 2"), "{error}");
         assert!(error.contains("queued recording canceled"), "{error}");
         assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
         assert_eq!(studio.history.undo_len(), 1);
@@ -9571,8 +10949,8 @@ mod recorder_tests {
         studio.session_record_target = Some(slot);
         studio.finish_recording();
         let error = studio.error.clone().expect("session overflow warning missing");
-        assert!(error.contains("recording buffer overran at frame 256"), "{error}");
-        assert!(error.contains("latched end frame 256"), "{error}");
+        assert!(error.contains("recording buffer overran on the slot"), "{error}");
+        assert!(error.contains("captured frames: 256; WAV extent: 256 frames; leading padding: 0; project position: frame 256"), "{error}");
         assert!(!error.contains("XRUN"), "{error}");
         assert!(studio.status.contains("common-prefix audio into the slot"), "{}", studio.status);
         assert!(!studio.status.contains("0 dropped input frames"), "{}", studio.status);
@@ -9670,8 +11048,8 @@ mod recorder_tests {
         });
         studio.finish_recording();
         let error = studio.error.clone().expect("loop overflow warning missing");
-        assert!(error.contains("recording buffer overran at frame 128"), "{error}");
-        assert!(error.contains("latched end frame 128"), "{error}");
+        assert!(error.contains("recording buffer overran on the loop take"), "{error}");
+        assert!(error.contains("captured frames: 128; WAV extent: 128 frames; leading padding: 0; project position: frame 128"), "{error}");
         assert!(!error.contains("XRUN"), "{error}");
         assert!(
             studio.status.contains("common-prefix loop take"),
@@ -9945,6 +11323,612 @@ mod recorder_tests {
         assert!(clock.is_stopped());
         clock.finish_native_drain();
         assert_eq!(clock.end_frame.load(Ordering::Acquire), 5);
+    }
+
+
+    struct PublicationGateGuard {
+        previous: Option<(PathBuf, PublicationTestGate)>,
+        gate: PublicationTestGate,
+    }
+
+    impl PublicationGateGuard {
+        fn new(path: &Path) -> (Self, PublicationTestGate) {
+            let gate: PublicationTestGate =
+                Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            let previous = TEST_PUBLICATION_GATE
+                .lock()
+                .unwrap()
+                .replace((path.to_path_buf(), Arc::clone(&gate)));
+            (
+                Self {
+                    previous,
+                    gate: Arc::clone(&gate),
+                },
+                gate,
+            )
+        }
+
+        fn release(&self) {
+            let (lock, cvar) = &*self.gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    impl Drop for PublicationGateGuard {
+        fn drop(&mut self) {
+            self.release();
+            *TEST_PUBLICATION_GATE.lock().unwrap() = self.previous.take();
+        }
+    }
+
+    fn install_private_alsa_driver(studio: &mut Studio) {
+        studio.backend = Backend::Alsa;
+        studio.settings.alsa_output = None;
+        studio.hardware_outputs.device = None;
+        studio.audio_health.pinned_output = None;
+        let graph = studio.compiled_graph().expect("compiled private graph");
+        let config = studio.driver_config();
+        let driver = studio
+            .open_playback_route(graph, &config)
+            .expect("private null ALSA output");
+        studio.driver = Some(driver);
+    }
+
+    #[test]
+    fn device_failure_before_stop_reports_interruption_and_ignores_teardown_errors() {
+        let teardown_clock = CaptureClock::default();
+        assert!(teardown_clock.commit_frame());
+        teardown_clock.request_stop();
+        teardown_clock.begin_teardown();
+        teardown_clock.note_device_failure();
+        assert!(!teardown_clock.failed.load(Ordering::Acquire));
+        assert_eq!(teardown_clock.fault_kind(), None);
+        assert_eq!(teardown_clock.end_frame.load(Ordering::Acquire), 1);
+
+        let rate = 48_000_u32;
+        let frames = 128_usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "device-fail-stop");
+        let fanout = FakeFanoutGuard::enable();
+        studio.playing = true;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let mut sink = take_fake_fanout_sink();
+        let (left, right, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        assert_eq!(clock.committed_frames(), frames as u64);
+        // Backend reports device loss before the next active-recording poll.
+        clock.note_device_failure();
+        assert_eq!(clock.fault_kind(), Some(CaptureFaultKind::DeviceFailure));
+        assert_eq!(clock.fault_frame.load(Ordering::Acquire), frames as u64);
+        assert_eq!(clock.end_frame.load(Ordering::Acquire), frames as u64);
+        // A recovered callback cannot append past the latched prefix.
+        pulseaudio::RecordSink::write(&mut sink, &constant_stereo_bytes(frames, 0.5, -0.5));
+        assert_eq!(clock.committed_frames(), frames as u64);
+        drop(sink);
+        // Stop reaches the UI before an active poll observes `failed`.
+        studio.stop_playback();
+        assert!(studio.recorder_is_finalizing());
+        assert!(!studio.playing);
+        studio.toggle_recording();
+        assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "device failure finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = studio.error.clone().expect("device failure must be reported");
+        assert!(
+            error.contains("capture device/backend failure stopped the group; captured frames: 128"),
+            "{error}"
+        );
+        assert!(error.contains("queued recording canceled"), "{error}");
+        assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
+        assert_eq!(studio.history.undo_len(), 1);
+        for (index, track) in studio.project.tracks.iter().enumerate() {
+            assert_eq!(track.clips.len(), 1);
+            let ClipKind::Audio(audio) = &track.clips[0].kind else {
+                panic!("audio")
+            };
+            let bits = read_mono_bits(&audio.source, rate);
+            assert_eq!(bits.len(), frames);
+            let expected = if index == 0 { &left } else { &right };
+            assert_eq!(bits[0], expected[0].to_bits());
+            assert_eq!(bits[frames - 1], expected[frames - 1].to_bits());
+        }
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn queued_playing_restart_does_not_override_later_explicit_seek() {
+        let rate = 48_000_u32;
+        let frames = 1024_usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "queued-seek");
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        install_private_alsa_driver(&mut studio);
+        studio.playing = true;
+        studio.playhead_frame = 1234;
+        studio
+            .driver
+            .as_ref()
+            .unwrap()
+            .telemetry()
+            .project_frame
+            .store(1234, Ordering::Relaxed);
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        let first = studio
+            .recorder
+            .as_ref()
+            .unwrap()
+            .preview
+            .control
+            .lock()
+            .unwrap()
+            .queued
+            .clone()
+            .expect("queued intent");
+        assert_eq!(first.cursor_frame, 1234);
+        assert!(first.was_playing);
+        let revision = studio.transport_context_revision;
+        // Explicit user seek while the playing take drains cancels the queued
+        // intent instead of letting publication restore the old cursor.
+        studio.seek_to_frame(2468);
+        assert_eq!(
+            studio.transport_context_revision,
+            revision.wrapping_add(1)
+        );
+        assert_eq!(studio.playhead_frame, 2468);
+        assert_eq!(studio.pending_arrangement_seek, Some(2468));
+        assert!(
+            !studio.recorder.as_ref().unwrap().preview.has_queued(),
+            "explicit seek must cancel the queued recording intent"
+        );
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        // A new Record press after the seek queues a fresh intent at the new
+        // transport context and must start there.
+        studio.toggle_recording();
+        let second = studio
+            .recorder
+            .as_ref()
+            .unwrap()
+            .preview
+            .control
+            .lock()
+            .unwrap()
+            .queued
+            .clone()
+            .expect("replacement queued intent");
+        assert_eq!(second.cursor_frame, 2468);
+        assert!(second.was_playing);
+        assert_eq!(second.transport_revision, studio.transport_context_revision);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(studio.recorder.is_some() && !studio.recorder_is_finalizing()) {
+            studio.poll_recording_input();
+            assert!(
+                Instant::now() < deadline,
+                "queued seek restart timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            if studio.recorder.is_none() && studio.error.is_some() {
+                panic!("queued seek restart failed: {:?}", studio.error);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.playing);
+        assert_eq!(studio.error, None);
+        assert_eq!(studio.playhead_frame, 2468);
+        assert_eq!(studio.recorder.as_ref().unwrap().start_frame, 2468);
+        assert_eq!(
+            studio.project.tracks.iter().map(|track| track.clips.len()).sum::<usize>(),
+            2
+        );
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn return_cancels_queued_playing_intent_immediately() {
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "queued-return");
+        studio.project.tracks[1].armed = false;
+        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let path = next_take_path(1).unwrap();
+        let _clock = install_blocked_active_take(&mut studio, &path, rate, 64, Arc::clone(&gate), None);
+        studio.playing = true;
+        studio.playhead_frame = 1234;
+        studio.error = None;
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
+        assert_eq!(studio.return_to_start_action(), Some("refresh"));
+        assert_eq!(studio.playhead_frame, 0);
+        assert!(
+            !studio.recorder.as_ref().unwrap().preview.has_queued(),
+            "Return must cancel the queued playing intent immediately"
+        );
+        assert!(studio.recorder_is_finalizing());
+        release_blocked_gate(&gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "return finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        assert_eq!(studio.project.tracks[1].clips.len(), 0);
+    }
+
+    #[test]
+    fn async_publication_prep_is_off_ui_thread_and_keeps_ui_responsive() {
+        let rate = 48_000_u32;
+        let frames = 256_usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "publication-gate");
+        let fanout = FakeFanoutGuard::enable();
+        studio.playing = true;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let path = studio.recorder.as_ref().unwrap().path.clone();
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        let (gate, _state) = PublicationGateGuard::new(&path);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        std::thread::sleep(Duration::from_millis(40));
+        let started = Instant::now();
+        studio.poll_recording_input();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "publication preparation blocked the UI thread: {elapsed:?}"
+        );
+        assert!(
+            studio.recorder_is_finalizing(),
+            "file verification/publication must remain in the worker"
+        );
+        assert!(studio.project.tracks.iter().all(|track| track.clips.is_empty()));
+        assert!(!path.exists(), "worker gate prevented final-path publication");
+        assert!(partial_path(&path).exists(), "partial remains while publication waits");
+        assert!(!studio.media.contains_key(&path));
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "gated publication timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(path.exists());
+        assert!(!partial_path(&path).exists());
+        assert!(studio.media.contains_key(&path));
+        for track in &studio.project.tracks {
+            assert_eq!(track.clips.len(), 1);
+        }
+        assert_eq!(studio.history.undo_len(), 1);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn async_publication_cache_lock_contention_does_not_block_ui() {
+        let rate = 48_000_u32;
+        let frames = 512_usize;
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "publication-cache");
+        let cache = dir.dir.join("media-cache");
+        studio.media_loader = MediaLoader::new(cache.clone(), true);
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        studio.playing = false;
+        studio.playhead_frame = 0;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "first cache publication timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let locks: Vec<PathBuf> = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("lock"))
+                    .then_some(path)
+            })
+            .collect();
+        assert!(!locks.is_empty(), "first take must create cache lock files");
+        let held: Vec<fs::File> = locks
+            .iter()
+            .map(|path| {
+                let file = fs::File::open(path).unwrap();
+                file.lock().unwrap();
+                file
+            })
+            .collect();
+        // Same fixture content and format on the second pass contends on the
+        // same cache lock path as the first pass.
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        studio.poll_recording_input();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "cache lock contention blocked the UI thread: {elapsed:?}"
+        );
+        assert!(
+            studio.recorder_is_finalizing(),
+            "worker must remain blocked on the contended cache lock"
+        );
+        assert_eq!(
+            studio.project.tracks.iter().map(|track| track.clips.len()).sum::<usize>(),
+            2,
+            "second pass must not be committed while its cache lock is held"
+        );
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "contended cache publication timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        for track in &studio.project.tracks {
+            assert_eq!(track.clips.len(), 2);
+        }
+        assert_eq!(studio.history.undo_len(), 2);
+        drop(studio);
+        drop(fanout);
+        drop(dir);
+    }
+
+    #[test]
+    fn shared_jack_capture_rejects_incompatible_saved_routes_and_restores_compatible_ones() {
+        let rate = 48_000_u32;
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+            label: "JACK capture (stereo)".into(),
+            channels: 2,
+        };
+        let setup = |tag: &str| {
+            let (mut studio, dir, _devices) = two_armed_audio_studio(rate, tag);
+            for track in &mut studio.project.tracks {
+                track.record_input_id = Some(source.saved_id().into_owned());
+                track.record_input = Some(source.label.clone());
+                track.armed = true;
+            }
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone()])));
+            (studio, dir)
+        };
+        let (mut studio, _dir) = setup("jack-shared-conflict");
+        let left = JackRoute::from_channel_peers(&[
+            vec!["system:capture_1".into()],
+            vec!["system:capture_2".into()],
+        ]);
+        let right = JackRoute::from_channel_peers(&[
+            vec!["system:capture_2".into()],
+            vec!["system:capture_1".into()],
+        ]);
+        studio.audio_health.jack_capture_to_restore.insert(1, left.clone());
+        studio.audio_health.jack_capture_to_restore.insert(2, right);
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        let before = studio.project.clone();
+        studio.playing = false;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none());
+        let error = studio.error.clone().expect("incompatible JACK routes must be rejected");
+        assert!(error.contains("different saved JACK capture patch mappings"), "{error}");
+        assert!(fanout.events().is_empty(), "rejected before opening shared stream: {:?}", fanout.events());
+        assert_eq!(studio.project, before);
+        assert!(studio.audio_health.jack_capture_to_restore.contains_key(&1));
+        assert!(studio.audio_health.jack_capture_to_restore.contains_key(&2));
+        drop(studio);
+        drop(fanout);
+
+        let (mut studio, _dir) = setup("jack-shared-compatible");
+        let compatible = JackRoute::from_channel_peers(&[
+            vec!["system:capture_1".into()],
+            vec!["system:capture_2".into()],
+        ]);
+        studio.audio_health.jack_capture_to_restore.insert(1, compatible.clone());
+        studio.audio_health.jack_capture_to_restore.insert(2, compatible);
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        studio.playing = false;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        assert!(studio.error.is_none());
+        assert!(
+            studio.audio_health.jack_capture_to_restore.is_empty(),
+            "compatible saved routes are consumed after shared stream restoration"
+        );
+        assert!(fanout.events().contains(&"open"));
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn capture_warning_survives_fallback_restart_and_vetoes_queued_restart() {
+        let rate = 48_000_u32;
+        let frames = 128_usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "warning-restart");
+        let fanout = FakeFanoutGuard::enable();
+        install_private_alsa_driver(&mut studio);
+        studio.playing = true;
+        studio.playhead_frame = 1234;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        clock.note_xrun();
+        studio.poll_recording_input();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
+        // Force the post-publication edit path to fall back to a full playback
+        // restart, whose successful apply_error clears self.error.
+        studio.playback_view = View::Session;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(
+                Instant::now() < deadline,
+                "queued take restarted despite capture warning: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = studio.error.clone().expect("capture warning must survive restart");
+        assert!(error.contains("input XRUN/discontinuity stopped the group"), "{error}");
+        assert!(error.contains("queued recording canceled"), "{error}");
+        assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
+        assert!(studio.playing, "fallback playback restart should succeed");
+        assert!(studio.driver.is_some(), "fallback restart should install output");
+        for track in &studio.project.tracks {
+            assert_eq!(track.clips.len(), 1);
+        }
+        assert_eq!(studio.history.undo_len(), 1);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn failed_no_arm_record_start_leaves_project_dirty_and_history_unchanged() {
+        let rate = 48_000_u32;
+        for case in ["selected_audio", "new_audio", "selected_midi"] {
+            let mut studio = Studio::with_sample_rate(rate);
+            studio.project = Project::new("No arm preflight", Tempo::from_bpm(120.0).unwrap());
+            studio.project.metronome_enabled = false;
+            studio.view = View::Arrangement;
+            studio.playback_view = View::Arrangement;
+            studio.next_id = 100;
+            studio.settings.preferred_sample_rate = Some(rate);
+            studio.project.tracks = match case {
+                "selected_audio" => vec![Track::new(1, "Audio 1", TrackKind::Audio)],
+                "new_audio" => Vec::new(),
+                _ => vec![Track::new(1, "Keys", TrackKind::Midi)],
+            };
+            studio.selected_track = (case != "new_audio").then_some(1);
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.capture_devices = Some((
+                Instant::now(),
+                Err("simulated input discovery failure".into()),
+            ));
+            studio.playing = true;
+            let before = studio.project.clone();
+            let dirty = studio.dirty;
+            let next_id = studio.next_id;
+            let selected = studio.selected_track;
+            let status = studio.status.clone();
+            studio.error = None;
+            studio.toggle_recording();
+            assert!(studio.recorder.is_none(), "{case}");
+            assert!(studio.midi_take.is_none(), "{case}");
+            assert_eq!(studio.project, before, "{case}: project mutated on failed start");
+            assert_eq!(studio.dirty, dirty, "{case}: dirty state mutated on failed start");
+            assert_eq!(studio.next_id, next_id, "{case}: next_id mutated on failed start");
+            assert_eq!(studio.selected_track, selected, "{case}: selection mutated on failed start");
+            assert_eq!(studio.status, status, "{case}: status mutated on failed start");
+            assert!(
+                studio.project.tracks.iter().all(|track| !track.armed),
+                "{case}: shortcut arm survived failed preflight"
+            );
+            assert_eq!(studio.history.undo_len(), 0, "{case}: History mutated on failed start");
+            let error = studio.error.clone().expect("failed record start must report an error");
+            match case {
+                "selected_midi" => assert!(
+                    error.contains("midi port") || error.contains("keyboard"),
+                    "{case}: {error}"
+                ),
+                _ => assert!(error.contains("simulated input discovery failure"), "{case}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn capture_fault_reports_captured_wav_and_absolute_project_positions_with_padding() {
+        let rate = 48_000_u32;
+        let frames = 256_usize;
+        let padding = 7_u64;
+        let start_frame = 96_000_u64;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "fault-position");
+        studio.project.tracks[1].armed = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        let path = next_take_path(1).unwrap();
+        let mut manual = ManualCapture::new(
+            std::slice::from_ref(&path),
+            &[(1, InputChannelMap::Mono(0))],
+            2,
+            rate,
+            frames + 64,
+        );
+        manual.clock.timed_first_offset.store(padding, Ordering::Release);
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        manual.feed_blocks(&bytes, &[128, 129], 0);
+        manual.clock.latch_group_fault(1, frames as u64);
+        manual.install_at(&mut studio, start_frame, None);
+        let plan = RecordingPlan {
+            play_from: start_frame,
+            start: start_frame,
+            end: None,
+            count_in: None,
+            loop_pass: None,
+            session_ticket: 0,
+        };
+        studio.recorder.as_mut().unwrap().timing = Some(plan);
+        studio.finish_recording();
+        let error = studio.error.clone().expect("capture fault must be reported");
+        assert!(error.contains("recording buffer overran on 'Rhythm'"), "{error}");
+        assert!(error.contains("captured frames: 256"), "{error}");
+        assert!(error.contains("WAV extent: 263 frames"), "{error}");
+        assert!(error.contains("leading padding: 7"), "{error}");
+        assert!(
+            error.contains(&format!(
+                "project position: frame {}",
+                start_frame + padding + frames as u64
+            )),
+            "{error}"
+        );
+        assert!(
+            studio.status.contains("7 leading frames filled with silence"),
+            "{}",
+            studio.status
+        );
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        assert_eq!(read_mono_bits(&path, rate).len(), frames + padding as usize);
+        drop(studio);
     }
 
 }
