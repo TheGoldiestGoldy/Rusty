@@ -1,0 +1,704 @@
+{
+  "plan_id": "rusty-launch-queue",
+  "source_sha256": "aa85a9f7cf4851dde8f823c19514beb30df6dca77fc1a77cc92e2462918412a8",
+  "groups": [
+    [
+      "First session",
+      [
+        {
+          "id": "01",
+          "desc": "Record independent takes and restart cleanly"
+        },
+        {
+          "id": "02",
+          "desc": "Assign inputs and survive device loss"
+        },
+        {
+          "id": "03",
+          "desc": "Explain real latency and apply buffers safely"
+        },
+        {
+          "id": "04",
+          "desc": "Close the direct ALSA listening gap"
+        },
+        {
+          "id": "05",
+          "desc": "Verify the installed editable chain prerequisite"
+        },
+        {
+          "id": "06",
+          "desc": "Close delayed sample import and selection gaps"
+        },
+        {
+          "id": "07",
+          "desc": "Edit selected notes and zoom pitch rows"
+        },
+        {
+          "id": "08",
+          "desc": "Reproduce mixed CLAP and LV2 export"
+        }
+      ]
+    ],
+    [
+      "Daily use",
+      [
+        {
+          "id": "09",
+          "desc": "Verify transport on the paired build"
+        },
+        {
+          "id": "10",
+          "desc": "Finish worker capacity and expression qualification"
+        },
+        {
+          "id": "11",
+          "desc": "Verify plug-in lifecycle under load"
+        },
+        {
+          "id": "12",
+          "desc": "Keep plug-in parameter searches local"
+        },
+        {
+          "id": "13",
+          "desc": "Fix only outstanding drum step gestures"
+        },
+        {
+          "id": "14",
+          "desc": "Make wheel controls and BPM consistent"
+        },
+        {
+          "id": "15",
+          "desc": "Check 96 kHz compensation transitions"
+        },
+        {
+          "id": "16",
+          "desc": "Check modulation across tempo and meter changes"
+        },
+        {
+          "id": "17",
+          "desc": "Recover supported existing SFZ patches"
+        },
+        {
+          "id": "18",
+          "desc": "Verify recorded patches and factory previews"
+        },
+        {
+          "id": "19",
+          "desc": "Close only unmatched desktop and hardening cases"
+        }
+      ]
+    ],
+    [
+      "Release",
+      [
+        {
+          "id": "20",
+          "desc": "Complete keyboard and screen-reader access"
+        },
+        {
+          "id": "21",
+          "desc": "Clear source and sound rights once"
+        },
+        {
+          "id": "22",
+          "desc": "Measure and repair proven performance regressions"
+        },
+        {
+          "id": "23",
+          "desc": "Build one paired Linux staging tree"
+        },
+        {
+          "id": "24",
+          "desc": "Qualify the Flatpak sandbox"
+        },
+        {
+          "id": "25",
+          "desc": "Qualify Debian RPM and Arch recipes"
+        },
+        {
+          "id": "26",
+          "desc": "Prove safe updates and rollback"
+        },
+        {
+          "id": "27",
+          "desc": "Refresh shortcuts manual and demo evidence"
+        },
+        {
+          "id": "28",
+          "desc": "Finish the optional desktop tour"
+        },
+        {
+          "id": "29",
+          "desc": "Update the architecture explainer by difference"
+        },
+        {
+          "id": "30",
+          "desc": "Run the reliability matrix on one candidate"
+        },
+        {
+          "id": "31",
+          "desc": "Run the musical acceptance on both machines"
+        },
+        {
+          "id": "32",
+          "desc": "Verify final packages and reproducibility"
+        },
+        {
+          "id": "33",
+          "desc": "Validate site and launch assets against the build"
+        },
+        {
+          "id": "34",
+          "desc": "Issue the candidate release decision"
+        },
+        {
+          "id": "35",
+          "desc": "Cut the specifically approved release"
+        }
+      ]
+    ],
+    [
+      "Composition and guidance",
+      [
+        {
+          "id": "36",
+          "desc": "Build one chord library and insertion path"
+        },
+        {
+          "id": "37",
+          "desc": "Recognize chords and follow the effective scale"
+        },
+        {
+          "id": "38",
+          "desc": "Suggest and audition the next chord"
+        },
+        {
+          "id": "39",
+          "desc": "Guide a private mastering pass"
+        }
+      ]
+    ],
+    [
+      "Usability run",
+      [
+        {
+          "id": "40",
+          "desc": "Compare named mixer snapshots"
+        },
+        {
+          "id": "41",
+          "desc": "Program conditional notes and ratchets"
+        },
+        {
+          "id": "42",
+          "desc": "Recover the last minute of master audio"
+        },
+        {
+          "id": "43",
+          "desc": "Find similar sounds and exact duplicates"
+        },
+        {
+          "id": "44",
+          "desc": "Audition ranked replacements in context"
+        },
+        {
+          "id": "45",
+          "desc": "Extract a groove from a recording"
+        },
+        {
+          "id": "46",
+          "desc": "Render a playable SFZ instrument"
+        },
+        {
+          "id": "47",
+          "desc": "Switch between named track versions"
+        },
+        {
+          "id": "48",
+          "desc": "Follow a drifting performance tempo"
+        },
+        {
+          "id": "49",
+          "desc": "Convert a single melody to MIDI"
+        },
+        {
+          "id": "50",
+          "desc": "Edit an Arrangement chord lane"
+        },
+        {
+          "id": "51",
+          "desc": "Preview repeatable MIDI variations"
+        },
+        {
+          "id": "52",
+          "desc": "Bring selected tracks into another project"
+        },
+        {
+          "id": "53",
+          "desc": "Import DAWproject tracks"
+        },
+        {
+          "id": "54",
+          "desc": "Import LMMS patterns"
+        },
+        {
+          "id": "55",
+          "desc": "Import Ableton Arrangement clips"
+        },
+        {
+          "id": "56",
+          "desc": "Import FL Studio note patterns"
+        },
+        {
+          "id": "57",
+          "desc": "Import GarageBand audio regions"
+        },
+        {
+          "id": "58",
+          "desc": "Align a doubled vocal to its guide"
+        }
+      ]
+    ],
+    [
+      "Mix and master",
+      [
+        {
+          "id": "59",
+          "desc": "Bind existing services"
+        },
+        {
+          "id": "60",
+          "desc": "Capture and measure"
+        },
+        {
+          "id": "61",
+          "desc": "Audition and commit"
+        },
+        {
+          "id": "62",
+          "desc": "Verify delivery"
+        },
+        {
+          "id": "63",
+          "desc": "Finish"
+        },
+        {
+          "id": "64",
+          "desc": "Set trim"
+        },
+        {
+          "id": "65",
+          "desc": "Ride a phrase"
+        },
+        {
+          "id": "66",
+          "desc": "Make room"
+        },
+        {
+          "id": "67",
+          "desc": "Find costly peaks"
+        },
+        {
+          "id": "68",
+          "desc": "Check translation"
+        },
+        {
+          "id": "69",
+          "desc": "Rough balance"
+        },
+        {
+          "id": "70",
+          "desc": "Use this balance"
+        },
+        {
+          "id": "71",
+          "desc": "Check a reference"
+        },
+        {
+          "id": "72",
+          "desc": "Separate kick and bass"
+        },
+        {
+          "id": "73",
+          "desc": "Clear a return"
+        },
+        {
+          "id": "74",
+          "desc": "Keep punch"
+        },
+        {
+          "id": "75",
+          "desc": "Glue a group"
+        },
+        {
+          "id": "76",
+          "desc": "Soften sibilance"
+        },
+        {
+          "id": "77",
+          "desc": "Place supporting parts"
+        },
+        {
+          "id": "78",
+          "desc": "Desk color"
+        },
+        {
+          "id": "79",
+          "desc": "Capture check"
+        },
+        {
+          "id": "80",
+          "desc": "Check related microphones"
+        },
+        {
+          "id": "81",
+          "desc": "One dynamic bell"
+        },
+        {
+          "id": "82",
+          "desc": "Control a ringing note"
+        },
+        {
+          "id": "83",
+          "desc": "Whole toolkit qualification"
+        }
+      ]
+    ],
+    [
+      "Foundry start",
+      [
+        {
+          "id": "84",
+          "desc": "Compare the legacy renders"
+        },
+        {
+          "id": "85",
+          "desc": "Draw the basic rack face"
+        },
+        {
+          "id": "86",
+          "desc": "Decode a strict v1 recipe"
+        },
+        {
+          "id": "87",
+          "desc": "Replay the numeric design oracle"
+        },
+        {
+          "id": "88",
+          "desc": "Generate fixed listening assets and blind order"
+        },
+        {
+          "id": "89",
+          "desc": "Canonical bytes and seed streams"
+        },
+        {
+          "id": "90",
+          "desc": "Declare worker-only render types"
+        },
+        {
+          "id": "91",
+          "desc": "Wire style tables and Bank A"
+        },
+        {
+          "id": "92",
+          "desc": "Resolve bounded physical roles"
+        },
+        {
+          "id": "93",
+          "desc": "Contact pulse and stable modes"
+        },
+        {
+          "id": "94",
+          "desc": "Reserve render memory before dispatch"
+        },
+        {
+          "id": "95",
+          "desc": "Render tuned kick and tom bodies"
+        },
+        {
+          "id": "96",
+          "desc": "Filtered noise and metal oscillator"
+        },
+        {
+          "id": "97",
+          "desc": "Define sample-table swap messages"
+        },
+        {
+          "id": "98",
+          "desc": "Head-driven snare wires"
+        },
+        {
+          "id": "99",
+          "desc": "Shared hat pole bank"
+        }
+      ]
+    ],
+    [
+      "Foundry core",
+      [
+        {
+          "id": "100",
+          "desc": "Bound and cancel background jobs"
+        },
+        {
+          "id": "101",
+          "desc": "Calibrate physical and rack gain"
+        },
+        {
+          "id": "102",
+          "desc": "Four-times clean saturator"
+        },
+        {
+          "id": "103",
+          "desc": "Keep retired pad voices alive through the fade"
+        },
+        {
+          "id": "104",
+          "desc": "Dither and PCM conversion"
+        },
+        {
+          "id": "105",
+          "desc": "Add electronic kick transient"
+        },
+        {
+          "id": "106",
+          "desc": "Rim and clap voices"
+        },
+        {
+          "id": "107",
+          "desc": "Hat contact and pedal tick"
+        },
+        {
+          "id": "108",
+          "desc": "Attach a versioned per-bank binding"
+        },
+        {
+          "id": "109",
+          "desc": "Stage document-owned immutable WAVs"
+        },
+        {
+          "id": "110",
+          "desc": "Final PCM ceiling and room"
+        },
+        {
+          "id": "111",
+          "desc": "Lock and evolve per pad"
+        },
+        {
+          "id": "112",
+          "desc": "Publish verified decoded samples to the cache"
+        },
+        {
+          "id": "113",
+          "desc": "Swap one complete bank at a block boundary"
+        },
+        {
+          "id": "114",
+          "desc": "Route render jobs to registered voices"
+        },
+        {
+          "id": "115",
+          "desc": "Index live drum targets as the graph is built"
+        },
+        {
+          "id": "116",
+          "desc": "Relocate on save and collect"
+        },
+        {
+          "id": "117",
+          "desc": "Connect generation to the encoder and UI job result"
+        },
+        {
+          "id": "118",
+          "desc": "Keep undo and recovery assets reachable"
+        },
+        {
+          "id": "119",
+          "desc": "Drive the audition transaction from control state"
+        },
+        {
+          "id": "120",
+          "desc": "Hand, wood and bell voices"
+        },
+        {
+          "id": "121",
+          "desc": "Route preview and Apply to the live rack"
+        },
+        {
+          "id": "122",
+          "desc": "Shaker collisions and bounded FM"
+        },
+        {
+          "id": "123",
+          "desc": "Exercise persisted Apply and restore"
+        },
+        {
+          "id": "124",
+          "desc": "Linear ride and crash"
+        },
+        {
+          "id": "125",
+          "desc": "Connect Basic controls and keyboard flow"
+        },
+        {
+          "id": "126",
+          "desc": "Snare articulations"
+        },
+        {
+          "id": "127",
+          "desc": "Prove the first playable project"
+        },
+        {
+          "id": "128",
+          "desc": "Complete sixteen-pad dispatch"
+        },
+        {
+          "id": "129",
+          "desc": "Compile velocity intervals"
+        },
+        {
+          "id": "130",
+          "desc": "Write the portable export directory"
+        },
+        {
+          "id": "131",
+          "desc": "Plate ablation fixtures"
+        },
+        {
+          "id": "132",
+          "desc": "Prepare and record producer pilot"
+        },
+        {
+          "id": "133",
+          "desc": "Apply accepted 350 layer slots"
+        },
+        {
+          "id": "134",
+          "desc": "Freeze descriptor scoring for discovery"
+        },
+        {
+          "id": "135",
+          "desc": "Add the family-specific voice inspector"
+        },
+        {
+          "id": "136",
+          "desc": "Bounded similarity selection"
+        },
+        {
+          "id": "137",
+          "desc": "Import and share canonical recipes"
+        },
+        {
+          "id": "138",
+          "desc": "Verify full kit bundle import"
+        },
+        {
+          "id": "139",
+          "desc": "Layer playback and export parity"
+        },
+        {
+          "id": "140",
+          "desc": "Build the rights and package inventory"
+        },
+        {
+          "id": "141",
+          "desc": "Map all Advanced pages and file controls"
+        },
+        {
+          "id": "142",
+          "desc": "Audit release DSP against reference fixtures"
+        },
+        {
+          "id": "143",
+          "desc": "Benchmark click-to-audition and RAM"
+        },
+        {
+          "id": "144",
+          "desc": "Expose native accessibility and verify focus"
+        },
+        {
+          "id": "145",
+          "desc": "Stress callback, failure paths and portability"
+        },
+        {
+          "id": "146",
+          "desc": "Apply the blinded confirmation rule"
+        },
+        {
+          "id": "147",
+          "desc": "Capture portability and recovery evidence"
+        },
+        {
+          "id": "148",
+          "desc": "Write and walk the user procedure"
+        },
+        {
+          "id": "149",
+          "desc": "Verify final candidate and integrate"
+        },
+        {
+          "id": "150",
+          "desc": "Qualify installed app with owner"
+        }
+      ]
+    ],
+    [
+      "Foundry optional",
+      [
+        {
+          "id": "151",
+          "desc": "Write a deterministic stored ZIP"
+        },
+        {
+          "id": "152",
+          "desc": "Reject invalid or oversized ZIP directories"
+        },
+        {
+          "id": "153",
+          "desc": "Build the inverse target and loss fixture"
+        },
+        {
+          "id": "154",
+          "desc": "Run fixed-budget fitting comparison"
+        },
+        {
+          "id": "155",
+          "desc": "Run the differentiable membrane comparator"
+        },
+        {
+          "id": "156",
+          "desc": "Evaluate tabulated and learned priors"
+        },
+        {
+          "id": "157",
+          "desc": "Decide learned prior from blind evidence"
+        },
+        {
+          "id": "158",
+          "desc": "Implement the offline nonlinear plate reference"
+        },
+        {
+          "id": "159",
+          "desc": "Implement the bounded Studio transfer comparator"
+        },
+        {
+          "id": "160",
+          "desc": "Score the Studio comparison"
+        }
+      ]
+    ],
+    [
+      "Post-beta",
+      [
+        {
+          "id": "161",
+          "desc": "Qualify Atomik Rack before synth integration"
+        },
+        {
+          "id": "162",
+          "desc": "Add the qualified synth editor and sounds"
+        }
+      ]
+    ]
+  ]
+}

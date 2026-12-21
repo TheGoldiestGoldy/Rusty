@@ -1,0 +1,2108 @@
+{
+  "groups": [
+    [
+      "Audio & recovery",
+      [
+        {
+          "id": "010",
+          "desc": "Identify the actual audio route",
+          "base": 100,
+          "segments": []
+        },
+        {
+          "id": "020",
+          "desc": "Open the AIR through direct ALSA",
+          "base": 75,
+          "segments": [
+            [
+              133,
+              5
+            ],
+            [
+              135,
+              3
+            ],
+            [
+              145,
+              7
+            ]
+          ]
+        },
+        {
+          "id": "030",
+          "desc": "Connect Rusty to standalone JACK",
+          "base": 75,
+          "segments": [
+            [
+              133,
+              5
+            ],
+            [
+              135,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "040",
+          "desc": "Measure and repair tracking clicks",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "050",
+          "desc": "Stream long clips in Arrangement",
+          "base": 75,
+          "segments": []
+        },
+        {
+          "id": "060",
+          "desc": "Stream Session clips and recorded takes",
+          "base": 75,
+          "segments": []
+        },
+        {
+          "id": "070",
+          "desc": "Use peak files and enforce the media budget",
+          "base": 75,
+          "segments": []
+        },
+        {
+          "id": "080",
+          "desc": "Qualify streaming under load and during export",
+          "base": 75,
+          "segments": []
+        },
+        {
+          "id": "090",
+          "desc": "Calibrate recorded input and monitor drift",
+          "base": 75,
+          "segments": []
+        },
+        {
+          "id": "092",
+          "desc": "Recover direct audio devices without losing a take",
+          "base": 50,
+          "segments": [
+            [
+              1,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "095",
+          "desc": "Route physical channels in ALSA and JACK",
+          "base": 0,
+          "segments": [
+            [
+              1,
+              25
+            ],
+            [
+              4,
+              25
+            ],
+            [
+              5,
+              25
+            ],
+            [
+              141,
+              5
+            ],
+            [
+              142,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "100",
+          "desc": "Recover remaining edits from the early worktrees",
+          "base": 100,
+          "segments": []
+        },
+        {
+          "id": "110",
+          "desc": "Finish the plug-in editor host split",
+          "base": 25,
+          "segments": [
+            [
+              2,
+              25
+            ],
+            [
+              6,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "120",
+          "desc": "Plug-in latency · crossfade issue open",
+          "base": 0,
+          "segments": [
+            [
+              2,
+              50
+            ],
+            [
+              12,
+              10
+            ],
+            [
+              13,
+              5
+            ],
+            [
+              14,
+              5
+            ]
+          ]
+        },
+        {
+          "id": "130",
+          "desc": "Finish shared-memory IPC for both formats",
+          "base": 0,
+          "segments": [
+            [
+              2,
+              50
+            ],
+            [
+              15,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "140",
+          "desc": "Set the measured plug-in bridge delay",
+          "base": 0,
+          "segments": [
+            [
+              16,
+              75
+            ],
+            [
+              147,
+              8
+            ]
+          ]
+        }
+      ]
+    ],
+    [
+      "Core editing",
+      [
+        {
+          "id": "150",
+          "desc": "Finish plug-in manager and chain editing",
+          "base": 0,
+          "segments": [
+            [
+              21,
+              50
+            ],
+            [
+              22,
+              25
+            ],
+            [
+              143,
+              5
+            ],
+            [
+              144,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "160",
+          "desc": "Complete native parameter automation",
+          "base": 0,
+          "segments": [
+            [
+              17,
+              50
+            ],
+            [
+              23,
+              15
+            ],
+            [
+              24,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "170",
+          "desc": "Land the recovered MIDI effects chain",
+          "base": 0,
+          "segments": [
+            [
+              25,
+              50
+            ],
+            [
+              26,
+              15
+            ],
+            [
+              27,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "180",
+          "desc": "Integrate tempo and meter maps",
+          "base": 0,
+          "segments": [
+            [
+              28,
+              50
+            ],
+            [
+              29,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "190",
+          "desc": "Record and edit automation gestures",
+          "base": 0,
+          "segments": [
+            [
+              39,
+              50
+            ],
+            [
+              40,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "200",
+          "desc": "Repair the existing export pull request",
+          "base": 25,
+          "segments": [
+            [
+              1,
+              25
+            ],
+            [
+              3,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "201",
+          "desc": "Verify freeze, codecs and aligned stems",
+          "base": 25,
+          "segments": [
+            [
+              1,
+              25
+            ],
+            [
+              30,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "210",
+          "desc": "Record loop takes and comp a track",
+          "base": 0,
+          "segments": [
+            [
+              42,
+              50
+            ],
+            [
+              45,
+              25
+            ],
+            [
+              146,
+              8
+            ]
+          ]
+        },
+        {
+          "id": "220",
+          "desc": "Collect project media and relink missing assets",
+          "base": 0,
+          "segments": [
+            [
+              43,
+              50
+            ],
+            [
+              47,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "230",
+          "desc": "Finish backup recovery, templates and history",
+          "base": 0,
+          "segments": [
+            [
+              54,
+              50
+            ],
+            [
+              55,
+              10
+            ],
+            [
+              58,
+              10
+            ],
+            [
+              152,
+              8
+            ],
+            [
+              153,
+              8
+            ]
+          ]
+        },
+        {
+          "id": "240",
+          "desc": "Deliver non-destructive stretch and pitch",
+          "base": 0,
+          "segments": [
+            [
+              56,
+              20
+            ],
+            [
+              59,
+              5
+            ],
+            [
+              60,
+              10
+            ],
+            [
+              67,
+              5
+            ],
+            [
+              68,
+              15
+            ],
+            [
+              74,
+              5
+            ],
+            [
+              75,
+              5
+            ],
+            [
+              76,
+              10
+            ],
+            [
+              85,
+              5
+            ],
+            [
+              86,
+              5
+            ],
+            [
+              92,
+              2
+            ],
+            [
+              93,
+              5
+            ]
+          ]
+        },
+        {
+          "id": "250",
+          "desc": "Edit warp markers and detect loop tempo",
+          "base": 0,
+          "segments": [
+            [
+              87,
+              25
+            ],
+            [
+              94,
+              35
+            ],
+            [
+              95,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "260",
+          "desc": "Complete Arrangement editing and navigation",
+          "base": 0,
+          "segments": [
+            [
+              32,
+              50
+            ],
+            [
+              34,
+              25
+            ],
+            [
+              83,
+              5
+            ],
+            [
+              84,
+              5
+            ],
+            [
+              151,
+              8
+            ]
+          ]
+        },
+        {
+          "id": "270",
+          "desc": "Finish mixer controls, meters and solo",
+          "base": 0,
+          "segments": [
+            [
+              44,
+              50
+            ],
+            [
+              50,
+              15
+            ],
+            [
+              155,
+              8
+            ]
+          ]
+        },
+        {
+          "id": "280",
+          "desc": "Route sidechains to external plug-ins",
+          "base": 0,
+          "segments": [
+            [
+              36,
+              50
+            ],
+            [
+              41,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "290",
+          "desc": "Host LV2 audio, MIDI and parameters",
+          "base": 0,
+          "segments": [
+            [
+              33,
+              50
+            ],
+            [
+              37,
+              15
+            ],
+            [
+              132,
+              7
+            ]
+          ]
+        }
+      ]
+    ],
+    [
+      "Instruments, MIDI & library",
+      [
+        {
+          "id": "300",
+          "desc": "Complete LV2 state, editors and export",
+          "base": 0,
+          "segments": [
+            [
+              52,
+              50
+            ],
+            [
+              53,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "310",
+          "desc": "Close desktop acceptance on merged early features",
+          "base": 0,
+          "segments": [
+            [
+              110,
+              20
+            ],
+            [
+              111,
+              5
+            ],
+            [
+              112,
+              15
+            ],
+            [
+              115,
+              5
+            ],
+            [
+              116,
+              10
+            ],
+            [
+              118,
+              5
+            ],
+            [
+              119,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "320",
+          "desc": "Save device presets and compare A and B",
+          "base": 0,
+          "segments": [
+            [
+              46,
+              50
+            ],
+            [
+              48,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "330",
+          "desc": "Build parallel racks and macro mapping",
+          "base": 0,
+          "segments": [
+            [
+              70,
+              50
+            ],
+            [
+              71,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "340",
+          "desc": "Deliver multi-zone sampler editing",
+          "base": 0,
+          "segments": [
+            [
+              96,
+              10
+            ],
+            [
+              103,
+              18
+            ],
+            [
+              104,
+              12
+            ],
+            [
+              105,
+              10
+            ],
+            [
+              113,
+              15
+            ],
+            [
+              114,
+              7
+            ],
+            [
+              120,
+              5
+            ],
+            [
+              121,
+              3
+            ],
+            [
+              122,
+              5
+            ],
+            [
+              123,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "350",
+          "desc": "Expand drum pads, routing and steps",
+          "base": 0,
+          "segments": [
+            [
+              77,
+              15
+            ],
+            [
+              78,
+              25
+            ],
+            [
+              79,
+              10
+            ],
+            [
+              80,
+              5
+            ],
+            [
+              81,
+              5
+            ],
+            [
+              97,
+              5
+            ],
+            [
+              98,
+              3
+            ],
+            [
+              99,
+              5
+            ],
+            [
+              100,
+              4
+            ],
+            [
+              138,
+              7
+            ],
+            [
+              139,
+              3
+            ],
+            [
+              140,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "360",
+          "desc": "Ship modulation effects",
+          "base": 0,
+          "segments": [
+            [
+              31,
+              25
+            ],
+            [
+              157,
+              40
+            ],
+            [
+              160,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "370",
+          "desc": "Ship dynamics and transient effects",
+          "base": 0,
+          "segments": [
+            [
+              124,
+              40
+            ],
+            [
+              125,
+              20
+            ],
+            [
+              126,
+              5
+            ],
+            [
+              127,
+              3
+            ],
+            [
+              128,
+              5
+            ],
+            [
+              129,
+              3
+            ],
+            [
+              130,
+              5
+            ],
+            [
+              131,
+              4
+            ]
+          ]
+        },
+        {
+          "id": "380",
+          "desc": "Ship spatial and analysis devices",
+          "base": 0,
+          "segments": [
+            [
+              61,
+              50
+            ],
+            [
+              64,
+              25
+            ]
+          ]
+        },
+        {
+          "id": "390",
+          "desc": "Qualify and integrate the flagship synth voice",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "400",
+          "desc": "Finish the flagship synth editor and sounds",
+          "base": 0,
+          "segments": [
+            [
+              82,
+              15
+            ],
+            [
+              101,
+              20
+            ],
+            [
+              106,
+              5
+            ],
+            [
+              107,
+              5
+            ]
+          ]
+        },
+        {
+          "id": "410",
+          "desc": "Map controllers and external MIDI",
+          "base": 0,
+          "segments": [
+            [
+              35,
+              50
+            ],
+            [
+              38,
+              15
+            ],
+            [
+              154,
+              9
+            ]
+          ]
+        },
+        {
+          "id": "420",
+          "desc": "Qualify clock sync, Link and MPE",
+          "base": 0,
+          "segments": [
+            [
+              88,
+              20
+            ],
+            [
+              89,
+              25
+            ],
+            [
+              108,
+              5
+            ],
+            [
+              109,
+              5
+            ]
+          ]
+        },
+        {
+          "id": "430",
+          "desc": "Complete Session launching and follow actions",
+          "base": 0,
+          "segments": [
+            [
+              49,
+              50
+            ],
+            [
+              51,
+              15
+            ]
+          ]
+        },
+        {
+          "id": "440",
+          "desc": "Record Session into slots and Arrangement",
+          "base": 0,
+          "segments": [
+            [
+              57,
+              40
+            ],
+            [
+              62,
+              10
+            ],
+            [
+              63,
+              10
+            ],
+            [
+              65,
+              5
+            ],
+            [
+              66,
+              5
+            ],
+            [
+              72,
+              5
+            ],
+            [
+              73,
+              5
+            ],
+            [
+              134,
+              5
+            ],
+            [
+              135,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "450",
+          "desc": "Index the user library and search it",
+          "base": 0,
+          "segments": [
+            [
+              148,
+              45
+            ],
+            [
+              149,
+              30
+            ],
+            [
+              150,
+              8
+            ]
+          ]
+        }
+      ]
+    ],
+    [
+      "Packaging & release",
+      [
+        {
+          "id": "460",
+          "desc": "Finish cue preview and library hot-swap",
+          "base": 0,
+          "segments": [
+            [
+              156,
+              55
+            ],
+            [
+              158,
+              10
+            ],
+            [
+              159,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "470",
+          "desc": "Finish keyboard and screen-reader access",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "480",
+          "desc": "Measure and repair performance regressions",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "490",
+          "desc": "Clear the licence and content inventory",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "500",
+          "desc": "Package the paired app and worker",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "502",
+          "desc": "Build and test the Flatpak",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "504",
+          "desc": "Build Debian, RPM and Arch packages",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "510",
+          "desc": "Finish opt-in updates and distro installation tests",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "520",
+          "desc": "Refresh manual, shortcuts and demo projects",
+          "base": 0,
+          "segments": [
+            [
+              7,
+              25
+            ],
+            [
+              8,
+              50
+            ],
+            [
+              9,
+              5
+            ],
+            [
+              102,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "530",
+          "desc": "Deliver the opt-in guided tour",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "540",
+          "desc": "Refresh the architecture explainer",
+          "base": 0,
+          "segments": [
+            [
+              19,
+              50
+            ],
+            [
+              20,
+              25
+            ],
+            [
+              69,
+              10
+            ]
+          ]
+        },
+        {
+          "id": "550",
+          "desc": "Exercise reliability and triage defects",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "560",
+          "desc": "Run the two-machine musical acceptance",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "570",
+          "desc": "Verify release compliance and build reproducibility",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "580",
+          "desc": "Prepare site and launch material",
+          "base": 50,
+          "segments": [
+            [
+              9,
+              10
+            ],
+            [
+              10,
+              2
+            ],
+            [
+              11,
+              1
+            ],
+            [
+              18,
+              7
+            ],
+            [
+              90,
+              5
+            ],
+            [
+              91,
+              5
+            ],
+            [
+              117,
+              10
+            ],
+            [
+              136,
+              5
+            ],
+            [
+              137,
+              3
+            ]
+          ]
+        },
+        {
+          "id": "590",
+          "desc": "Freeze the candidate and issue go or no-go",
+          "base": 0,
+          "segments": []
+        },
+        {
+          "id": "600",
+          "desc": "Cut the owner-approved release",
+          "base": 0,
+          "segments": []
+        }
+      ]
+    ]
+  ],
+  "sessions": [
+    [
+      "Earlier progress",
+      "#6f6a66"
+    ],
+    [
+      "07 DEC 03:06",
+      "#bc6db4",
+      "2026-12-07T03:06:00+00:00"
+    ],
+    [
+      "07 DEC 03:45",
+      "#d3d654",
+      "2026-12-07T03:45:00+00:00"
+    ],
+    [
+      "07 DEC 12:06",
+      "#73d8a9",
+      "2026-12-07T12:06:00+00:00"
+    ],
+    [
+      "07 DEC 21:45",
+      "#64d8eb",
+      "2026-12-07T21:45:00+00:00"
+    ],
+    [
+      "07 DEC 22:05",
+      "#819cff",
+      "2026-12-07T22:05:00+00:00"
+    ],
+    [
+      "07 DEC 23:35",
+      "#cba0fa",
+      "2026-12-07T23:35:00+00:00"
+    ],
+    [
+      "08 DEC 17:16",
+      "#de728d",
+      "2026-12-08T17:16:00+00:00"
+    ],
+    [
+      "08 DEC 17:35",
+      "#f69acc",
+      "2026-12-08T17:35:00+00:00"
+    ],
+    [
+      "08 DEC 18:44",
+      "#b5de71",
+      "2026-12-08T18:44:00+00:00"
+    ],
+    [
+      "08 DEC 19:39",
+      "#83c96d",
+      "2026-12-08T19:39:00+00:00"
+    ],
+    [
+      "08 DEC 20:39",
+      "#62b9a3",
+      "2026-12-08T20:39:00+00:00"
+    ],
+    [
+      "08 DEC 22:23",
+      "#b7b3ff",
+      "2026-12-08T22:23:00+00:00"
+    ],
+    [
+      "08 DEC 22:34",
+      "#f5ec87",
+      "2026-12-08T22:34:00+00:00"
+    ],
+    [
+      "08 DEC 22:52",
+      "#79a9c5",
+      "2026-12-08T22:52:00+00:00"
+    ],
+    [
+      "08 DEC 23:35 · #95",
+      "#e993ff",
+      "2026-12-08T23:35:00+00:00"
+    ],
+    [
+      "09 DEC 00:22 · #96",
+      "#4be4bb",
+      "2026-12-09T00:22:00+00:00"
+    ],
+    [
+      "09 DEC 00:34 · #98",
+      "#ec5d83",
+      "2026-12-09T00:34:00+00:00"
+    ],
+    [
+      "09 DEC 00:44 · #97",
+      "#60aaff",
+      "2026-12-09T00:44:00+00:00"
+    ],
+    [
+      "09 DEC 02:11 · #99",
+      "#aa83d6",
+      "2026-12-09T02:11:00+00:00"
+    ],
+    [
+      "09 DEC 10:11 · #99 merged",
+      "#669d78",
+      "2026-12-09T10:11:00+00:00"
+    ],
+    [
+      "09 DEC 16:55 · #100",
+      "#46b4db",
+      "2026-12-09T16:55:00+00:00"
+    ],
+    [
+      "09 DEC 17:22 · #100 merged",
+      "#35a6bc",
+      "2026-12-09T17:22:47+00:00"
+    ],
+    [
+      "09 DEC 17:57 · #98 review",
+      "#a36cc1",
+      "2026-12-09T17:57:55+00:00"
+    ],
+    [
+      "09 DEC 19:18 · #98 merged",
+      "#7a9ce8",
+      "2026-12-09T19:18:08+00:00"
+    ],
+    [
+      "09 DEC 19:35 · #101",
+      "#77a87f",
+      "2026-12-09T19:35:18+00:00"
+    ],
+    [
+      "09 DEC 20:43 · #101 merged",
+      "#6ed2c1",
+      "2026-12-09T20:43:13+00:00"
+    ],
+    [
+      "09 DEC 23:45 · #102 MIDI FX Library",
+      "#8db4eb",
+      "2026-12-09T23:45:52+00:00"
+    ],
+    [
+      "10 DEC 14:32 · #104 tempo & meter",
+      "#78b8cf",
+      "2026-12-10T14:32:36+00:00"
+    ],
+    [
+      "10 DEC 15:05 · #104 merged",
+      "#81bcad",
+      "2026-12-10T15:05:45+00:00"
+    ],
+    [
+      "10 DEC 19:18 · #105 freeze & bounce",
+      "#b28ad9",
+      "2026-12-10T19:18:35+00:00"
+    ],
+    [
+      "10 DEC 20:18 · #106 native chorus",
+      "#a1b9ed",
+      "2026-12-10T20:18:05+00:00"
+    ],
+    [
+      "10 DEC 22:17 · #107 Arrangement",
+      "#71b9e9",
+      "2026-12-10T22:17:33+00:00"
+    ],
+    [
+      "10 DEC 23:18 · #108 LV2 hosting",
+      "#9ae2ad",
+      "2026-12-10T23:18:28+00:00"
+    ],
+    [
+      "10 DEC 23:24 · #107 merged",
+      "#b2a1e4",
+      "2026-12-10T23:24:09+00:00"
+    ],
+    [
+      "10 DEC 23:43 · #109 MIDI mapping",
+      "#86cfc6",
+      "2026-12-10T23:43:34+00:00"
+    ],
+    [
+      "11 DEC 00:08 · #110 plug-in sidechains",
+      "#c5a5e0",
+      "2026-12-11T00:07:58+00:00"
+    ],
+    [
+      "11 DEC 00:48 · #108 merged",
+      "#97c1ed",
+      "2026-12-11T00:48:31+00:00"
+    ],
+    [
+      "11 DEC 01:06 · #109 merged",
+      "#87abd3",
+      "2026-12-11T01:06:55+00:00"
+    ],
+    [
+      "11 DEC 01:25 · #111 automation gestures",
+      "#86ced9",
+      "2026-12-11T01:25:23+00:00"
+    ],
+    [
+      "11 DEC 02:12 · #111 gestures merged",
+      "#917fdd",
+      "2026-12-11T02:12:20+00:00"
+    ],
+    [
+      "11 DEC 02:20 · #110 sidechains merged",
+      "#8283dc",
+      "2026-12-11T02:20:04+00:00"
+    ],
+    [
+      "11 DEC 03:19 · #112 loop takes & comping",
+      "#7d82da",
+      "2026-12-11T03:19:32+00:00"
+    ],
+    [
+      "11 DEC 03:55 · #113 media collect & relink",
+      "#848de0",
+      "2026-12-11T03:55:31+00:00"
+    ],
+    [
+      "11 DEC 04:26 · #114 mixer controls & meters",
+      "#3cc33e",
+      "2026-12-11T04:26:29+00:00"
+    ],
+    [
+      "11 DEC 04:33 · #112 loop takes merged",
+      "#ca67d0",
+      "2026-12-11T04:33:01+00:00"
+    ],
+    [
+      "11 DEC 05:02 · #118 presets & A/B compare",
+      "#8ad0db",
+      "2026-12-11T05:01:59+00:00"
+    ],
+    [
+      "11 DEC 05:30 · #113 media collection merged",
+      "#98c33c",
+      "2026-12-11T05:30:56+00:00"
+    ],
+    [
+      "11 DEC 06:02 · #118 presets & A/B merged",
+      "#8167d0",
+      "2026-12-11T06:02:25+00:00"
+    ],
+    [
+      "11 DEC 06:35 · #120 Session launch & follow",
+      "#8adbae",
+      "2026-12-11T06:35:44+00:00"
+    ],
+    [
+      "11 DEC 16:12 · #114 mixer controls merged",
+      "#c33c91",
+      "2026-12-11T16:12:58+00:00"
+    ],
+    [
+      "11 DEC 16:20 · #120 Session launch merged",
+      "#8383dc",
+      "2026-12-11T16:20:21+00:00"
+    ],
+    [
+      "11 DEC 19:17 · #124 LV2 state & export",
+      "#3cc33f",
+      "2026-12-11T19:17:53+00:00"
+    ],
+    [
+      "11 DEC 19:50 · #124 LV2 state & export merged",
+      "#cb67d0",
+      "2026-12-11T19:50:43+00:00"
+    ],
+    [
+      "11 DEC 21:19 · #125 Backup recovery",
+      "#96c33c",
+      "2026-12-11T21:19:40+00:00"
+    ],
+    [
+      "11 DEC 21:38 · #125 Recovery fixes",
+      "#b894ea",
+      "2026-12-11T21:38:22+00:00"
+    ],
+    [
+      "11 DEC 21:46 · #126 Stretch foundation",
+      "#b6ad78",
+      "2026-12-11T21:46:53+00:00"
+    ],
+    [
+      "11 DEC 22:17 · #127 Session slot recording",
+      "#819bd4",
+      "2026-12-11T22:17:24+00:00"
+    ],
+    [
+      "11 DEC 22:32 · #125 Recovery merged",
+      "#978aba",
+      "2026-12-11T22:32:24+00:00"
+    ],
+    [
+      "11 DEC 22:46 · #126 Stretch library merged",
+      "#613cc3",
+      "2026-12-11T22:46:40+00:00"
+    ],
+    [
+      "11 DEC 22:54 · #128 Stretch adapter",
+      "#917bbb",
+      "2026-12-11T22:54:54+00:00"
+    ],
+    [
+      "11 DEC 23:22 · #129 Spatial & analysis",
+      "#86a2ce",
+      "2026-12-11T23:22:00+00:00"
+    ],
+    [
+      "11 DEC 23:32 · #127 Slot recording merged",
+      "#807ee3",
+      "2026-12-11T23:32:05+00:00"
+    ],
+    [
+      "11 DEC 23:32 · #130 Clip envelopes",
+      "#86a9c7",
+      "2026-12-11T23:32:46+00:00"
+    ],
+    [
+      "12 DEC 00:23 · #129 Spatial merged",
+      "#8aa9dc",
+      "2026-12-12T00:23:17+00:00"
+    ],
+    [
+      "12 DEC 00:12 · #130 Envelopes merged",
+      "#967bbb",
+      "2026-12-12T00:12:51+00:00"
+    ],
+    [
+      "12 DEC 01:35 · #132 Capture tests",
+      "#5eaab6",
+      "2026-12-12T01:35:56+00:00"
+    ],
+    [
+      "11 DEC 23:57 · #128 Adapter merged",
+      "#3cc36c",
+      "2026-12-11T23:57:09+00:00"
+    ],
+    [
+      "12 DEC 02:34 · #134 Stretch engine",
+      "#95c33c",
+      "2026-12-12T02:34:57+00:00"
+    ],
+    [
+      "12 DEC 03:27 · #135 explainer deploy",
+      "#8267d0",
+      "2026-12-12T03:27:30+00:00"
+    ],
+    [
+      "12 DEC 03:59 · #137 racks + macros",
+      "#7ac4b2",
+      "2026-12-12T03:59:26+00:00"
+    ],
+    [
+      "12 DEC 04:21 · #137 racks merged",
+      "#a675ca",
+      "2026-12-12T04:21:00+00:00"
+    ],
+    [
+      "12 DEC 04:14 · #136 slot takes",
+      "#7899da",
+      "2026-12-12T04:14:35+00:00"
+    ],
+    [
+      "12 DEC 05:01 · #132 replay tests",
+      "#83ac79",
+      "2026-12-12T05:01:37+00:00"
+    ],
+    [
+      "12 DEC 03:39 · #134 warp merged",
+      "#82a4de",
+      "2026-12-12T03:39:40+00:00"
+    ],
+    [
+      "12 DEC 14:58 · #139 warp pool",
+      "#85bc9c",
+      "2026-12-12T14:58:16+00:00"
+    ],
+    [
+      "12 DEC 15:56 · #139 warp modes tested",
+      "#7f94d7",
+      "2026-12-12T15:56:53+00:00"
+    ],
+    [
+      "12 DEC 16:09 · #141 drum rack data",
+      "#79adad",
+      "2026-12-12T16:09:19+00:00"
+    ],
+    [
+      "12 DEC 16:30 · #141 rack playback tests",
+      "#82abcf",
+      "2026-12-12T16:30:10+00:00"
+    ],
+    [
+      "12 DEC 16:47 · #141 pad trim + outputs",
+      "#a293ce",
+      "2026-12-12T16:47:58+00:00"
+    ],
+    [
+      "12 DEC 17:07 · #141 fades + meter",
+      "#3cc35a",
+      "2026-12-12T17:07:06+00:00"
+    ],
+    [
+      "12 DEC 17:11 · #141 seeded STEP",
+      "#7599a3",
+      "2026-12-12T17:11:35+00:00"
+    ],
+    [
+      "12 DEC 20:24 · #146 Catalogue audit",
+      "#c33c90",
+      "2026-12-12T20:24:18+00:00"
+    ],
+    [
+      "12 DEC 16:02 · #140 STEP grid",
+      "#6794d0",
+      "2026-12-12T16:02:31+00:00"
+    ],
+    [
+      "12 DEC 20:28 · #144 Editor grids",
+      "#6da76b",
+      "2026-12-12T20:28:09+00:00"
+    ],
+    [
+      "12 DEC 16:54 · #139 Warp merge",
+      "#6b95c2",
+      "2026-12-12T16:54:40+00:00"
+    ],
+    [
+      "12 DEC 21:05 · #147 Mapped timing",
+      "#8888bf",
+      "2026-12-12T21:05:12+00:00"
+    ],
+    [
+      "12 DEC 22:11 · #149 Markers and tempo",
+      "#8582b8",
+      "2026-12-12T22:11:43+00:00"
+    ],
+    [
+      "12 DEC 22:11 · #150 MIDI clock out",
+      "#7f98c9",
+      "2026-12-12T22:11:47+00:00"
+    ],
+    [
+      "12 DEC 22:32 · #150 Clock follow and pressure",
+      "#7e92ba",
+      "2026-12-12T22:32:06+00:00"
+    ],
+    [
+      "12 DEC 02:13 · #133 Web drum kits",
+      "#8094ba",
+      "2026-12-12T02:13:06+00:00"
+    ],
+    [
+      "12 DEC 22:39 · #142 Web drum demo",
+      "#7b9da8",
+      "2026-12-12T22:39:41+00:00"
+    ],
+    [
+      "12 DEC 21:31 · #145 Resident warp merge",
+      "#7299bb",
+      "2026-12-12T21:31:08+00:00"
+    ],
+    [
+      "12 DEC 23:06 · #151 Streamed warp",
+      "#8c9fb7",
+      "2026-12-12T23:06:30+00:00"
+    ],
+    [
+      "12 DEC 23:08 · #149 Editor and tempo worker",
+      "#829bad",
+      "2026-12-12T23:08:48+00:00"
+    ],
+    [
+      "13 DEC 00:05 · #149 Marker and tempo merge",
+      "#759ab7",
+      "2026-12-13T00:05:13+00:00"
+    ],
+    [
+      "13 DEC 00:57 · #153 sampler zone bounds",
+      "#9edb8a",
+      "2026-12-13T00:57:39+00:00"
+    ],
+    [
+      "12 DEC 22:39 · #142 STEP half-fill",
+      "#993cc3",
+      "2026-12-12T22:39:41+00:00"
+    ],
+    [
+      "13 DEC 01:39 · #141 STEP paint",
+      "#7a8cdd",
+      "2026-12-13T01:39:42+00:00"
+    ],
+    [
+      "13 DEC 01:54 · #141 pad audition",
+      "#67d0c3",
+      "2026-12-13T01:54:38+00:00"
+    ],
+    [
+      "13 DEC 02:26 · #141 rack layout",
+      "#4cc33c",
+      "2026-12-13T02:25:54+00:00"
+    ],
+    [
+      "13 DEC 03:03 · #155 REAL instrument loader",
+      "#d6db8a",
+      "2026-12-13T03:03:13+00:00"
+    ],
+    [
+      "13 DEC 03:13 · #143 web manual deploy",
+      "#3c3dc3",
+      "2026-12-13T03:13:29+00:00"
+    ],
+    [
+      "13 DEC 03:14 · #153 sampler zone editor",
+      "#67d07a",
+      "2026-12-13T03:14:24+00:00"
+    ],
+    [
+      "13 DEC 03:25 · #153 slice playback",
+      "#bc67d0",
+      "2026-12-13T03:25:52+00:00"
+    ],
+    [
+      "13 DEC 03:46 · #153 filter and modulation",
+      "#718dda",
+      "2026-12-13T03:46:45+00:00"
+    ],
+    [
+      "13 DEC 03:18 · #155 REAL browser merge",
+      "#db8ad2",
+      "2026-12-13T03:18:43+00:00"
+    ],
+    [
+      "13 DEC 04:08 · #161 catalogue and parser",
+      "#8adbdb",
+      "2026-12-13T04:08:36+00:00"
+    ],
+    [
+      "12 DEC 23:49 · #150 MIDI clock merge",
+      "#3c9ac3",
+      "2026-12-12T23:49:29+00:00"
+    ],
+    [
+      "13 DEC 04:22 · #162 external tempo loop",
+      "#aac33c",
+      "2026-12-13T04:22:31+00:00"
+    ],
+    [
+      "13 DEC 04:53 · #163 UI retouch part 1",
+      "#9cd067",
+      "2026-12-13T04:53:16+00:00"
+    ],
+    [
+      "13 DEC 05:14 · #163 UI retouch merge",
+      "#ac8adb",
+      "2026-12-13T05:14:35+00:00"
+    ],
+    [
+      "13 DEC 05:27 · #164 faders and mixer fit",
+      "#7367d0",
+      "2026-12-13T05:27:15+00:00"
+    ],
+    [
+      "13 DEC 13:24 · #153 sampler merge",
+      "#3cc38f",
+      "2026-12-13T13:24:49+00:00"
+    ],
+    [
+      "13 DEC 13:53 · #165 sampler fixes",
+      "#d06797",
+      "2026-12-13T13:53:08+00:00"
+    ],
+    [
+      "13 DEC 13:23 · #164 retouch merged",
+      "#8aa0db",
+      "2026-12-13T13:23:48+00:00"
+    ],
+    [
+      "13 DEC 15:34 · #167 readability",
+      "#63ac91",
+      "2026-12-13T15:34:08+00:00"
+    ],
+    [
+      "13 DEC 18:43 · #168 site refresh",
+      "#c3bb3c",
+      "2026-12-13T18:43:00+00:00"
+    ],
+    [
+      "13 DEC 15:52 · #167 readability merged",
+      "#47c33c",
+      "2026-12-13T15:52:28+00:00"
+    ],
+    [
+      "13 DEC 18:49 · #169 track colours",
+      "#71aeae",
+      "2026-12-13T18:49:30+00:00"
+    ],
+    [
+      "13 DEC 18:38 · #165 regression tests",
+      "#c067d0",
+      "2026-12-13T18:38:10+00:00"
+    ],
+    [
+      "13 DEC 19:19 · #165 sampler fixes merged",
+      "#72b798",
+      "2026-12-13T19:19:14+00:00"
+    ],
+    [
+      "13 DEC 19:26 · #170 focused tests",
+      "#8ad8db",
+      "2026-12-13T19:26:24+00:00"
+    ],
+    [
+      "13 DEC 19:47 · #170 sampler follow-up",
+      "#c33c70",
+      "2026-12-13T19:47:34+00:00"
+    ],
+    [
+      "13 DEC 23:18 · #172 dynamics DSP",
+      "#a4c33c",
+      "2026-12-13T23:18:41+00:00"
+    ],
+    [
+      "13 DEC 23:56 · #172 dynamics integration",
+      "#6775d0",
+      "2026-12-13T23:56:28+00:00"
+    ],
+    [
+      "14 DEC 00:03 · #172 export alignment",
+      "#8adb8f",
+      "2026-12-14T00:03:19+00:00"
+    ],
+    [
+      "14 DEC 00:47 · #173 multiband reset",
+      "#7867d0",
+      "2026-12-14T00:47:23+00:00"
+    ],
+    [
+      "14 DEC 00:52 · #173 mapped gate delay",
+      "#c13cc3",
+      "2026-12-14T00:52:37+00:00"
+    ],
+    [
+      "14 DEC 01:04 · #173 crossover tests",
+      "#8adba6",
+      "2026-12-14T01:04:49+00:00"
+    ],
+    [
+      "14 DEC 12:24 · #172 Dynamics merge",
+      "#5c8cd1",
+      "2026-12-14T12:24:53+00:00"
+    ],
+    [
+      "14 DEC 16:38 · #174 Dynamics follow-up merge",
+      "#c33c9e",
+      "2026-12-14T16:38:40+00:00"
+    ],
+    [
+      "14 DEC 18:53 · #175 LV2 insertion",
+      "#6da3bb",
+      "2026-12-14T18:53:13+00:00"
+    ],
+    [
+      "14 DEC 22:01 · #177 ALSA/JACK tests",
+      "#7cadb4",
+      "2026-12-14T22:01:25+00:00"
+    ],
+    [
+      "15 DEC 01:58 · #177 Session recovery",
+      "#9c79d4",
+      "2026-12-15T01:58:25+00:00"
+    ],
+    [
+      "15 DEC 13:01 · #177 H02 merge",
+      "#679fd0",
+      "2026-12-15T13:01:21+00:00"
+    ],
+    [
+      "15 DEC 19:04 · #179 Ember Night tests",
+      "#7192ac",
+      "2026-12-15T19:04:29+00:00"
+    ],
+    [
+      "15 DEC 19:20 · #179 Ember Night deploy",
+      "#8e7cbd",
+      "2026-12-15T19:20:19+00:00"
+    ],
+    [
+      "16 DEC 00:22 · #141 STEP and kits",
+      "#75c33c",
+      "2026-12-16T00:22:46+00:00"
+    ],
+    [
+      "16 DEC 00:29 · #141 pad routing",
+      "#3cc35c",
+      "2026-12-16T00:29:53+00:00"
+    ],
+    [
+      "16 DEC 00:58 · #141 Drum Rack merge",
+      "#68a99a",
+      "2026-12-16T00:58:50+00:00"
+    ],
+    [
+      "15 DEC 17:38 · #178 output picker tests",
+      "#9d67d0",
+      "2026-12-15T17:38:11+00:00"
+    ],
+    [
+      "16 DEC 14:16 · #178 output picker merge",
+      "#d067be",
+      "2026-12-16T14:16:03+00:00"
+    ],
+    [
+      "16 DEC 20:49 · #184 Channel editing",
+      "#8adbc3",
+      "2026-12-16T20:49:16+00:00"
+    ],
+    [
+      "16 DEC 21:04 · #184 Channel merge",
+      "#8abedb",
+      "2026-12-16T21:04:38+00:00"
+    ],
+    [
+      "17 DEC 14:31 · #188 ALSA handoff",
+      "#a6db8a",
+      "2026-12-17T14:31:17+00:00"
+    ],
+    [
+      "17 DEC 15:08 · #190 Loop takes",
+      "#7387dc",
+      "2026-12-17T15:08:14+00:00"
+    ],
+    [
+      "17 DEC 21:01 · #192 Bridge timing",
+      "#4dc33c",
+      "2026-12-17T21:01:18+00:00"
+    ],
+    [
+      "17 DEC 22:38 · #193 Library index",
+      "#bb67d0",
+      "2026-12-17T22:38:34+00:00"
+    ],
+    [
+      "17 DEC 23:34 · #193 Library merge",
+      "#7685de",
+      "2026-12-17T23:34:55+00:00"
+    ],
+    [
+      "18 DEC 01:48 · #194 Library saves",
+      "#48c33c",
+      "2026-12-18T01:48:38+00:00"
+    ],
+    [
+      "18 DEC 02:38 · #195 Precision MIDI",
+      "#8b3cc3",
+      "2026-12-18T02:38:35+00:00"
+    ],
+    [
+      "18 DEC 17:38 · #201 Project safeguards",
+      "#67d0b9",
+      "2026-12-18T17:38:41+00:00"
+    ],
+    [
+      "19 DEC 00:04 · #204 Recover Session",
+      "#dbd88a",
+      "2026-12-19T00:04:59+00:00"
+    ],
+    [
+      "19 DEC 05:04 · #207 MIDI inputs",
+      "#3c4ac3",
+      "2026-12-19T05:04:48+00:00"
+    ],
+    [
+      "19 DEC 08:02 · #209 Mixer & mastering",
+      "#67d070",
+      "2026-12-19T08:02:47+00:00"
+    ],
+    [
+      "19 DEC 21:54 · #214 Cue & hot-swap",
+      "#db8ada",
+      "2026-12-19T21:54:27+00:00"
+    ],
+    [
+      "20 DEC 02:15 · #217 Native modulation",
+      "#3ca8c3",
+      "2026-12-20T02:15:18+00:00"
+    ],
+    [
+      "20 DEC 14:36 · #225 DROP WIRING",
+      "#848cdb",
+      "2026-12-20T14:36:05+00:00"
+    ],
+    [
+      "20 DEC 23:50 · #230 Undo",
+      "#748ac7",
+      "2026-12-20T23:50:21+00:00"
+    ],
+    [
+      "21 DEC 01:53 · #228 MOD SYNC",
+      "#7f94e1",
+      "2026-12-21T01:53:31+00:00"
+    ]
+  ],
+  "asof": "21 DEC 2026  /  LISBON",
+  "note": "Dec 8 launch roster + GitHub evidence. #228 verifies modulation timing in live playback and export. 96 kHz dropout and installed listening remain open.",
+  "session_display_colors": [
+    "#6f6a66",
+    "#bc6db4",
+    "#d3d654",
+    "#73d8a9",
+    "#64d8eb",
+    "#819cff",
+    "#cba0fa",
+    "#de728d",
+    "#f69acc",
+    "#b5de71",
+    "#83c96d",
+    "#62b9a3",
+    "#b7b3ff",
+    "#f5ec87",
+    "#79a9c5",
+    "#e993ff",
+    "#4be4bb",
+    "#ec5d83",
+    "#60aaff",
+    "#aa83d6",
+    "#669d78",
+    "#46b4db",
+    "#35a6bc",
+    "#a36cc1",
+    "#7a9ce8",
+    "#77a87f",
+    "#6ed2c1",
+    "#8db4eb",
+    "#78b8cf",
+    "#81bcad",
+    "#b28ad9",
+    "#a1b9ed",
+    "#71b9e9",
+    "#9ae2ad",
+    "#b2a1e4",
+    "#86cfc6",
+    "#c5a5e0",
+    "#97c1ed",
+    "#87abd3",
+    "#86ced9",
+    "#917fdd",
+    "#8283dc",
+    "#7d82da",
+    "#848de0",
+    "#3cc33e",
+    "#ca67d0",
+    "#8ad0db",
+    "#98c33c",
+    "#8167d0",
+    "#8adbae",
+    "#c33c91",
+    "#8383dc",
+    "#3cc33f",
+    "#cb67d0",
+    "#96c33c",
+    "#b894ea",
+    "#b6ad78",
+    "#819bd4",
+    "#978aba",
+    "#613cc3",
+    "#917bbb",
+    "#86a2ce",
+    "#807ee3",
+    "#86a9c7",
+    "#8aa9dc",
+    "#967bbb",
+    "#5eaab6",
+    "#3cc36c",
+    "#95c33c",
+    "#8267d0",
+    "#7ac4b2",
+    "#a675ca",
+    "#7899da",
+    "#83ac79",
+    "#82a4de",
+    "#85bc9c",
+    "#7f94d7",
+    "#79adad",
+    "#82abcf",
+    "#a293ce",
+    "#3cc35a",
+    "#7599a3",
+    "#c33c90",
+    "#6794d0",
+    "#6da76b",
+    "#6b95c2",
+    "#8888bf",
+    "#8582b8",
+    "#7f98c9",
+    "#7e92ba",
+    "#8094ba",
+    "#7b9da8",
+    "#7299bb",
+    "#8c9fb7",
+    "#829bad",
+    "#759ab7",
+    "#9edb8a",
+    "#993cc3",
+    "#7a8cdd",
+    "#67d0c3",
+    "#4cc33c",
+    "#d6db8a",
+    "#3c3dc3",
+    "#67d07a",
+    "#bc67d0",
+    "#718dda",
+    "#db8ad2",
+    "#8adbdb",
+    "#3c9ac3",
+    "#aac33c",
+    "#9cd067",
+    "#ac8adb",
+    "#7367d0",
+    "#3cc38f",
+    "#d06797",
+    "#8aa0db",
+    "#63ac91",
+    "#c3bb3c",
+    "#47c33c",
+    "#71aeae",
+    "#c067d0",
+    "#72b798",
+    "#8ad8db",
+    "#c33c70",
+    "#a4c33c",
+    "#6775d0",
+    "#8adb8f",
+    "#7867d0",
+    "#c13cc3",
+    "#8adba6",
+    "#5c8cd1",
+    "#c33c9e",
+    "#6da3bb",
+    "#7cadb4",
+    "#9c79d4",
+    "#679fd0",
+    "#7192ac",
+    "#8e7cbd",
+    "#75c33c",
+    "#3cc35c",
+    "#68a99a",
+    "#9d67d0",
+    "#d067be",
+    "#8adbc3",
+    "#8abedb",
+    "#a6db8a",
+    "#7387dc",
+    "#4dc33c",
+    "#bb67d0",
+    "#7685de",
+    "#48c33c",
+    "#8b3cc3",
+    "#67d0b9",
+    "#dbd88a",
+    "#3c4ac3",
+    "#67d070",
+    "#db8ada",
+    "#3ca8c3",
+    "#848cdb",
+    "#748ac7",
+    "#ff6a32"
+  ],
+  "ember_session_indexes": [
+    160
+  ],
+  "rendered_at": "2026-12-21T01:54:19.304685+00:00"
+}

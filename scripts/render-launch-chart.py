@@ -156,14 +156,98 @@ def render(data, out):
     info.add_text("Rusty launch chart dataset",json.dumps(data,ensure_ascii=True,separators=(",",":")))
     img.save(out,pnginfo=info,optimize=True)
 
+def render_queue(data, out):
+    """Render a high-resolution four-column chart without dropping queue rows."""
+    W, H = 3840, 2160
+    img = Image.new("RGB", (W, H), "#0d0e10")
+    d = ImageDraw.Draw(img)
+    fonts = {}
+
+    def text(x, y, value, size=27, color=PALE, face="body", anchor="lm", limit=None):
+        value = str(value)
+        def font(n):
+            key = (face, n)
+            if key not in fonts:
+                fonts[key] = ImageFont.truetype(FONTS[face], n)
+            return fonts[key]
+        f = font(size)
+        while limit and d.textlength(value, font=f) > limit and size > 19:
+            size -= 1
+            f = font(size)
+        if limit and d.textlength(value, font=f) > limit:
+            raise ValueError(f"Queue text cannot fit: {value}")
+        d.text((x, y), value, font=f, fill=color, anchor=anchor)
+
+    rows = [(group, row) for group, rs in data["groups"] for row in rs]
+    cols = min(4, len(rows))
+    count = (len(rows) + cols - 1) // cols
+    left, gap = 48, 24
+    width = (W - left * 2 - gap * (cols - 1)) // cols
+    colors = data["session_display_colors"]
+    hot = set(data["ember_session_indexes"])
+    text(left, 42, "RUSTY DAW   /   LAUNCH QUEUE", 28, COBALT, "monob")
+    text(left, 99, "Launch progress", 72, PALE, "bold")
+    text(W-left, 48, data["asof"].replace("  /  ", " · "), 31, MUTED, "monob", "rm")
+    scored = sum(not r.get("unscored", False) for _, r in rows)
+    text(W-left, 100, f"{len(rows)} BRIEFS   /   {scored} SCORED", 38, PALE, "monob", "rm")
+    d.line((left, 148, W-left, 148), fill=EDGE)
+    for col in range(cols):
+        x = left + col * (width + gap)
+        y = 175
+        prev = None
+        for j, (group, row) in enumerate(rows[col*count:(col+1)*count]):
+            if group != prev:
+                d.rounded_rectangle((x, y, x+width, y+37), fill="#1c2335", radius=4)
+                cont = j == 0 and col and rows[col*count-1][0] == group
+                text(x+10, y+18, group+(" (continued)" if cont else ""), 27, PALE, "bold")
+                text(x+width-10, y+18, "EST.", 21, COBALT, "monob", "rm")
+                prev = group
+                y += 42
+            fresh = any(key in hot for key, _ in row["segments"])
+            if fresh or j % 2 == 0:
+                d.rectangle((x, y, x+width, y+38), fill="#262a39" if fresh else "#17181c")
+            text(x+10, y+19, row["id"], 25, COBALT, "monob")
+            text(x+67, y+19, row["desc"], 28, limit=width-322)
+            bx, bw = x+width-244, 170
+            d.rounded_rectangle((bx, y+12, bx+bw, y+25), radius=3, fill="#2b2c31")
+            total = 0
+            for key, gain in [(0,row["base"]), *row["segments"]]:
+                start = round(bw*total/100)
+                total += gain
+                end = round(bw*total/100)
+                if end > start:
+                    d.rectangle((bx+start,y+12,bx+end-1,y+25), fill=colors[key])
+            if not 0 <= total <= 100:
+                raise ValueError(f"Bad score: {row['id']}")
+            text(x+width-9, y+19, "—" if row.get("unscored") else f"{total}%", 27, MUTED if row.get("unscored") else PALE, "monob", "rm")
+            y += 41
+        if y > H-91:
+            raise ValueError("Launch Queue exceeds the single-image layout")
+    d.line((left,H-80,W-left,H-80),fill=EDGE)
+    text(left,H-44,"— = not yet scored, not zero. Orange = first published or recent. Scores are not release approval.",30,MUTED)
+    text(W-left,H-44,f"QUEUES {rows[0][1]['id']}–{rows[-1][1]['id']}  /  SOURCE: ROSTER + VERIFIED EVIDENCE",25,COBALT,"monob","rm")
+    info = PngImagePlugin.PngInfo()
+    info.add_text("Rusty launch chart dataset", json.dumps(data, ensure_ascii=True,separators=(",",":")))
+    img.save(out, pnginfo=info, optimize=True)
+
+
 def breakdown(data):
     lines=['# Rusty launch scores','','Snapshot: '+data['asof'].replace('  /  ',' · ')+'.','',data['note'],'','These are last charted estimates. 0% means no verified progress charted.','','Source: [progress.json](progress.json). Do not edit this generated table separately.']
+    if data.get("plan_id"):
+        lines[6] = "These are scoped engineering estimates, not release readiness. A dash means not yet scored."
     for group,rows in data['groups']:
-        lines.extend(['','## '+group,'','| ID | Launch task | Estimate |','|:---|:---|---:|'])
+        columns = ['| Queue | Launch brief | Estimate | Evidence and remaining gates |','|:---|:---|---:|:---|'] if data.get('plan_id') else ['| ID | Launch task | Estimate |','|:---|:---|---:|']
+        lines.extend(['','## '+group,'',*columns])
         for r in rows:
             title=r['desc'].replace('|',chr(92)+'|')
             total=r['base']+sum(v for _,v in r['segments'])
-            lines.append(f"| {r['id']} | {title} | {total}% |")
+            if data.get("plan_id"):
+                estimate = "—" if r.get("unscored") else f"{total}%"
+                evidence = r.get("evidence", "")
+                refs = ", ".join(f"[#{u.rsplit('/',1)[1]}]({u})" for u in r.get("sources", []))
+                lines.append(f"| {r['id']} | {title} | {estimate} | {evidence} {refs} |")
+            else:
+                lines.append(f"| {r['id']} | {title} | {total}% |")
     return chr(10).join(lines)+chr(10)
 
 def validate_roster(data, roster):
@@ -236,8 +320,13 @@ def main():
                 seen.add(session)
                 first_time.add(session)
             lookup[key]["segments"]+=pairs
+            if pairs and data.get("plan_id"):
+                evidence = patch.get("evidence", {}).get(key)
+                if not isinstance(evidence, dict) or not evidence.get("summary") or not evidence.get("sources"):
+                    p.error(f"Queue {key}: gains require an evidence summary and source links")
+                lookup[key].update(unscored=False,evidence=evidence["summary"],sources=evidence["sources"])
     apply_palette(data,now,first_time)
-    render(data,a.output)
+    (render_queue if data.get("plan_id") else render)(data,a.output)
     if a.write_dataset:
         a.write_dataset.write_text(json.dumps(data,ensure_ascii=False,indent=2)+chr(10),encoding="utf-8")
     if a.write_scores:

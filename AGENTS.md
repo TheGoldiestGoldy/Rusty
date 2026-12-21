@@ -1,6 +1,6 @@
 ## Rusty launch bar chart
 
-For the Rusty bar chart, follow the [plan cutover and chart standard](docs/launch-progress/README.md). Use the stable brief ID and exact title from the active optimized launch plan in work reports; label any old ID as legacy. The 65-task snapshot is historical. Do not copy a legacy score to an optimized brief just because its ID or title overlaps. Report dated evidence and distinguish merge, installed verification, and owner acceptance.
+For the Rusty bar chart and new launch work, use the [Launch Queue](docs/launch-progress/README.md) and its [162-brief roster](docs/launch-progress/roster.json). Report current assignments as **Queue NN** plus the exact title, including the word Queue (for example, **Queue 01**). Earlier IDs are historical references, not assignments or transferable scores. Do not select work or clear holds from the chart. Report dated evidence and distinguish merge, installed verification, and owner acceptance.
 
 # Publication snapshot — 22 November 2026
 
