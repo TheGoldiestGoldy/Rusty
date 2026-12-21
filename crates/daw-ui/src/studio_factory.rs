@@ -1648,6 +1648,9 @@ own work, but include the credit above.\n");
 
 impl Studio {
     fn poll_factory(&mut self, ctx: &egui::Context) {
+        // Per-frame History gesture lifecycle cleanup, independent of pad-load
+        // polling optimizations.
+        self.release_effect_pointer_ownership(ctx);
         // Escape is an audition-only shortcut here: it never touches project
         // playback, and a focused text field or modal keeps priority.
         if self.factory.previewer.is_active()
