@@ -162,11 +162,25 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if lane.points.last().is_some_and(|point| point.value == value) {
+        if Self::controller_duplicate(lane, tick, value) {
             return;
         }
         let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
         lane.set_point(tick, value, step);
+    }
+
+    /// True when inserting `value` at `tick` changes no sample. A delayed
+    /// message earlier than the recorded tail must compare with the state
+    /// before its own tick, never with the last (later) point.
+    fn controller_duplicate(lane: &ControllerLane, tick: i64, value: f32) -> bool {
+        if let Some(existing) = lane.points.iter().find(|point| point.time.ticks() == tick) {
+            return existing.value == value;
+        }
+        lane.points
+            .iter()
+            .rev()
+            .find(|point| point.time.ticks() < tick)
+            .is_some_and(|point| point.value == value)
     }
 
     fn member_controller(
@@ -175,6 +189,21 @@ impl MidiTake {
         target: ControllerTarget,
         raw: u16,
         frame: u64,
+    ) {
+        self.member_controller_with(channel, target, raw, frame, false);
+    }
+
+    /// `preserve_ownership_tail` keeps post-key-release expression as a
+    /// channel-tagged gesture even when the previous lane point already holds
+    /// the same value: an intervening note on the same effective channel can
+    /// have reset the instrument's actual timbre/pressure/bend in between.
+    fn member_controller_with(
+        &mut self,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+        preserve_ownership_tail: bool,
     ) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
             self.controller(target, raw, frame);
@@ -202,7 +231,7 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if lane.points.last().is_some_and(|point| point.value == value) {
+        if !preserve_ownership_tail && Self::controller_duplicate(lane, tick, value) {
             return;
         }
         let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
@@ -417,6 +446,34 @@ impl MidiTake {
         if !self.group_has_held(channel, port) && !self.group_sustain.contains(&key) {
             self.group_channels.remove(&key);
         }
+    }
+
+    fn set_member_sustain(
+        &mut self,
+        source_channel: u8,
+        port: &Arc<str>,
+        effective: Option<u8>,
+        value: u8,
+    ) {
+        if !self.mpe_enabled || !(1..16).contains(&source_channel) {
+            return;
+        }
+        let key = (source_channel, Some(Arc::clone(port)));
+        if value >= 64 {
+            self.group_sustain.insert(key.clone());
+            if let Some(effective) = effective.filter(|effective| (1..16).contains(effective)) {
+                self.group_channels.insert(key, effective);
+            }
+        } else {
+            self.group_sustain.remove(&key);
+            self.release_idle_group(source_channel, &key.1);
+        }
+    }
+
+    fn clear_member_sustain_port(&mut self, source_channel: u8, port: &Arc<str>) {
+        let key = (source_channel, Some(Arc::clone(port)));
+        self.group_sustain.remove(&key);
+        self.release_idle_group(source_channel, &key.1);
     }
 
     fn capture_member_effective(
@@ -642,6 +699,34 @@ impl MidiTake {
                 value,
             );
         }
+        // A pedal-held member voice keeps sounding after its physical key is
+        // released. Record later expression as channel-tagged controller
+        // events so replay/export never extend the key gate.
+        let Some(port) = port else {
+            return;
+        };
+        let has_held = self.held.keys().any(|(ch, _, owner)| {
+            *ch == channel
+                && owner
+                    .as_ref()
+                    .is_some_and(|saved| saved.as_ref() == port.as_ref())
+        });
+        if has_held {
+            return;
+        }
+        let group = (channel, Some(Arc::clone(port)));
+        if !self.group_sustain.contains(&group) {
+            return;
+        }
+        let Some(effective) = self.group_channels.get(&group).copied() else {
+            return;
+        };
+        let target = match kind {
+            0 => ControllerTarget::PitchBend,
+            1 => ControllerTarget::ChannelPressure,
+            _ => ControllerTarget::Cc(74),
+        };
+        self.member_controller_with(effective, target, value, frame, true);
     }
 
     fn note_off_key(&mut self, key: &NoteKey, frame: u64) {
@@ -892,6 +977,14 @@ impl Studio {
                     existing.controller_mut_for_channel(lane.target, lane.midi_channel);
                 if destination.points.is_empty() {
                     destination.start_at_first = lane.start_at_first || offset > 0;
+                }
+                if let Some(earliest) = lane
+                    .points
+                    .iter()
+                    .map(|point| offset.saturating_add(point.time.ticks()))
+                    .min()
+                {
+                    destination.anchor_before_overdub(earliest);
                 }
                 for point in lane.points {
                     destination.set_point(
@@ -1209,6 +1302,91 @@ mod midi_take_tests {
     }
 }
 
+    #[test]
+    fn overdub_preserves_authored_pre_overdub_hold_in_both_timing_modes() {
+        for start_at_first in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Overdub anchor", Tempo::from_bpm(120.0).unwrap());
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            let mut existing = MidiClip::new(Vec::new());
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+            lane.midi_channel = Some(1);
+            lane.start_at_first = start_at_first;
+            lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+            existing.controllers.push(lane);
+            track.clips.push(Clip {
+                id: 7,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(4 * PPQ),
+                kind: ClipKind::Midi(existing),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+            studio.project.tracks = vec![track];
+            studio.selected_track = Some(1);
+            studio.selected_clip = Some(7);
+            studio.next_id = 10;
+            studio.view = View::Arrangement;
+            studio.midi_overdub = true;
+            let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+            take.mpe_enabled = true;
+            take.overdub_clip = studio.midi_overdub_target(1, take.start_tick);
+            assert_eq!(take.overdub_clip, Some(7));
+            take.member_controller(
+                1,
+                ControllerTarget::Cc(64),
+                127,
+                studio.tick_to_frame(480),
+            );
+            studio.midi_take = Some(take);
+            studio.playhead_frame = studio.tick_to_frame(1200);
+            studio.finish_midi_take();
+            let ClipKind::Midi(merged) = &studio.project.tracks[0].clips[0].kind else {
+                panic!("expected MIDI clip")
+            };
+            let lane = merged
+                .controllers
+                .iter()
+                .find(|lane| {
+                    lane.target == ControllerTarget::Cc(64)
+                        && lane.midi_channel == Some(1)
+                })
+                .expect("merged sustain lane");
+            assert_eq!(lane.start_at_first, start_at_first);
+            let events = daw_core::clip_controller_events(
+                std::slice::from_ref(lane),
+                1200,
+                false,
+            );
+            if start_at_first {
+                assert_eq!(
+                    events.iter().map(|event| (event.tick, event.raw)).collect::<Vec<_>>(),
+                    vec![(480, 127), (960, 0)],
+                    "authored imported timing must not gain a tick-zero hold"
+                );
+            } else {
+                assert!(
+                    events.iter().any(|event| event.tick == 0 && event.raw == 0),
+                    "pre-overdub neutral hold must be pinned before tick 480: {events:?}"
+                );
+                assert!(
+                    events.iter().all(|event| {
+                        event.tick >= 480 || event.raw == 0
+                    }),
+                    "overdub pedal-down leaked before its own tick: {events:?}"
+                );
+                assert!(
+                    events.iter().any(|event| event.tick == 480 && event.raw == 127),
+                    "overdub pedal-down missing: {events:?}"
+                );
+            }
+        }
+    }
+
 #[cfg(test)]
 mod midi_recording_late_event_tests {
     use super::*;
@@ -1285,6 +1463,7 @@ mod midi_recording_late_event_tests {
             },
             port: Arc::clone(&port),
             effective_channel: effective,
+            sequence: 0,
         };
         assert!(replay.capture_message(
             captured(frame_at(&studio, 0), LiveMidiMessage::NoteOn(60, 90), Some(1)),
@@ -1658,5 +1837,78 @@ mod recording_start_snapshot_tests {
             studio.stop_playback();
             studio.drop_all_drivers();
         }
+    }
+}
+
+#[cfg(test)]
+mod equal_tick_overdub_regression_tests {
+    use super::*;
+
+    #[test]
+    fn arrangement_overdub_replacing_the_first_authored_breakpoint_keeps_the_tick_zero_hold() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Equal-tick overdub", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut existing = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = false;
+        lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+        existing.controllers.push(lane);
+        track.clips.push(Clip {
+            id: 7,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(existing),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        studio.selected_clip = Some(7);
+        studio.next_id = 10;
+        studio.view = View::Arrangement;
+        studio.midi_overdub = true;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.start_tick = 960;
+        take.overdub_clip = Some(7);
+        // Local tick zero maps to the clip's exact original first breakpoint.
+        take.member_controller(
+            1,
+            ControllerTarget::Cc(64),
+            127,
+            studio.tick_to_frame(960),
+        );
+        studio.midi_take = Some(take);
+        studio.playhead_frame = studio.tick_to_frame(2400);
+        studio.finish_midi_take();
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected MIDI clip")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1)
+            })
+            .expect("merged sustain lane");
+        let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
+        assert!(
+            events.iter().any(|event| event.tick == 0 && event.raw == 0),
+            "equal-tick overdub must keep the pre-overdub tick-zero hold: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.tick >= 960 || event.raw == 0),
+            "replacement at tick 960 leaked before its own tick: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 960 && event.raw == 127),
+            "equal-tick replacement missing: {events:?}"
+        );
     }
 }

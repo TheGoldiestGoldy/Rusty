@@ -1019,4 +1019,245 @@ mod midi_file_ui_tests {
         }
         let _ = fs::remove_file(path);
     }
+    #[test]
+    fn arrangement_and_smf_resets_follow_effective_note_streams() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use daw_core::StepPerformance;
+        let note_with = |pitch: u8, start: i64, duration: i64, muted: bool,
+                         step: StepPerformance, expression: Option<NoteExpression>| {
+            daw_core::MidiNote {
+                expression,
+                step,
+                pitch,
+                start: MusicalTime::from_ticks(start),
+                duration: MusicalTime::from_ticks(duration),
+                velocity: 100,
+                muted,
+            }
+        };
+        let bend = |value: u16| Some(NoteExpression {
+            channel: Some(2),
+            pitch: vec![NoteExpressionPoint { tick: 0, value }],
+            ..Default::default()
+        });
+        let reset_at = |studio: &Studio, tick: i64| {
+            let frame = studio.tick_to_frame(tick);
+            studio.compiled_midi_events().iter().any(|(at, command)| {
+                *at == frame
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192),
+                            ..
+                        }
+                    )
+            })
+        };
+        let make_studio = |notes: Vec<daw_core::MidiNote>, len: i64,
+                           groove: Option<daw_core::groove::ClipGroove>| {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.view = View::Arrangement;
+            studio.project = Project::new("Effective resets", Tempo::from_bpm(120.0).unwrap());
+            let mut clip = daw_core::MidiClip::new(notes);
+            clip.midi_channel = Some(2);
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            track.clips.push(Clip {
+                id: 10,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(len),
+                kind: ClipKind::Midi(clip),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove,
+                color: None,
+            });
+            studio.project.tracks.push(track);
+            studio.selected_track = Some(1);
+            studio.next_id = 100;
+            studio
+        };
+
+        // The review reproducer: a later muted neutral curve must not hide
+        // the audible first-half bend.
+        let muted = make_studio(
+            vec![
+                note_with(60, 0, 480, false, Default::default(), bend(12_288)),
+                note_with(62, 480, 240, true, Default::default(), bend(8192)),
+                note_with(64, 480, 240, false, Default::default(), None),
+            ],
+            960,
+            None,
+        );
+        assert!(reset_at(&muted, 960), "muted neutral curve hid the bend reset");
+        assert!(!muted.compiled_midi_events().iter().any(|(_, command)| {
+            matches!(
+                command,
+                daw_engine::EngineCommand::LiveMidi {
+                    channel: 2,
+                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(62, _),
+                    ..
+                }
+            )
+        }));
+        let (bytes, _) = muted.midi_export_bytes(true).unwrap();
+        let imported = daw_core::import_midi(&bytes).unwrap();
+        let exported_track = imported
+            .tracks
+            .iter()
+            .find(|track| track.channel == 2)
+            .expect("exported channel 2");
+        let has_reset = exported_track.clip.controllers.iter().any(|lane| {
+            lane.target == ControllerTarget::PitchBend
+                && lane.points.iter().any(|point| {
+                    point.time.ticks() == 960
+                        && ControllerTarget::PitchBend.to_raw(point.value) == 8192
+                })
+        }) || daw_core::clip_controller_events(&exported_track.clip.controllers, 961, false)
+            .iter()
+            .any(|event| {
+                event.tick >= 960
+                    && event.target == ControllerTarget::PitchBend
+                    && event.raw == 8192
+            });
+        assert!(
+            has_reset,
+            "SMF export lost the bend reset: {:?}",
+            exported_track.clip.controllers
+        );
+        assert!(
+            !exported_track.clip.notes.iter().any(|note| note.pitch == 62),
+            "muted note was exported"
+        );
+
+        // Probability-zero later neutral curve.
+        let probability = make_studio(
+            vec![
+                note_with(60, 0, 480, false, Default::default(), bend(12_288)),
+                note_with(
+                    62,
+                    480,
+                    240,
+                    false,
+                    StepPerformance { probability: 0, ..Default::default() },
+                    bend(8192),
+                ),
+                note_with(64, 480, 240, false, Default::default(), None),
+            ],
+            960,
+            None,
+        );
+        assert!(reset_at(&probability, 960), "probability-zero neutral curve hid reset");
+        assert!(!probability.compiled_midi_events().iter().any(|(_, command)| {
+            matches!(
+                command,
+                daw_engine::EngineCommand::LiveMidi {
+                    channel: 2,
+                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(62, _),
+                    ..
+                }
+            )
+        }));
+
+        // Offset displaces the expression emission while preserving its reset.
+        let offset = make_studio(
+            vec![note_with(
+                60,
+                0,
+                480,
+                false,
+                StepPerformance { offset_ticks: 120, ..Default::default() },
+                bend(12_288),
+            )],
+            960,
+            None,
+        );
+        let offset_frame = offset.tick_to_frame(120);
+        assert!(offset.compiled_midi_events().iter().any(|(frame, command)| {
+            *frame == offset_frame
+                && matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(12_288),
+                        ..
+                    }
+                )
+        }));
+        assert!(reset_at(&offset, 960), "offset note lost its reset");
+
+        // Groove moves the emission and still resets on the retained channel.
+        let grooved = make_studio(
+            vec![note_with(60, PPQ / 4, 240, false, Default::default(), bend(12_288))],
+            960,
+            Some(daw_core::groove::ClipGroove::new(
+                daw_core::groove::GrooveTemplate::Swing16,
+                60.0,
+                0,
+            )),
+        );
+        assert!(
+            grooved.compiled_midi_events().iter().any(|(frame, command)| {
+                *frame != grooved.tick_to_frame(PPQ / 4)
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(12_288),
+                            ..
+                        }
+                    )
+            }),
+            "groove did not move the expression"
+        );
+        assert!(reset_at(&grooved, 960), "grooved note lost its reset");
+
+        // Overlap shortening cuts the first note before its neutral endpoint;
+        // the effective bend stays moved and must still reset at clip end.
+        let shortened_expression = NoteExpression {
+            channel: Some(2),
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 12_288 },
+                NoteExpressionPoint { tick: 200, value: 8192 },
+            ],
+            ..Default::default()
+        };
+        let shortened = make_studio(
+            vec![
+                note_with(60, 0, 480, false, Default::default(), Some(shortened_expression)),
+                note_with(
+                    60,
+                    100,
+                    200,
+                    false,
+                    StepPerformance { offset_ticks: 1, ..Default::default() },
+                    bend(12_288),
+                ),
+            ],
+            960,
+            None,
+        );
+        assert!(
+            reset_at(&shortened, 960),
+            "overlap-shortened note lost its reset"
+        );
+        let neutral_before_end = shortened.compiled_midi_events().iter().any(|(frame, command)| {
+            *frame < shortened.tick_to_frame(960)
+                && matches!(
+                    command,
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192),
+                        ..
+                    }
+                )
+        });
+        assert!(
+            !neutral_before_end,
+            "shortened note leaked a muted neutral endpoint before clip end"
+        );
+    }
+
 }

@@ -510,6 +510,15 @@ pub struct Studio {
     midi_held: HashMap<(Arc<str>, u8, u8), u32>,
     midi_sustain_node: HashMap<(Arc<str>, u8), u32>,
     midi_pending_panics: std::collections::BTreeSet<u32>,
+    /// Recovery tickets queued for pending panic destinations, retained until
+    /// the callback acknowledges application.
+    midi_panics_sent: BTreeMap<u32, u64>,
+    /// Barrier generation that could not yet be admitted to the engine's
+    /// recovery ring and must be republished before panics.
+    midi_pending_barrier: Option<u64>,
+    /// External output ports whose emergency silence failed and must retry.
+    midi_pending_output_panics: std::collections::BTreeSet<String>,
+    midi_output_panic_retry_at: Option<Instant>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
     /// Opt-in lower-zone MPE capture for this app session.
@@ -1498,6 +1507,10 @@ impl Studio {
             midi_held: HashMap::new(),
             midi_sustain_node: HashMap::new(),
             midi_pending_panics: std::collections::BTreeSet::new(),
+            midi_panics_sent: BTreeMap::new(),
+            midi_pending_barrier: None,
+            midi_pending_output_panics: std::collections::BTreeSet::new(),
+            midi_output_panic_retry_at: None,
             midi_overflow: Arc::default(),
             midi_take: None,
             midi_mpe_recording: false,
@@ -3898,6 +3911,21 @@ impl Studio {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
+                // Groove is applied here, non-destructively, on the song grid.
+                let groove = self.clip_groove_plan(clip);
+                let notes = daw_core::groove_clip_notes(
+                    &midi.notes,
+                    clip.duration.ticks(),
+                    clip.start.ticks(),
+                    groove.as_ref(),
+                    pads.as_ref(),
+                    &self.project.tempo_map,
+                    Some(clip.id),
+                );
+                let reset_notes: Vec<daw_core::ClipResetNote> = notes
+                    .iter()
+                    .map(|note| (note.index, note.start, note.end))
+                    .collect();
                 // Controller lanes play as they are drawn: never swung.
                 let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
                 for event in daw_core::clip_controller_events(
@@ -3906,8 +3934,12 @@ impl Studio {
                     false,
                 )
                 .into_iter()
-                .chain(daw_core::clip_reset_events(midi, clip.duration.ticks()))
-                {
+                .chain(daw_core::clip_reset_events_for_notes(
+                    midi,
+                    clip.duration.ticks(),
+                    &reset_notes,
+                    0,
+                )) {
                     if let Ok(frame) = self.project.tempo_map.sample_frame_at(
                         MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
                         self.sample_rate,
@@ -3925,18 +3957,7 @@ impl Studio {
                         ));
                     }
                 }
-                // Groove is applied here, non-destructively, on the song grid.
-                let groove = self.clip_groove_plan(clip);
-                let notes = daw_core::groove_clip_notes(
-                    &midi.notes,
-                    clip.duration.ticks(),
-                    clip.start.ticks(),
-                    groove.as_ref(),
-                    pads.as_ref(),
-                    &self.project.tempo_map,
-                    Some(clip.id),
-                );
-                for note in notes {
+                for note in &notes {
                     let frame = |ticks: i64| {
                         self.project
                             .tempo_map

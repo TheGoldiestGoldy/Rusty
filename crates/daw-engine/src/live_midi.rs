@@ -47,6 +47,9 @@ pub struct TimedLiveMidi {
     pub node: u32,
     pub channel: u8,
     pub message: LiveMidiMessage,
+    /// Input-routing generation fencing stale events during emergency
+    /// recovery. Zero is valid before any recovery barrier.
+    pub generation: u64,
 }
 
 /// Sends timestamped live MIDI to one engine. Clones share the same queue;

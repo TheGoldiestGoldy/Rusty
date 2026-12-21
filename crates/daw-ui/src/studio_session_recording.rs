@@ -396,6 +396,14 @@ impl Studio {
                 if destination.points.is_empty() {
                     destination.start_at_first = lane.start_at_first || phase != 0;
                 }
+                if let Some(earliest) = lane
+                    .points
+                    .iter()
+                    .map(|point| phase_at(point.time.ticks()))
+                    .min()
+                {
+                    destination.anchor_before_overdub(earliest);
+                }
                 for point in lane.points {
                     destination.set_point(
                         phase_at(point.time.ticks()),
@@ -1274,5 +1282,147 @@ mod session_recording_tests {
         };
         // Ticket 3 was accepted; the stale 2 is now reported, not ignored.
         assert_eq!(rejected(), 2);
+    }
+    #[test]
+    fn phase_wrapped_session_overdub_preserves_an_existing_authored_hold() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.session_append_midi(1, 1);
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        {
+            let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+            clip.duration = MusicalTime::from_ticks(1920);
+            let ClipKind::Midi(existing) = &mut clip.kind else {
+                panic!("expected MIDI slot")
+            };
+            existing.notes.clear();
+            existing.controllers.clear();
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+            lane.midi_channel = Some(1);
+            lane.start_at_first = false;
+            lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+            existing.controllers.push(lane);
+        }
+        let mut incoming = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(240, ControllerTarget::Cc(64).from_raw(127), true);
+        incoming.controllers.push(lane);
+        studio.finish_session_midi_take(
+            SessionRecordTarget {
+                track: 1,
+                scene: 1,
+                overdub: Some(id),
+                bars: None,
+            },
+            incoming,
+            1920,
+            240,
+        );
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI slot")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(64)
+                    && lane.midi_channel == Some(1)
+            })
+            .expect("merged sustain lane");
+        let events = daw_core::clip_controller_events(
+            std::slice::from_ref(lane),
+            1920,
+            false,
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 0 && event.raw == 0),
+            "phase-wrapped overdub must preserve the authored tick-zero hold: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.tick >= 480 || event.raw == 0),
+            "wrapped pedal-down leaked before tick 480: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 480 && event.raw == 127),
+            "wrapped incoming pedal-down missing: {events:?}"
+        );
+    }
+
+}
+
+#[cfg(test)]
+mod equal_tick_session_overdub_tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_session_overdub_replacing_the_first_breakpoint_keeps_the_authored_hold() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("slot overdub", Tempo::from_bpm(120.0).unwrap());
+        studio.project.session = Some(daw_core::Session::default());
+        let mut track = Track::new(1, "record", TrackKind::Midi);
+        track.armed = true;
+        studio.project.tracks.push(track);
+        studio.view = View::Session;
+        studio.next_id = 10;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.session_append_midi(1, 1);
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        {
+            let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+            clip.duration = MusicalTime::from_ticks(1920);
+            let ClipKind::Midi(existing) = &mut clip.kind else {
+                panic!("expected MIDI slot")
+            };
+            existing.notes.clear();
+            existing.controllers.clear();
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+            lane.midi_channel = Some(1);
+            lane.start_at_first = false;
+            lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+            existing.controllers.push(lane);
+        }
+        let mut incoming = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(480, ControllerTarget::Cc(64).from_raw(127), true);
+        incoming.controllers.push(lane);
+        // Phase 480 maps the incoming point exactly onto the existing first
+        // breakpoint at tick 960.
+        studio.finish_session_midi_take(
+            SessionRecordTarget {
+                track: 1,
+                scene: 1,
+                overdub: Some(id),
+                bars: None,
+            },
+            incoming,
+            1920,
+            480,
+        );
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI slot")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1)
+            })
+            .expect("merged sustain lane");
+        let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
+        assert!(
+            events.iter().any(|event| event.tick == 0 && event.raw == 0),
+            "wrapped equal-tick overdub must keep the authored hold: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.tick >= 960 || event.raw == 0),
+            "wrapped replacement leaked before tick 960: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 960 && event.raw == 127),
+            "wrapped replacement at tick 960 missing: {events:?}"
+        );
     }
 }
