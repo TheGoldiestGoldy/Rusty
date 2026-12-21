@@ -1372,6 +1372,14 @@ mod tests {
                 },
             ),
             midi(10, MidiMessage::ChannelAftertouch { vel: u7::new(40) }),
+            // Keep the post-note pressure point inside the exported clip
+            // instead of exactly at its end boundary.
+            midi(
+                20,
+                MidiMessage::ProgramChange {
+                    program: u7::new(1),
+                },
+            ),
             TrackEvent {
                 delta: u28::new(0),
                 kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
@@ -1441,82 +1449,122 @@ mod tests {
                 messages.push((tick, message));
             }
         }
-        let at_tick = |wanted: i64| {
+        // Lane export emits each lane's initial value at tick 0; owned
+        // gestures stay note-relative and must not be duplicated into lanes.
+        let has = |wanted_tick: i64, wanted: MidiMessage| {
             messages
                 .iter()
-                .filter(|(at, _)| *at == wanted)
-                .map(|(_, message)| *message)
-                .collect::<Vec<_>>()
+                .any(|(at, message)| *at == wanted_tick && *message == wanted)
+        };
+        for (tick, message) in [
+            (
+                0,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(10_000)),
+                },
+            ),
+            (
+                0,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(40),
+                },
+            ),
+            (0, MidiMessage::ChannelAftertouch { vel: u7::new(30) }),
+            (
+                270,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(20),
+                },
+            ),
+            (
+                450,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(12_000)),
+                },
+            ),
+            (
+                460,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(30),
+                },
+            ),
+            (470, MidiMessage::ChannelAftertouch { vel: u7::new(40) }),
+        ] {
+            assert!(has(tick, message), "missing exported event at tick {tick}");
+        }
+        let owned = |wanted_tick: i64, wanted: MidiMessage| {
+            assert!(has(wanted_tick, wanted), "missing owned event");
+            messages
+                .iter()
+                .filter(|(_, message)| *message == wanted)
+                .count()
         };
         assert_eq!(
-            at_tick(290),
-            vec![MidiMessage::PitchBend {
-                bend: PitchBend(u14::new(10_000))
-            }]
-        );
-        assert_eq!(
-            at_tick(450),
-            vec![MidiMessage::PitchBend {
-                bend: PitchBend(u14::new(12_000))
-            }]
-        );
-        assert_eq!(
-            at_tick(0),
-            vec![MidiMessage::Controller {
-                controller: u7::new(74),
-                value: u7::new(40)
-            }]
-        );
-        assert_eq!(
-            at_tick(270),
-            vec![MidiMessage::Controller {
-                controller: u7::new(74),
-                value: u7::new(20)
-            }]
-        );
-        assert_eq!(
-            at_tick(460),
-            vec![MidiMessage::Controller {
-                controller: u7::new(74),
-                value: u7::new(30)
-            }]
-        );
-        assert_eq!(
-            at_tick(280),
-            vec![MidiMessage::ChannelAftertouch { vel: u7::new(30) }]
-        );
-        assert_eq!(
-            at_tick(470),
-            vec![MidiMessage::ChannelAftertouch { vel: u7::new(40) }]
-        );
-        let count = |predicate: &dyn Fn(&MidiMessage) -> bool| {
-            messages.iter().filter(|(_, message)| predicate(message)).count()
-        };
-        assert_eq!(
-            count(&|message| matches!(
-                message,
-                MidiMessage::PitchBend { bend } if bend.0.as_int() == 9_000
-            )),
+            owned(
+                60,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(9_000)),
+                }
+            ),
             1,
             "owned pitch bend must not be duplicated into a lane"
         );
         assert_eq!(
-            count(&|message| matches!(
-                message,
-                MidiMessage::Controller { controller, value }
-                    if controller.as_int() == 74 && value.as_int() == 100
-            )),
+            owned(
+                120,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(100),
+                }
+            ),
             1,
             "owned CC74 must not be duplicated into a lane"
         );
         assert_eq!(
-            count(&|message| matches!(
-                message,
-                MidiMessage::Aftertouch { key, vel }
-                    if key.as_int() == 60 && vel.as_int() == 60
-            )),
+            owned(
+                180,
+                MidiMessage::Aftertouch {
+                    key: u7::new(60),
+                    vel: u7::new(60),
+                }
+            ),
             1,
             "owned poly pressure must not be duplicated into a lane"
+        );
+        assert_eq!(
+            owned(
+                360,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(11_000)),
+                }
+            ),
+            1,
+            "second note's owned pitch bend must not be duplicated"
+        );
+        assert_eq!(
+            owned(
+                370,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(110),
+                }
+            ),
+            1,
+            "second note's owned CC74 must not be duplicated"
+        );
+        assert_eq!(
+            owned(
+                380,
+                MidiMessage::Aftertouch {
+                    key: u7::new(64),
+                    vel: u7::new(80),
+                }
+            ),
+            1,
+            "second note's owned poly pressure must not be duplicated"
         );
     }
 

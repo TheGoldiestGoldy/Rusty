@@ -26,6 +26,10 @@ enum MidiInputEvent {
 /// No MIDI track selected.
 const NO_MIDI_NODE: u32 = u32::MAX;
 
+/// Live member-channel snapshots `(pitch, pressure, timbre)` and the input
+/// port that owns them.
+type MidiExpressionSnapshots = ([u16; 16], [u8; 16], [u8; 16]);
+
 /// One octave of computer-keyboard notes, C at index 0.
 const COMPUTER_KEY_NOTES: usize = 13;
 
@@ -575,7 +579,7 @@ impl Studio {
     fn midi_expression_snapshots_for(
         &self,
         track_id: u64,
-    ) -> (([u16; 16], [u8; 16], [u8; 16]), Option<Arc<str>>) {
+    ) -> (MidiExpressionSnapshots, Option<Arc<str>>) {
         let neutral = ([8192; 16], [0; 16], [64; 16]);
         let Ok(node) = Self::track_midi_node(track_id) else {
             return (neutral, None);
