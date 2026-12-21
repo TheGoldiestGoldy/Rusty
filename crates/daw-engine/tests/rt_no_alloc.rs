@@ -25,11 +25,13 @@ fn a_mapped_click_crosses_a_ramp_and_meter_change_without_allocating() {
     .unwrap();
     map.set_ramp(MusicalTime::ZERO, true);
     let mut builder = GraphBuilder::new(48_000);
-    let click = builder.project_timeline(
-        &map,
-        TimeSignature::default(),
-        &[(1, TimeSignature::new(7, 8).unwrap())],
-    );
+    let click = builder
+        .project_timeline(
+            &map,
+            TimeSignature::default(),
+            &[(1, TimeSignature::new(7, 8).unwrap())],
+        )
+        .expect("project timeline must compile for the metronome");
     builder
         .add_node(NodeSpec::audio(1, click))
         .add_node(NodeSpec::master(2));

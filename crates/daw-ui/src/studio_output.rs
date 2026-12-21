@@ -34,6 +34,8 @@ impl Studio {
     /// Stop the transport but keep the device stream open for the next Play.
     fn park_driver(&mut self) {
         self.observe_clock_adoption();
+        self.external_clock.pending = None;
+        self.external_clock.last_queued = None;
         let Some(mut driver) = self.driver.take() else {
             return;
         };
@@ -69,6 +71,8 @@ impl Studio {
             self.driver = None;
             self.parked_driver = None;
         }
+        self.external_clock.pending = None;
+        self.external_clock.last_queued = None;
         self.pending_performance_scene = None;
         self.spatial_ui.readers.clear();
         self.spatial_ui.resident_bytes = 0;

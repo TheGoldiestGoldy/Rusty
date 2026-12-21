@@ -1432,6 +1432,8 @@ pub enum GraphError {
     /// Sidechain to or from an unknown node, a self-key, or a bad slot.
     InvalidSidechain,
     InvalidRackMidiRoute,
+    /// The project tempo/meter timeline could not be compiled.
+    InvalidTimeline(daw_core::TimeError),
 }
 
 #[derive(Debug)]
@@ -2074,6 +2076,12 @@ impl AudioGraph {
             update.transport.clone(),
         ));
         for node in &mut self.nodes {
+            if let Some(previous) = node
+                .effects
+                .replace_modulation_timeline(Arc::clone(&update.modulation_timeline))
+            {
+                update.old_modulation_timelines.push(previous);
+            }
             if matches!(
                 node.source,
                 Source::Metronome { .. } | Source::TimelineMetronome { .. }
@@ -3756,6 +3764,8 @@ pub struct GraphBuilder {
     midi_rack_routes: Vec<(u32, u32, instrument_rack::MidiRackRoute)>,
     sample_rate: u32,
     plugin_transport: PluginTransportTimeline,
+    modulation_timeline: Option<Arc<crate::beat_effects::RackTimeline>>,
+    pending_timeline_error: Option<daw_core::TimeError>,
     nodes: Vec<NodeSpec>,
     routes: Vec<(Route, RouteTap)>,
     sidechains: Vec<(u32, u32, usize)>,
@@ -3775,6 +3785,8 @@ impl GraphBuilder {
                 &TempoMap::default(),
                 TimeSignature::default(),
             ),
+            modulation_timeline: None,
+            pending_timeline_error: None,
             nodes: Vec::new(),
             routes: Vec::new(),
             sidechains: Vec::new(),
@@ -3812,34 +3824,67 @@ impl GraphBuilder {
     ) -> &mut Self {
         self.plugin_transport =
             PluginTransportTimeline::new(self.sample_rate, tempo_map, time_signature);
+        self.modulation_timeline = match crate::beat_effects::RackTimeline::new(
+            tempo_map,
+            self.sample_rate,
+            time_signature,
+            &[],
+        ) {
+            Ok(timeline) => {
+                self.pending_timeline_error = None;
+                Some(Arc::new(timeline))
+            }
+            Err(error) => {
+                self.pending_timeline_error = Some(error);
+                None
+            }
+        };
         self
     }
 
+    /// Compile the project's tempo/signature map for plug-in transport and the metronome.
+    /// Returns an error if the modulation timeline cannot be constructed.
     pub fn project_timeline(
         &mut self,
         tempo_map: &TempoMap,
         time_signature: TimeSignature,
         meters: &[(u32, TimeSignature)],
-    ) -> Source {
+    ) -> Result<Source, daw_core::TimeError> {
         self.plugin_transport = PluginTransportTimeline::with_meter_changes(
             self.sample_rate,
             tempo_map,
             time_signature,
             meters,
         );
+        match crate::beat_effects::RackTimeline::new(
+            tempo_map,
+            self.sample_rate,
+            time_signature,
+            meters,
+        ) {
+            Ok(timeline) => {
+                self.pending_timeline_error = None;
+                self.modulation_timeline = Some(Arc::new(timeline));
+            }
+            Err(error) => {
+                self.pending_timeline_error = Some(error);
+                self.modulation_timeline = None;
+                return Err(error);
+            }
+        }
         if meters.is_empty() && tempo_map.changes().count() == 1 {
-            return Source::Metronome {
+            return Ok(Source::Metronome {
                 bpm: tempo_map
                     .tempo_at(daw_core::MusicalTime::ZERO)
                     .map_or(120.0, |tempo| tempo.bpm()),
                 beats_per_bar: time_signature.numerator,
                 beat_denominator: time_signature.denominator,
-            };
+            });
         }
-        Source::TimelineMetronome {
+        Ok(Source::TimelineMetronome {
             timeline: self.plugin_transport.clone(),
             click: (0, 0, false),
-        }
+        })
     }
 
     pub fn route(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
@@ -3922,6 +3967,14 @@ impl GraphBuilder {
     }
 
     pub fn build(mut self) -> Result<AudioGraph, GraphError> {
+        if let Some(error) = self.pending_timeline_error {
+            return Err(GraphError::InvalidTimeline(error));
+        }
+        if let Some(timeline) = &self.modulation_timeline {
+            for node in &mut self.nodes {
+                node.effects.set_modulation_timeline(Arc::clone(timeline));
+            }
+        }
         for node in &mut self.nodes {
             if node
                 .session
@@ -4602,11 +4655,13 @@ mod tests {
         .unwrap();
         map.set_ramp(MusicalTime::ZERO, true);
         let mut builder = GraphBuilder::new(48_000);
-        let mut click = builder.project_timeline(
-            &map,
-            TimeSignature::default(),
-            &[(1, TimeSignature::new(7, 8).unwrap())],
-        );
+        let mut click = builder
+            .project_timeline(
+                &map,
+                TimeSignature::default(),
+                &[(1, TimeSignature::new(7, 8).unwrap())],
+            )
+            .expect("project timeline must compile for the metronome");
         for (tick, accent) in [
             (4 * PPQ, true),
             (4 * PPQ + PPQ / 2, false),
@@ -4629,7 +4684,12 @@ mod tests {
             click.sample(frame + 5, 48_000),
             metronome_sample(5, 48_000, true)
         );
-        let transport = builder.plugin_transport.at(frame, true, false, None);
+        builder
+            .add_node(NodeSpec::audio(1, click))
+            .add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let graph = builder.build().unwrap();
+        let transport = graph.plugin_transport.at(frame, true, false, None);
         assert_eq!(
             (
                 transport.time_signature_numerator,

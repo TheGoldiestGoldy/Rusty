@@ -15,6 +15,12 @@
 // carry their state, but Session edits still take the full restart until a
 // rebuilt lane can resume in phase with queued launches kept.
 
+struct LiveReplacement {
+    graph: daw_engine::AudioGraph,
+    schedule: ArrangementSchedule,
+    loop_frames: Option<(u64, u64)>,
+}
+
 impl Studio {
     fn arrangement_convolution_workload_bound(&self) -> u64 {
         let bound = |effects: &[BuiltinEffect]| {
@@ -56,6 +62,26 @@ impl Studio {
         defer
     }
 
+    /// Compile the graph, Arrangement schedule and loop bracket for a live
+    /// replacement against the followed playback tempo map when one is
+    /// active. Saved project and export compilation stay on the project map.
+    fn compile_live_replacement(&mut self) -> Result<LiveReplacement, String> {
+        let visible = self.view;
+        self.view = self.playback_view;
+        let (compiled, schedule, loop_frames) = self.with_playback_tempo_map(|studio| {
+            let compiled = studio.compiled_graph_with_plugins(PluginGraphMode::Realtime, true);
+            let schedule = studio.compiled_arrangement_schedule();
+            let loop_frames = studio.playback_loop_frames();
+            (compiled, schedule, loop_frames)
+        });
+        self.view = visible;
+        compiled.map(|graph| LiveReplacement {
+            graph,
+            schedule,
+            loop_frames,
+        })
+    }
+
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
     fn live_rebuild(&mut self) -> bool {
@@ -69,6 +95,11 @@ impl Studio {
         {
             return false;
         }
+        self.observe_clock_adoption();
+        if self.external_clock.pending.is_some() {
+            self.fx_rebuild_pending = true;
+            return true;
+        }
         let Some(driver) = self.driver.as_ref() else { return false };
         let frames = driver.spatial_buffer_frames();
         // Compiling can transfer live plug-in workers and publish new mixer
@@ -76,17 +107,17 @@ impl Studio {
         if self.defer_spatial_live_edit(frames) {
             return true;
         }
-        let visible = self.view;
-        self.view = self.playback_view;
-        let compiled = self.compiled_graph_with_plugins(PluginGraphMode::Realtime, true);
-        let schedule = self.compiled_arrangement_schedule();
-        self.view = visible;
-        let Ok(mut graph) = compiled else {
+        let Ok(LiveReplacement {
+            mut graph,
+            schedule,
+            loop_frames,
+        }) = self.compile_live_replacement()
+        else {
             return false;
         };
         let spatial = SpatialGraphUi::take(&mut graph);
         graph.set_sequencer(self.arrangement_sequencer(&schedule));
-        graph.set_live_arrangement_loop(self.playback_loop_frames());
+        graph.set_live_arrangement_loop(loop_frames);
         let revision = self.arrangement_seek_revision.wrapping_add(1);
         let Some(driver) = self.driver.as_mut() else {
             return false;
