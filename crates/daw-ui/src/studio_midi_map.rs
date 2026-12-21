@@ -212,6 +212,25 @@ enum MidiMappingAction {
     Transport(TransportAction),
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HARDWARE_SINK: std::cell::RefCell<
+        Option<Vec<(String, u8, MidiInputEvent)>>,
+    > = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn test_hardware_begin() {
+    TEST_HARDWARE_SINK.with(|sink| {
+        *sink.borrow_mut() = Some(Vec::new());
+    });
+}
+
+#[cfg(test)]
+fn test_hardware_take() -> Vec<(String, u8, MidiInputEvent)> {
+    TEST_HARDWARE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
+}
+
 impl Studio {
     fn save_midi_ports(&mut self) {
         let mut text = String::new();
@@ -308,6 +327,17 @@ impl Studio {
         let stable = daw_core::midi_map::stable_midi_port_name(port);
         if stable.is_empty() {
             return false;
+        }
+        #[cfg(test)]
+        if TEST_HARDWARE_SINK.with(|sink| {
+            if let Some(events) = sink.borrow_mut().as_mut() {
+                events.push((port.to_owned(), channel, event));
+                true
+            } else {
+                false
+            }
+        }) {
+            return true;
         }
         let key = stable.to_owned();
         if !self.midi_outputs.contains_key(&key) {

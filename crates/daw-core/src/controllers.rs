@@ -349,6 +349,25 @@ impl ControllerLane {
         lane
     }
 
+    /// Pin an authored lane's pre-existing tick-zero hold before an overdub
+    /// inserts a strictly earlier positive point. Without this anchor the new
+    /// earliest point would retroactively emit from tick zero.
+    pub fn anchor_before_overdub(&mut self, earliest_incoming: i64) {
+        if self.start_at_first || earliest_incoming <= 0 {
+            return;
+        }
+        let Some(first) = self.points.first() else {
+            return;
+        };
+        if first.time.ticks() <= 0 || earliest_incoming >= first.time.ticks() {
+            return;
+        }
+        let Some(value) = self.value_at(0) else {
+            return;
+        };
+        self.set_point(0, value, true);
+    }
+
     /// Normalized value at a clip-relative tick, `None` for an empty lane.
     pub fn value_at(&self, tick: i64) -> Option<f32> {
         let first = self.points.first()?;
@@ -460,7 +479,7 @@ pub fn clip_controller_events(
 /// Rest value for a controller that must be returned after a clip moved it.
 /// Member CC74 is timbre with neutral 64; master CC74 keeps its legacy
 /// non-resetting filter behaviour. None means the target does not leak.
-fn clip_reset_rest(target: ControllerTarget, channel: u8) -> Option<u16> {
+pub fn controller_reset_rest(target: ControllerTarget, channel: u8) -> Option<u16> {
     match target {
         ControllerTarget::PitchBend => Some(8192),
         ControllerTarget::ChannelPressure => Some(0),
@@ -480,8 +499,31 @@ fn clip_reset_order(target: ControllerTarget) -> u8 {
     }
 }
 
-/// One effective reset obligation: the channel override the event carried
-/// (so SMF export can inherit the track channel for untagged lanes), and the
+/// One playable note as consumed by a playback or export path:
+/// `(clip note index, clip-relative start tick, exclusive end tick)`.
+pub type ClipResetNote = (usize, i64, i64);
+
+/// Effective notes a raw clip/export path actually plays: muted notes and
+/// out-of-window notes are excluded and the end is clipped to the window.
+pub fn effective_clip_reset_notes(midi: &crate::model::MidiClip, len: i64) -> Vec<ClipResetNote> {
+    midi.notes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, note)| {
+            if note.muted {
+                return None;
+            }
+            let start = note.start.ticks();
+            if start < 0 || start >= len {
+                return None;
+            }
+            let end = start.saturating_add(note.duration.ticks().max(1)).min(len);
+            (end > start).then_some((index, start, end))
+        })
+        .collect()
+}
+
+/// One effective reset obligation: the channel the event targets, and the
 /// neutral raw value.
 #[derive(Clone, Copy)]
 struct ClipResetState {
@@ -495,7 +537,6 @@ struct ClipResetMessage {
     source: u8,
     sequence: u64,
     channel: u8,
-    override_channel: Option<u8>,
     target: ControllerTarget,
     raw: u16,
 }
@@ -503,49 +544,53 @@ struct ClipResetMessage {
 fn clip_effective_reset_states(
     midi: &crate::model::MidiClip,
     len: i64,
+    notes: &[ClipResetNote],
+    default_channel: u8,
+    include_lanes: bool,
 ) -> std::collections::BTreeMap<(u8, u8), (ControllerTarget, ClipResetState)> {
     // Lanes precede note-owned expression on a shared tick, matching
     // Arrangement, Session and SMF export.
+    let default_channel = default_channel.min(15);
     let mut events: Vec<ClipResetMessage> = Vec::new();
-    for event in clip_controller_events(&midi.controllers, len, false) {
-        if event.tick < 0 || event.tick >= len {
-            continue;
+    if include_lanes {
+        for event in clip_controller_events(&midi.controllers, len, false) {
+            if event.tick < 0 || event.tick >= len {
+                continue;
+            }
+            let resolved = event
+                .midi_channel
+                .or(midi.midi_channel)
+                .filter(|channel| *channel < 16)
+                .unwrap_or(default_channel);
+            if controller_reset_rest(event.target, resolved).is_none() {
+                continue;
+            }
+            events.push(ClipResetMessage {
+                tick: event.tick,
+                source: 0,
+                sequence: events.len() as u64,
+                channel: resolved,
+                target: event.target,
+                raw: event.raw,
+            });
         }
-        let resolved = event
-            .midi_channel
-            .or(midi.midi_channel)
-            .filter(|channel| *channel < 16)
-            .unwrap_or(0);
-        if clip_reset_rest(event.target, resolved).is_none() {
-            continue;
-        }
-        events.push(ClipResetMessage {
-            tick: event.tick,
-            source: 0,
-            sequence: events.len() as u64,
-            channel: resolved,
-            override_channel: event.midi_channel,
-            target: event.target,
-            raw: event.raw,
-        });
     }
-    for note in &midi.notes {
-        let Some(expression) = note.expression.as_ref() else {
+    for &(index, start, end) in notes {
+        let Some(expression) = midi
+            .notes
+            .get(index)
+            .and_then(|note| note.expression.as_ref())
+        else {
             continue;
         };
-        let start = note.start.ticks();
-        if start < 0 || start >= len {
-            continue;
-        }
-        let duration = note.duration.ticks().min(len - start);
-        if duration <= 0 {
+        let duration = end.saturating_sub(start).min(len.saturating_sub(start));
+        if start < 0 || duration <= 0 {
             continue;
         }
         let channel = expression
             .channel
             .filter(|channel| *channel < 16)
             .unwrap_or(0);
-        let override_channel = Some(channel);
         for (offset, kind) in expression.events(duration) {
             let (target, raw) = match kind {
                 crate::model::NoteExpressionKind::Pitch(value) => {
@@ -557,7 +602,7 @@ fn clip_effective_reset_states(
                 // Poly pressure is keyed per note and released with the note.
                 crate::model::NoteExpressionKind::Pressure(_) => continue,
             };
-            if clip_reset_rest(target, channel).is_none() {
+            if controller_reset_rest(target, channel).is_none() {
                 continue;
             }
             let tick = start.saturating_add(offset);
@@ -569,7 +614,6 @@ fn clip_effective_reset_states(
                 source: 1,
                 sequence: events.len() as u64,
                 channel,
-                override_channel,
                 target,
                 raw,
             });
@@ -580,7 +624,8 @@ fn clip_effective_reset_states(
         Default::default();
     for event in events {
         let channel = event.channel.min(15);
-        let moved = clip_reset_rest(event.target, channel).is_some_and(|rest| event.raw != rest);
+        let moved =
+            controller_reset_rest(event.target, channel).is_some_and(|rest| event.raw != rest);
         let key = (channel, clip_reset_order(event.target));
         let prior_moved = states.get(&key).is_some_and(|(_, state)| state.moved);
         states.insert(
@@ -588,7 +633,7 @@ fn clip_effective_reset_states(
             (
                 event.target,
                 ClipResetState {
-                    midi_channel: event.override_channel,
+                    midi_channel: Some(channel),
                     raw: event.raw,
                     moved: prior_moved || moved,
                 },
@@ -598,18 +643,20 @@ fn clip_effective_reset_states(
     states
 }
 
-/// Explicit rest events required at the clip end for effective per-channel
-/// controller and note-owned expression state. Derived from the messages the
-/// clip actually emits inside its window (note curves exclude their exclusive
-/// end), so terminal neutral points at a note boundary cannot hide a bent
-/// note. Shared by Arrangement scheduling and SMF export.
-pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+fn reset_events_from_states(
+    states: std::collections::BTreeMap<(u8, u8), (ControllerTarget, ClipResetState)>,
+    len: i64,
+    include_neutral_final: bool,
+) -> Vec<ControllerEvent> {
     let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
-    for ((channel, order), (target, state)) in clip_effective_reset_states(midi, len) {
-        let Some(rest) = clip_reset_rest(target, channel) else {
+    for ((channel, order), (target, state)) in states {
+        let Some(rest) = controller_reset_rest(target, channel) else {
             continue;
         };
-        if state.raw == rest {
+        if !state.moved {
+            continue;
+        }
+        if state.raw == rest && !include_neutral_final {
             continue;
         }
         resets.insert(
@@ -625,30 +672,72 @@ pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<Control
     resets.into_values().collect()
 }
 
+/// End-reset events from explicit effective notes and lane interpolation
+/// rules. default_channel is the channel an untagged lane inherits on this
+/// path (0 for Arrangement playback, track channel for SMF export).
+pub fn clip_reset_events_for_notes(
+    midi: &crate::model::MidiClip,
+    len: i64,
+    notes: &[ClipResetNote],
+    default_channel: u8,
+) -> Vec<ControllerEvent> {
+    reset_events_from_states(
+        clip_effective_reset_states(midi, len, notes, default_channel, true),
+        len,
+        false,
+    )
+}
+
+/// Expression-only resets for callers that already preserve controller lanes
+/// separately (consolidation).
+pub fn clip_note_reset_events_for_notes(
+    midi: &crate::model::MidiClip,
+    len: i64,
+    notes: &[ClipResetNote],
+) -> Vec<ControllerEvent> {
+    reset_events_from_states(
+        clip_effective_reset_states(midi, len, notes, 0, false),
+        len,
+        false,
+    )
+}
+
+pub fn clip_release_reset_events_for_notes(
+    midi: &crate::model::MidiClip,
+    len: i64,
+    notes: &[ClipResetNote],
+    default_channel: u8,
+) -> Vec<ControllerEvent> {
+    reset_events_from_states(
+        clip_effective_reset_states(midi, len, notes, default_channel, true),
+        len,
+        true,
+    )
+}
+
+/// Explicit rest events required at the clip end for effective per-channel
+/// controller and note-owned expression state. Derived from the messages the
+/// clip actually emits inside its window (note curves exclude their exclusive
+/// end), so terminal neutral points at a note boundary cannot hide a bent
+/// note. Raw path helper for callers without groove context.
+pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+    let notes = effective_clip_reset_notes(midi, len);
+    clip_reset_events_for_notes(midi, len, &notes, 0)
+}
+
+/// Raw-path expression-only resets for consolidation fallback callers.
+pub fn clip_note_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+    let notes = effective_clip_reset_notes(midi, len);
+    clip_note_reset_events_for_notes(midi, len, &notes)
+}
+
 /// Rest events for a Session clip that may be interrupted before its final
 /// authored value. Every resetting controller/expression channel the clip can
 /// emit inside its window is returned to rest, even if the clip would later
 /// have neutralised it itself.
 pub fn clip_release_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
-    let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
-    for ((channel, order), (target, state)) in clip_effective_reset_states(midi, len) {
-        let Some(rest) = clip_reset_rest(target, channel) else {
-            continue;
-        };
-        if !state.moved {
-            continue;
-        }
-        resets.insert(
-            (channel, order),
-            ControllerEvent {
-                tick: len,
-                target,
-                raw: rest,
-                midi_channel: state.midi_channel,
-            },
-        );
-    }
-    resets.into_values().collect()
+    let notes = effective_clip_reset_notes(midi, len);
+    clip_release_reset_events_for_notes(midi, len, &notes, 0)
 }
 
 /// RPN 0 (pitch-bend sensitivity) as a sequence of control changes:

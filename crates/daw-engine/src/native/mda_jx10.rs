@@ -299,6 +299,18 @@ impl MdaJx10 {
         self.update_lfo_targets();
     }
 
+    /// Channel-zero panic releases only master-channel voices and master
+    /// sustain; independently owned member pedals and their sustained voices
+    /// remain untouched.
+    fn panic_master(&mut self) {
+        self.sustain = false;
+        for voice in &mut self.voices {
+            if voice.channel == 0 {
+                Self::release_voice(voice, self.env_release, self.filter_release);
+            }
+        }
+    }
+
     fn start_note(&mut self, note: i32, velocity: i32, channel: u8) {
         let velocity = if self.ignore_velocity { 80 } else { velocity };
         let mut held = 0;
@@ -674,6 +686,7 @@ impl Instrument for MdaJx10 {
                         }
                     }
                 }
+                0xB0 if data1 == 120 || data1 == 123 => self.panic_master(),
                 0xB0 => self.control_change(data1, data2),
                 0xC0 => self.program_change(data1),
                 0xD0 => self.pressure = 0.000_01 * f32::from(data1 & 0x7F).powi(2),
@@ -1121,6 +1134,80 @@ mod tests {
         synth.midi_message(2, 0xB0, 64, 127);
         synth.all_notes_off();
         assert!(!synth.member_sustain[1] && !synth.member_sustain[2]);
+    }
+
+    #[test]
+    fn master_channel_panic_releases_master_sustain_and_preserves_member_pedals() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        // Master-channel sustained note plus an independent member-2 note.
+        synth.midi_message(0, 0x90, 48, 100);
+        synth.midi_message(0, 0xB0, 64, 127);
+        synth.midi_message(0, 0x80, 48, 0);
+        assert!(synth.sustain);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 0 && voice.note == super::SUSTAIN)
+        );
+        synth.midi_message(2, 0x90, 60, 100);
+        synth.midi_message(2, 0xB0, 64, 127);
+        synth.midi_message(2, 0x80, 60, 0);
+        assert!(synth.member_sustain[2]);
+        for panic_cc in [120, 123] {
+            synth.midi_message(0, 0xB0, 64, 127);
+            synth.midi_message(0, 0x90, 48, 100);
+            synth.midi_message(0, 0x80, 48, 0);
+            assert!(synth.sustain);
+            assert!(
+                synth
+                    .voices
+                    .iter()
+                    .any(|voice| voice.channel == 0 && voice.note == super::SUSTAIN)
+            );
+            synth.midi_message(0, 0xB0, panic_cc, 0);
+            assert!(
+                !synth.sustain,
+                "master CC{panic_cc} must clear master sustain"
+            );
+            assert!(
+                !synth
+                    .voices
+                    .iter()
+                    .any(|voice| voice.channel == 0 && voice.note == super::SUSTAIN),
+                "master CC{panic_cc} must release master-channel sustained voices"
+            );
+            assert!(
+                synth.member_sustain[2]
+                    && synth
+                        .voices
+                        .iter()
+                        .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN),
+                "master CC{panic_cc} disturbed independently sustained member 2"
+            );
+            assert!(!synth.member_sustain[1]);
+            synth.midi_message(2, 0xB0, 64, 127);
+            synth.midi_message(2, 0x90, 60, 100);
+            synth.midi_message(2, 0x80, 60, 0);
+            assert!(
+                synth
+                    .voices
+                    .iter()
+                    .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN)
+            );
+        }
+        // Active master note is stopped by CC120 too.
+        synth.midi_message(0, 0x90, 52, 110);
+        synth.midi_message(0, 0xB0, 120, 0);
+        assert!(
+            !synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 0 && voice.note == 52)
+        );
+        assert!(synth.member_sustain[2]);
     }
 
     #[test]

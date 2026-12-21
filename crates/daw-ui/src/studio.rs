@@ -3796,6 +3796,21 @@ impl Studio {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
+                // Groove is applied here, non-destructively, on the song grid.
+                let groove = self.clip_groove_plan(clip);
+                let notes = daw_core::groove_clip_notes(
+                    &midi.notes,
+                    clip.duration.ticks(),
+                    clip.start.ticks(),
+                    groove.as_ref(),
+                    pads.as_ref(),
+                    &self.project.tempo_map,
+                    Some(clip.id),
+                );
+                let reset_notes: Vec<daw_core::ClipResetNote> = notes
+                    .iter()
+                    .map(|note| (note.index, note.start, note.end))
+                    .collect();
                 // Controller lanes play as they are drawn: never swung.
                 let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
                 for event in daw_core::clip_controller_events(
@@ -3804,8 +3819,12 @@ impl Studio {
                     false,
                 )
                 .into_iter()
-                .chain(daw_core::clip_reset_events(midi, clip.duration.ticks()))
-                {
+                .chain(daw_core::clip_reset_events_for_notes(
+                    midi,
+                    clip.duration.ticks(),
+                    &reset_notes,
+                    0,
+                )) {
                     if let Ok(frame) = self.project.tempo_map.sample_frame_at(
                         MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
                         self.sample_rate,
@@ -3823,18 +3842,7 @@ impl Studio {
                         ));
                     }
                 }
-                // Groove is applied here, non-destructively, on the song grid.
-                let groove = self.clip_groove_plan(clip);
-                let notes = daw_core::groove_clip_notes(
-                    &midi.notes,
-                    clip.duration.ticks(),
-                    clip.start.ticks(),
-                    groove.as_ref(),
-                    pads.as_ref(),
-                    &self.project.tempo_map,
-                    Some(clip.id),
-                );
-                for note in notes {
+                for note in &notes {
                     let frame = |ticks: i64| {
                         self.project
                             .tempo_map

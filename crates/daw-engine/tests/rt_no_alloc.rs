@@ -3502,6 +3502,7 @@ fn timestamped_live_midi_and_the_live_clock_do_not_allocate() {
                 node: 2,
                 channel: 0,
                 message,
+                generation: 0,
             }));
         }
         let now = 1_000_000_000 + (k + 1) * period_ns + (k % 7) * 50_000;
@@ -3651,7 +3652,8 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
             time_ns,
             node: 2,
             channel: 0,
-            message
+            message,
+            generation: 0,
         }));
         let clock = sender.clock_snapshot().unwrap();
         history.push(
@@ -3667,6 +3669,7 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
                 },
                 port: Arc::from("Test"),
                 effective_channel: None,
+                sequence: 0,
             },
             Arc::clone(&targets),
         );

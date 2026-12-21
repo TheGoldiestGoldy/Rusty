@@ -234,9 +234,6 @@ impl MidiTake {
                     {
                         effectives.push(effective);
                     }
-                    if effectives.is_empty() {
-                        effectives.push(channel);
-                    }
                     self.reset_member_expression_from_port(channel, frame, &port);
                     for effective in effectives {
                         self.reset_controller_lanes(frame, channel, Some(effective));
@@ -333,7 +330,7 @@ impl Studio {
             return;
         };
         let sender = self.driver.as_ref().map(AudioDriver::live_midi_sender);
-        let (events, now_position) = self.midi_live.capture.lock().map_or_else(
+        let (mut events, now_position) = self.midi_live.capture.lock().map_or_else(
             |_| (Vec::new(), CapturePosition::Stopped),
             |capture| {
                 (
@@ -342,6 +339,7 @@ impl Studio {
                 )
             },
         );
+        events.sort_by_key(|event| event.sequence);
         let events = recent_midi_passage(&events);
         let Some(first) = events.first() else {
             self.error = None;
@@ -902,6 +900,7 @@ mod midi_capture_tests {
             },
             port: Arc::from("Test"),
             effective_channel: None,
+            sequence: 0,
         };
         let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
         let passage = recent_midi_passage(&events);

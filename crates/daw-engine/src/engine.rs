@@ -200,6 +200,12 @@ pub enum EngineCommand {
         node: u32,
         channel: u8,
         message: LiveMidiMessage,
+        generation: u64,
+    },
+    /// Engine-visible ownership recovery fence: drop queued and pending live
+    /// input from older generations before later panics/commands apply.
+    LiveMidiBarrier {
+        generation: u64,
     },
     ControlChange {
         node: u32,
@@ -1076,6 +1082,7 @@ pub struct RenderEngine {
     retired_captures: Producer<TrackCapture>,
     capture: Option<TrackCapture>,
     live_midi: Consumer<TimedLiveMidi>,
+    live_midi_fence: u64,
     live_clock: LiveClock,
     telemetry: Arc<EngineTelemetry>,
     pending: [Option<PendingCommand>; MAX_PENDING_COMMANDS],
@@ -1203,6 +1210,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         retired_captures: retired_capture_queue,
         capture: None,
         live_midi,
+        live_midi_fence: 0,
         live_clock,
         epoch: 0,
         telemetry,
@@ -1461,6 +1469,30 @@ impl RenderEngine {
         }
     }
 
+    fn apply_live_midi_barrier(&mut self, generation: u64) {
+        if generation <= self.live_midi_fence {
+            return;
+        }
+        self.live_midi_fence = generation;
+        // Pending live input from older generations can live at any frame.
+        let fence = self.live_midi_fence;
+        let mut keep = 0;
+        for index in 0..self.pending_len {
+            let stale = self.pending[index].is_some_and(|pending| {
+                matches!(
+                    pending.event.command,
+                    EngineCommand::LiveInputMidi { generation, .. } if generation < fence
+                )
+            });
+            if !stale {
+                self.pending[keep] = self.pending[index];
+                keep += 1;
+            }
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+    }
+
     fn drain_inbox(&mut self) {
         self.adopt_replacement_graph();
         self.adopt_replacement_sequencer();
@@ -1471,6 +1503,13 @@ impl RenderEngine {
                 continue;
             }
             let (event, arrangement) = match queued {
+                QueuedCommand::Engine(ScheduledCommand {
+                    command: EngineCommand::LiveMidiBarrier { generation },
+                    ..
+                }) => {
+                    self.apply_live_midi_barrier(generation);
+                    continue;
+                }
                 QueuedCommand::Engine(event) => (event, false),
                 QueuedCommand::Arrangement {
                     project_frame,
@@ -1625,6 +1664,9 @@ impl RenderEngine {
             let Ok(event) = self.live_midi.pop() else {
                 break;
             };
+            if event.generation < self.live_midi_fence {
+                continue;
+            }
             let at_engine_frame = self
                 .live_clock
                 .frame_at(event.time_ns, latency)
@@ -1636,6 +1678,7 @@ impl RenderEngine {
                         node: event.node,
                         channel: event.channel,
                         message: event.message,
+                        generation: event.generation,
                     },
                 },
                 false,
@@ -1655,6 +1698,13 @@ impl RenderEngine {
             }
             self.pending_len -= 1;
             self.pending[self.pending_len] = None;
+            if matches!(
+                front.event.command,
+                EngineCommand::LiveInputMidi { generation, .. }
+                    if generation < self.live_midi_fence
+            ) {
+                continue;
+            }
             self.apply_command(front.event.command);
         }
     }
@@ -1937,9 +1987,15 @@ impl RenderEngine {
                 node,
                 channel,
                 message,
+                generation,
             } => {
-                let frame = self.midi_fx_frame();
-                self.graph.live_input_midi_at(frame, node, channel, message);
+                if generation >= self.live_midi_fence {
+                    let frame = self.midi_fx_frame();
+                    self.graph.live_input_midi_at(frame, node, channel, message);
+                }
+            }
+            EngineCommand::LiveMidiBarrier { generation } => {
+                self.apply_live_midi_barrier(generation);
             }
             EngineCommand::ControlChange {
                 node,

@@ -33,13 +33,19 @@ pub struct CapturedMidi {
     /// Live effective member channel assigned when the event was delivered,
     /// so retrospective reconstruction keeps independent port ownership.
     pub effective_channel: Option<u8>,
+    /// Authoritative route-lock transaction sequence across input ports.
+    pub sequence: u64,
 }
 
 impl CapturedMidi {
     pub fn is_release(&self) -> bool {
         matches!(
             self.message,
-            LiveMidiMessage::NoteOff(_) | LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic
+            LiveMidiMessage::NoteOff(_)
+                | LiveMidiMessage::ChannelPanic
+                | LiveMidiMessage::Panic
+                | LiveMidiMessage::ControlChange(121, _)
+                | LiveMidiMessage::Sustain(0..=63)
         )
     }
 }
@@ -100,6 +106,7 @@ mod tests {
             position: CapturePosition::Stopped,
             port: Arc::from("Test"),
             effective_channel: None,
+            sequence: 0,
         }
     }
 

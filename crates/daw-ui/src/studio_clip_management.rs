@@ -1234,9 +1234,16 @@ impl Studio {
                     window,
                     false,
                 );
-                let rest = lane.target.to_raw(lane.target.default_value());
-                let reset_needed = lane.target.resets_after_clip()
-                    && rendered.last().is_some_and(|event| event.raw != rest);
+                let reset_channel = lane
+                    .midi_channel
+                    .or(midi.midi_channel)
+                    .filter(|channel| *channel < 16)
+                    .unwrap_or(0);
+                let reset_rest = daw_core::controller_reset_rest(lane.target, reset_channel);
+                let reset_needed = reset_rest
+                    .is_some_and(|rest| rendered.last().is_some_and(|event| event.raw != rest));
+                let rest = reset_rest
+                    .unwrap_or_else(|| lane.target.to_raw(lane.target.default_value()));
                 if cropped.points.is_empty() && !reset_needed {
                     continue;
                 }
@@ -1355,7 +1362,26 @@ impl Studio {
             // clip's internal boundary so removing the boundary during
             // consolidation cannot leak pitch, timbre or pedal state into a
             // later clip. Reset points are stepped holds, never ramps.
-            for reset in daw_core::clip_reset_events(midi, window) {
+            let groove = self.clip_groove_plan(clip);
+            let pads = self.clip_pad_grooves(clip.id);
+            let played = daw_core::groove_clip_notes(
+                &midi.notes,
+                window,
+                clip.start.ticks(),
+                groove.as_ref(),
+                pads.as_ref(),
+                &self.project.tempo_map,
+                Some(clip.id),
+            );
+            let effective_notes: Vec<daw_core::ClipResetNote> = played
+                .iter()
+                .map(|note| (note.index, note.start, note.end))
+                .collect();
+            for reset in daw_core::clip_note_reset_events_for_notes(
+                midi,
+                window,
+                &effective_notes,
+            ) {
                 let at = offset.saturating_add(reset.tick);
                 let lane_channel = if reset.midi_channel == merged.midi_channel {
                     None
@@ -2913,6 +2939,75 @@ mod consolidate_window_tests {
             assert_eq!(
                 after, before,
                 "consolidating expression-only clips must preserve internal resets (gap={gap})"
+            );
+        }
+    }
+
+    #[test]
+    fn midi_consolidate_preserves_member_cc74_ramps_for_touching_and_gapped_clips() {
+        for gap in [false, true] {
+            let mut studio = merge_studio();
+            let first_duration = 480;
+            let second_duration = 240;
+            let second_start = first_duration + if gap { 240 } else { 0 };
+            studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
+            studio.project.tracks[0].clips[0].duration =
+                MusicalTime::from_ticks(first_duration);
+            studio.project.tracks[0].clips[1].start =
+                MusicalTime::from_ticks(second_start);
+            studio.project.tracks[0].clips[1].duration =
+                MusicalTime::from_ticks(second_duration);
+            for clip in &mut studio.project.tracks[0].clips {
+                let ClipKind::Midi(midi) = &mut clip.kind else {
+                    panic!("demo is MIDI")
+                };
+                midi.notes.clear();
+                midi.controllers.clear();
+                midi.midi_channel = Some(2);
+            }
+            {
+                let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                    panic!("demo is MIDI")
+                };
+                let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+                lane.midi_channel = Some(2);
+                lane.start_at_first = true;
+                lane.set_point(0, ControllerTarget::Cc(74).from_raw(64), false);
+                lane.set_point(
+                    first_duration,
+                    ControllerTarget::Cc(74).from_raw(110),
+                    false,
+                );
+                first.controllers.push(lane);
+            }
+            let trajectory = |studio: &Studio| {
+                studio
+                    .compiled_midi_events()
+                    .into_iter()
+                    .filter_map(|(frame, command)| match command {
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(
+                                74, value,
+                            ),
+                            ..
+                        } => Some((frame, value)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = trajectory(&studio);
+            assert!(
+                before.iter().any(|&(_, value)| value >= 100),
+                "fixture must ramp member CC74 upward: {before:?}"
+            );
+            studio.arrangement_selection = vec![2, 8];
+            studio.selected_clip = Some(8);
+            studio.consolidate_midi_selection(1).unwrap();
+            let after = trajectory(&studio);
+            assert_eq!(
+                after, before,
+                "consolidating member CC74 ramps must preserve the complete event stream (gap={gap})"
             );
         }
     }
