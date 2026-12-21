@@ -1308,7 +1308,10 @@ struct FactoryUi {
     library: Option<Arc<ContentLibrary>>,
     /// Generated preview manifest (empty when the install has no previews).
     previews: Option<Arc<PreviewManifest>>,
-    loading: Option<mpsc::Receiver<(ContentLibrary, f64, PreviewManifest)>>,
+    /// Why an existing preview manifest could not be read. A missing manifest
+    /// is just "not generated yet"; this is a broken preview install path.
+    preview_error: Option<String>,
+    loading: Option<mpsc::Receiver<(ContentLibrary, f64, PreviewManifest, Option<String>)>>,
     index_ms: f64,
     kind: FactoryKind,
     licence: FactoryLicence,
@@ -1331,6 +1334,7 @@ impl Default for FactoryUi {
         Self {
             library: None,
             previews: None,
+            preview_error: None,
             loading: None,
             index_ms: 0.0,
             kind: FactoryKind::Real,
@@ -1367,6 +1371,22 @@ fn load_factory_prefs() -> (BTreeSet<String>, Vec<String>) {
     (list("favourites").into_iter().collect(), list("recent"))
 }
 
+/// Read the preview manifest without hiding a broken existing file behind the
+/// same empty state as a missing manifest. No manifest yet is normal before
+/// previews are generated; an unreadable manifest is a broken install path.
+fn load_preview_manifest(root: &Path) -> (PreviewManifest, Option<String>) {
+    match PreviewManifest::load(root) {
+        Ok(manifest) => (manifest, None),
+        Err(error) => {
+            if daw_core::preview::manifest_path(root).exists() {
+                (PreviewManifest::default(), Some(error))
+            } else {
+                (PreviewManifest::default(), None)
+            }
+        }
+    }
+}
+
 impl FactoryUi {
     fn save_prefs(&self) {
         let Some(path) = factory_prefs_path() else { return };
@@ -1389,8 +1409,13 @@ impl FactoryUi {
         let _ = std::thread::Builder::new().name("rusty-content-index".into()).spawn(move || {
             let started = std::time::Instant::now();
             let library = ContentLibrary::load(&root);
-            let previews = PreviewManifest::load(&root).unwrap_or_default();
-            let _ = sender.send((library, started.elapsed().as_secs_f64() * 1000.0, previews));
+            let (previews, preview_error) = load_preview_manifest(&root);
+            let _ = sender.send((
+                library,
+                started.elapsed().as_secs_f64() * 1000.0,
+                previews,
+                preview_error,
+            ));
         });
         self.loading = Some(receiver);
     }
@@ -1401,9 +1426,10 @@ impl FactoryUi {
         }
         if let Some(receiver) = &self.loading {
             match receiver.try_recv() {
-                Ok((library, ms, previews)) => {
+                Ok((library, ms, previews, preview_error)) => {
                     self.library = Some(Arc::new(library));
                     self.previews = Some(Arc::new(previews));
+                    self.preview_error = preview_error;
                     self.index_ms = ms;
                     self.loading = None;
                     self.rows_key.clear();
@@ -1532,6 +1558,77 @@ fn row_pack(library: &ContentLibrary, row: FactoryRow) -> &InstalledPack {
         FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) => p,
     };
     &library.packs[p as usize]
+}
+
+/// Raw sample fallback for an accepted recorded instrument: one existing
+/// mapped zone sample nearest middle C. Rejected or uncatalogued instruments
+/// have no fallback, and a missing SFZ/sample path is returned so the caller
+/// can distinguish a missing asset from a missing generated preview.
+fn instrument_raw_fallback(
+    pack: &InstalledPack,
+    inst: &daw_core::content::InstrumentDef,
+) -> Option<PathBuf> {
+    let patch = RecordedCatalogue::embedded().get(&pack.manifest.id, &inst.sfz)?;
+    if !patch.accepted {
+        return None;
+    }
+    let sfz_path = pack.file(&inst.sfz)?;
+    let dir = sfz_path.parent()?;
+    let Ok(text) = std::fs::read_to_string(&sfz_path) else {
+        return Some(sfz_path);
+    };
+    let mut include = |name: &str| {
+        if daw_core::content::is_contained(name) {
+            std::fs::read_to_string(dir.join(name)).ok()
+        } else {
+            None
+        }
+    };
+    let Ok(parsed) = daw_core::sfz::parse_sfz(&text, &mut include) else {
+        return None;
+    };
+    let mut best_existing: Option<(u16, PathBuf)> = None;
+    let mut first_missing: Option<PathBuf> = None;
+    for region in parsed.regions {
+        if !daw_core::content::is_contained(&region.sample) {
+            continue;
+        }
+        let path = dir.join(&region.sample);
+        let distance = if region.lokey <= 60 && 60 <= region.hikey {
+            0
+        } else {
+            (60_i16 - i16::from(region.lokey))
+                .unsigned_abs()
+                .min((60_i16 - i16::from(region.hikey)).unsigned_abs())
+        };
+        if path.is_file() {
+            if best_existing
+                .as_ref()
+                .is_none_or(|(best, _)| distance < *best)
+            {
+                best_existing = Some((distance, path));
+            }
+        } else if first_missing.is_none() {
+            first_missing = Some(path);
+        }
+    }
+    best_existing.map(|(_, path)| path).or(first_missing)
+}
+
+/// Raw pad fallback for an installed drum kit: a real pad sample if any is
+/// installed, otherwise the first pad path so a missing asset is reported.
+fn kit_raw_fallback(pack: &InstalledPack, kit: &daw_core::content::KitDef) -> Option<PathBuf> {
+    let mut first = None;
+    for pad in &kit.pads {
+        let Some(path) = pack.file(&pad.path) else { continue };
+        if path.is_file() {
+            return Some(path);
+        }
+        if first.is_none() {
+            first = Some(path);
+        }
+    }
+    first
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1820,9 +1917,12 @@ impl Studio {
         self.preview_tempo_request_for(hint)
     }
 
-    /// Start the generated preview for a factory item, or fall back to the
-    /// raw sample file when no preview has been generated (one-shots/loops).
-    /// This never touches the project, history or audio graph.
+    /// Start the generated preview for a factory item, or fall back to a raw
+    /// source sample when no preview is available. Instrument/kit callers pass
+    /// their raw mapped sample or pad; one-shots/loops pass the file itself.
+    /// Missing preview files (broken install paths), missing source assets and
+    /// not-yet-generated previews get distinct messages. This never touches
+    /// the project, history or audio graph.
     fn start_factory_preview_with(
         &mut self,
         id: &str,
@@ -1831,20 +1931,29 @@ impl Studio {
         hint: PreviewSoundHint,
     ) {
         let tempo_match = self.preview_tempo_request_for(hint);
-        let generated = self.factory.preview_item(id)
-            .filter(|item| !item.silent)
-            .and_then(|item| self.factory.preview_file(item));
-        if let Some(path) = generated.filter(|path| path.is_file()) {
-            self.factory.previewer.set_volume(self.factory.volume);
-            self.factory.previewer.play_track(
-                path,
-                id.to_string(),
-                name.to_string(),
-                tempo_match,
-                hint,
-            );
-            self.status = format!("previewing {name}");
-            return;
+        let mut generated_problem = None;
+        let mut missing_generated = None;
+        if let Some(item) = self.factory.preview_item(id) {
+            if item.silent {
+                generated_problem = Some(format!("preview is marked silent for {name}; regenerate previews"));
+            } else {
+                match self.factory.preview_file(item) {
+                    Some(path) if path.is_file() => {
+                        self.factory.previewer.set_volume(self.factory.volume);
+                        self.factory.previewer.play_track(
+                            path,
+                            id.to_string(),
+                            name.to_string(),
+                            tempo_match,
+                            hint,
+                        );
+                        self.status = format!("previewing {name}");
+                        return;
+                    }
+                    Some(path) => missing_generated = Some(path),
+                    None => generated_problem = Some(format!("preview manifest path is invalid for {name}")),
+                }
+            }
         }
         if let Some(path) = fallback {
             if path.is_file() {
@@ -1856,19 +1965,37 @@ impl Studio {
                     tempo_match,
                     hint,
                 );
-                self.status = format!("auditioning {name} · no generated preview");
+                self.status = match (&missing_generated, &generated_problem) {
+                    (Some(_), _) => format!("auditioning {name} · preview file missing, playing raw source"),
+                    (_, Some(_)) => format!("auditioning {name} · preview unavailable, playing raw source"),
+                    _ => format!("auditioning {name} · no generated preview"),
+                };
             } else {
                 self.factory.previewer.forget_item();
-                self.factory.previewer.error = Some(format!("sample file is missing: {}", path.display()));
-                self.status = format!("{name}: sample file is missing");
+                self.factory.previewer.error = Some(format!("source file is missing: {}", path.display()));
+                self.status = format!("{name}: source file is missing");
             }
             return;
         }
         self.factory.previewer.forget_item();
-        self.factory.previewer.error = Some(format!(
-            "no preview generated for {name}. run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
-        ));
-        self.status = format!("no preview for {name} yet");
+        if let Some(path) = missing_generated {
+            self.factory.previewer.error = Some(format!(
+                "preview file is missing: {} (the manifest points to a file that is not installed; regenerate or reinstall previews)",
+                path.display()
+            ));
+            self.status = format!("preview file missing for {name}");
+        } else if let Some(problem) = generated_problem {
+            self.factory.previewer.error = Some(problem);
+            self.status = format!("preview unavailable for {name}");
+        } else if let Some(error) = &self.factory.preview_error {
+            self.factory.previewer.error = Some(format!("preview manifest is unreadable: {error}"));
+            self.status = format!("preview manifest unreadable for {name}");
+        } else {
+            self.factory.previewer.error = Some(format!(
+                "no preview generated for {name}. run: cargo run -p daw-engine --bin render-previews -- --set fixtures"
+            ));
+            self.status = format!("no preview for {name} yet");
+        }
     }
 
     /// Preview a built-in PNO-1/EPN-1/SYN-1/FM-1 preset by index.
@@ -2282,10 +2409,11 @@ impl Studio {
                 let Some(inst) = pack.manifest.instruments.get(i as usize) else { return };
                 let name = format!("{} {}", pack.manifest.name, inst.name);
                 let id = instrument_id(pack_id, &inst.sfz);
+                let fallback = instrument_raw_fallback(pack, inst);
                 self.start_factory_preview_with(
                     &id,
                     name.trim(),
-                    None,
+                    fallback,
                     PreviewSoundHint { loop_kind: Some(true), bpm: None },
                 );
             }
@@ -2293,10 +2421,11 @@ impl Studio {
                 let Some(kit) = pack.manifest.kits.get(k as usize) else { return };
                 let name = format!("{} · {}", pack.manifest.name, kit.name);
                 let id = kit_id(pack_id, &kit.name);
+                let fallback = kit_raw_fallback(pack, kit);
                 self.start_factory_preview_with(
                     &id,
                     &name,
-                    None,
+                    fallback,
                     PreviewSoundHint { loop_kind: Some(true), bpm: None },
                 );
             }
@@ -2920,6 +3049,252 @@ mod factory_tests {
         assert!(!studio.factory.previewer.is_playing());
         assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
         assert!(studio.status.contains("no preview for missing sound"));
+    }
+
+    fn q18_test_wav(path: &Path) {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut writer = hound::WavWriter::create(path, spec).unwrap();
+        for frame in 0..4_800 {
+            writer
+                .write_sample(((frame as f32 * 0.08).sin() * 12_000.0) as i16)
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn q18_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-q18-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn q18_library(root: &Path) -> (ContentLibrary, PathBuf, PathBuf) {
+        let ganjo_dir = root.join("ganjo");
+        fs::create_dir_all(&ganjo_dir).unwrap();
+        q18_test_wav(&ganjo_dir.join("tone.wav"));
+        fs::write(ganjo_dir.join("ganjo.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
+        let kit_dir = root.join("octal-house-core");
+        fs::create_dir_all(&kit_dir).unwrap();
+        q18_test_wav(&kit_dir.join("kick.wav"));
+        let library = ContentLibrary {
+            root: root.to_path_buf(),
+            packs: vec![
+                InstalledPack {
+                    dir: ganjo_dir.clone(),
+                    manifest: daw_core::content::PackManifest {
+                        id: "ganjo".into(),
+                        name: "Ganjo".into(),
+                        instruments: vec![InstrumentDef {
+                            name: "ganjo".into(),
+                            sfz: "ganjo.sfz".into(),
+                            family: "Guitar".into(),
+                            preview_role: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+                InstalledPack {
+                    dir: kit_dir.clone(),
+                    manifest: daw_core::content::PackManifest {
+                        id: "octal-house-core".into(),
+                        name: "Octal".into(),
+                        kits: vec![KitDef {
+                            name: "Octal House 1".into(),
+                            pads: vec![KitPadDef {
+                                note: 36,
+                                path: "kick.wav".into(),
+                                role: "kick".into(),
+                                choke: None,
+                            }],
+                            mapping: String::new(),
+                            preview_role: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+            ],
+            errors: Vec::new(),
+        };
+        (library, ganjo_dir, kit_dir)
+    }
+
+    #[test]
+    fn load_preview_manifest_distinguishes_missing_and_corrupt_manifest() {
+        let root = q18_temp_dir("manifest");
+        let (missing, error) = load_preview_manifest(&root);
+        assert!(missing.items.is_empty());
+        assert!(error.is_none(), "an absent previews folder is not a broken manifest");
+        fs::create_dir_all(root.join("previews")).unwrap();
+        fs::write(root.join("previews/manifest.json"), "{not json").unwrap();
+        let (corrupt, error) = load_preview_manifest(&root);
+        assert!(corrupt.items.is_empty());
+        assert!(
+            error.as_deref().unwrap_or_default().contains("Parse"),
+            "{error:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn accepted_instrument_and_kit_rows_fall_back_to_raw_source_when_previews_are_missing() {
+        let root = q18_temp_dir("raw-fallback");
+        let (library, ganjo_dir, kit_dir) = q18_library(&root);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        let track = studio.factory.previewer.track().expect("accepted instrument fallback");
+        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
+        assert_eq!(track.path, ganjo_dir.join("tone.wav"));
+        assert!(studio.status.contains("no generated preview"), "{}", studio.status);
+        studio.preview_factory_row(FactoryRow::Kit(1, 0));
+        let track = studio.factory.previewer.track().expect("kit raw pad fallback");
+        assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
+        assert_eq!(track.path, kit_dir.join("kick.wav"));
+        assert!(studio.status.contains("no generated preview"), "{}", studio.status);
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejected_instrument_row_gets_no_raw_fallback_audio() {
+        let rejected = RecordedCatalogue::embedded()
+            .patches()
+            .iter()
+            .find(|patch| !patch.accepted)
+            .expect("a non-accepted catalogue row")
+            .clone();
+        let root = q18_temp_dir("rejected-row");
+        let dir = root.join(&rejected.pack_id);
+        fs::create_dir_all(&dir).unwrap();
+        let library = ContentLibrary {
+            root: root.clone(),
+            packs: vec![InstalledPack {
+                dir: dir.clone(),
+                manifest: daw_core::content::PackManifest {
+                    id: rejected.pack_id.clone(),
+                    name: "Unaccepted".into(),
+                    instruments: vec![InstrumentDef {
+                        name: "unaccepted".into(),
+                        sfz: rejected.sfz_path.clone(),
+                        family: "Keys".into(),
+                        preview_role: String::new(),
+                    }],
+                    ..Default::default()
+                },
+                assets: Vec::new(),
+            }],
+            errors: Vec::new(),
+        };
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        assert!(studio.factory.previewer.track().is_none());
+        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
+        assert!(studio.status.contains("no preview for"), "{}", studio.status);
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn generated_preview_is_used_before_the_instrument_raw_fallback() {
+        let root = q18_temp_dir("precedence");
+        let (library, _ganjo_dir, _kit_dir) = q18_library(&root);
+        let generated = root.join("previews/ganjo-custom.wav");
+        fs::create_dir_all(generated.parent().unwrap()).unwrap();
+        q18_test_wav(&generated);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: "ganjo:instrument:ganjo.sfz".into(),
+                path: "previews/ganjo-custom.wav".into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        let track = studio.factory.previewer.track().expect("generated preview");
+        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
+        assert_eq!(track.path, generated);
+        assert!(studio.status.contains("previewing"), "{}", studio.status);
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut studio = Studio::new(&creation, None);
+        studio.factory.library = Some(Arc::new(ContentLibrary {
+            root: PathBuf::from("/nonexistent/rusty-q18-preview-root"),
+            packs: Vec::new(),
+            errors: Vec::new(),
+        }));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: "fixture:broken-preview".into(),
+                path: "previews/missing-preview.ogg".into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        studio.start_factory_preview_with(
+            "fixture:broken-preview",
+            "Broken Preview",
+            None,
+            PreviewSoundHint::default(),
+        );
+        assert!(studio.factory.previewer.track().is_none());
+        assert_eq!(studio.status, "preview file missing for Broken Preview");
+        assert!(
+            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("preview file is missing"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
+        studio.start_factory_preview_with(
+            "fixture:missing-source",
+            "Missing Source",
+            Some(PathBuf::from("/definitely/not/installed/rusty-source.wav")),
+            PreviewSoundHint::default(),
+        );
+        assert!(studio.factory.previewer.track().is_none());
+        assert_eq!(studio.status, "Missing Source: source file is missing");
+        assert!(
+            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("source file is missing"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
+        studio.factory.preview_error = Some("Parse manifest.json: expected value".into());
+        studio.start_factory_preview_with(
+            "fixture:no-manifest",
+            "Unreadable Manifest",
+            None,
+            PreviewSoundHint::default(),
+        );
+        assert_eq!(studio.status, "preview manifest unreadable for Unreadable Manifest");
+        assert!(
+            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("unreadable"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
     }
 
     #[test]

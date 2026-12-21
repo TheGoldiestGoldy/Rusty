@@ -4,6 +4,7 @@
 //!     cargo run -p daw-engine --bin render-previews -- --set fixtures
 //!     cargo run -p daw-engine --bin render-previews -- --set native
 //!     cargo run -p daw-engine --bin render-previews -- --set factory --pack ganjo
+//!     cargo run -p daw-engine --bin render-previews -- --set accepted --yes
 //!     cargo run -p daw-engine --bin render-previews -- --set fixtures --check
 //!
 //! Output goes to `<content root>/previews/` with `manifest.json`. Nothing
@@ -15,8 +16,9 @@ use std::path::{Path, PathBuf};
 use daw_core::content::{ContentLibrary, content_root};
 use daw_core::preview::{PREVIEW_DIR, PreviewItem, PreviewManifest};
 use daw_engine::preview_render::{
-    PreviewCandidate, all_candidates, content_candidates, encode_ogg, fixture_candidates,
-    native_candidates, render_candidate, verify_preview_audio, write_preview_file,
+    ExcludedPreview, PreviewCandidate, accepted_scope_candidates_report, content_candidates_report,
+    encode_ogg, fixture_candidates, native_candidates, render_candidate, verify_preview_audio,
+    write_preview_file,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,7 @@ enum Selection {
     Fixtures,
     Native,
     Factory,
+    Accepted,
     All,
 }
 
@@ -54,13 +57,23 @@ fn main() {
         );
         std::process::exit(2);
     }
-    let (mut candidates, missing) = select_candidates(&args, &library);
+    let (mut candidates, missing, mut excluded) = select_candidates(&args, &library);
     if let Some(pack) = &args.pack {
         candidates.retain(|candidate| candidate.item.pack == *pack);
+        excluded.retain(|item| item.pack == *pack);
     }
     candidates.sort_by(|a, b| a.item.id.cmp(&b.item.id));
     if let Some(limit) = args.limit {
         candidates.truncate(limit);
+    }
+    for item in &excluded {
+        eprintln!("EXCLUDED {} ({})", item.id, item.reason);
+    }
+    if !excluded.is_empty() {
+        eprintln!(
+            "{} unaccepted or uncatalogued instrument(s) excluded; no audio generated for them",
+            excluded.len()
+        );
     }
     for id in &missing {
         eprintln!("MISSING fixture {id}");
@@ -69,7 +82,12 @@ fn main() {
         eprintln!("No candidates selected.");
         std::process::exit(if missing.is_empty() { 0 } else { 1 });
     }
-    if (args.selection == Selection::Factory || args.selection == Selection::All)
+    if !args.check
+        && !args.dry_run
+        && matches!(
+            args.selection,
+            Selection::Factory | Selection::Accepted | Selection::All
+        )
         && !args.yes
         && args.pack.is_none()
         && args.limit.is_none()
@@ -81,7 +99,7 @@ fn main() {
         std::process::exit(2);
     }
     if args.check {
-        check(&args, &candidates);
+        check(&args, &candidates, &excluded);
         return;
     }
     if args.dry_run {
@@ -91,7 +109,7 @@ fn main() {
         println!("{} candidate(s); nothing written", candidates.len());
         return;
     }
-    render(&args, &candidates, &missing);
+    render(&args, &candidates, &excluded, &missing);
 }
 
 fn parse_args() -> Args {
@@ -121,6 +139,7 @@ fn parse_args() -> Args {
                     "fixtures" => Selection::Fixtures,
                     "native" => Selection::Native,
                     "factory" => Selection::Factory,
+                    "accepted" => Selection::Accepted,
                     "all" => Selection::All,
                     other => usage(&format!("unknown set {other}")),
                 };
@@ -163,7 +182,7 @@ fn usage(message: &str) -> ! {
         eprintln!("{message}");
     }
     eprintln!(
-        "usage: render-previews [--root DIR] [--set fixtures|native|factory|all] \
+        "usage: render-previews [--root DIR] [--set fixtures|native|factory|accepted|all] \
          [--pack ID] [--limit N] [--force] [--dry-run] [--check] [--yes]"
     );
     std::process::exit(2);
@@ -172,21 +191,50 @@ fn usage(message: &str) -> ! {
 fn select_candidates(
     args: &Args,
     library: &ContentLibrary,
-) -> (Vec<PreviewCandidate>, Vec<String>) {
+) -> (Vec<PreviewCandidate>, Vec<String>, Vec<ExcludedPreview>) {
     match args.selection {
-        Selection::Fixtures => fixture_candidates(library),
-        Selection::Native => (native_candidates(), Vec::new()),
-        Selection::Factory => (content_candidates(library), Vec::new()),
-        Selection::All => (all_candidates(library), Vec::new()),
+        Selection::Fixtures => {
+            let (candidates, missing) = fixture_candidates(library);
+            (candidates, missing, Vec::new())
+        }
+        Selection::Native => (native_candidates(), Vec::new(), Vec::new()),
+        Selection::Factory => {
+            let (candidates, excluded) = content_candidates_report(library);
+            (candidates, Vec::new(), excluded)
+        }
+        Selection::Accepted => {
+            let (candidates, excluded) = accepted_scope_candidates_report(library);
+            (candidates, Vec::new(), excluded)
+        }
+        Selection::All => {
+            let (mut candidates, excluded) = content_candidates_report(library);
+            candidates.extend(native_candidates());
+            (candidates, Vec::new(), excluded)
+        }
     }
 }
 
-fn existing_manifest(root: &Path) -> PreviewManifest {
-    PreviewManifest::load(root).unwrap_or_default()
+fn existing_manifest(root: &Path) -> Result<PreviewManifest, String> {
+    match PreviewManifest::load(root) {
+        Ok(manifest) => Ok(manifest),
+        Err(error) => {
+            if daw_core::preview::manifest_path(root).exists() {
+                Err(error)
+            } else {
+                Ok(PreviewManifest::default())
+            }
+        }
+    }
 }
 
-fn check(args: &Args, candidates: &[PreviewCandidate]) {
-    let manifest = existing_manifest(&args.root);
+fn check(args: &Args, candidates: &[PreviewCandidate], excluded: &[ExcludedPreview]) {
+    let manifest = match existing_manifest(&args.root) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("FAILED reading preview manifest: {error}");
+            std::process::exit(1);
+        }
+    };
     let mut ok = 0;
     let mut stale = 0;
     let mut missing_files = 0;
@@ -225,17 +273,35 @@ fn check(args: &Args, candidates: &[PreviewCandidate]) {
         }
         ok += 1;
     }
+    for item in excluded {
+        if manifest.item(&item.id).is_some() {
+            println!("STALE {} (excluded: {})", item.id, item.reason);
+            stale += 1;
+        }
+    }
     println!(
-        "checked {}: {ok} ok, {stale} stale, {missing_files} missing file(s), {invalid_audio} invalid audio",
-        candidates.len()
+        "checked {}: {ok} ok, {stale} stale, {missing_files} missing file(s), {invalid_audio} invalid audio; {} excluded instrument(s)",
+        candidates.len(),
+        excluded.len()
     );
     if stale > 0 || missing_files > 0 || invalid_audio > 0 {
         std::process::exit(1);
     }
 }
 
-fn render(args: &Args, candidates: &[PreviewCandidate], missing: &[String]) {
-    let mut manifest = existing_manifest(&args.root);
+fn render(
+    args: &Args,
+    candidates: &[PreviewCandidate],
+    excluded: &[ExcludedPreview],
+    missing: &[String],
+) {
+    let mut manifest = match existing_manifest(&args.root) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            eprintln!("FAILED reading preview manifest: {error}");
+            std::process::exit(1);
+        }
+    };
     let mut items: BTreeMap<String, PreviewItem> = manifest
         .items
         .drain(..)
@@ -247,6 +313,11 @@ fn render(args: &Args, candidates: &[PreviewCandidate], missing: &[String]) {
     let mut failed_ids = Vec::new();
     let mut written_bytes = 0_u64;
     let mut previous_paths = Vec::new();
+    for item in excluded {
+        if let Some(old) = items.remove(&item.id) {
+            previous_paths.push(old.path);
+        }
+    }
     for candidate in candidates {
         let fingerprint = candidate.fingerprint();
         let relative = candidate.preview_path(&fingerprint);
@@ -311,7 +382,8 @@ fn render(args: &Args, candidates: &[PreviewCandidate], missing: &[String]) {
     }
     let storage = folder_size(&args.root.join(PREVIEW_DIR));
     println!(
-        "rendered {rendered}, skipped {skipped}, failed {failed}, missing fixtures {}, wrote {} this run, previews folder {:.1} MB",
+        "rendered {rendered}, skipped {skipped}, failed {failed}, excluded {}, missing fixtures {}, wrote {} this run, previews folder {:.1} MB",
+        excluded.len(),
         missing.len(),
         format_bytes(written_bytes),
         storage as f64 / 1.0e6

@@ -21,6 +21,7 @@ use daw_core::preview::{
     kit_id, native_kit_id, native_preset_id, parse_role, preview_rel_path, role_for_asset,
     role_for_family, role_for_native_preset, sha256_file,
 };
+use daw_core::recorded::RecordedCatalogue;
 use daw_core::sfz::Trigger;
 
 use crate::arrangement_schedule::ArrangementSchedule;
@@ -385,13 +386,73 @@ pub fn native_candidates() -> Vec<PreviewCandidate> {
     out
 }
 
+/// An installed instrument the recorded catalogue does not accept. It is
+/// reported so callers can name what was skipped; no preview is rendered or
+/// written for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludedPreview {
+    pub pack: String,
+    pub id: String,
+    pub reason: String,
+}
+
 /// Every factory instrument, kit, one-shot and loop. Duplicate assets are
-/// skipped; their canonical copy gets the preview.
-pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
+/// skipped; their canonical copy gets the preview. Instruments that the
+/// embedded recorded catalogue does not accept are excluded explicitly:
+/// rejected or needs-review mappings never get invented or silent previews.
+pub fn content_candidates_report(
+    library: &ContentLibrary,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    content_candidates_inner(library, true)
+}
+
+/// The accepted instrument/kit packaging scope: accepted recorded-catalogue
+/// instruments plus every installed drum kit. One-shot, loop and native
+/// previews are outside this selection.
+pub fn accepted_scope_candidates_report(
+    library: &ContentLibrary,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    content_candidates_inner(library, false)
+}
+
+fn content_candidates_inner(
+    library: &ContentLibrary,
+    include_assets: bool,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    let catalogue = RecordedCatalogue::embedded();
     let mut out = Vec::new();
+    let mut excluded = Vec::new();
     for pack in &library.packs {
         let pack_hash = pack_content_hash(pack);
         for instrument in &pack.manifest.instruments {
+            let id = instrument_id(&pack.manifest.id, &instrument.sfz);
+            match catalogue.get(&pack.manifest.id, &instrument.sfz) {
+                Some(patch) if patch.accepted => {}
+                Some(patch) => {
+                    let reason = if patch.reasons.is_empty() {
+                        "not accepted by the recorded catalogue".to_string()
+                    } else {
+                        format!(
+                            "not accepted by the recorded catalogue: {}",
+                            patch.reasons.join("; ")
+                        )
+                    };
+                    excluded.push(ExcludedPreview {
+                        pack: pack.manifest.id.clone(),
+                        id,
+                        reason,
+                    });
+                    continue;
+                }
+                None => {
+                    excluded.push(ExcludedPreview {
+                        pack: pack.manifest.id.clone(),
+                        id,
+                        reason: "not in the recorded catalogue".into(),
+                    });
+                    continue;
+                }
+            }
             let role = parse_role(&instrument.preview_role)
                 .unwrap_or_else(|| role_for_family(&instrument.family));
             let Some(sfz_path) = pack.file(&instrument.sfz) else {
@@ -400,7 +461,7 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
             let sfz_hash = sha256_file(&sfz_path).unwrap_or_else(|_| "missing".into());
             out.push(PreviewCandidate {
                 item: PreviewItem {
-                    id: instrument_id(&pack.manifest.id, &instrument.sfz),
+                    id,
                     name: format!("{} · {}", pack.manifest.name, instrument.name),
                     role,
                     kind: "instrument".into(),
@@ -462,6 +523,9 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
                 ]),
             });
         }
+        if !include_assets {
+            continue;
+        }
         for asset in &pack.assets {
             let Some(default_role) = role_for_asset(&asset.kind) else {
                 continue;
@@ -487,7 +551,13 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
             });
         }
     }
-    out
+    (out, excluded)
+}
+
+/// Every factory instrument, kit, one-shot and loop, excluding instruments
+/// that are not accepted recorded-catalogue patches.
+pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
+    content_candidates_report(library).0
 }
 
 pub fn all_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
@@ -1061,6 +1131,94 @@ pub fn write_preview_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_candidates_exclude_unaccepted_catalogue_instruments_with_reasons() {
+        let catalogue = RecordedCatalogue::embedded();
+        let rejected = catalogue
+            .patches()
+            .iter()
+            .find(|patch| {
+                !patch.accepted
+                    && patch
+                        .reasons
+                        .iter()
+                        .any(|reason| reason.starts_with("sfz_check"))
+            })
+            .expect("a non-accepted catalogue row");
+        let library = ContentLibrary {
+            root: PathBuf::from("/content"),
+            packs: vec![
+                InstalledPack {
+                    dir: PathBuf::from("/content/ganjo"),
+                    manifest: daw_core::content::PackManifest {
+                        id: "ganjo".into(),
+                        name: "Ganjo".into(),
+                        instruments: vec![
+                            daw_core::content::InstrumentDef {
+                                name: "ganjo".into(),
+                                sfz: "ganjo.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                            daw_core::content::InstrumentDef {
+                                name: "not catalogued".into(),
+                                sfz: "other.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+                InstalledPack {
+                    dir: PathBuf::from("/content/rejected"),
+                    manifest: daw_core::content::PackManifest {
+                        id: rejected.pack_id.clone(),
+                        name: "Rejected".into(),
+                        instruments: vec![daw_core::content::InstrumentDef {
+                            name: "rejected".into(),
+                            sfz: rejected.sfz_path.clone(),
+                            family: "Keys".into(),
+                            preview_role: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+            ],
+            errors: Vec::new(),
+        };
+        let (candidates, excluded) = content_candidates_report(&library);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "{:?}",
+            candidates.iter().map(|c| &c.item.id).collect::<Vec<_>>()
+        );
+        assert_eq!(candidates[0].item.id, "ganjo:instrument:ganjo.sfz");
+        assert_eq!(excluded.len(), 2, "{excluded:?}");
+        let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+        assert!(
+            excluded
+                .iter()
+                .any(|item| item.id == rejected_id && item.reason.contains("not accepted"))
+        );
+        assert!(
+            excluded
+                .iter()
+                .any(|item| item.id == "ganjo:instrument:other.sfz"
+                    && item.reason.contains("not in the recorded catalogue"))
+        );
+        let (accepted, accepted_excluded) = accepted_scope_candidates_report(&library);
+        assert_eq!(
+            accepted.len(),
+            1,
+            "accepted scope keeps only accepted instruments and kits"
+        );
+        assert_eq!(accepted_excluded, excluded);
+    }
 
     #[test]
     fn narrow_sfz_ranges_and_velocity_layers_render_audible_previews() {

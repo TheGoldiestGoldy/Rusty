@@ -1,10 +1,16 @@
 # Factory previews
 
-Rusty can export a short Ogg Vorbis demo for every factory instrument, drum
-kit, one-shot, loop and built-in preset. The Library looks them up by stable id
-in `<content root>/previews/manifest.json` and plays them through the existing
-audition stream. Previews never enter the project graph, undo history or
-project file.
+Rusty can export a short Ogg Vorbis demo for every accepted recorded
+instrument, drum kit, one-shot, loop and built-in preset. The Library looks
+them up by stable id in `<content root>/previews/manifest.json` and plays them
+through the existing audition stream. Previews never enter the project graph,
+undo history or project file.
+
+Installed instruments that are not accepted recorded-catalogue patches
+(`needs_review`, `rejected`, or not in the catalogue) are excluded explicitly
+with an `EXCLUDED <id> (<reason>)` line: the renderer never attempts them,
+never writes silent or invented audio for them, and removes any stale manifest
+entry/Ogg left by an older run. Excluded instruments are not a render failure.
 
 ## Generate
 
@@ -25,6 +31,9 @@ cargo run -p daw-engine --bin render-previews -- --set native
 
 # One factory pack at a time
 cargo run -p daw-engine --bin render-previews -- --set factory --pack ganjo
+
+# Accepted instrument/kit packaging scope (no one-shots, loops or presets)
+cargo run -p daw-engine --bin render-previews -- --set accepted --yes
 
 # Verify that every selected item still matches its manifest fingerprint
 cargo run -p daw-engine --bin render-previews -- --set fixtures --check
@@ -137,14 +146,29 @@ unless a text field has keyboard focus. Dragging a row still inserts it; a
 drag does not start a preview. Built-in presets use the same manifest and
 start their preview on a single click; dragging still loads the device.
 
+When a generated preview is absent, one-shots and loops play their raw file,
+accepted recorded instruments play one mapped raw zone sample nearest middle C,
+and drum kits play one real pad sample. Rejected or uncatalogued instruments
+never get audio. A manifest entry whose Ogg file is missing reports a broken
+preview install (`preview file missing`), a missing raw fallback reports the
+missing source file, and an unreadable existing manifest reports that it is
+unreadable instead of looking like an absent one. A missing manifest with no
+fallback keeps the honest "no preview yet" state.
+
 The player has its own small output stream. It does not mutate the project,
 push undo, recompile the project graph or feed the master/export path.
 
 ## Not done
 
 - Previews are generated locally; packaging them with the core content set is
-  a separate packaging task.
-- Broad catalog rendering has not been run. Only the 9-item fixture batch and
-  two native drum-kit previews were rendered and measured on this PC.
+  a separate packaging task. The accepted instrument/kit scope can be rendered
+  with `--set accepted --yes` into a private test root for handoff to 500.
+- Broad catalog rendering has not been run. Only the 9-item fixture batch,
+  two native drum-kit previews, and an isolated accepted-scope package run
+  were rendered and measured on this PC.
 - No human listening test was performed under Xvfb; the owner must judge the
   musical result.
+- The 89 non-accepted instrument rows (58 needs_review, 31 rejected at this
+  catalogue revision) are intentionally excluded from generated previews and
+  keep explicit missing-preview states under ALL/INSTRUMENTS; their catalogue
+  statuses and fixed-phrase policy are unchanged.

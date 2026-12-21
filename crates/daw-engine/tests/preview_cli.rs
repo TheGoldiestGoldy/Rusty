@@ -1,8 +1,248 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use daw_core::preview::PreviewManifest;
+use daw_core::preview::{PreviewManifest, instrument_id};
+use daw_core::recorded::RecordedCatalogue;
 use daw_engine::preview_render::encode_ogg;
+
+fn preview_root(label: &str) -> PathBuf {
+    let root = std::env::temp_dir().join(format!(
+        "rusty-preview-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&root).unwrap();
+    root
+}
+
+fn write_tone_wav(path: &Path) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for frame in 0..4_800 {
+        writer
+            .write_sample(((frame as f32 * 0.1).sin() * 20_000.0) as i16)
+            .unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+fn write_ganjo_pack(root: &Path, with_asset: bool) {
+    let dir = root.join("ganjo");
+    fs::create_dir_all(&dir).unwrap();
+    write_tone_wav(&dir.join("tone.wav"));
+    fs::write(dir.join("ganjo.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
+    fs::write(
+        dir.join("pack.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "id": "ganjo",
+            "name": "Ganjo",
+            "instruments": [{"name": "ganjo", "sfz": "ganjo.sfz", "family": "Guitar"}]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    if with_asset {
+        fs::write(
+            dir.join("index.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "assets": [{
+                    "id": "ganjo:tone.wav", "path": "tone.wav", "name": "Tone",
+                    "kind": "one-shot", "family": "Drums"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn factory_generation_excludes_unaccepted_instruments_and_prunes_stale_previews() {
+    let rejected = RecordedCatalogue::embedded()
+        .patches()
+        .iter()
+        .find(|patch| {
+            !patch.accepted
+                && patch
+                    .reasons
+                    .iter()
+                    .any(|reason| reason.starts_with("sfz_check"))
+        })
+        .expect("a rejected catalogue row")
+        .clone();
+    let root = preview_root("exclude");
+    write_ganjo_pack(&root, false);
+    let rejected_dir = root.join(&rejected.pack_id);
+    fs::create_dir_all(&rejected_dir).unwrap();
+    fs::write(
+        rejected_dir.join("pack.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "id": rejected.pack_id.clone(),
+            "name": "Unaccepted",
+            "instruments": [{
+                "name": "unaccepted",
+                "sfz": rejected.sfz_path.clone(),
+                "family": "Keys"
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+    let stale_rel = "previews/stale/rejected.ogg";
+    fs::create_dir_all(root.join("previews/stale")).unwrap();
+    fs::write(root.join(stale_rel), b"stale").unwrap();
+    let stale_manifest = serde_json::json!({
+        "format": 1,
+        "renderer": "old",
+        "phrase": "old",
+        "codec": "old",
+        "items": [{
+            "id": rejected_id.clone(),
+            "name": "Unaccepted",
+            "role": "keys",
+            "kind": "instrument",
+            "pack": rejected.pack_id.clone(),
+            "source": rejected.sfz_path.clone(),
+            "path": stale_rel,
+            "fingerprint": "0123456789abcdef",
+            "bytes": 5
+        }]
+    });
+    fs::write(
+        root.join("previews/manifest.json"),
+        serde_json::to_string_pretty(&stale_manifest).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--set",
+            "factory",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("EXCLUDED") && stderr.contains(&rejected_id),
+        "{stderr}"
+    );
+    let manifest = PreviewManifest::load(&root).unwrap();
+    assert!(manifest.item(&rejected_id).is_none());
+    assert!(
+        !root.join(stale_rel).exists(),
+        "stale rejected OGG must be pruned"
+    );
+    assert!(manifest.item("ganjo:instrument:ganjo.sfz").is_some());
+    assert_eq!(manifest.items.len(), 1);
+    let checked = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--set",
+            "factory",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(
+        checked.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+}
+
+#[test]
+fn accepted_scope_renders_only_accepted_instruments_and_kits() {
+    let root = preview_root("accepted");
+    write_ganjo_pack(&root, true);
+    let kit_dir = root.join("octal-house-core");
+    fs::create_dir_all(&kit_dir).unwrap();
+    write_tone_wav(&kit_dir.join("kick.wav"));
+    fs::write(
+        kit_dir.join("pack.json"),
+        serde_json::to_string_pretty(&serde_json::json!({
+            "id": "octal-house-core",
+            "name": "Octal",
+            "kits": [{
+                "name": "Octal House 1",
+                "pads": [{"note": 36, "path": "kick.wav", "role": "kick"}]
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--set",
+            "accepted",
+            "--yes",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let mut ids: Vec<&str> = manifest.items.iter().map(|item| item.id.as_str()).collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![
+            "ganjo:instrument:ganjo.sfz",
+            "octal-house-core:kit:Octal House 1"
+        ],
+        "accepted scope must pack only accepted instruments and kits"
+    );
+    assert!(
+        !manifest
+            .items
+            .iter()
+            .any(|item| item.id == "ganjo:tone.wav")
+    );
+    let checked = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--set",
+            "accepted",
+            "--check",
+        ])
+        .output()
+        .unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(
+        checked.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+}
 
 #[test]
 fn check_rejects_a_silent_ogg_even_when_the_manifest_claims_it_is_audible() {
@@ -32,6 +272,29 @@ fn check_rejects_a_silent_ogg_even_when_the_manifest_claims_it_is_audible() {
     std::fs::remove_dir_all(&root).unwrap();
     assert!(!check.status.success());
     assert!(String::from_utf8_lossy(&check.stdout).contains("preview decodes to silence"));
+}
+
+#[test]
+fn corrupt_existing_preview_manifest_fails_instead_of_being_overwritten() {
+    let root = preview_root("corrupt-manifest");
+    fs::create_dir_all(root.join("previews")).unwrap();
+    fs::write(root.join("previews/manifest.json"), "{not json").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_render-previews"))
+        .args([
+            "--root",
+            root.to_str().unwrap(),
+            "--set",
+            "native",
+            "--limit",
+            "1",
+        ])
+        .output()
+        .unwrap();
+    let still_corrupt = fs::read_to_string(root.join("previews/manifest.json")).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("FAILED reading preview manifest"));
+    assert_eq!(still_corrupt, "{not json", "a broken manifest is preserved");
 }
 
 #[test]
