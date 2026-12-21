@@ -1702,6 +1702,10 @@ impl LivePluginEffect {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_midi_setup(true);
+    }
+
+    pub fn reset_with_midi_setup(&mut self, restore_midi_setup: bool) {
         // Increment the monotonic block epoch before resetting position so
         // buffered responses from the previous transport segment cannot be
         // mistaken for freshly processed plug-in audio after Seek.
@@ -1723,14 +1727,16 @@ impl LivePluginEffect {
         self.resume_at = 0;
         self.prepared_output = false;
         self.all_notes_off();
-        // Graph construction queues RPN bend-range setup before the initial
-        // Session Seek. The Seek reset clears stale MIDI events, so queue
-        // the remembered setup again after the panic and before the graph's
-        // reset controllers, keeping Session startup sensitive as configured.
-        for channel in 0..16u8 {
-            if let Some(semitones) = self.bend_range_setup[usize::from(channel)] {
-                for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
-                    self.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+        // Session graphs have no Arrangement setup chase after their initial
+        // Seek, so the reset restores remembered RPN setup itself. Arrangement
+        // graphs replay setup through the sequencer chase and skip this path
+        // to keep one effective delivery of each setup message.
+        if restore_midi_setup {
+            for channel in 0..16u8 {
+                if let Some(semitones) = self.bend_range_setup[usize::from(channel)] {
+                    for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
+                        self.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                    }
                 }
             }
         }

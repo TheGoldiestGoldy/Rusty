@@ -97,12 +97,20 @@ impl MidiTake {
                 self.note_off(event.channel, note, frame);
             }
             LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic => {
+                let global = event.message == LiveMidiMessage::Panic;
+                if global {
+                    for channel in 1..16u8 {
+                        self.reset_member_expression(channel, frame);
+                    }
+                } else if event.channel > 0 {
+                    self.reset_member_expression(event.channel, frame);
+                }
                 let notes = self
                     .held
                     .keys()
                     .copied()
                     .filter(|&(channel, _)| {
-                        channel == event.channel || event.message == LiveMidiMessage::Panic
+                        channel == event.channel || global
                     })
                     .collect::<Vec<_>>();
                 if notes.is_empty() {
@@ -118,6 +126,13 @@ impl MidiTake {
             LiveMidiMessage::PitchBend(value) => {
                 if self.mpe_enabled && event.channel > 0 { self.member_expression(event.channel, 0, value, frame); }
                 else { self.controller(ControllerTarget::PitchBend, value, frame); }
+            }
+            LiveMidiMessage::ControlChange(121, value) => {
+                if self.mpe_enabled && event.channel > 0 {
+                    self.reset_member_expression(event.channel, frame);
+                } else {
+                    self.controller(ControllerTarget::Cc(121), u16::from(value), frame);
+                }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
                 if self.mpe_enabled && event.channel > 0 && cc == 74 {
@@ -324,6 +339,54 @@ mod midi_capture_tests {
                 time + 150_000_000,
             );
         }
+    }
+
+    #[test]
+    fn retrospective_capture_cc121_resets_member_expression() {
+        let mut studio = keys();
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        router.route(MidiInputEvent::PitchBend { channel: 1, value: 12_288 }, 0);
+        router.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            0,
+        );
+        router.route(
+            MidiInputEvent::ControlChange { channel: 1, controller: 121, value: 0 },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            150_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            300_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            300_000_000,
+        );
+        studio.capture_recent_midi(500_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert_eq!(midi.notes.len(), 2);
+        let first = midi.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let second = midi.notes.iter().find(|note| note.pitch == 64).unwrap();
+        let a = first.expression.as_ref().unwrap();
+        let b = second.expression.as_ref().unwrap();
+        assert_eq!(
+            a.pitch.last().unwrap().value,
+            8192,
+            "CC121 must reset the held note's pitch curve"
+        );
+        assert_eq!(a.pressure.last().unwrap().value, 0);
+        assert_eq!(a.timbre.last().unwrap().value, 64);
+        assert_eq!(b.pitch[0].value, 8192);
+        assert_eq!(b.pressure[0].value, 0);
+        assert_eq!(b.timbre[0].value, 64);
     }
 
     #[test]

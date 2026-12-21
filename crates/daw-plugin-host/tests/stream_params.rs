@@ -1649,12 +1649,12 @@ fn note_dialect_clap_panic_preserves_configured_bend_range_on_both_transports() 
 #[test]
 fn session_start_reset_and_clip_switch_keep_both_half_scale_bends_on_both_transports() {
     let mut events = Vec::new();
-    for (controller, value) in [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)] {
-        events.push(live_event(0, 1, 6, controller, value));
-    }
-    // Graph reset on the initial Session Seek: panic, then configured RPN
-    // and member rests emitted before the first bend.
+    // Graph reset on the initial Session Seek: panic, configured RPN setup,
+    // then member rests emitted before the first bend.
     events.push(live_event(2, 0, 2, 0, 0));
+    for (controller, value) in [(101, 0), (100, 0), (6, 12), (38, 0), (101, 127), (100, 127)] {
+        events.push(live_event(2, 1, 6, controller, value));
+    }
     events.push(live_event(2, 1, 4, 0, 64)); // pitch bend rest 8192
     events.push(live_event(2, 1, 6, 74, 64)); // timbre rest 64
     events.push(live_event(2, 1, 7, 0, 0)); // pressure rest 0

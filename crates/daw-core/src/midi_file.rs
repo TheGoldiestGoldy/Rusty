@@ -83,10 +83,10 @@ struct Builder {
     bend_seen: bool,
     timbre_seen: bool,
     pressure_seen: bool,
-    /// True once a bend/CC74/pressure gesture was attached to a held note.
-    /// Without one, nonzero-channel controller data stays ordinary channel
-    /// automation instead of becoming node-owned expression curves.
-    note_expression_used: bool,
+    /// Which note-expression targets (pitch, pressure, timbre) have at least
+    /// one gesture attached to a held member note. Nonzero-channel gestures
+    /// with no held note stay ordinary channel automation lanes.
+    note_expression_used: [bool; 3],
     last_tick: i64,
 }
 
@@ -95,7 +95,7 @@ impl Builder {
         (self.channel > 0).then_some(self.channel)
     }
 
-    fn append_held_curve(&mut self, key: Option<u8>, curve: u8, tick: i64, value: u16) {
+    fn append_held_curve(&mut self, key: Option<u8>, curve: u8, tick: i64, value: u16) -> bool {
         let channel = self.expression_channel();
         let mut used = false;
         for (&pitch, notes) in &mut self.held {
@@ -120,8 +120,14 @@ impl Builder {
             }
         }
         if used && channel.is_some() {
-            self.note_expression_used = true;
+            let index = match curve {
+                0 => 0,
+                1 => 1,
+                _ => 2,
+            };
+            self.note_expression_used[index] = true;
         }
+        used
     }
 
     fn close(&mut self, key: u8, tick: i64) {
@@ -165,20 +171,12 @@ impl Builder {
                 self.close(key, end.max(self.last_tick));
             }
         }
-        if self.channel > 0 {
-            if self.note_expression_used {
-                // Note-owned expression replaces the channel automation for
-                // the three MPE-member controllers; other lanes remain.
-                self.lanes.remove(&ControllerTarget::PitchBend);
-                self.lanes.remove(&ControllerTarget::ChannelPressure);
-                self.lanes.remove(&ControllerTarget::Cc(74));
-            } else {
-                // No gesture was ever attached to a held member note: keep
-                // the ordinary channel automation lanes and drop the
-                // pre-note expression snapshots seeded onto notes.
-                for note in &mut self.notes {
-                    note.expression = None;
-                }
+        if self.channel > 0 && !self.note_expression_used.iter().any(|used| *used) {
+            // No gesture was ever attached to a held member note: keep the
+            // ordinary channel automation lanes and drop the pre-note
+            // expression snapshots seeded onto notes.
+            for note in &mut self.notes {
+                note.expression = None;
             }
         }
         if self.notes.is_empty() && self.lanes.is_empty() {
@@ -307,8 +305,13 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                                 74 if b.channel > 0 => {
                                     b.channel_timbre = value;
                                     b.timbre_seen = true;
-                                    b.controller(ControllerTarget::Cc(74), tick, u16::from(value));
-                                    b.append_held_curve(None, 2, tick, u16::from(value));
+                                    if !b.append_held_curve(None, 2, tick, u16::from(value)) {
+                                        b.controller(
+                                            ControllerTarget::Cc(74),
+                                            tick,
+                                            u16::from(value),
+                                        );
+                                    }
                                 }
                                 _ => b.controller(ControllerTarget::Cc(cc), tick, u16::from(value)),
                             }
@@ -318,8 +321,9 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             if b.channel > 0 {
                                 b.channel_bend = value;
                                 b.bend_seen = true;
-                                b.controller(ControllerTarget::PitchBend, tick, value);
-                                b.append_held_curve(None, 0, tick, value);
+                                if !b.append_held_curve(None, 0, tick, value) {
+                                    b.controller(ControllerTarget::PitchBend, tick, value);
+                                }
                             } else {
                                 b.controller(ControllerTarget::PitchBend, tick, value);
                             }
@@ -329,12 +333,13 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             if b.channel > 0 {
                                 b.channel_pressure = value;
                                 b.pressure_seen = true;
-                                b.controller(
-                                    ControllerTarget::ChannelPressure,
-                                    tick,
-                                    u16::from(value),
-                                );
-                                b.append_held_curve(None, 1, tick, u16::from(value));
+                                if !b.append_held_curve(None, 1, tick, u16::from(value)) {
+                                    b.controller(
+                                        ControllerTarget::ChannelPressure,
+                                        tick,
+                                        u16::from(value),
+                                    );
+                                }
                             } else {
                                 b.controller(
                                     ControllerTarget::ChannelPressure,
@@ -347,7 +352,7 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             b.program.get_or_insert(program.as_int());
                         }
                         MidiMessage::Aftertouch { key, vel } => {
-                            b.append_held_curve(
+                            let _ = b.append_held_curve(
                                 Some(key.as_int()),
                                 1,
                                 tick,
@@ -1247,6 +1252,271 @@ mod tests {
         assert_eq!(
             ControllerTarget::PitchBend.to_raw(bend.value_at(0).unwrap()),
             9_000
+        );
+    }
+
+    #[test]
+    fn import_preserves_mixed_owned_and_unowned_controller_events() {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let midi = |delta: u32, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(2),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            midi(
+                0,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(40),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            midi(
+                50,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(9_000)),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(100),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::Aftertouch {
+                    key: u7::new(60),
+                    vel: u7::new(60),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            midi(
+                30,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(20),
+                },
+            ),
+            midi(10, MidiMessage::ChannelAftertouch { vel: u7::new(30) }),
+            midi(
+                10,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(10_000)),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::NoteOn {
+                    key: u7::new(64),
+                    vel: u7::new(100),
+                },
+            ),
+            midi(
+                60,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(11_000)),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(110),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::Aftertouch {
+                    key: u7::new(64),
+                    vel: u7::new(80),
+                },
+            ),
+            midi(
+                40,
+                MidiMessage::NoteOff {
+                    key: u7::new(64),
+                    vel: u7::new(0),
+                },
+            ),
+            midi(
+                30,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(12_000)),
+                },
+            ),
+            midi(
+                10,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(30),
+                },
+            ),
+            midi(10, MidiMessage::ChannelAftertouch { vel: u7::new(40) }),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        assert_eq!(track.channel, 2);
+        assert_eq!(track.clip.notes.len(), 2);
+        let lane_pairs = |target: ControllerTarget| {
+            track
+                .clip
+                .controller(target)
+                .unwrap()
+                .points
+                .iter()
+                .map(|point| (point.time.ticks(), target.to_raw(point.value)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lane_pairs(ControllerTarget::PitchBend),
+            vec![(290, 10_000), (450, 12_000)],
+            "unowned pitch bends before/between/after notes must stay in the lane"
+        );
+        assert_eq!(
+            lane_pairs(ControllerTarget::Cc(74)),
+            vec![(0, 40), (270, 20), (460, 30)],
+            "unowned CC74 events before/between/after notes must stay in the lane"
+        );
+        assert_eq!(
+            lane_pairs(ControllerTarget::ChannelPressure),
+            vec![(280, 30), (470, 40)],
+            "unowned channel pressure must stay in the lane"
+        );
+        let note60 = track.clip.notes.iter().find(|n| n.pitch == 60).unwrap();
+        let note64 = track.clip.notes.iter().find(|n| n.pitch == 64).unwrap();
+        let a = note60.expression.as_ref().unwrap();
+        let b = note64.expression.as_ref().unwrap();
+        assert_eq!(a.channel, Some(2));
+        assert!(a.pitch.iter().any(|point| point.value == 9_000));
+        assert!(a.timbre.iter().any(|point| point.value == 100));
+        assert!(a.pressure.iter().any(|point| point.value == 60));
+        assert_eq!(b.channel, Some(2));
+        assert!(b.pitch.iter().any(|point| point.value == 11_000));
+        assert!(b.timbre.iter().any(|point| point.value == 110));
+        assert!(b.pressure.iter().any(|point| point.value == 80));
+
+        let exported = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Mixed",
+                channel: 2,
+                pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                clips: vec![(0, track.length_ticks.max(1), &track.clip)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&exported).unwrap();
+        let mut tick = 0_i64;
+        let mut messages = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if let TrackEventKind::Midi { message, .. } = event.kind {
+                messages.push((tick, message));
+            }
+        }
+        let at_tick = |wanted: i64| {
+            messages
+                .iter()
+                .filter(|(at, _)| *at == wanted)
+                .map(|(_, message)| *message)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            at_tick(290),
+            vec![MidiMessage::PitchBend {
+                bend: PitchBend(u14::new(10_000))
+            }]
+        );
+        assert_eq!(
+            at_tick(450),
+            vec![MidiMessage::PitchBend {
+                bend: PitchBend(u14::new(12_000))
+            }]
+        );
+        assert_eq!(
+            at_tick(0),
+            vec![MidiMessage::Controller {
+                controller: u7::new(74),
+                value: u7::new(40)
+            }]
+        );
+        assert_eq!(
+            at_tick(270),
+            vec![MidiMessage::Controller {
+                controller: u7::new(74),
+                value: u7::new(20)
+            }]
+        );
+        assert_eq!(
+            at_tick(460),
+            vec![MidiMessage::Controller {
+                controller: u7::new(74),
+                value: u7::new(30)
+            }]
+        );
+        assert_eq!(
+            at_tick(280),
+            vec![MidiMessage::ChannelAftertouch { vel: u7::new(30) }]
+        );
+        assert_eq!(
+            at_tick(470),
+            vec![MidiMessage::ChannelAftertouch { vel: u7::new(40) }]
+        );
+        let count = |predicate: &dyn Fn(&MidiMessage) -> bool| {
+            messages.iter().filter(|(_, message)| predicate(message)).count()
+        };
+        assert_eq!(
+            count(&|message| matches!(
+                message,
+                MidiMessage::PitchBend { bend } if bend.0.as_int() == 9_000
+            )),
+            1,
+            "owned pitch bend must not be duplicated into a lane"
+        );
+        assert_eq!(
+            count(&|message| matches!(
+                message,
+                MidiMessage::Controller { controller, value }
+                    if controller.as_int() == 74 && value.as_int() == 100
+            )),
+            1,
+            "owned CC74 must not be duplicated into a lane"
+        );
+        assert_eq!(
+            count(&|message| matches!(
+                message,
+                MidiMessage::Aftertouch { key, vel }
+                    if key.as_int() == 60 && vel.as_int() == 60
+            )),
+            1,
+            "owned poly pressure must not be duplicated into a lane"
         );
     }
 

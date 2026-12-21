@@ -682,7 +682,30 @@ fn merge_expression_curve(
     merged
 }
 
-fn glued_curve_mergeable(first: &[NoteExpressionPoint], second: &[NoteExpressionPoint]) -> bool {
+fn expression_value_at(points: &[NoteExpressionPoint], tick: i64) -> Option<u16> {
+    if let Some(exact) = points.iter().find(|point| point.tick == tick) {
+        return Some(exact.value);
+    }
+    if let Some(next) = points.iter().find(|point| point.tick > tick) {
+        let prev = points.iter().rfind(|point| point.tick < tick)?;
+        let span = i128::from(next.tick) - i128::from(prev.tick);
+        if span <= 0 {
+            return Some(prev.value);
+        }
+        let offset = i128::from(tick) - i128::from(prev.tick);
+        let delta = i128::from(next.value) - i128::from(prev.value);
+        return Some(
+            (i128::from(prev.value) + delta * offset / span).clamp(0, i128::from(u16::MAX)) as u16,
+        );
+    }
+    points.last().map(|point| point.value)
+}
+
+fn glued_curve_mergeable(
+    first: &[NoteExpressionPoint],
+    second: &[NoteExpressionPoint],
+    offset: i64,
+) -> bool {
     if first.is_empty() {
         // A neutral first curve adds no stored point; a second curve shifted
         // to its onset stays unambiguous because events() synthesizes the
@@ -691,10 +714,24 @@ fn glued_curve_mergeable(first: &[NoteExpressionPoint], second: &[NoteExpression
     }
     let starts_at_onset =
         |points: &[NoteExpressionPoint]| points.first().is_some_and(|point| point.tick == 0);
-    starts_at_onset(first) && starts_at_onset(second)
+    if !starts_at_onset(first) || !starts_at_onset(second) {
+        return false;
+    }
+    // The merged curve must keep every point of the first note before the
+    // join unchanged. A first curve that reaches beyond the join cannot be
+    // merged without interleaving; at the join boundary the first note's
+    // value must equal the second note's onset value, otherwise linear
+    // interpolation would alter the pre-join trajectory.
+    if first.iter().any(|point| point.tick > offset) {
+        return false;
+    }
+    let Some(second_onset) = second.first() else {
+        return false;
+    };
+    expression_value_at(first, offset) == Some(second_onset.value)
 }
 
-fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote) -> bool {
+fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote, offset: i64) -> bool {
     if note_expression_channel(first) == 0 {
         return true;
     }
@@ -704,9 +741,9 @@ fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote) -> bool {
     let Some(b) = second.expression.as_ref() else {
         return true;
     };
-    glued_curve_mergeable(&a.pitch, &b.pitch)
-        && glued_curve_mergeable(&a.pressure, &b.pressure)
-        && glued_curve_mergeable(&a.timbre, &b.timbre)
+    glued_curve_mergeable(&a.pitch, &b.pitch, offset)
+        && glued_curve_mergeable(&a.pressure, &b.pressure, offset)
+        && glued_curve_mergeable(&a.timbre, &b.timbre, offset)
 }
 
 fn merge_glued_expression(first: &mut MidiNote, second: &MidiNote, offset: i64, length: i64) {
@@ -767,7 +804,7 @@ pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usiz
                 .ticks()
                 .saturating_sub(notes[first].start.ticks());
             let second = notes[index].clone();
-            if !can_merge_glued_expression(&notes[first], &second) {
+            if !can_merge_glued_expression(&notes[first], &second, offset) {
                 // Missing/delayed member curves cannot be represented by
                 // simply merging stored points without changing note state.
                 // Leave both notes independent instead of leaking a bend or
@@ -1213,6 +1250,79 @@ mod tests {
     }
 
     #[test]
+    fn glue_rejects_explicit_curves_that_change_pre_join_trajectory() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 9000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut conflicting = note(60, 240, 240);
+        conflicting.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 10_000,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 11_000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), conflicting.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![first.clone(), conflicting],
+            "Glue must not change the first note's pitch trajectory before the join"
+        );
+
+        let mut compatible = note(60, 240, 240);
+        compatible.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 9000,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 10_000,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), compatible];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        let expected = first.expression.as_ref().unwrap().events(480);
+        let actual = notes[0].expression.as_ref().unwrap().events(480);
+        assert_eq!(
+            actual
+                .iter()
+                .filter(|(tick, _)| *tick < 240)
+                .collect::<Vec<_>>(),
+            expected
+                .iter()
+                .filter(|(tick, _)| *tick < 240)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn glue_preserves_member_channels_and_merges_same_channel_expression() {
         use crate::model::{NoteExpression, NoteExpressionPoint};
         let expression = |channel, from, to| NoteExpression {
@@ -1232,8 +1342,8 @@ mod tests {
         let mut first = note(60, 0, 240);
         first.expression = Some(expression(1, 8192, 9000));
         let mut second = note(60, 240, 240);
-        second.expression = Some(expression(1, 10_000, 11_000));
-        let mut notes = vec![first, second];
+        second.expression = Some(expression(1, 9000, 11_000));
+        let mut notes = vec![first.clone(), second];
         glue_adjacent(&mut notes, None);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].duration.ticks(), 480);
@@ -1248,7 +1358,7 @@ mod tests {
                 },
                 NoteExpressionPoint {
                     tick: 240,
-                    value: 10_000,
+                    value: 9000,
                 },
                 NoteExpressionPoint {
                     tick: 480,
@@ -1256,6 +1366,20 @@ mod tests {
                 },
             ]
         );
+        let original_before_join = first
+            .expression
+            .as_ref()
+            .unwrap()
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        let merged_before_join = merged
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        assert_eq!(merged_before_join, original_before_join);
 
         let mut channel_one = note(60, 0, 240);
         channel_one.expression = Some(expression(1, 8192, 9000));
@@ -1270,29 +1394,11 @@ mod tests {
             later.expression = Some(expression(1, 7000, 6000));
             later
         }];
+        let before_overlap = overlapping.clone();
         glue_adjacent(&mut overlapping, None);
-        assert_eq!(overlapping.len(), 1);
-        assert_eq!(overlapping[0].duration.ticks(), 360);
         assert_eq!(
-            overlapping[0].expression.as_ref().unwrap().pitch,
-            vec![
-                NoteExpressionPoint {
-                    tick: 0,
-                    value: 8192
-                },
-                NoteExpressionPoint {
-                    tick: 120,
-                    value: 7000,
-                },
-                NoteExpressionPoint {
-                    tick: 240,
-                    value: 9000,
-                },
-                NoteExpressionPoint {
-                    tick: 360,
-                    value: 6000,
-                },
-            ]
+            overlapping, before_overlap,
+            "overlapping explicit curves that reach past the join stay separate"
         );
     }
 
