@@ -254,6 +254,21 @@ struct PendingEmptyLaneSeek {
     position: Pos2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredPublicationRefresh {
+    Monitor,
+    FullRestart,
+}
+
+/// A committed publication still needs its live playback graph refreshed.
+/// This is tracked independently from any queued recording intent.
+#[derive(Clone, Default)]
+struct PendingPublicationRefresh {
+    warning: Option<String>,
+    preserve_error: Option<String>,
+    preserve_status: Option<String>,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -300,7 +315,16 @@ pub struct Studio {
     media_transport: Option<(u32, Arc<MediaTransport>)>,
     publication_rebuild_job: Option<PublicationRebuildJob>,
     publication_rebuild_needed: bool,
+    deferred_publication_refresh: Option<DeferredPublicationRefresh>,
+    publication_refresh_pending: Option<PendingPublicationRefresh>,
     prepared_live_media_override: Option<PreparedLiveMedia>,
+    pending_queued_resume: Option<QueuedRecordIntent>,
+    /// Explicit toolbar Return destination (frame, transport revision) kept
+    /// across a deferred restart so advancing telemetry cannot replace it.
+    explicit_restart_destination: Option<(u64, u64)>,
+    /// Increments whenever the effective output clock/configuration changes,
+    /// invalidating queued recording intents prepared for the old clock.
+    audio_reconfig_generation: u64,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -517,6 +541,9 @@ pub struct Studio {
     /// Increments only for explicit user transport moves (seek/Return), not
     /// natural playback advancement. Queued recording compares this context.
     transport_context_revision: u64,
+    /// Increments when the recording context changes (view or a competing
+    /// capture start). Queued recording intents bind to this generation.
+    recording_context_generation: u64,
     pending_arrangement_seek: Option<u64>,
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
@@ -831,6 +858,24 @@ fn compile_warp_map(
     project: &Project,
     output_rate: u32,
 ) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
+    compile_warp_map_in_tempo(
+        warp,
+        clip,
+        placement,
+        source_frames,
+        &project.tempo_map,
+        output_rate,
+    )
+}
+
+fn compile_warp_map_in_tempo(
+    warp: &daw_core::WarpSettings,
+    clip: &Clip,
+    placement: daw_engine::LaneClipPlacement,
+    source_frames: u64,
+    tempo_map: &daw_core::TempoMap,
+    output_rate: u32,
+) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
     let Some(map) = resolved_warp_map(
         warp,
         placement.source_offset_frames,
@@ -862,7 +907,7 @@ fn compile_warp_map(
     if source_end_at_output_rate > source_frames {
         return Err("warp map endpoint exceeds decoded source media".to_owned());
     }
-    let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, output_rate)
+    let timeline = daw_core::time::TempoTimeline::new(tempo_map, output_rate)
         .map_err(|error| error.to_string())?;
     let length = placement.end_frame.saturating_sub(placement.start_frame);
     let mut tick_at_output = BTreeMap::<u64, f64>::new();
@@ -889,7 +934,7 @@ fn compile_warp_map(
         }
         tick_at_output.insert(output_frame, anchor.tick as f64);
     }
-    let changes = project.tempo_map.changes().collect::<Vec<_>>();
+    let changes = tempo_map.changes().collect::<Vec<_>>();
     for (index, (at, _)) in changes.iter().enumerate() {
         let tick = at.ticks();
         if tick > clip_start_tick && tick < clip_end_tick {
@@ -903,7 +948,7 @@ fn compile_warp_map(
                 });
             }
         }
-        if project.tempo_map.is_ramp_start(*at)
+        if tempo_map.is_ramp_start(*at)
             && let Some((ramp_end, _)) = changes.get(index + 1)
         {
             let ramp_start_tick = tick.max(clip_start_tick);
@@ -1055,6 +1100,7 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
+        let queued_canceled = self.note_explicit_transport_change();
         if self.playing
             && self.playback_view == View::Arrangement
             && let Some(driver) = self.driver.as_mut()
@@ -1083,7 +1129,6 @@ impl Studio {
                 self.restart_for_edit();
             }
         }
-        let queued_canceled = self.note_explicit_transport_change();
         self.oled.reset_motion();
         self.status = if queued_canceled {
             format!("seek: {} • queued recording canceled", self.time_display())
@@ -1319,7 +1364,12 @@ impl Studio {
             media_transport: None,
             publication_rebuild_job: None,
             publication_rebuild_needed: false,
+            deferred_publication_refresh: None,
+            publication_refresh_pending: None,
             prepared_live_media_override: None,
+            pending_queued_resume: None,
+            explicit_restart_destination: None,
+            audio_reconfig_generation: 0,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -1462,6 +1512,7 @@ impl Studio {
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
             transport_context_revision: 0,
+            recording_context_generation: 0,
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
@@ -2257,8 +2308,20 @@ impl Studio {
             .collect::<Vec<_>>();
         let stream_live = plugin_mode == PluginGraphMode::Realtime;
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
+        let prepared_override = if stream_live {
+            self.prepared_live_media_override.take()
+        } else {
+            None
+        };
+        let preserve_prepared_missing = prepared_override.is_some();
         let mut resident_pcm = HashMap::new();
         for path in paths {
+            if preserve_prepared_missing && !self.media.contains_key(&path) {
+                // A prepared publication graph must not discover and load new
+                // media synchronously on the UI thread. Missing paths stay
+                // referenced and silent until a later worker preparation.
+                continue;
+            }
             // Skip missing media: its clip stays referenced and silent.
             let Ok(()) = self.decode_cached(&path) else {
                 continue;
@@ -2277,7 +2340,7 @@ impl Studio {
             return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
-            match self.prepared_live_media_override.take() {
+            match prepared_override {
                 Some(prepared) => prepared,
                 None => self.prepare_live_media(session)?,
             }
@@ -3256,58 +3319,68 @@ impl Studio {
                                     } else {
                                         daw_engine::WarpMode::Realtime
                                     };
-                                    let voice = compile_warp_map(
-                                        warp,
-                                        clip,
-                                        placement,
-                                        prepared.frames(),
-                                        &self.project,
-                                        self.sample_rate,
-                                    )
-                                    .and_then(|map| {
-                                        let frames = match asset {
-                                            AudioAsset::Resident(asset) => {
-                                                Arc::clone(&asset.frames)
-                                            }
-                                            AudioAsset::Streamed(asset)
-                                                if stream_live || stream_offline =>
-                                            {
-                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                    let voice = if stream_live
+                                        && matches!(asset, AudioAsset::Streamed(_))
+                                    {
+                                        live_media.warped.remove(&clip.id).unwrap_or_else(|| {
+                                            Err("missing prepared streamed warp voice".into())
+                                        })
+                                    } else {
+                                        compile_warp_map(
+                                            warp,
+                                            clip,
+                                            placement,
+                                            prepared.frames(),
+                                            &self.project,
+                                            self.sample_rate,
+                                        )
+                                        .and_then(|map| {
+                                            let frames = match asset {
+                                                AudioAsset::Resident(asset) => {
+                                                    Arc::clone(&asset.frames)
+                                                }
+                                                AudioAsset::Streamed(asset)
+                                                    if stream_live || stream_offline =>
+                                                {
+                                                    return new_streamed_warped_voice(
+                                                        &audio.source,
+                                                        placement,
+                                                        asset,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    );
+                                                }
+                                                AudioAsset::Streamed(_) => {
+                                                    Arc::clone(&resident_pcm[&audio.source])
+                                                }
+                                            };
+                                            match map {
+                                                Some(map) => {
+                                                    daw_engine::WarpedLaneClip::new_mapped(
+                                                        placement,
+                                                        frames,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    )
+                                                }
+                                                None => daw_engine::WarpedLaneClip::new(
                                                     placement,
-                                                    asset,
+                                                    frames,
                                                     self.sample_rate,
                                                     params,
                                                     mode,
                                                     self.playhead_frame,
-                                                    map,
-                                                )
-                                                .map_err(|error| error.to_string());
+                                                ),
                                             }
-                                            AudioAsset::Streamed(_) => {
-                                                Arc::clone(&resident_pcm[&audio.source])
-                                            }
-                                        };
-                                        match map {
-                                            Some(map) => daw_engine::WarpedLaneClip::new_mapped(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                                map,
-                                            ),
-                                            None => daw_engine::WarpedLaneClip::new(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                            ),
-                                        }
-                                        .map_err(|error| error.to_string())
-                                    });
+                                            .map_err(|error| error.to_string())
+                                        })
+                                    };
                                     match (voice, plugin_mode) {
                                         (Ok(voice), _) => Some(voice),
                                         // An export must not silently render a clip
@@ -4013,9 +4086,13 @@ impl Studio {
             return;
         }
         self.observe_clock_adoption();
+        let timed_recording = recording.is_some();
         if let Some(map) = self.external_clock.applied.take() {
-            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
-            self.playhead_frame = self.tick_to_frame(tick);
+            if !timed_recording {
+                let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+                self.playhead_frame = self.tick_to_frame(tick);
+            }
+            self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
@@ -4165,6 +4242,8 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.publication_refresh_pending = None;
+        self.explicit_restart_destination = None;
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
@@ -4180,6 +4259,9 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -4206,6 +4288,9 @@ impl Studio {
 
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4233,7 +4318,23 @@ impl Studio {
     /// Apply a project edit to the sound. While the Arrangement plays, the
     /// new graph is swapped in live (short crossfade, transport keeps
     /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
+    fn publication_transaction_blocks_restart(&self) -> bool {
+        self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.pending_queued_resume.is_some()
+            || self.recorder_is_finalizing()
+            || self.recorder_has_queued_intent()
+    }
+
     fn restart_for_edit(&mut self) {
+        if self.publication_transaction_blocks_restart() {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
         if self.playing && self.recorder.is_none() && self.live_rebuild() {
             return;
         }
@@ -4254,14 +4355,46 @@ impl Studio {
             self.error = Some("finish recording before restarting the output clock".into());
             return;
         }
+        if self.publication_transaction_blocks_restart() {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
+        self.restart_stream_now();
+    }
+
+    /// Rebuild/restart with already prepared publication media or after the
+    /// publication queue is idle. Does not schedule another deferred refresh.
+    fn restart_stream_now(&mut self) {
+        if self.session_performance.is_some()
+            || self.audio_capture_active()
+            || self
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.timing.is_some())
+        {
+            self.error = Some("finish recording before restarting the output clock".into());
+            return;
+        }
         if self.playing {
+            if let Some((frame, revision)) = self.explicit_restart_destination.take()
+                && revision == self.transport_context_revision
+            {
+                self.playhead_frame = frame;
+            }
             let visible = self.view;
             self.view = self.playback_view;
             self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
-        } else if !self.midi_connections.is_empty()
+            if !self.playing {
+                self.publication_refresh_pending = None;
+            }
+        } else if self.midi_monitor_connections_present()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
         {
@@ -4975,10 +5108,19 @@ impl Studio {
         self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
-        self.media_transport = None;
-        self.publication_rebuild_job = None;
+        if let Some((_, transport)) = self.media_transport.take() {
+            retire_media_transport(transport);
+        }
+        if let Some(job) = self.publication_rebuild_job.take() {
+            retire_publication_job(job);
+        }
         self.publication_rebuild_needed = false;
+        self.deferred_publication_refresh = None;
+        self.publication_refresh_pending = None;
         self.prepared_live_media_override = None;
+        self.pending_queued_resume = None;
+        self.explicit_restart_destination = None;
+        self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
@@ -5306,10 +5448,10 @@ impl Studio {
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
-                                let (label, help, enabled) = self.empty_audio_track_record_control();
+                                let (label, help, enabled) = self.empty_audio_track_record_control(id);
                                 if ui.add_enabled(enabled, egui::Button::new(label))
                                     .help("RECORD", help).clicked() {
-                                    self.record_empty_audio_track_action();
+                                    self.record_empty_audio_track_action(id);
                                 }
                             });
                         } else {

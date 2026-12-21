@@ -35,6 +35,8 @@ jack = "=0.13.5"
 [features]
 rt-guard = ["dep:assert_no_alloc"]
 native-pipewire = ["dep:pipewire"]
+# Deterministic read-ahead test gates for integration tests in dependent crates.
+test-gates = []
 
 
 [dev-dependencies]

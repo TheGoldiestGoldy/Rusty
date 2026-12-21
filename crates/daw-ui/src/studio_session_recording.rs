@@ -28,6 +28,13 @@ impl Studio {
             self.error = Some("finish the current take or calibration first".into());
             return;
         }
+        // Starting a Session take is a competing capture context. Invalidate
+        // any Arrangement take waiting for publication media.
+        if self.pending_queued_resume.take().is_some() {
+            self.recording_context_generation =
+                self.recording_context_generation.wrapping_add(1);
+            self.status = "queued recording canceled".into();
+        }
         let Some(track) = self
             .project
             .tracks

@@ -21,9 +21,31 @@ struct LiveReplacement {
     loop_frames: Option<(u64, u64)>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REJECT_LIVE_SWAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_PUBLICATION_CLOCK_RACE: std::cell::RefCell<Option<(u32, daw_core::TempoMap)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationRebuildPurpose {
+    LiveRefresh,
+    QueuedMedia,
+    FullRestart,
+    MonitorRefresh,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationApplyOutcome {
+    Done,
+    FullRestartDeferred,
+    ClockDeferred,
+}
+
 /// A background live-media preparation for publication while playback runs.
-/// The UI validates the project/media/transport generation before applying the
-/// prepared demotions and streamed voices.
+/// The UI validates the project/media/transport/tempo generation before
+/// applying the prepared demotions, streamed voices and warped voices.
 struct PublicationRebuildJob {
     receiver: std::sync::mpsc::Receiver<Result<PreparedLiveMediaWork, String>>,
     expected_project: Project,
@@ -33,9 +55,32 @@ struct PublicationRebuildJob {
     expected_budget_mb: usize,
     expected_streaming: bool,
     expected_playback_view: View,
+    expected_view: View,
+    expected_playhead: u64,
+    expected_destination: Option<(u64, u64)>,
+    expected_tempo_map: daw_core::TempoMap,
+    tempo_map_is_playback: bool,
+    expected_tempo_revision: Option<u64>,
+    expected_queued_origin: Option<u64>,
+    purpose: PublicationRebuildPurpose,
     warning: Option<String>,
     preserve_error: Option<String>,
     preserve_status: Option<String>,
+}
+
+fn retire_publication_job(job: PublicationRebuildJob) {
+    while let Ok(result) = job.receiver.try_recv() {
+        if let Ok(work) = result {
+            retire_prepared_live_media_work(work);
+        }
+    }
+    drop(job);
+}
+
+fn discard_prepared_result(result: Result<PreparedLiveMediaWork, String>) {
+    if let Ok(work) = result {
+        retire_prepared_live_media_work(work);
+    }
 }
 
 impl Studio {
@@ -102,6 +147,14 @@ impl Studio {
     /// Try a live swap for the current edit. Returns false when the caller
     /// must fall back to a full restart.
     fn live_rebuild(&mut self) -> bool {
+        self.observe_clock_adoption();
+        self.live_rebuild_after_clock_observed()
+    }
+
+    /// Compile/swap a live replacement after the caller has just observed
+    /// clock adoption. The publication path uses this after revalidating its
+    /// prepared media against the current map/revision.
+    fn live_rebuild_after_clock_observed(&mut self) -> bool {
         // Session playback keeps the full restart for now (marathon 08 QA):
         // a lane that cannot carry its state would resume off the grid and
         // drop queued launches while the other lanes keep their phase.
@@ -112,7 +165,6 @@ impl Studio {
         {
             return false;
         }
-        self.observe_clock_adoption();
         if self.external_clock.pending.is_some() {
             self.fx_rebuild_pending = true;
             return true;
@@ -132,6 +184,12 @@ impl Studio {
         else {
             return false;
         };
+        #[cfg(test)]
+        if TEST_REJECT_LIVE_SWAP.with(|reject| reject.get()) {
+            // Simulate replace_graph_live rejecting the compiled replacement
+            // after graph compilation consumed the prepared media voices.
+            return false;
+        }
         let spatial = SpatialGraphUi::take(&mut graph);
         graph.set_sequencer(self.arrangement_sequencer(&schedule));
         graph.set_live_arrangement_loop(loop_frames);
@@ -168,10 +226,10 @@ impl Studio {
             .map(|(rate, transport)| (*rate, Arc::as_ptr(transport) as usize))
     }
 
-    /// Publication must not demote media or prepare streamed windows on the
-    /// UI thread. Snapshot the cheap placement inputs now and let a worker do
-    /// the blocking preparation; `poll_publication_live_rebuild` applies it
-    /// only if the generation still matches.
+    /// Publication must not demote media or prepare streamed/warped windows on
+    /// the UI thread. Snapshot the cheap placement inputs now and let a worker
+    /// do the blocking preparation; polling applies it only if the generation
+    /// still matches.
     fn merge_publication_warning(&mut self, warning: Option<String>) {
         if let Some(warning) = warning {
             self.error = Some(match self.error.take() {
@@ -180,6 +238,111 @@ impl Studio {
                 None => warning,
             });
         }
+    }
+
+    fn restore_publication_presentation(
+        &mut self,
+        preserve_error: Option<String>,
+        warning: Option<String>,
+        preserve_status: Option<String>,
+    ) {
+        if let Some(error) = preserve_error {
+            if self.error.as_deref() != Some(error.as_str()) {
+                self.error = Some(match self.error.take() {
+                    Some(existing) if existing.contains(&error) => existing,
+                    Some(existing) => format!("{existing} {error}"),
+                    None => error,
+                });
+            }
+        } else {
+            self.merge_publication_warning(warning);
+        }
+        if let Some(status) = preserve_status {
+            self.status = status;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_publication_rebuild(
+        &mut self,
+        session: bool,
+        tempo_map: daw_core::TempoMap,
+        tempo_map_is_playback: bool,
+        purpose: PublicationRebuildPurpose,
+        warning: Option<String>,
+        preserve_error: Option<String>,
+        preserve_status: Option<String>,
+    ) -> bool {
+        let expected_queued_origin = if matches!(purpose, PublicationRebuildPurpose::QueuedMedia) {
+            self.pending_queued_resume
+                .as_ref()
+                .map(|intent| intent.plan.play_from)
+        } else {
+            None
+        };
+        let expected_destination = if matches!(purpose, PublicationRebuildPurpose::FullRestart) {
+            self.explicit_restart_destination
+                .filter(|(_, revision)| *revision == self.transport_context_revision)
+        } else {
+            None
+        };
+        let snapshot_playhead = expected_queued_origin
+            .or_else(|| expected_destination.map(|(frame, _)| frame))
+            .unwrap_or(self.playhead_frame);
+        let snapshot = match self.live_media_snapshot(session, &tempo_map, snapshot_playhead) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.error = Some(format!("could not prepare the playback graph: {error}"));
+                return false;
+            }
+        };
+        let expected_project = self.project.clone();
+        let expected_tempo_revision = tempo_map_is_playback
+            .then_some(self.external_clock.revision);
+        let expected_media = self.live_media_signature();
+        let expected_transport = self.live_media_transport_identity();
+        let expected_sample_rate = self.sample_rate;
+        let expected_budget_mb = self.settings.media_budget_mb;
+        let expected_streaming = self.media_loader.streaming_enabled();
+        let expected_playback_view = self.playback_view;
+        let expected_view = self.view;
+        let expected_playhead = snapshot_playhead;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rusty-publication-rebuild".into())
+            .spawn(move || {
+                let _ = sender.send(Self::prepare_live_media_work(snapshot));
+            });
+        if let Err(error) = spawned {
+            self.error = Some(format!("could not start playback media preparation: {error}"));
+            return false;
+        }
+        if let Some(previous) = self.publication_rebuild_job.take() {
+            retire_publication_job(previous);
+        }
+        self.publication_rebuild_job = Some(PublicationRebuildJob {
+            receiver,
+            expected_project,
+            expected_media,
+            expected_transport,
+            expected_sample_rate,
+            expected_budget_mb,
+            expected_streaming,
+            expected_playback_view,
+            expected_view,
+            expected_playhead,
+            expected_destination,
+            expected_tempo_map: tempo_map,
+            tempo_map_is_playback,
+            expected_tempo_revision,
+            expected_queued_origin,
+            purpose,
+            warning,
+            preserve_error,
+            preserve_status,
+        });
+        self.publication_rebuild_needed = false;
+        true
     }
 
     fn schedule_publication_live_rebuild(&mut self, warning: Option<String>) {
@@ -201,53 +364,392 @@ impl Studio {
             }
             return;
         }
-        let session = self.playback_view == View::Session;
-        let snapshot = match self.live_media_snapshot(session) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                self.error = Some(format!("could not prepare the playback graph: {error}"));
-                return;
+        if self.external_clock.pending.is_some() {
+            self.publication_rebuild_needed = true;
+            if warning.is_some() {
+                self.merge_publication_warning(warning);
             }
-        };
-        let expected_project = self.project.clone();
-        let expected_media = self.live_media_signature();
-        let expected_transport = self.live_media_transport_identity();
-        let expected_sample_rate = self.sample_rate;
-        let expected_budget_mb = self.settings.media_budget_mb;
-        let expected_streaming = self.media_loader.streaming_enabled();
-        let expected_playback_view = self.playback_view;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("rusty-publication-rebuild".into())
-            .spawn(move || {
-                let _ = sender.send(Self::prepare_live_media_work(snapshot));
-            });
-        if let Err(error) = spawned {
-            self.error = Some(format!("could not start playback media preparation: {error}"));
             return;
         }
-        self.publication_rebuild_job = Some(PublicationRebuildJob {
-            receiver,
-            expected_project,
-            expected_media,
-            expected_transport,
-            expected_sample_rate,
-            expected_budget_mb,
-            expected_streaming,
-            expected_playback_view,
+        let session = self.playback_view == View::Session;
+        let (tempo_map, tempo_map_is_playback) = if session {
+            (self.project.tempo_map.clone(), false)
+        } else {
+            (self.playback_tempo_map().clone(), true)
+        };
+        let _ = self.spawn_publication_rebuild(
+            session,
+            tempo_map,
+            tempo_map_is_playback,
+            PublicationRebuildPurpose::LiveRefresh,
             warning,
-            preserve_error: None,
-            preserve_status: None,
-        });
-        self.publication_rebuild_needed = false;
+            None,
+            None,
+        );
+    }
+
+    fn schedule_publication_monitor_refresh_preserving(
+        &mut self,
+        preserve_error: Option<String>,
+        preserve_status: Option<String>,
+    ) -> bool {
+        if self.playing
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+            || self.pending_queued_resume.is_some()
+        {
+            return false;
+        }
+        if self.external_clock.pending.is_some() {
+            self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
+            return false;
+        }
+        let session = self.view == View::Session;
+        let tempo_map = self.playback_tempo_map().clone();
+        self.spawn_publication_rebuild(
+            session,
+            tempo_map,
+            true,
+            PublicationRebuildPurpose::MonitorRefresh,
+            None,
+            preserve_error,
+            preserve_status,
+        )
+    }
+
+    fn schedule_deferred_publication_refresh(&mut self) {
+        if self.publication_rebuild_job.is_some()
+            || self.external_clock.pending.is_some()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+            || self.pending_queued_resume.is_some()
+        {
+            return;
+        }
+        let Some(kind) = self.deferred_publication_refresh else {
+            return;
+        };
+        match kind {
+            DeferredPublicationRefresh::Monitor => {
+                if self.playing {
+                    return;
+                }
+                if !self.midi_monitor_connections_present()
+                    && !self.any_audio_armed()
+                    && self.plugin_editors.is_empty()
+                {
+                    self.deferred_publication_refresh = None;
+                    return;
+                }
+                if self.schedule_publication_monitor_refresh_preserving(
+                    self.error.clone(),
+                    Some(self.status.clone()),
+                ) {
+                    self.deferred_publication_refresh = None;
+                }
+            }
+            DeferredPublicationRefresh::FullRestart => {
+                if self.playing {
+                    let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+                    if self.schedule_publication_full_restart(
+                        pending.warning,
+                        pending.preserve_error,
+                        pending.preserve_status,
+                    ) {
+                        self.deferred_publication_refresh = None;
+                    }
+                } else {
+                    self.deferred_publication_refresh =
+                        Some(DeferredPublicationRefresh::Monitor);
+                    self.schedule_deferred_publication_refresh();
+                }
+            }
+        }
+    }
+
+    fn schedule_pending_publication_refresh(&mut self) {
+        if self.publication_rebuild_job.is_some()
+            || self.external_clock.pending.is_some()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+            || self.pending_queued_resume.is_some()
+            || !self.playing
+        {
+            return;
+        }
+        if matches!(
+            self.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::FullRestart)
+        ) {
+            let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+            if self.schedule_publication_full_restart(
+                pending.warning,
+                pending.preserve_error,
+                pending.preserve_status,
+            ) {
+                self.deferred_publication_refresh = None;
+            }
+            return;
+        }
+        let Some(pending) = self.publication_refresh_pending.clone() else {
+            return;
+        };
+        if self.current_audio_driver().is_some() {
+            let _ = self.spawn_publication_rebuild(
+                false,
+                self.playback_tempo_map().clone(),
+                true,
+                PublicationRebuildPurpose::LiveRefresh,
+                pending.warning,
+                pending.preserve_error,
+                pending.preserve_status,
+            );
+        } else if self.deferred_publication_refresh.is_none() {
+            self.deferred_publication_refresh = Some(DeferredPublicationRefresh::FullRestart);
+            let _ = self.schedule_publication_full_restart(
+                pending.warning,
+                pending.preserve_error,
+                pending.preserve_status,
+            );
+        }
+    }
+
+    fn reconcile_canceled_queued_publication(&mut self) {
+        if self.pending_queued_resume.is_some()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+        {
+            return;
+        }
+        let stale = self
+            .publication_rebuild_job
+            .as_ref()
+            .is_some_and(|job| matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia));
+        if !stale {
+            return;
+        }
+        let job = self
+            .publication_rebuild_job
+            .take()
+            .expect("stale queued publication job exists");
+        self.restore_publication_presentation(
+            job.preserve_error.clone(),
+            job.warning.clone(),
+            job.preserve_status.clone(),
+        );
+        // Drop drains any buffered result off the UI thread. A still-running
+        // worker will observe the closed receiver when it finishes.
+        retire_publication_job(job);
+        self.schedule_pending_publication_refresh();
+        if self.publication_rebuild_job.is_none() {
+            self.schedule_deferred_publication_refresh();
+        }
+    }
+
+    fn schedule_queued_media_preparation(&mut self) -> bool {
+        if self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+        {
+            return false;
+        }
+        if let Some(job) = self.publication_rebuild_job.as_ref() {
+            if matches!(
+                job.purpose,
+                PublicationRebuildPurpose::LiveRefresh | PublicationRebuildPurpose::QueuedMedia
+            ) {
+                return true;
+            }
+            self.publication_rebuild_needed = true;
+            return false;
+        }
+        if self.external_clock.pending.is_some() {
+            self.publication_rebuild_needed = true;
+            return false;
+        }
+        let tempo_map = self.project.tempo_map.clone();
+        let spawned = self.spawn_publication_rebuild(
+            false,
+            tempo_map,
+            false,
+            PublicationRebuildPurpose::QueuedMedia,
+            None,
+            None,
+            None,
+        );
+        if !spawned && self.pending_queued_resume.take().is_some() {
+            let message = self
+                .error
+                .take()
+                .unwrap_or_else(|| "could not prepare playback media".into());
+            self.error = Some(format!("{message} queued recording canceled."));
+            self.status = "queued recording canceled".into();
+            self.schedule_pending_publication_refresh();
+        }
+        spawned
+    }
+
+    fn schedule_publication_full_restart(
+        &mut self,
+        warning: Option<String>,
+        preserve_error: Option<String>,
+        preserve_status: Option<String>,
+    ) -> bool {
+        if !self.playing
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+        {
+            return false;
+        }
+        if let Some(job) = self.publication_rebuild_job.as_mut() {
+            if !matches!(job.purpose, PublicationRebuildPurpose::FullRestart) {
+                self.publication_rebuild_needed = true;
+            }
+            if warning.is_some() {
+                job.warning = warning;
+            }
+            if preserve_error.is_some() {
+                job.preserve_error = preserve_error;
+            }
+            if preserve_status.is_some() {
+                job.preserve_status = preserve_status;
+            }
+            return true;
+        }
+        let tempo_map = self.project.tempo_map.clone();
+        self.spawn_publication_rebuild(
+            false,
+            tempo_map,
+            false,
+            PublicationRebuildPurpose::FullRestart,
+            warning,
+            preserve_error,
+            preserve_status,
+        )
+    }
+
+    fn reschedule_publication_job(&mut self, purpose: PublicationRebuildPurpose) {
+        match purpose {
+            PublicationRebuildPurpose::LiveRefresh => {
+                if self.pending_queued_resume.is_some()
+                    && self.recorder.is_none()
+                    && self.midi_take.is_none()
+                    && self.session_performance.is_none()
+                {
+                    let _ = self.schedule_queued_media_preparation();
+                } else if matches!(
+                    self.deferred_publication_refresh,
+                    Some(DeferredPublicationRefresh::FullRestart)
+                ) {
+                    let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+                    let _ = self.schedule_publication_full_restart(
+                        pending.warning,
+                        pending.preserve_error,
+                        pending.preserve_status,
+                    );
+                } else if self.playing {
+                    let warning = self
+                        .publication_refresh_pending
+                        .as_ref()
+                        .and_then(|pending| pending.warning.clone());
+                    self.schedule_publication_live_rebuild(warning);
+                }
+            }
+            PublicationRebuildPurpose::QueuedMedia => {
+                if self.pending_queued_resume.is_some() {
+                    let _ = self.schedule_queued_media_preparation();
+                } else {
+                    self.schedule_pending_publication_refresh();
+                }
+            }
+            PublicationRebuildPurpose::FullRestart => {
+                let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+                let _ = self.schedule_publication_full_restart(
+                    pending.warning,
+                    pending.preserve_error,
+                    pending.preserve_status,
+                );
+            }
+            PublicationRebuildPurpose::MonitorRefresh => {
+                if self.recorder.is_some()
+                    || self.midi_take.is_some()
+                    || self.session_performance.is_some()
+                {
+                    self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
+                } else if !self.playing
+                    && (self.midi_monitor_connections_present()
+                        || self.any_audio_armed()
+                        || !self.plugin_editors.is_empty())
+                {
+                    let _ = self.schedule_publication_monitor_refresh_preserving(
+                        self.error.clone(),
+                        Some(self.status.clone()),
+                    );
+                }
+            }
+        }
     }
 
     fn poll_publication_live_rebuild(&mut self) {
+        self.observe_clock_adoption();
+        self.reconcile_canceled_queued_publication();
         if self.publication_rebuild_job.is_none() {
             if self.publication_rebuild_needed {
-                self.publication_rebuild_needed = false;
-                self.schedule_publication_live_rebuild(None);
+                if self.external_clock.pending.is_some() {
+                    // Wait until the external clock ticket settles; the worker
+                    // must prepare against the map that will actually apply.
+                } else if self.pending_queued_resume.is_some()
+                    && self.recorder.is_none()
+                    && self.midi_take.is_none()
+                    && self.session_performance.is_none()
+                {
+                    self.publication_rebuild_needed = false;
+                    let _ = self.schedule_queued_media_preparation();
+                } else if self.playing {
+                    self.publication_rebuild_needed = false;
+                    if matches!(
+                        self.deferred_publication_refresh,
+                        Some(DeferredPublicationRefresh::FullRestart)
+                    ) {
+                        let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+                        let _ = self.schedule_publication_full_restart(
+                            pending.warning,
+                            pending.preserve_error,
+                            pending.preserve_status,
+                        );
+                    } else if let Some(pending) = self.publication_refresh_pending.clone() {
+                        if self.current_audio_driver().is_some() {
+                            let _ = self.spawn_publication_rebuild(
+                                false,
+                                self.playback_tempo_map().clone(),
+                                true,
+                                PublicationRebuildPurpose::LiveRefresh,
+                                pending.warning,
+                                pending.preserve_error,
+                                pending.preserve_status,
+                            );
+                        } else {
+                            self.deferred_publication_refresh =
+                                Some(DeferredPublicationRefresh::FullRestart);
+                            let _ = self.schedule_publication_full_restart(
+                                pending.warning,
+                                pending.preserve_error,
+                                pending.preserve_status,
+                            );
+                        }
+                    }
+                } else {
+                    self.publication_rebuild_needed = false;
+                    self.schedule_deferred_publication_refresh();
+                }
             }
+            self.schedule_pending_publication_refresh();
+            self.schedule_deferred_publication_refresh();
             return;
         }
         let result = match self
@@ -261,73 +763,426 @@ impl Studio {
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 let job = self.publication_rebuild_job.take().expect("job exists");
-                self.merge_publication_warning(job.warning);
-                self.schedule_publication_live_rebuild(None);
+                self.restore_publication_presentation(
+                    job.preserve_error,
+                    job.warning,
+                    job.preserve_status,
+                );
+                self.reschedule_publication_job(job.purpose);
+                self.schedule_deferred_publication_refresh();
                 return;
             }
         };
         let job = self.publication_rebuild_job.take().expect("job exists");
-        let valid = self.playing
-            && self.current_audio_driver().is_some()
+        if (job.tempo_map_is_playback
+            && matches!(
+                job.purpose,
+                PublicationRebuildPurpose::LiveRefresh | PublicationRebuildPurpose::MonitorRefresh
+            )
+            || matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia))
+            && self.external_clock.pending.is_some()
+        {
+            // An external-clock ticket is still outstanding. Do not consume
+            // prepared voices or fall back to a synchronous rebuild; retain
+            // the publication work and reprepare after the ticket settles.
+            self.restore_publication_presentation(
+                job.preserve_error,
+                job.warning,
+                job.preserve_status,
+            );
+            self.publication_rebuild_needed = true;
+            discard_prepared_result(result);
+            return;
+        }
+        if self.pending_queued_resume.is_some()
             && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.session_performance.is_none()
+            && !matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)
+        {
+            // A queued take restarts at its own cursor/plan origin on the
+            // saved project map. Never reuse a live-refresh or fallback voice
+            // primed for a different position/map; prepare a queued snapshot.
+            let warning = job.warning;
+            let preserve_error = job.preserve_error;
+            let preserve_status = job.preserve_status;
+            self.restore_publication_presentation(
+                preserve_error.clone(),
+                warning.clone(),
+                preserve_status.clone(),
+            );
+            discard_prepared_result(result);
+            let _ = self.schedule_queued_media_preparation();
+            if let Some(next) = self.publication_rebuild_job.as_mut()
+                && matches!(next.purpose, PublicationRebuildPurpose::QueuedMedia)
+            {
+                next.warning = warning;
+                next.preserve_error = preserve_error;
+                next.preserve_status = preserve_status;
+            }
+            return;
+        }
+        let media_valid = self.recorder.is_none()
             && self.midi_take.is_none()
             && self.project == job.expected_project
             && self.live_media_signature() == job.expected_media
             && self.live_media_transport_identity() == job.expected_transport
             && self.sample_rate == job.expected_sample_rate
             && self.settings.media_budget_mb == job.expected_budget_mb
-            && self.media_loader.streaming_enabled() == job.expected_streaming
-            && self.playback_view == job.expected_playback_view;
+            && self.media_loader.streaming_enabled() == job.expected_streaming;
+        let tempo_valid = if job.tempo_map_is_playback {
+            self.playback_tempo_map() == &job.expected_tempo_map
+                && job.expected_tempo_revision == Some(self.external_clock.revision)
+        } else {
+            self.project.tempo_map == job.expected_tempo_map
+        };
+        let queued_clock_valid = if matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia) {
+            if let Some(intent) = self.pending_queued_resume.as_ref() {
+                let (intent_rate, intent_generation) =
+                    (intent.sample_rate, intent.audio_reconfig_generation);
+                let effective_rate = if self.follows_stream_rate() {
+                    self.play_sample_rate()
+                } else {
+                    self.sample_rate
+                };
+                intent_rate == job.expected_sample_rate
+                    && intent_rate == self.sample_rate
+                    && intent_generation == self.audio_reconfig_generation
+                    && effective_rate == intent_rate
+            } else {
+                true
+            }
+        } else {
+            true
+        };
+        if matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)
+            && self.pending_queued_resume.is_some()
+            && !queued_clock_valid
+        {
+            self.cancel_pending_queued_recording(Some(
+                "queued recording canceled: the audio clock or sample rate changed.",
+            ));
+        }
+        let queued_origin_valid = match (job.purpose, job.expected_queued_origin) {
+            (PublicationRebuildPurpose::QueuedMedia, Some(expected)) => self
+                .pending_queued_resume
+                .as_ref()
+                .is_some_and(|intent| {
+                    intent.plan.play_from == expected
+                        && intent.plan
+                            == self.recording_plan_for_saved_cursor(intent.resolved_cursor_frame)
+                }),
+            (PublicationRebuildPurpose::QueuedMedia, None) => false,
+            _ => true,
+        };
+        let view_valid = match job.purpose {
+            PublicationRebuildPurpose::MonitorRefresh => {
+                self.view == job.expected_view && self.playhead_frame == job.expected_playhead
+            }
+            _ => true,
+        };
+        let destination_valid = match job.purpose {
+            PublicationRebuildPurpose::FullRestart => {
+                job.expected_destination
+                    == self
+                        .explicit_restart_destination
+                        .filter(|(_, revision)| *revision == self.transport_context_revision)
+            }
+            _ => true,
+        };
+        let deferred_live_skip = matches!(job.purpose, PublicationRebuildPurpose::LiveRefresh)
+            && matches!(
+                self.deferred_publication_refresh,
+                Some(DeferredPublicationRefresh::FullRestart)
+            );
+        let valid = media_valid
+            && tempo_valid
+            && queued_clock_valid
+            && queued_origin_valid
+            && view_valid
+            && destination_valid
+            && !deferred_live_skip
+            && self.session_performance.is_none()
+            && match job.purpose {
+                PublicationRebuildPurpose::LiveRefresh => {
+                    self.playing
+                        && self.current_audio_driver().is_some()
+                        && self.playback_view == job.expected_playback_view
+                }
+                PublicationRebuildPurpose::QueuedMedia => self.pending_queued_resume.is_some(),
+                PublicationRebuildPurpose::FullRestart => self.playing,
+                PublicationRebuildPurpose::MonitorRefresh => !self.playing,
+            };
         if !valid {
-            self.merge_publication_warning(job.warning);
-            self.schedule_publication_live_rebuild(None);
+            self.restore_publication_presentation(
+                job.preserve_error,
+                job.warning,
+                job.preserve_status,
+            );
+            discard_prepared_result(result);
+            self.reschedule_publication_job(job.purpose);
+            self.schedule_deferred_publication_refresh();
             return;
         }
         let work = match result {
             Ok(work) => work,
             Err(error) => {
-                self.error = Some(format!("could not prepare the playback graph: {error}"));
-                self.merge_publication_warning(job.warning);
+                let message = format!("could not prepare the playback graph: {error}");
+                let queued_canceled = self.pending_queued_resume.take().is_some();
+                if queued_canceled {
+                    self.error = Some(format!("{message} queued recording canceled."));
+                    self.status = "queued recording canceled".into();
+                } else {
+                    self.error = Some(message);
+                }
+                self.restore_publication_presentation(
+                    job.preserve_error,
+                    job.warning,
+                    job.preserve_status,
+                );
+                if queued_canceled
+                    && matches!(job.purpose, PublicationRebuildPurpose::QueuedMedia)
+                    && let Some(pending) = self.publication_refresh_pending.take()
+                    && self.playing
+                    && self.current_audio_driver().is_some()
+                {
+                    let _ = self.spawn_publication_rebuild(
+                        false,
+                        self.playback_tempo_map().clone(),
+                        true,
+                        PublicationRebuildPurpose::LiveRefresh,
+                        pending.warning,
+                        pending.preserve_error,
+                        pending.preserve_status,
+                    );
+                }
                 return;
             }
         };
         let warning = job.warning;
         let preserve_error = job.preserve_error;
         let preserve_status = job.preserve_status;
+        let purpose = job.purpose;
+        let expected_apply_map = job.expected_tempo_map.clone();
+        let expected_apply_revision = job.expected_tempo_revision;
+        #[cfg(test)]
+        if let Some((ticket, map)) =
+            TEST_PUBLICATION_CLOCK_RACE.with(|slot| slot.borrow_mut().take())
+        {
+            self.external_clock.pending = Some(PendingExternalClock {
+                ticket,
+                map,
+                schedule: None,
+                frame: u64::MAX,
+            });
+            if let Some(driver) = self.driver.as_ref() {
+                driver
+                    .telemetry()
+                    .external_clock_applied
+                    .store(ticket, Ordering::Release);
+            }
+        }
         let prepared = self.apply_prepared_live_media(work);
         self.prepared_live_media_override = Some(prepared);
-        self.apply_publication_live_rebuild();
-        // A fallback full restart clears self.error via apply_error and may
-        // overwrite the queued-cancel status. Restore the publication outcome
-        // presentation after the deferred graph refresh as well.
-        if let Some(error) = preserve_error {
-            if self.error.as_deref() != Some(error.as_str()) {
-                self.error = Some(match self.error.take() {
-                    Some(existing) if existing.contains(&error) => existing,
-                    Some(existing) => format!("{existing} {error}"),
-                    None => error,
-                });
+        let mut deferred_full_restart = false;
+        if let Some(intent) = self.pending_queued_resume.take() {
+            let queued_started = self.resume_queued_recording(intent);
+            if !queued_started {
+                let queued_error = self.error.clone();
+                let queued_status = self.status.clone();
+                if self.prepared_live_media_override.is_some() {
+                    match purpose {
+                        PublicationRebuildPurpose::FullRestart => {
+                            if self.playing {
+                                self.restart_stream_now();
+                            }
+                        }
+                        PublicationRebuildPurpose::LiveRefresh => {
+                            if self.playing && self.current_audio_driver().is_some() {
+                                match self.apply_publication_live_rebuild(
+                                    Some(&expected_apply_map),
+                                    expected_apply_revision,
+                                ) {
+                                    PublicationApplyOutcome::FullRestartDeferred => {
+                                        deferred_full_restart = true;
+                                    }
+                                    PublicationApplyOutcome::ClockDeferred => {}
+                                    PublicationApplyOutcome::Done => {}
+                                }
+                            }
+                        }
+                        PublicationRebuildPurpose::QueuedMedia => {
+                            if self.playing && self.current_audio_driver().is_some() {
+                                if self.external_clock.applied.is_some() {
+                                    self.prepared_live_media_override = None;
+                                    self.schedule_publication_live_rebuild(None);
+                                } else {
+                                    match self.apply_publication_live_rebuild(
+                                        Some(&expected_apply_map),
+                                        expected_apply_revision,
+                                    ) {
+                                        PublicationApplyOutcome::FullRestartDeferred => {
+                                            deferred_full_restart = true;
+                                        }
+                                        PublicationApplyOutcome::ClockDeferred => {}
+                                        PublicationApplyOutcome::Done => {}
+                                    }
+                                }
+                            }
+                        }
+                        PublicationRebuildPurpose::MonitorRefresh => {}
+                    }
+                }
+                if let Some(error) = queued_error {
+                    self.error = Some(error);
+                }
+                if queued_status.contains("queued recording canceled") {
+                    self.status = queued_status;
+                }
+                if !deferred_full_restart {
+                    self.prepared_live_media_override = None;
+                }
             }
         } else {
-            self.merge_publication_warning(warning);
+            match purpose {
+                PublicationRebuildPurpose::FullRestart => {
+                    if self.playing {
+                        self.restart_stream_now();
+                    }
+                    if matches!(
+                        self.deferred_publication_refresh,
+                        Some(DeferredPublicationRefresh::FullRestart)
+                    ) {
+                        self.deferred_publication_refresh = None;
+                    }
+                    if !self.playing {
+                        self.publication_refresh_pending = None;
+                    }
+                    self.prepared_live_media_override = None;
+                }
+                PublicationRebuildPurpose::QueuedMedia => {
+                    self.prepared_live_media_override = None;
+                }
+                PublicationRebuildPurpose::LiveRefresh => {
+                    match self.apply_publication_live_rebuild(
+                        Some(&expected_apply_map),
+                        expected_apply_revision,
+                    ) {
+                        PublicationApplyOutcome::FullRestartDeferred => {
+                            deferred_full_restart = true;
+                        }
+                        PublicationApplyOutcome::ClockDeferred => {}
+                        PublicationApplyOutcome::Done => {}
+                    }
+                }
+                PublicationRebuildPurpose::MonitorRefresh => {
+                    if !self.playing
+                        && self.session_performance.is_none()
+                        && self.recorder.is_none()
+                        && self.midi_take.is_none()
+                        && self.view == job.expected_view
+                        && self.playhead_frame == job.expected_playhead
+                    {
+                        self.park_driver();
+                        self.start_monitor_driver();
+                    }
+                    self.prepared_live_media_override = None;
+                }
+            }
         }
-        if let Some(status) = preserve_status {
-            self.status = status;
+        if deferred_full_restart {
+            let _ = self.schedule_publication_full_restart(
+                warning.clone(),
+                preserve_error.clone(),
+                preserve_status.clone(),
+            );
         }
-        if self.publication_rebuild_needed {
+        self.restore_publication_presentation(preserve_error, warning, preserve_status);
+        if self.publication_rebuild_needed && self.external_clock.pending.is_none() {
             self.publication_rebuild_needed = false;
-            self.schedule_publication_live_rebuild(None);
+            if self.pending_queued_resume.is_some()
+                && self.recorder.is_none()
+                && self.midi_take.is_none()
+            {
+                let _ = self.schedule_queued_media_preparation();
+            } else if !deferred_full_restart && self.publication_rebuild_job.is_none() {
+                if matches!(
+                    self.deferred_publication_refresh,
+                    Some(DeferredPublicationRefresh::FullRestart)
+                ) {
+                    let pending = self.publication_refresh_pending.clone().unwrap_or_default();
+                    let _ = self.schedule_publication_full_restart(
+                        pending.warning,
+                        pending.preserve_error,
+                        pending.preserve_status,
+                    );
+                } else {
+                    let warning = self
+                        .publication_refresh_pending
+                        .as_ref()
+                        .and_then(|pending| pending.warning.clone());
+                    self.schedule_publication_live_rebuild(warning);
+                }
+            }
         }
+        self.schedule_pending_publication_refresh();
+        self.schedule_deferred_publication_refresh();
     }
 
-    fn apply_publication_live_rebuild(&mut self) {
-        if self.playing && self.current_audio_driver().is_some() && !self.live_rebuild() {
-            // Session playback or a failed live swap uses the normal full
-            // restart, but consumes the already prepared media above so
-            // the UI thread never reopens/demotes or reads windows.
-            self.restart_stream();
+    fn apply_publication_live_rebuild(
+        &mut self,
+        expected_tempo_map: Option<&daw_core::TempoMap>,
+        expected_tempo_revision: Option<u64>,
+    ) -> PublicationApplyOutcome {
+        if !self.playing {
+            self.prepared_live_media_override = None;
+            self.publication_refresh_pending = None;
+            return PublicationApplyOutcome::Done;
         }
-        self.prepared_live_media_override = None;
+        if self.current_audio_driver().is_none() {
+            self.prepared_live_media_override = None;
+            self.publication_rebuild_needed = true;
+            return PublicationApplyOutcome::FullRestartDeferred;
+        }
+        // Re-observe immediately before consuming prepared voices. A clock
+        // ticket acknowledged between validation and application must not
+        // pair new-map compilation with old-map streamed placements.
+        self.observe_clock_adoption();
+        if self.external_clock.pending.is_some() {
+            self.prepared_live_media_override = None;
+            self.publication_rebuild_needed = true;
+            return PublicationApplyOutcome::ClockDeferred;
+        }
+        if let Some(expected_map) = expected_tempo_map {
+            let revision_ok = expected_tempo_revision
+                .is_none_or(|revision| self.external_clock.revision == revision);
+            if self.playback_tempo_map() != expected_map || !revision_ok {
+                self.prepared_live_media_override = None;
+                self.publication_rebuild_needed = true;
+                return PublicationApplyOutcome::ClockDeferred;
+            }
+        }
+        if !self.live_rebuild_after_clock_observed() {
+            if self.prepared_live_media_override.is_some() {
+                // Session playback or a failed live swap before compilation
+                // uses the normal full restart with the already prepared media.
+                self.restart_stream_now();
+                self.prepared_live_media_override = None;
+                if !self.playing {
+                    self.publication_refresh_pending = None;
+                }
+                PublicationApplyOutcome::Done
+            } else {
+                // Compilation consumed the prepared voices, or the engine
+                // rejected the swap. Do not re-prepare synchronously on UI;
+                // retain a worker-owned full restart instead.
+                PublicationApplyOutcome::FullRestartDeferred
+            }
+        } else {
+            self.prepared_live_media_override = None;
+            self.publication_refresh_pending = None;
+            PublicationApplyOutcome::Done
+        }
     }
 }
 
