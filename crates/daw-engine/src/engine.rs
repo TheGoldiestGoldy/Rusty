@@ -459,6 +459,8 @@ pub struct EngineTelemetry {
     pub live_swap_frame: AtomicU64,
     /// Xruns, device loss and the panic flag (see `health.rs`).
     pub health: crate::health::StreamHealth,
+    /// Highest reserved recovery-item ticket applied by the callback.
+    pub recovery_applied: AtomicU64,
     /// The callback's live MIDI clock, published under a sequence lock
     /// (odd while writing); read it with [`EngineTelemetry::live_clock`].
     clock_seq: AtomicU64,
@@ -585,6 +587,8 @@ pub struct Controller {
     retired_sequencers: Consumer<Box<ArrangementSequencer>>,
     captures: Producer<PendingTrackCapture>,
     retired_captures: Consumer<TrackCapture>,
+    recovery: Producer<RecoveryItem>,
+    recovery_ticket: u64,
     live_midi: LiveMidiSender,
     telemetry: Arc<EngineTelemetry>,
     /// `(id, state key)` of the last graph sent, so the next live swap
@@ -605,6 +609,20 @@ enum QueuedCommand {
         revision: u64,
     },
 }
+
+/// Recovery transactions bypass ordinary command/pending saturation and are
+/// applied immediately at the callback boundary before normal work.
+pub const RECOVERY_CAPACITY: usize = 1024;
+
+#[derive(Clone, Copy, Debug)]
+struct RecoveryItem {
+    ticket: u64,
+    kind: u8,
+    value: u64,
+}
+
+const RECOVERY_BARRIER: u8 = 0;
+const RECOVERY_SILENCE: u8 = 1;
 
 struct PendingTrackCapture {
     capture: TrackCapture,
@@ -876,6 +894,35 @@ impl Controller {
         &self.telemetry
     }
 
+    fn enqueue_recovery(&mut self, kind: u8, value: u64) -> Result<u64, QueueError> {
+        let ticket = self.recovery_ticket;
+        self.recovery
+            .push(RecoveryItem {
+                ticket,
+                kind,
+                value,
+            })
+            .map_err(|_| QueueError::Full)?;
+        self.recovery_ticket = ticket.saturating_add(1);
+        Ok(ticket)
+    }
+
+    /// Queue an ordered live-input recovery barrier independent of normal
+    /// command-ring and pending-store capacity.
+    pub fn recovery_barrier(&mut self, generation: u64) -> Result<u64, QueueError> {
+        self.enqueue_recovery(RECOVERY_BARRIER, generation)
+    }
+
+    /// Queue an emergency silence destination after its barrier.
+    pub fn recovery_silence(&mut self, node: u32) -> Result<u64, QueueError> {
+        self.enqueue_recovery(RECOVERY_SILENCE, u64::from(node))
+    }
+
+    /// Highest recovery ticket acknowledged as applied by the callback.
+    pub fn recovery_applied(&self) -> u64 {
+        self.telemetry.recovery_applied.load(Ordering::Acquire)
+    }
+
     /// A sender for timestamped live MIDI that bypasses the command queue
     /// and plays each event at its stamp plus one buffer (see
     /// [`crate::live_midi`]). Hand it to the MIDI input thread.
@@ -1081,6 +1128,7 @@ pub struct RenderEngine {
     captures: Consumer<PendingTrackCapture>,
     retired_captures: Producer<TrackCapture>,
     capture: Option<TrackCapture>,
+    recovery: Consumer<RecoveryItem>,
     live_midi: Consumer<TimedLiveMidi>,
     live_midi_fence: u64,
     live_clock: LiveClock,
@@ -1166,6 +1214,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let (live_midi_queue, live_midi) = RingBuffer::new(LIVE_MIDI_CAPACITY);
     let (capture_queue, captures) = RingBuffer::new(1);
     let (retired_capture_queue, retired_captures) = RingBuffer::new(2);
+    let (recovery_queue, recovery) = RingBuffer::new(RECOVERY_CAPACITY);
     // Start the live clock's epoch here, not on the audio thread.
     let _ = live_clock_ns();
     let live_clock = LiveClock::new(graph.sample_rate());
@@ -1187,6 +1236,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         retired_sequencers,
         captures: capture_queue,
         retired_captures,
+        recovery: recovery_queue,
+        recovery_ticket: 1,
         epoch: 0,
         telemetry: Arc::clone(&telemetry),
     };
@@ -1209,6 +1260,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         captures,
         retired_captures: retired_capture_queue,
         capture: None,
+        recovery,
         live_midi,
         live_midi_fence: 0,
         live_clock,
@@ -1493,9 +1545,26 @@ impl RenderEngine {
         self.pending_len = keep;
     }
 
+    fn drain_recovery(&mut self) {
+        while let Ok(item) = self.recovery.pop() {
+            match item.kind {
+                RECOVERY_BARRIER => self.apply_live_midi_barrier(item.value),
+                RECOVERY_SILENCE => {
+                    let node = u32::try_from(item.value).unwrap_or(u32::MAX);
+                    self.apply_command(EngineCommand::AllNotesOff { node });
+                }
+                _ => {}
+            }
+            self.telemetry
+                .recovery_applied
+                .store(item.ticket, Ordering::Release);
+        }
+    }
+
     fn drain_inbox(&mut self) {
         self.adopt_replacement_graph();
         self.adopt_replacement_sequencer();
+        self.drain_recovery();
         // SPSC queue is bounded. Every command is Copy, so popped payloads cannot free memory.
         while let Ok((epoch, queued)) = self.commands.pop() {
             if epoch < self.epoch {
@@ -4760,5 +4829,123 @@ mod master_monitor_tests {
             engine.playing,
             engine.master_monitor
         );
+    }
+}
+
+#[cfg(test)]
+mod ownership_recovery_regression_tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec};
+    use crate::live_plugin::LiveMidiMessage;
+
+    fn midi_engine() -> (Controller, RenderEngine) {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(2))
+            .add_node(NodeSpec::master(9))
+            .route(2, 9, 1.0);
+        create_engine(builder.build().unwrap())
+    }
+
+    fn block(engine: &mut RenderEngine, now_ns: u64) -> [f32; 256] {
+        let mut out = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut out, 2, now_ns);
+        out
+    }
+
+    #[test]
+    fn recovery_barrier_bypasses_a_full_command_ring_and_fences_old_live_notes() {
+        let (mut ui, mut engine) = midi_engine();
+        let now = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        let _ = block(&mut engine, now);
+        let sender = ui.live_midi_sender();
+        // A live note already in the ordinary command ring and one in the live
+        // ring both belong to generation zero.
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: now,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(64, 110),
+            generation: 0,
+        }));
+        let mut filled = 0usize;
+        while ui.immediate(EngineCommand::ResetClipMeters).is_ok() {
+            filled += 1;
+            assert!(filled <= COMMAND_RING_CAPACITY + 1);
+        }
+        assert_eq!(
+            filled,
+            COMMAND_RING_CAPACITY - 1,
+            "ordinary command ring saturated (one slot already holds the old live note)"
+        );
+        assert_eq!(ui.recovery_applied(), 0);
+        let barrier = ui
+            .recovery_barrier(1)
+            .expect("recovery barrier bypasses ring");
+        let silence = ui
+            .recovery_silence(2)
+            .expect("recovery silence bypasses ring");
+        let out = block(&mut engine, now + 1_000_000);
+        assert!(
+            out.iter().all(|sample| *sample == 0.0),
+            "fenced generation-zero notes must not sound after recovery: {out:?}"
+        );
+        assert!(ui.recovery_applied() >= silence && barrier < silence);
+        assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn recovery_silence_bypasses_a_full_pending_store_and_clears_the_voice() {
+        let (mut ui, mut engine) = midi_engine();
+        let now = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let sounding = block(&mut engine, now);
+        assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        // One block drains the queue into the now-full pending store.
+        let _ = block(&mut engine, now + 1_000_000);
+        assert_eq!(
+            ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+            0,
+            "pending store is exactly full, not overflowing yet"
+        );
+        let barrier = ui
+            .recovery_barrier(1)
+            .expect("recovery barrier bypasses pending");
+        let silence = ui
+            .recovery_silence(2)
+            .expect("recovery silence bypasses pending");
+        let out = block(&mut engine, now + 2_000_000);
+        assert_eq!(
+            ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+            0,
+            "recovery must not displace ordinary pending commands"
+        );
+        assert!(
+            out.iter().all(|sample| *sample == 0.0),
+            "recovery All Notes Off must silence the held voice: {out:?}"
+        );
+        assert!(ui.recovery_applied() >= silence && barrier < silence);
     }
 }

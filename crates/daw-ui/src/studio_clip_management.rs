@@ -1166,6 +1166,26 @@ impl Studio {
         }) {
             return Err("consolidate clips with the same groove and scale".into());
         }
+        for clip in &clips {
+            let ClipKind::Midi(midi) = &clip.kind else {
+                continue;
+            };
+            if midi
+                .notes
+                .iter()
+                .any(|note| note.step != daw_core::model::StepPerformance::default())
+            {
+                return Err(
+                    "commit step offsets, chance and probability before consolidating clips".into(),
+                );
+            }
+            if self.clip_groove_plan(clip).is_some() || self.clip_pad_grooves(clip.id).is_some() {
+                return Err(
+                    "commit groove and pad swing before consolidating clips so internal boundaries keep their timing"
+                        .into(),
+                );
+            }
+        }
         let start = first.start.ticks();
         let end = clips
             .iter()
@@ -1377,11 +1397,29 @@ impl Studio {
                 .iter()
                 .map(|note| (note.index, note.start, note.end))
                 .collect();
+            // Only materialize expression-owned resets when the combined
+            // effective stream (lanes plus notes) actually leaves a non-rest
+            // state at the boundary. A neutral authored lane already returning
+            // to rest must not gain a synthetic expression reset.
+            let combined_resets = daw_core::clip_reset_events_for_notes(
+                midi,
+                window,
+                &effective_notes,
+                merged.midi_channel.unwrap_or(0),
+            );
             for reset in daw_core::clip_note_reset_events_for_notes(
                 midi,
                 window,
                 &effective_notes,
             ) {
+                if !combined_resets.iter().any(|combined| {
+                    combined.tick == reset.tick
+                        && combined.target == reset.target
+                        && combined.raw == reset.raw
+                        && combined.midi_channel == reset.midi_channel
+                }) {
+                    continue;
+                }
                 let at = offset.saturating_add(reset.tick);
                 let lane_channel = if reset.midi_channel == merged.midi_channel {
                     None
@@ -1397,13 +1435,24 @@ impl Studio {
                     destination.start_at_first = true;
                     synthetic_lanes.insert(lane_key);
                 }
-                if let Some(previous) = destination
-                    .points
-                    .iter_mut()
-                    .rev()
-                    .find(|point| point.time.ticks() < at)
-                {
-                    previous.step = true;
+                if destination.points.iter().any(|point| {
+                    point.time.ticks() == at
+                        && destination.target.to_raw(point.value) == reset.raw
+                }) {
+                    continue;
+                }
+                // The combined effective stream can require an
+                // expression-derived reset even when the authored lane itself
+                // already ended neutral. Preserve every rendered value before
+                // that boundary as stepped samples before replacing/stepping
+                // the endpoint, so a ramp never collapses into an early hold.
+                let previous = destination.densify(at);
+                for event in previous.into_iter().filter(|event| event.tick < at) {
+                    destination.set_point(
+                        event.tick,
+                        destination.target.from_raw(event.raw),
+                        true,
+                    );
                 }
                 destination.set_point(
                     at,
@@ -3012,4 +3061,157 @@ mod consolidate_window_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod consolidation_equivalence_tests {
+    use super::*;
+    use daw_core::groove::{ClipGroove, GrooveTemplate};
+
+    fn two_clips() -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let source = studio.project.tracks[0].clips[0].clone();
+        let mut second = source.clone();
+        second.id = 8;
+        second.start = MusicalTime::from_ticks(480);
+        second.duration = MusicalTime::from_ticks(240);
+        let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
+        midi.notes.clear();
+        midi.controllers.clear();
+        midi.midi_channel = None;
+        studio.project.tracks[0].clips.push(second);
+        let first = &mut studio.project.tracks[0].clips[0];
+        first.start = MusicalTime::ZERO;
+        first.duration = MusicalTime::from_ticks(480);
+        let ClipKind::Midi(midi) = &mut first.kind else { panic!("demo is MIDI") };
+        midi.notes.clear();
+        midi.controllers.clear();
+        midi.midi_channel = None;
+        studio.arrangement_selection = vec![2, 8];
+        studio.selected_clip = Some(8);
+        studio
+    }
+
+    #[test]
+    fn expression_reset_over_a_neutral_authored_cc74_ramp_preserves_every_sample() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let mut studio = two_clips();
+        {
+            let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                panic!("demo is MIDI")
+            };
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+            lane.midi_channel = Some(2);
+            lane.start_at_first = true;
+            lane.set_point(0, ControllerTarget::Cc(74).from_raw(68), false);
+            lane.set_point(480, ControllerTarget::Cc(74).from_raw(64), false);
+            first.controllers.push(lane);
+            first.notes.push(MidiNote {
+                expression: Some(NoteExpression {
+                    channel: Some(2),
+                    timbre: vec![
+                        NoteExpressionPoint { tick: 0, value: 110 },
+                        NoteExpressionPoint { tick: 120, value: 64 },
+                    ],
+                    ..Default::default()
+                }),
+                step: Default::default(),
+                pitch: 60,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        {
+            let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else {
+                panic!("demo is MIDI")
+            };
+            second.notes.push(MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 64,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(240),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        let trajectory = |studio: &Studio| {
+            let mut trajectory = studio
+                .compiled_midi_events()
+                .into_iter()
+                .filter_map(|(frame, command)| match command {
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, value),
+                        ..
+                    } => Some((frame, value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            // An explicit boundary event carrying the already current value
+            // does not change the trajectory; collapse duplicate-valued steps.
+            trajectory.dedup_by(|later, earlier| later.1 == earlier.1);
+            trajectory
+        };
+        let before = trajectory(&studio);
+        assert!(before.len() > 4, "fixture must contain a densified ramp and reset: {before:?}");
+        assert!(before.iter().any(|&(_, value)| value == 68));
+        studio.consolidate_midi_selection(1).unwrap();
+        let after = trajectory(&studio);
+        assert_eq!(
+            after, before,
+            "the expression-derived endpoint replacement must keep the authored CC74 ramp"
+        );
+    }
+
+    #[test]
+    fn displaced_or_probabilistic_and_grooved_notes_are_rejected_before_mutation() {
+        for (label, apply, expected) in [
+            (
+                "step offset",
+                (|note: &mut MidiNote| note.step.offset_ticks = 120) as fn(&mut MidiNote),
+                "step offsets",
+            ),
+            (
+                "probability",
+                (|note: &mut MidiNote| note.step.probability = 50) as fn(&mut MidiNote),
+                "step offsets, chance",
+            ),
+        ] {
+            let mut studio = two_clips();
+            {
+                let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                    panic!("demo is MIDI")
+                };
+                let mut note = MidiNote {
+                    expression: None,
+                    step: Default::default(),
+                    pitch: 60,
+                    start: MusicalTime::from_ticks(450),
+                    duration: MusicalTime::from_ticks(10),
+                    velocity: 100,
+                    muted: false,
+                };
+                apply(&mut note);
+                first.notes.push(note);
+            }
+            let before = studio.project.clone();
+            let error = studio.consolidate_midi_selection(1).unwrap_err();
+            assert!(error.contains(expected), "{label}: {error}");
+            assert_eq!(studio.project, before, "{label}: rejected merge must mutate nothing");
+        }
+        // Even matching active groove metadata cannot preserve internal clip
+        // boundary clamping, so consolidation rejects until committed.
+        let mut studio = two_clips();
+        let groove = ClipGroove::new(GrooveTemplate::Swing16, 65.0, 3);
+        studio.project.tracks[0].clips[0].groove = Some(groove);
+        studio.project.tracks[0].clips[1].groove = Some(groove);
+        let before = studio.project.clone();
+        let error = studio.consolidate_midi_selection(1).unwrap_err();
+        assert!(error.contains("commit groove"), "{error}");
+        assert_eq!(studio.project, before);
+    }
 }

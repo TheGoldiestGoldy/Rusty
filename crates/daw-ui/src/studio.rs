@@ -488,6 +488,15 @@ pub struct Studio {
     midi_held: HashMap<(Arc<str>, u8, u8), u32>,
     midi_sustain_node: HashMap<(Arc<str>, u8), u32>,
     midi_pending_panics: std::collections::BTreeSet<u32>,
+    /// Recovery tickets queued for pending panic destinations, retained until
+    /// the callback acknowledges application.
+    midi_panics_sent: BTreeMap<u32, u64>,
+    /// Barrier generation that could not yet be admitted to the engine's
+    /// recovery ring and must be republished before panics.
+    midi_pending_barrier: Option<u64>,
+    /// External output ports whose emergency silence failed and must retry.
+    midi_pending_output_panics: std::collections::BTreeSet<String>,
+    midi_output_panic_retry_at: Option<Instant>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
     /// Opt-in lower-zone MPE capture for this app session.
@@ -1470,6 +1479,10 @@ impl Studio {
             midi_held: HashMap::new(),
             midi_sustain_node: HashMap::new(),
             midi_pending_panics: std::collections::BTreeSet::new(),
+            midi_panics_sent: BTreeMap::new(),
+            midi_pending_barrier: None,
+            midi_pending_output_panics: std::collections::BTreeSet::new(),
+            midi_output_panic_retry_at: None,
             midi_overflow: Arc::default(),
             midi_take: None,
             midi_mpe_recording: false,

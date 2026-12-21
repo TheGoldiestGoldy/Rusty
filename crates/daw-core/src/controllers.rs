@@ -350,8 +350,9 @@ impl ControllerLane {
     }
 
     /// Pin an authored lane's pre-existing tick-zero hold before an overdub
-    /// inserts a strictly earlier positive point. Without this anchor the new
-    /// earliest point would retroactively emit from tick zero.
+    /// inserts or replaces its first positive breakpoint. Without this anchor
+    /// the new earliest point would retroactively emit from tick zero, including
+    /// when an equal-tick overdub replaces the original first point.
     pub fn anchor_before_overdub(&mut self, earliest_incoming: i64) {
         if self.start_at_first || earliest_incoming <= 0 {
             return;
@@ -359,7 +360,7 @@ impl ControllerLane {
         let Some(first) = self.points.first() else {
             return;
         };
-        if first.time.ticks() <= 0 || earliest_incoming >= first.time.ticks() {
+        if first.time.ticks() <= 0 || earliest_incoming > first.time.ticks() {
             return;
         }
         let Some(value) = self.value_at(0) else {
@@ -1160,5 +1161,44 @@ mod tests {
         assert!(resets.iter().any(|event| {
             event.tick == 240 && event.midi_channel == Some(3) && event.raw == 64
         }));
+    }
+}
+
+#[cfg(test)]
+mod equal_tick_overdub_tests {
+    use super::*;
+
+    #[test]
+    fn equal_first_breakpoint_overdub_keeps_the_original_pre_hold_for_a_ramp() {
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+        lane.start_at_first = false;
+        lane.set_point(960, ControllerTarget::Cc(74).from_raw(68), false);
+        lane.set_point(1440, ControllerTarget::Cc(74).from_raw(100), false);
+        let before = ControllerTarget::Cc(74).to_raw(lane.value_at(0).unwrap());
+        lane.anchor_before_overdub(960);
+        // The overdub replaces the original breakpoint at the same tick.
+        lane.set_point(960, ControllerTarget::Cc(74).from_raw(20), false);
+        assert_eq!(
+            ControllerTarget::Cc(74).to_raw(lane.value_at(0).unwrap()),
+            before,
+            "tick zero must keep the pre-overdub hold"
+        );
+        assert_eq!(
+            ControllerTarget::Cc(74).to_raw(lane.value_at(959).unwrap()),
+            before,
+            "the old hold must last through the tick before replacement"
+        );
+        assert_eq!(
+            ControllerTarget::Cc(74).to_raw(lane.value_at(960).unwrap()),
+            20,
+            "the equal-tick replacement must take effect at its tick"
+        );
+        let events = lane.densify(1440);
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.tick < 960)
+                .all(|event| event.raw == before)
+        );
     }
 }

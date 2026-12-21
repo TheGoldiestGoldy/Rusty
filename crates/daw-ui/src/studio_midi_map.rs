@@ -217,6 +217,9 @@ thread_local! {
     static TEST_HARDWARE_SINK: std::cell::RefCell<
         Option<Vec<(String, u8, MidiInputEvent)>>,
     > = const { std::cell::RefCell::new(None) };
+    /// Test-only send failures keyed by stable port name.
+    static TEST_HARDWARE_FAIL: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 #[cfg(test)]
@@ -224,11 +227,24 @@ fn test_hardware_begin() {
     TEST_HARDWARE_SINK.with(|sink| {
         *sink.borrow_mut() = Some(Vec::new());
     });
+    TEST_HARDWARE_FAIL.with(|fails| fails.borrow_mut().clear());
 }
 
 #[cfg(test)]
 fn test_hardware_take() -> Vec<(String, u8, MidiInputEvent)> {
     TEST_HARDWARE_SINK.with(|sink| sink.borrow_mut().take().unwrap_or_default())
+}
+
+#[cfg(test)]
+fn test_hardware_fail_port(port: &str, fail: bool) {
+    TEST_HARDWARE_FAIL.with(|fails| {
+        let mut fails = fails.borrow_mut();
+        if fail {
+            fails.insert(port.to_owned());
+        } else {
+            fails.remove(port);
+        }
+    });
 }
 
 impl Studio {
@@ -329,14 +345,15 @@ impl Studio {
             return false;
         }
         #[cfg(test)]
-        if TEST_HARDWARE_SINK.with(|sink| {
-            if let Some(events) = sink.borrow_mut().as_mut() {
-                events.push((port.to_owned(), channel, event));
-                true
-            } else {
-                false
+        if TEST_HARDWARE_SINK.with(|sink| sink.borrow().is_some()) {
+            if TEST_HARDWARE_FAIL.with(|fails| fails.borrow().contains(stable)) {
+                return false;
             }
-        }) {
+            TEST_HARDWARE_SINK.with(|sink| {
+                if let Some(events) = sink.borrow_mut().as_mut() {
+                    events.push((port.to_owned(), channel, event));
+                }
+            });
             return true;
         }
         let key = stable.to_owned();
@@ -406,26 +423,99 @@ impl Studio {
     }
 
     /// Panic every channel of one external instrument (channel 0 notes used by
-    /// live throw; a route owns the whole port for safety).
+    /// live throw; a route owns the whole port for safety). Pedal-up precedes
+    /// All Notes Off / All Sound Off so a pedal-held voice cannot survive on an
+    /// instrument that honours sustain during channel-mode messages. Failed
+    /// release obligations stay retained for retry rather than being forgotten.
     fn midi_panic_output(&mut self, port: &str) {
-        let stable = daw_core::midi_map::stable_midi_port_name(port);
-        if let Some(mut output) = self.midi_outputs.remove(stable) {
-            for channel in 0..16u8 {
-                let _ = output.send(&[0x80 | channel, 0, 0]);
-                let _ = output.send(&[0xb0 | channel, 123, 0]);
+        let stable = daw_core::midi_map::stable_midi_port_name(port).to_owned();
+        if stable.is_empty() {
+            return;
+        }
+        let held_notes: Vec<(u8, u8)> = self
+            .midi_external_held
+            .iter()
+            .filter_map(|((_, _, note), (output, channel))| {
+                (daw_core::midi_map::stable_midi_port_name(output) == stable
+                    && *note != EXTERNAL_SUSTAIN_KEY)
+                    .then_some((*channel, *note))
+            })
+            .collect();
+        let has_obligation = self.midi_outputs.contains_key(&stable)
+            || !held_notes.is_empty()
+            || self
+                .midi_external_held
+                .values()
+                .any(|(output, _)| daw_core::midi_map::stable_midi_port_name(output) == stable)
+            || self.midi_pending_output_panics.contains(&stable);
+        if !has_obligation {
+            return;
+        }
+        let mut delivered = true;
+        'channels: for channel in 0..16u8 {
+            let mut events = vec![MidiInputEvent::Sustain { channel, value: 0 }];
+            for &(out_channel, note) in &held_notes {
+                if out_channel == channel {
+                    events.push(MidiInputEvent::NoteOff { channel, note });
+                }
+            }
+            events.push(MidiInputEvent::AllNotesOff { channel });
+            events.push(MidiInputEvent::ControlChange {
+                channel,
+                controller: 120,
+                value: 0,
+            });
+            for event in events {
+                if !self.midi_send_to(&stable, channel, event) {
+                    delivered = false;
+                    break 'channels;
+                }
             }
         }
-        self.midi_external_held
-            .retain(|_, (output, _)| daw_core::midi_map::stable_midi_port_name(output) != stable);
+        if delivered {
+            self.midi_outputs.remove(&stable);
+            self.midi_external_held.retain(|_, (output, _)| {
+                daw_core::midi_map::stable_midi_port_name(output) != stable
+            });
+            self.midi_pending_output_panics.remove(&stable);
+            if self.midi_pending_output_panics.is_empty() {
+                self.midi_output_panic_retry_at = None;
+            }
+        } else {
+            self.midi_pending_output_panics.insert(stable);
+            self.midi_output_panic_retry_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn midi_retry_output_panics(&mut self) {
+        if self.midi_pending_output_panics.is_empty() {
+            self.midi_output_panic_retry_at = None;
+            return;
+        }
+        if self
+            .midi_output_panic_retry_at
+            .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return;
+        }
+        let ports: Vec<String> = self.midi_pending_output_panics.iter().cloned().collect();
+        for port in ports {
+            self.midi_panic_output(&port);
+        }
     }
 
     /// Stop every note on every external instrument, on project close.
     fn midi_close_outputs(&mut self) {
-        let ports: Vec<String> = self.midi_outputs.keys().cloned().collect();
+        let mut ports: std::collections::BTreeSet<String> = self.midi_outputs.keys().cloned().collect();
+        for (output, _) in self.midi_external_held.values() {
+            ports.insert(daw_core::midi_map::stable_midi_port_name(output).to_owned());
+        }
+        ports.extend(self.midi_pending_output_panics.iter().cloned());
+        ports.retain(|port| !port.is_empty());
         for port in ports {
             self.midi_panic_output(&port);
         }
-        self.midi_external_held.clear();
     }
 
     /// The current normalized value of a mapping target on the selected track.
@@ -2048,12 +2138,14 @@ mod midi_map_ui_tests {
     #[test]
     fn closing_outputs_clears_external_note_ownership() {
         let mut studio = studio();
+        test_hardware_begin();
         studio.midi_external_held.insert(
             (Arc::from("Keys"), 0, 60),
             ("Synth".into(), 2),
         );
         studio.midi_close_outputs();
         assert!(studio.midi_external_held.is_empty());
+        assert!(studio.midi_pending_output_panics.is_empty());
     }
 
     #[test]
