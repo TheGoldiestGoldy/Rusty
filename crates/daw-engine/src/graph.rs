@@ -1047,14 +1047,13 @@ const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
 ];
 
 /// Member-channel expression rest values. CC74 returns to its neutral 64
-/// rather than channel 0's synth filter cutoff; channel 0 keeps its historical
-/// reset. Member sustain is released by Panic, and member CC1 is not part of
-/// the note-expression state, so omitting them keeps a full-zone seek packet
-/// within the worker's 4096-event block.
-const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 3] = [
+/// rather than channel 0's synth filter cutoff.
+const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
     LiveMidiMessage::PitchBend(8192),
+    LiveMidiMessage::ControlChange(1, 0),
     LiveMidiMessage::ControlChange(74, 64),
     LiveMidiMessage::ChannelPressure(0),
+    LiveMidiMessage::Sustain(0),
 ];
 
 #[derive(Debug)]
@@ -2823,9 +2822,10 @@ impl AudioGraph {
         );
     }
 
-    /// Return pitch bend, mod wheel, pressure and sustain of every MIDI node
-    /// to rest. Called on Stop and Seek so a bent note never leaks into the
-    /// next play; the bend *range* (RPN 0) is left as configured.
+    /// Return pitch bend, mod wheel, member timbre, pressure and sustain on
+    /// their applicable MIDI channels to rest. Called on Stop and Seek so
+    /// expression never leaks into the next play; the bend range (RPN 0) is
+    /// left as configured.
     pub fn reset_controllers(&mut self) {
         let rate = self.sample_rate;
         for node in self
@@ -6358,8 +6358,10 @@ mod soundfont_graph_routing_tests {
         );
         for channel in 1..16u8 {
             assert!(sent.contains(&(channel, 0xE0, 0, 64)));
+            assert!(sent.contains(&(channel, 0xB0, 1, 0)));
             assert!(sent.contains(&(channel, 0xB0, 74, 64)));
             assert!(sent.contains(&(channel, 0xD0, 0, 0)));
+            assert!(sent.contains(&(channel, 0xB0, 64, 0)));
         }
     }
 
@@ -6414,7 +6416,7 @@ mod soundfont_graph_routing_tests {
         );
         assert_eq!(
             usize::from(sent.midi_count),
-            206,
+            236,
             "combined seek packet event count"
         );
         assert!(
@@ -6502,7 +6504,7 @@ mod soundfont_graph_routing_tests {
         );
         let count = usize::from(sent.midi_count);
         assert_eq!(
-            count, 251,
+            count, 281,
             "boundary seek should drop resurrected ending notes and stay bounded: {count}"
         );
         let mut old_onsets = 0;
@@ -6680,7 +6682,7 @@ mod soundfont_graph_routing_tests {
                 "production seek overflowed worker (boundary={boundary})"
             );
             let count = usize::from(sent.midi_count);
-            let expected = if boundary { 251 } else { 206 };
+            let expected = if boundary { 281 } else { 236 };
             assert_eq!(
                 count, expected,
                 "unexpected production packet count (boundary={boundary})"

@@ -1838,8 +1838,8 @@ impl Track {
                     let Some(expression) = &note.expression else {
                         continue;
                     };
-                    if expression.channel.is_some_and(|channel| channel >= 16) {
-                        return Err("note expression channel exceeds MIDI range");
+                    if expression.channel.is_some_and(|channel| !(1..16).contains(&channel)) {
+                        return Err("note expression channel must be a member channel 1-15");
                     }
                     let duration = note.duration.ticks();
                     for (points, limit) in [
@@ -3245,6 +3245,58 @@ mod tests {
             ..Default::default()
         };
         assert!(long.events(i64::MAX).len() <= 131_074);
+    }
+
+    #[test]
+    fn note_expression_channels_must_be_member_channels() {
+        use super::{
+            Clip, ClipKind, MidiClip, MidiNote, MusicalTime, NoteExpression, Track, TrackKind,
+        };
+
+        fn track_with_expression_channel(channel: u8) -> Track {
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            track.clips.push(Clip {
+                id: 1,
+                start: MusicalTime::from_ticks(0),
+                duration: MusicalTime::from_ticks(960),
+                kind: ClipKind::Midi(MidiClip {
+                    notes: vec![MidiNote {
+                        expression: Some(NoteExpression {
+                            channel: Some(channel),
+                            ..Default::default()
+                        }),
+                        step: Default::default(),
+                        pitch: 60,
+                        start: MusicalTime::from_ticks(0),
+                        duration: MusicalTime::from_ticks(960),
+                        velocity: 100,
+                        muted: false,
+                    }],
+                    ..Default::default()
+                }),
+                scale_override: None,
+                groove: None,
+                color: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+            });
+            track
+        }
+
+        assert_eq!(
+            track_with_expression_channel(0).validate_note_expression(),
+            Err("note expression channel must be a member channel 1-15")
+        );
+        assert_eq!(
+            track_with_expression_channel(16).validate_note_expression(),
+            Err("note expression channel must be a member channel 1-15")
+        );
+        for channel in 1..16u8 {
+            assert!(track_with_expression_channel(channel)
+                .validate_note_expression()
+                .is_ok());
+        }
     }
 
     #[test]
