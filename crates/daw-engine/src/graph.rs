@@ -31,6 +31,16 @@ pub use offline_clip::OfflineLaneClip;
 pub use streamed_clip::{LaneClipPlacement, StreamedLaneClip};
 #[cfg(test)]
 pub(crate) use warped_clip::test_serial as warp_test_serial;
+#[cfg(feature = "test-gates")]
+#[doc(hidden)]
+pub fn test_clear_warp_voice_registry() {
+    warped_clip::test_clear_voice_registry();
+}
+#[cfg(feature = "test-gates")]
+#[doc(hidden)]
+pub fn test_wait_warp_voices_ahead(frames: u64, timeout: std::time::Duration) -> bool {
+    warped_clip::test_wait_voices_ahead(frames, timeout)
+}
 pub use warped_clip::{
     MAX_WARP_SPEED, WarpMapPoint, WarpMode, WarpParams, WarpPlaybackMap, WarpedLaneClip,
 };

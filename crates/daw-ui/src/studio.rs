@@ -322,6 +322,9 @@ pub struct Studio {
     /// Explicit toolbar Return destination (frame, transport revision) kept
     /// across a deferred restart so advancing telemetry cannot replace it.
     explicit_restart_destination: Option<(u64, u64)>,
+    /// Authoritative saved-map restart frame supplied by a publication job.
+    /// start_playback_inner uses it without re-translating a followed map.
+    pre_resolved_restart_origin: Option<u64>,
     /// Increments whenever the effective output clock/configuration changes,
     /// invalidating queued recording intents prepared for the old clock.
     audio_reconfig_generation: u64,
@@ -1369,6 +1372,7 @@ impl Studio {
             prepared_live_media_override: None,
             pending_queued_resume: None,
             explicit_restart_destination: None,
+            pre_resolved_restart_origin: None,
             audio_reconfig_generation: 0,
             media_other_rate: None,
             missing_media: Vec::new(),
@@ -4087,12 +4091,16 @@ impl Studio {
         }
         self.observe_clock_adoption();
         let timed_recording = recording.is_some();
+        let pre_resolved_origin = self.pre_resolved_restart_origin.take();
         if let Some(map) = self.external_clock.applied.take() {
-            if !timed_recording {
+            if !timed_recording && pre_resolved_origin.is_none() {
                 let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
                 self.playhead_frame = self.tick_to_frame(tick);
             }
             self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
+        }
+        if let Some(origin) = pre_resolved_origin {
+            self.playhead_frame = origin;
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
@@ -4369,6 +4377,10 @@ impl Studio {
     /// Rebuild/restart with already prepared publication media or after the
     /// publication queue is idle. Does not schedule another deferred refresh.
     fn restart_stream_now(&mut self) {
+        self.restart_stream_now_with_origin(None);
+    }
+
+    fn restart_stream_now_with_origin(&mut self, origin: Option<u64>) {
         if self.session_performance.is_some()
             || self.audio_capture_active()
             || self
@@ -4380,7 +4392,11 @@ impl Studio {
             return;
         }
         if self.playing {
-            if let Some((frame, revision)) = self.explicit_restart_destination.take()
+            if let Some(origin) = origin {
+                self.pre_resolved_restart_origin = Some(origin);
+                self.playhead_frame = origin;
+                self.explicit_restart_destination = None;
+            } else if let Some((frame, revision)) = self.explicit_restart_destination.take()
                 && revision == self.transport_context_revision
             {
                 self.playhead_frame = frame;
@@ -4390,6 +4406,7 @@ impl Studio {
             self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
+            self.pre_resolved_restart_origin = None;
             self.view = visible;
             if !self.playing {
                 self.publication_refresh_pending = None;
@@ -5120,6 +5137,7 @@ impl Studio {
         self.prepared_live_media_override = None;
         self.pending_queued_resume = None;
         self.explicit_restart_destination = None;
+        self.pre_resolved_restart_origin = None;
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.session_active.clear();
         self.session_meters.clear();
@@ -5776,6 +5794,7 @@ impl Studio {
             self.warm_output_once();
         }
         self.collect_retired_graphs();
+        flush_pending_media_retirements();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
         self.midi_learn_shortcut(ctx);

@@ -536,6 +536,24 @@ impl Studio {
         }
     }
 
+    /// The rate the next stream will actually open at, including an AUTO
+    /// server-rate probe that has not been applied to `sample_rate` yet.
+    fn effective_output_sample_rate(&mut self) -> u32 {
+        if self.follows_stream_rate() {
+            self.play_sample_rate()
+        } else {
+            self.sample_rate
+        }
+    }
+
+    /// Central output-clock invalidation for device, route and configuration
+    /// replacements. Queued intent bound to the old clock is canceled before
+    /// any driver is retired.
+    fn note_output_clock_reconfiguration(&mut self, reason: &str) {
+        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
+        self.cancel_queued_recording_for_audio_reconfiguration(reason);
+    }
+
     fn set_buffer_frames(&mut self, frames: u32) {
         #[cfg(feature = "native-pipewire")]
         let selecting_fixed = self.backend == Backend::PipeWire && !self.pipewire.fixed_quantum;
@@ -548,8 +566,7 @@ impl Studio {
             self.error = Some("finish the take before changing the buffer size".into());
             return;
         }
-        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
-        self.cancel_queued_recording_for_audio_reconfiguration("the audio buffer changed.");
+        self.note_output_clock_reconfiguration("the audio buffer changed.");
         self.input_probes.clear();
         self.buffer_frames = frames;
         #[cfg(feature = "native-pipewire")]
@@ -570,9 +587,8 @@ impl Studio {
         if rate == self.sample_rate {
             return;
         }
-        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
+        self.note_output_clock_reconfiguration("the audio sample rate changed.");
         self.prepared_live_media_override = None;
-        self.cancel_queued_recording_for_audio_reconfiguration("the audio sample rate changed.");
         let old = std::mem::replace(&mut self.sample_rate, rate);
         let current = std::mem::take(&mut self.media);
         self.media = match self.media_other_rate.take() {
@@ -668,6 +684,7 @@ impl Studio {
         self.hardware_outputs = HardwareOutputRouting::default();
         self.clear_device_recovery();
         self.error = None;
+        self.note_output_clock_reconfiguration("the ALSA output device changed.");
         self.input_probes.clear();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
@@ -681,10 +698,11 @@ impl Studio {
         }
         self.clear_device_recovery();
         self.error = None;
+        self.status = "using jack default connections".into();
+        self.note_output_clock_reconfiguration("the JACK output connections changed.");
         self.input_probes.clear();
         self.drop_all_drivers();
         self.output_warm_attempted = false;
-        self.status = "using jack default connections".into();
     }
 
     /// The saved pin's display label, from the probe list or the loss record.
@@ -1005,8 +1023,7 @@ impl Studio {
         if self.settings.calibration_job.is_some() {
             return;
         }
-        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
-        self.cancel_queued_recording_for_audio_reconfiguration("audio was restarted.");
+        self.note_output_clock_reconfiguration("audio was restarted.");
         self.audio_health.engine_failed = false;
         self.error = None;
         self.drop_all_drivers();
@@ -1157,11 +1174,16 @@ impl Studio {
             self.audio_health.outputs = outputs;
         }
         // The stream may have been parked or replaced while the helper ran.
+        let mut jack_route_restored = false;
         if let Some((stream, graph)) = probe.pending_output
             && let Some(driver) = self.driver.as_mut().or_else(|| self.parked_driver.as_mut().map(|p| &mut p.driver))
             && Arc::ptr_eq(driver.telemetry(), &stream)
         {
             driver.retry_jack_route(&graph);
+            jack_route_restored = driver.info().jack_route.is_some();
+        }
+        if jack_route_restored {
+            self.note_output_clock_reconfiguration("the JACK output route was restored.");
         }
         if let Some(telemetry) = probe.output_loss {
             telemetry.health.device_lost.store(true, Ordering::Release);

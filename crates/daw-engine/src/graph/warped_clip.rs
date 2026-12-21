@@ -102,6 +102,55 @@ static WAKE: Condvar = Condvar::new();
 /// Worker threads spawned so far (the pool grows to `POOL_THREADS`, once).
 static THREADS: Mutex<usize> = Mutex::new(0);
 
+#[cfg(feature = "test-gates")]
+thread_local! {
+    static TEST_WARP_VOICES: std::cell::RefCell<
+        Vec<(std::sync::Weak<Shared>, u64)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(feature = "test-gates")]
+pub(crate) fn test_clear_voice_registry() {
+    TEST_WARP_VOICES.with(|registry| registry.borrow_mut().clear());
+}
+
+/// Wait until every warped voice created on this thread has published at
+/// least `frames` frames ahead of the callback position (clamped to clip
+/// length). Test-only: removes host-load timing flakes from realtime parity
+/// tests while still rendering through the normal realtime callback path.
+#[cfg(feature = "test-gates")]
+pub(crate) fn test_wait_voices_ahead(frames: u64, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let voices: Vec<(Arc<Shared>, u64)> = TEST_WARP_VOICES.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            registry.retain(|(weak, _)| weak.strong_count() > 0);
+            registry
+                .iter()
+                .filter_map(|(weak, length)| weak.upgrade().map(|shared| (shared, *length)))
+                .collect()
+        });
+        let ready = voices.iter().all(|(shared, length)| {
+            if shared.stop.load(Ordering::Acquire) || shared.failed.load(Ordering::Acquire) {
+                return true;
+            }
+            let request = shared.request.load(Ordering::Acquire);
+            let generation = request >> GENERATION_SHIFT;
+            let consumed = shared.consumed.load(Ordering::Acquire) & POSITION_MASK;
+            let produced = shared.produced.load(Ordering::Acquire);
+            let target = consumed.saturating_add(frames).min(*length);
+            produced >> GENERATION_SHIFT == generation && (produced & POSITION_MASK) >= target
+        });
+        if ready {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// How a warped clip is rendered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WarpMode {
@@ -749,6 +798,14 @@ impl WarpedLaneClip {
             seam_request: AtomicU64::new(0),
             seam_ready: AtomicU64::new(0),
         });
+        #[cfg(feature = "test-gates")]
+        crate::media::test_gates::register_warp_underruns(Arc::clone(&shared.underruns));
+        #[cfg(feature = "test-gates")]
+        TEST_WARP_VOICES.with(|registry| {
+            registry
+                .borrow_mut()
+                .push((Arc::downgrade(&shared), length));
+        });
         let mut work = Work {
             adapter,
             source: WarpSource::new(source, map.as_deref(), sample_rate)?,
@@ -835,6 +892,19 @@ impl WarpedLaneClip {
 
     pub fn underrun_counter(&self) -> Arc<AtomicU32> {
         Arc::clone(&self.job.shared.underruns)
+    }
+
+    /// Test-gates helper: whether the read-ahead worker has published at
+    /// least `frames` frames from the current expected playback position.
+    #[cfg(feature = "test-gates")]
+    #[doc(hidden)]
+    pub fn test_ready_for_playback(&self, frames: u64) -> bool {
+        let relative = self
+            .expected_position
+            .saturating_sub(self.placement.start_frame);
+        let produced = self.job.shared.produced.load(Ordering::Acquire);
+        produced >> GENERATION_SHIFT == self.generation
+            && (produced & POSITION_MASK) >= relative.saturating_add(frames)
     }
 
     pub(crate) fn worker_failed(&self) -> bool {

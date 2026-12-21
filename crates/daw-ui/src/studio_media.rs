@@ -32,6 +32,55 @@ static TEST_STREAMED_PREP_PLACEMENTS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
 #[cfg(test)]
 static TEST_STREAMED_PREP_PLAYHEADS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_HOLD_RETIREMENT_FLUSH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static TEST_WAIT_FOR_WARP_READY: std::sync::Mutex<Option<PathBuf>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+struct HoldRetirementFlushGuard;
+
+#[cfg(test)]
+impl HoldRetirementFlushGuard {
+    fn enable() -> Self {
+        TEST_HOLD_RETIREMENT_FLUSH.store(true, Ordering::Release);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldRetirementFlushGuard {
+    fn drop(&mut self) {
+        TEST_HOLD_RETIREMENT_FLUSH.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+struct WarpReadyWaitGuard {
+    previous: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl WarpReadyWaitGuard {
+    fn enable(path: &Path) -> Self {
+        let previous = TEST_WAIT_FOR_WARP_READY
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .replace(path.to_path_buf());
+        Self { previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for WarpReadyWaitGuard {
+    fn drop(&mut self) {
+        *TEST_WAIT_FOR_WARP_READY
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = self.previous.take();
+    }
+}
 
 #[cfg(test)]
 struct PrepGateGuard {
@@ -215,25 +264,160 @@ struct PreparedLiveMediaWork {
     clear_other_rate: bool,
 }
 
-/// Dropping a prepared work item can release the last `MediaTransport` owner,
-/// whose Drop joins the read-ahead thread (potentially blocked in disk I/O).
-/// Retire rejected/superseded/canceled work off the UI thread.
-fn retire_prepared_live_media_work(work: PreparedLiveMediaWork) {
+type RetirementJob = Box<dyn FnOnce() + Send + 'static>;
+
+static RETIREMENT_PENDING: Mutex<Vec<RetirementJob>> = Mutex::new(Vec::new());
+static RETIREMENT_SENDER: Mutex<Option<std::sync::mpsc::Sender<RetirementJob>>> = Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FAIL_RETIREMENT_SPAWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn ensure_retirement_executor() -> Option<std::sync::mpsc::Sender<RetirementJob>> {
+    #[cfg(test)]
+    if TEST_FAIL_RETIREMENT_SPAWNS.with(|remaining| {
+        let count = remaining.get();
+        if count > 0 {
+            remaining.set(count - 1);
+            true
+        } else {
+            false
+        }
+    }) {
+        return None;
+    }
+    let mut guard = RETIREMENT_SENDER
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(sender) = guard.as_ref() {
+        return Some(sender.clone());
+    }
+    let (sender, receiver) = std::sync::mpsc::channel::<RetirementJob>();
     let spawned = std::thread::Builder::new()
         .name("rustie-media-retire".into())
-        .spawn(move || drop(work));
-    if let Err(error) = spawned {
-        eprintln!("Rusty media retirement thread could not start: {error}");
+        .spawn(move || {
+            while let Ok(job) = receiver.recv() {
+                job();
+            }
+        });
+    if spawned.is_ok() {
+        *guard = Some(sender.clone());
+        Some(sender)
+    } else {
+        None
     }
 }
 
-fn retire_media_transport(transport: Arc<MediaTransport>) {
-    let spawned = std::thread::Builder::new()
-        .name("rustie-media-transport-retire".into())
-        .spawn(move || drop(transport));
-    if let Err(error) = spawned {
-        eprintln!("Rusty media transport retirement thread could not start: {error}");
+/// Retry retirement jobs whose executor dispatch previously failed. The
+/// pending queue owns them until a worker accepts or runs them.
+fn flush_pending_media_retirements() {
+    #[cfg(test)]
+    if TEST_HOLD_RETIREMENT_FLUSH.load(Ordering::Acquire) {
+        return;
     }
+    let pending = std::mem::take(
+        &mut *RETIREMENT_PENDING
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    if pending.is_empty() {
+        return;
+    }
+    let Some(sender) = ensure_retirement_executor() else {
+        RETIREMENT_PENDING
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(pending);
+        return;
+    };
+    let mut failed = Vec::new();
+    for job in pending {
+        if let Err(std::sync::mpsc::SendError(job)) = sender.send(job) {
+            failed.push(job);
+        }
+    }
+    if !failed.is_empty() {
+        *RETIREMENT_SENDER
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        RETIREMENT_PENDING
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .extend(failed);
+    }
+}
+
+fn retire_off_ui(job: impl FnOnce() + Send + 'static) {
+    flush_pending_media_retirements();
+    let job: RetirementJob = Box::new(job);
+    if let Some(sender) = ensure_retirement_executor() {
+        match sender.send(job) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(job)) => {
+                *RETIREMENT_SENDER
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = None;
+                RETIREMENT_PENDING
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .push(job);
+                return;
+            }
+        }
+    }
+    // Dispatch failed: retain ownership in the pending queue. It will be
+    // retried by a later flush rather than destroyed on the UI thread.
+    RETIREMENT_PENDING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(job);
+}
+
+/// Dropping a prepared work item can release the last `MediaTransport` owner,
+/// whose Drop joins the read-ahead thread (potentially blocked in disk I/O).
+/// Transfer ownership to the retirement executor without touching the object
+/// on the UI thread.
+fn retire_prepared_live_media_work(work: PreparedLiveMediaWork) {
+    retire_off_ui(move || drop(work));
+}
+
+fn retire_media_transport(transport: Arc<MediaTransport>) {
+    retire_off_ui(move || drop(transport));
+}
+
+#[cfg(test)]
+fn fail_next_retirement_spawns(count: u32) -> u32 {
+    TEST_FAIL_RETIREMENT_SPAWNS.with(|remaining| remaining.replace(count))
+}
+
+#[cfg(test)]
+struct RetirementSpawnFailureGuard {
+    previous: u32,
+}
+
+#[cfg(test)]
+impl RetirementSpawnFailureGuard {
+    fn fail(count: u32) -> Self {
+        Self {
+            previous: fail_next_retirement_spawns(count),
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for RetirementSpawnFailureGuard {
+    fn drop(&mut self) {
+        fail_next_retirement_spawns(self.previous);
+    }
+}
+
+#[cfg(test)]
+fn pending_retirement_count() -> usize {
+    RETIREMENT_PENDING
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .len()
 }
 
 fn ensure_live_transport(
@@ -268,7 +452,7 @@ fn new_streamed_warped_voice(
             .push(path.to_path_buf());
         wait_test_warped_prep_gate(path);
     }
-    daw_engine::WarpedLaneClip::new_streamed(
+    let voice = daw_engine::WarpedLaneClip::new_streamed(
         placement,
         asset,
         sample_rate,
@@ -277,7 +461,25 @@ fn new_streamed_warped_voice(
         playhead_frame,
         map,
     )
-    .map_err(|error| format!("{}: {error}", path.display()))
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    #[cfg(test)]
+    {
+        let wait_ready = TEST_WAIT_FOR_WARP_READY
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_deref()
+            .is_some_and(|target| target == path);
+        if wait_ready {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !voice.test_ready_for_playback(4096) {
+                if Instant::now() >= deadline {
+                    return Err(format!("{}: warp voice did not prime", path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+    Ok(voice)
 }
 
 fn prepare_warped_streamed_voice(
