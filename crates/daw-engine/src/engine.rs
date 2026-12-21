@@ -1621,7 +1621,17 @@ impl RenderEngine {
                     continue;
                 }
             };
-            self.insert_pending(event, arrangement);
+            if !self.insert_pending(event, arrangement) {
+                match event.command {
+                    EngineCommand::LiveInputMidi { node, .. }
+                    | EngineCommand::NoteOn { node, .. }
+                    | EngineCommand::NoteOff { node, .. }
+                    | EngineCommand::AllNotesOff { node } => {
+                        self.fail_closed_live_node(node);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1730,6 +1740,31 @@ impl RenderEngine {
         true
     }
 
+    /// Pending-store admission failed for accepted live voice input. Drop all
+    /// queued live messages for that destination so no earlier onset can run
+    /// after the lost release, then silence the destination immediately.
+    fn fail_closed_live_node(&mut self, node: u32) {
+        let mut keep = 0;
+        for index in 0..self.pending_len {
+            let drop = self.pending[index].is_some_and(|pending| {
+                matches!(
+                    pending.event.command,
+                    EngineCommand::LiveInputMidi {
+                        node: pending_node,
+                        ..
+                    } if pending_node == node
+                )
+            });
+            if !drop {
+                self.pending[keep] = self.pending[index];
+                keep += 1;
+            }
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+        self.apply_command(EngineCommand::AllNotesOff { node });
+    }
+
     /// Move timestamped live MIDI into the pending store at the frame its
     /// stamp maps to, one buffer (`latency` frames) later; late events play
     /// at the start of this buffer.
@@ -1758,10 +1793,9 @@ impl RenderEngine {
                 },
                 false,
             ) {
-                // Callback-side admission must fail closed: an accepted live
-                // release/controller cannot be dropped because non-live work
-                // filled the pending store.
-                self.apply_command(command);
+                // A lost release must not execute ahead of an earlier pending
+                // onset; drop that node's pending live work and fail closed.
+                self.fail_closed_live_node(event.node);
             }
         }
     }
@@ -5019,5 +5053,114 @@ mod followup_review2_engine_tests {
             released.iter().all(|sample| *sample == 0.0),
             "callback pending-store loss must fail closed and release the voice"
         );
+    }
+
+    #[test]
+    fn pending_capacity_boundary_keeps_live_note_pair_ordered() {
+        for occupied in [MAX_PENDING_COMMANDS - 2, MAX_PENDING_COMMANDS - 1] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut warm = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut warm, 2, start);
+            assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            let sender = ui.live_midi_sender();
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 1_000_000,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOn(60, 110),
+                generation: 0,
+            }));
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 10_000_000,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            }));
+            let mut sounded = false;
+            let mut final_out = [0.0_f32; 256];
+            let mut now = start;
+            for _ in 0..24 {
+                now += 5_300_000;
+                let mut out = [0.0_f32; 256];
+                engine.process_interleaved_at(&mut out, 2, now);
+                if out.iter().any(|sample| sample.abs() > 0.01) {
+                    sounded = true;
+                }
+                final_out = out;
+            }
+            assert!(
+                final_out.iter().all(|sample| *sample == 0.0),
+                "occupied={occupied}: ordered pair must end silent, got {final_out:?}"
+            );
+            if occupied == MAX_PENDING_COMMANDS - 2 {
+                assert!(
+                    sounded,
+                    "control pair with both slots free must sound before release"
+                );
+                assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn immediate_live_release_lost_to_full_pending_store_fails_closed() {
+        for occupied in [MAX_PENDING_COMMANDS - 1, MAX_PENDING_COMMANDS] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            ui.immediate(EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOn(60, 110),
+                generation: 0,
+            })
+            .unwrap();
+            let mut sounding = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut sounding, 2, start);
+            assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut filled = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut filled, 2, start + 5_300_000);
+            assert!(filled.iter().any(|sample| sample.abs() > 0.01));
+            ui.immediate(EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            })
+            .unwrap();
+            let mut released = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut released, 2, start + 10_600_000);
+            assert!(
+                released.iter().all(|sample| *sample == 0.0),
+                "occupied={occupied}: immediate lost release must silence the voice"
+            );
+            assert_eq!(
+                ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+                if occupied == MAX_PENDING_COMMANDS {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
     }
 }

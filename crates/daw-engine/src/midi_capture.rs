@@ -192,7 +192,32 @@ impl MidiCaptureHistory {
                         continue;
                     }
                 }
-                LiveMidiMessage::ControlChange(121, _) | LiveMidiMessage::ChannelPanic => {
+                LiveMidiMessage::ControlChange(121, _) => {
+                    let had_obligation = notes
+                        .iter()
+                        .any(|item| same_port_channel(&item.port, item.channel))
+                        || sustains
+                            .iter()
+                            .any(|item| same_port_channel(&item.port, item.channel));
+                    if !targeted && !had_obligation {
+                        continue;
+                    }
+                    let obligation_effective = notes
+                        .iter()
+                        .find(|item| same_port_channel(&item.port, item.channel))
+                        .map(|item| item.effective)
+                        .or_else(|| {
+                            sustains
+                                .iter()
+                                .find(|item| same_port_channel(&item.port, item.channel))
+                                .map(|item| item.effective)
+                        });
+                    // Reset All Controllers releases sustain state but not
+                    // physically held keys; keep outstanding note obligations.
+                    sustains.retain(|item| !same_port_channel(&item.port, item.channel));
+                    obligation_effective.unwrap_or(effective)
+                }
+                LiveMidiMessage::ChannelPanic => {
                     let had_obligation = notes
                         .iter()
                         .any(|item| same_port_channel(&item.port, item.channel))
@@ -352,6 +377,41 @@ mod routed_capture_tests {
                 (4, LiveMidiMessage::ControlChange(11, 127), Some(2)),
             ]
         );
+    }
+
+    #[test]
+    fn cc121_keeps_outstanding_note_release_but_channel_panic_clears() {
+        for channel_panic in [false, true] {
+            let mut history = MidiCaptureHistory::default();
+            let note_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+            let mut on = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
+            on.effective_channel = Some(2);
+            history.push_routed(on, note_targets);
+            let ctrl_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+            let message = if channel_panic {
+                LiveMidiMessage::ChannelPanic
+            } else {
+                LiveMidiMessage::ControlChange(121, 0)
+            };
+            let mut ctrl = captured(20, message, 2);
+            ctrl.effective_channel = Some(2);
+            history.push_routed(ctrl, ctrl_targets);
+            let release_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(9, None)]);
+            let mut off = captured(30, LiveMidiMessage::NoteOff(60), 3);
+            off.effective_channel = None;
+            history.push_routed(off, release_targets);
+            let events = history.for_node(1, 100);
+            let release = events.iter().find(|event| event.sequence == 3);
+            if channel_panic {
+                assert!(
+                    release.is_none(),
+                    "channel panic releases the outstanding note: {events:?}"
+                );
+            } else {
+                let release = release.expect("CC121 must retain outstanding note ownership");
+                assert_eq!(release.effective_channel, Some(2));
+            }
+        }
     }
 
     #[test]

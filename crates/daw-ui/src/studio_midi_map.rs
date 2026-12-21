@@ -339,6 +339,20 @@ impl Studio {
         self.midi_send_to(&route.port, route.channel, event)
     }
 
+    fn midi_output_recovery_pending(&self, port: &str) -> bool {
+        let stable = daw_core::midi_map::stable_midi_port_name(port);
+        self.midi_pending_output_panics.contains(stable)
+    }
+
+    fn midi_schedule_output_panic_retry(&mut self) {
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_millis(50);
+        self.midi_output_panic_retry_at = Some(match self.midi_output_panic_retry_at {
+            Some(existing) if existing > now => existing.min(deadline),
+            _ => deadline,
+        });
+    }
+
     fn midi_send_to(&mut self, port: &str, channel: u8, event: MidiInputEvent) -> bool {
         let stable = daw_core::midi_map::stable_midi_port_name(port);
         if stable.is_empty() {
@@ -483,8 +497,7 @@ impl Studio {
             }
         } else {
             self.midi_pending_output_panics.insert(stable);
-            self.midi_output_panic_retry_at =
-                Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+            self.midi_schedule_output_panic_retry();
         }
     }
 
@@ -496,8 +509,7 @@ impl Studio {
             return;
         }
         self.midi_pending_output_panics.insert(stable.to_owned());
-        self.midi_output_panic_retry_at =
-            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+        self.midi_schedule_output_panic_retry();
     }
 
     fn midi_retry_output_panics(&mut self) {
@@ -511,6 +523,7 @@ impl Studio {
         {
             return;
         }
+        self.midi_output_panic_retry_at = None;
         let ports: Vec<String> = self.midi_pending_output_panics.iter().cloned().collect();
         for port in ports {
             self.midi_panic_output(&port);

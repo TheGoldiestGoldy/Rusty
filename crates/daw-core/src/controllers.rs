@@ -213,6 +213,23 @@ impl ControllerLane {
         }
     }
 
+    /// Insert a point while preserving a discontinuity arriving at `tick`:
+    /// when the incoming point is stepped, the preceding destination point
+    /// holds its prior value until this tick instead of ramping into it.
+    pub fn set_overdub_point(&mut self, tick: i64, value: f32, step: bool) {
+        let tick = tick.max(0);
+        if step
+            && let Some(previous) = self
+                .points
+                .iter_mut()
+                .rev()
+                .find(|point| point.time.ticks() < tick)
+        {
+            previous.step = true;
+        }
+        self.set_point(tick, value, step);
+    }
+
     /// Keep points sorted and unique in time after a drag.
     pub fn sort(&mut self) {
         self.points.sort_by_key(|p| p.time.ticks());

@@ -744,8 +744,12 @@ mod plugin_param_tests {
             assert_eq!(names, ["Level", "Follower", "Hidden", "Mode"]);
             let set_at = 2_000;
             let mut echoed_at = None;
+            let missed_counter = std::sync::Arc::clone(&runtime.missed_blocks);
+            let mut missed_before = 0u64;
+            let mut missed_at_echo = 0u64;
             let out = render(effect, 6_000, |frame, _| {
                 if frame == set_at {
+                    missed_before = missed_counter.load(Ordering::Relaxed);
                     assert!(control.set_param(7, 0.75));
                 }
                 if frame > set_at
@@ -754,6 +758,7 @@ mod plugin_param_tests {
                         .with_params(|t| t.get(8).is_some_and(|f| f.text == "-0.50 F"))
                         .unwrap()
                 {
+                    missed_at_echo = missed_counter.load(Ordering::Relaxed);
                     echoed_at = Some(frame);
                 }
             });
@@ -774,9 +779,10 @@ mod plugin_param_tests {
             let echoed_at = echoed_at.expect("plug-in change reached the table");
             let elapsed = echoed_at - set_at;
             if elapsed >= 1_600 {
+                let round_trip_misses = missed_at_echo.saturating_sub(missed_before);
                 assert!(
-                    missed > 0,
-                    "plug-in change took {elapsed} frames without a worker-scheduling fallback"
+                    round_trip_misses > 0,
+                    "plug-in change took {elapsed} frames without a worker-scheduling fallback during the round trip (total misses {missed}, interval misses {round_trip_misses})"
                 );
             }
             let level = control.with_params(|t| t.get(7).cloned()).unwrap().unwrap();

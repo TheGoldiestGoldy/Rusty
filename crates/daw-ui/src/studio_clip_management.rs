@@ -1218,6 +1218,11 @@ impl Studio {
         let mut color = None;
         let mut synthetic_lanes: std::collections::HashSet<(ControllerTarget, Option<u8>)> =
             Default::default();
+        let mut protected_resets: std::collections::HashSet<(
+            (ControllerTarget, Option<u8>),
+            i64,
+            u16,
+        )> = Default::default();
         for clip in &clips {
             let ClipKind::Midi(midi) = &clip.kind else { continue };
             let offset = clip.start.ticks() - start;
@@ -1365,7 +1370,13 @@ impl Studio {
                     }
                     for point in &cropped.points {
                         let at = point.time.ticks().saturating_add(offset);
-                        destination.set_point(at, point.value, point.step);
+                        let step = point.step
+                            || protected_resets.contains(&(
+                                lane_key,
+                                at,
+                                lane.target.to_raw(point.value),
+                            ));
+                        destination.set_point(at, point.value, step);
                     }
                 }
                 if reset_needed {
@@ -1453,6 +1464,7 @@ impl Studio {
                     synthetic_lanes.insert(lane_key);
                 }
                 let reset_target = destination.target;
+                protected_resets.insert((lane_key, at, reset.raw));
                 if let Some(point) = destination.points.iter_mut().find(|point| {
                     point.time.ticks() == at
                         && reset_target.to_raw(point.value) == reset.raw
@@ -3288,6 +3300,11 @@ mod consolidation_neutral_lane_note_reset_tests {
             let ClipKind::Midi(later) = &mut studio.project.tracks[0].clips[1].kind else {
                 panic!("demo is MIDI")
             };
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+            lane.midi_channel = Some(2);
+            lane.start_at_first = false;
+            lane.set_point(0, ControllerTarget::Cc(74).from_raw(64), false);
+            later.controllers.push(lane);
             later.notes.push(MidiNote {
                 expression: None,
                 step: Default::default(),
