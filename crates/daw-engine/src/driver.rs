@@ -627,6 +627,10 @@ impl AudioDriver {
 
 /// Read the JACK server's rate without starting a server.
 pub fn jack_sample_rate() -> Option<u32> {
+    #[cfg(feature = "test-gates")]
+    if let Some(rate) = crate::media::test_gates::next_test_jack_sample_rate() {
+        return Some(rate);
+    }
     if devices::has_jack_control() {
         return Some(JackGraph::open()?.sample_rate);
     }

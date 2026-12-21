@@ -119,7 +119,10 @@ pub struct OutputState {
     pub(crate) telemetry: Mutex<Option<Weak<crate::engine::EngineTelemetry>>>,
 }
 
-static PENDING_CAPTURE: Mutex<Option<Arc<OutputState>>> = Mutex::new(None);
+thread_local! {
+    static PENDING_CAPTURE: std::cell::RefCell<Option<Arc<OutputState>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub struct OutputCaptureGuard {
     state: Arc<OutputState>,
@@ -178,15 +181,15 @@ impl Drop for OutputCaptureGuard {
                 *slot = None;
             }
         }
-        let mut pending = PENDING_CAPTURE
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        if pending
-            .as_ref()
-            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
-        {
-            *pending = None;
-        }
+        PENDING_CAPTURE.with(|slot| {
+            let mut pending = slot.borrow_mut();
+            if pending
+                .as_ref()
+                .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+            {
+                *pending = None;
+            }
+        });
     }
 }
 
@@ -199,17 +202,14 @@ pub fn arm_next_restart_output_capture(max_samples: usize) -> OutputCaptureGuard
         capacity: max_samples,
         telemetry: Mutex::new(None),
     });
-    *PENDING_CAPTURE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner()) = Some(Arc::clone(&state));
+    PENDING_CAPTURE.with(|slot| {
+        slot.borrow_mut().replace(Arc::clone(&state));
+    });
     OutputCaptureGuard { state }
 }
 
 pub(crate) fn install_pending_output_capture(telemetry: &Arc<crate::engine::EngineTelemetry>) {
-    let state = PENDING_CAPTURE
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
+    let state = PENDING_CAPTURE.with(|slot| slot.borrow_mut().take());
     let Some(state) = state else {
         return;
     };
@@ -280,4 +280,29 @@ pub fn warp_underrun_total() -> u32 {
         .iter()
         .map(|counter| counter.load(Ordering::Relaxed))
         .sum()
+}
+
+thread_local! {
+    static TEST_JACK_SAMPLE_RATES: std::cell::RefCell<std::collections::VecDeque<u32>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    static TEST_JACK_SAMPLE_RATE_QUERIES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+pub fn push_test_jack_sample_rates(rates: impl IntoIterator<Item = u32>) {
+    TEST_JACK_SAMPLE_RATE_QUERIES.with(|queries| queries.set(0));
+    TEST_JACK_SAMPLE_RATES.with(|queue| {
+        let mut queue = queue.borrow_mut();
+        queue.clear();
+        queue.extend(rates);
+    });
+}
+
+pub fn test_jack_sample_rate_queries() -> u64 {
+    TEST_JACK_SAMPLE_RATE_QUERIES.with(|queries| queries.get())
+}
+
+pub(crate) fn next_test_jack_sample_rate() -> Option<u32> {
+    TEST_JACK_SAMPLE_RATE_QUERIES.with(|queries| queries.set(queries.get().saturating_add(1)));
+    TEST_JACK_SAMPLE_RATES.with(|queue| queue.borrow_mut().pop_front())
 }

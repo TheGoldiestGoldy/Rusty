@@ -218,6 +218,9 @@ impl Studio {
     }
 
     fn start_session_track_take(&mut self, slot: SessionRecordTarget, tap: AudioInputTap) {
+        if !self.recording_output_clock_available() {
+            return;
+        }
         self.prepare_recording_rate();
         let result = next_take_path(slot.track).and_then(|path| {
             let plan = self.session_record_plan(slot);
@@ -243,6 +246,9 @@ impl Studio {
     }
 
     fn start_session_midi_take(&mut self, slot: SessionRecordTarget) {
+        if !self.recording_output_clock_available() {
+            return;
+        }
         if !self.midi_keyboard_available() {
             self.error = Some(
                 "enable a midi port or the computer keys in devices before recording midi".into(),
@@ -298,10 +304,14 @@ impl Studio {
         slot: SessionRecordTarget,
         plan: RecordingPlan,
         frames: u64,
+        sample_rate: u32,
     ) -> i64 {
         let start = self.playback_tick_at(plan.start);
         slot.bars.map_or_else(
-            || self.tap_take_placement(plan.start, frames).1,
+            || {
+                self.tap_take_placement_at_rate(plan.start, frames, sample_rate)
+                    .1
+            },
             |bars| {
                 self.session_record_end_tick(start, bars)
                     .saturating_sub(start)
@@ -728,7 +738,7 @@ mod session_recording_tests {
         let plan = studio.session_record_plan(slot);
         assert_eq!(plan.end, None);
         assert_eq!(
-            studio.session_take_duration(slot, plan, 51_000),
+            studio.session_take_duration(slot, plan, 51_000, studio.sample_rate),
             2 * PPQ + PPQ / 8
         );
         studio.session_append_midi(1, 1);
@@ -750,7 +760,7 @@ mod session_recording_tests {
         let slot = destination(Some(2));
         let plan = studio.session_record_plan(slot);
         assert_eq!(plan.end, Some(168_000));
-        assert_eq!(studio.session_take_duration(slot, plan, 1), 7 * PPQ);
+        assert_eq!(studio.session_take_duration(slot, plan, 1, studio.sample_rate), 7 * PPQ);
     }
 
     #[test]
@@ -1070,7 +1080,7 @@ mod session_recording_tests {
                                 .unwrap()
                         };
                         assert_eq!(plan.start, at(start_tick), "{label}");
-                        let clip_ticks = studio.session_take_duration(slot, plan, 0);
+                        let clip_ticks = studio.session_take_duration(slot, plan, 0, studio.sample_rate);
                         assert_eq!(clip_ticks, i64::from(bars) * 4 * PPQ, "{label}");
                         // The WAV length is the frame span of the clip's own ticks.
                         let wav_frames = plan.end.unwrap() - plan.start;

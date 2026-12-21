@@ -211,6 +211,7 @@ impl Studio {
         result: Result<FinalizedRecording, String>,
     ) {
         let Some(passes) = recording.passes.as_ref() else { return };
+        let capture_rate = recording.clock.sample_rate.max(1);
         let mut written = std::mem::take(&mut *passes.completed.lock().unwrap());
         let current = passes.current.lock().unwrap().clone();
         let mut problems = Vec::new();
@@ -241,7 +242,7 @@ impl Studio {
                 .verify_path(&partial)
                 .map_err(|error| format!("verify the finalized take {}: {error}", partial.display()))
                 .and_then(|_| finalize_take(&partial, &path))
-                .and_then(|_| self.prepare_recorded_take(&path, take));
+                .and_then(|_| self.prepare_recorded_take(&path, take, capture_rate));
             match outcome {
                 Ok(()) => published.push((path, frames)),
                 Err(error) => problems.push(error),
@@ -307,7 +308,8 @@ impl Studio {
         }
         let mut lanes = Vec::with_capacity(published.len());
         for (path, frames) in published {
-            let (start, ticks, placement_offset_ns) = self.tap_take_placement(start_frame, frames);
+            let (start, ticks, placement_offset_ns) =
+                self.tap_take_placement_at_rate(start_frame, frames, capture_rate);
             let mut audio = AudioClip::new(path);
             audio.placement_offset_ns = placement_offset_ns;
             let clip_id = self.take_next_id();

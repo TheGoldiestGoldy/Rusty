@@ -549,9 +549,10 @@ impl Studio {
     /// Central output-clock invalidation for device, route and configuration
     /// replacements. Queued intent bound to the old clock is canceled before
     /// any driver is retired.
-    fn note_output_clock_reconfiguration(&mut self, reason: &str) {
+    fn note_output_clock_reconfiguration(&mut self, reason: &str) -> bool {
         self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
-        self.cancel_queued_recording_for_audio_reconfiguration(reason);
+        self.clear_publication_failure();
+        self.cancel_queued_recording_for_audio_reconfiguration(reason)
     }
 
     fn set_buffer_frames(&mut self, frames: u32) {
@@ -705,6 +706,27 @@ impl Studio {
         self.output_warm_attempted = false;
     }
 
+    /// Apply the result of an explicit JACK stereo CONNECT. A successful
+    /// connection changes the output route and invalidates queued intent.
+    fn apply_jack_connect_result(&mut self, result: Result<(), String>) -> bool {
+        self.audio_health.probed_at = None;
+        match result {
+            Ok(()) => {
+                let canceled = self.note_output_clock_reconfiguration(
+                    "the JACK output connections changed.",
+                );
+                if !canceled {
+                    self.status = "jack stereo connection requested".into();
+                }
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                false
+            }
+        }
+    }
+
     /// The saved pin's display label, from the probe list or the loss record.
     fn pinned_output_label(&self) -> Option<String> {
         let id = self.settings.alsa_output.as_ref()?;
@@ -843,11 +865,7 @@ impl Studio {
                     }).inner;
                     if connect {
                         let result = route.connect_stereo(destination);
-                        self.audio_health.probed_at = None;
-                        match result {
-                            Ok(()) => self.status = "jack stereo connection requested".into(),
-                            Err(error) => self.error = Some(error),
-                        }
+                        self.apply_jack_connect_result(result);
                     }
                 } else if missing > 0 {
                     ui.colored_label(EG_AMBER, if self.audio_health.jack_without_cards {
@@ -1008,6 +1026,16 @@ impl Studio {
         self.drop_all_drivers();
         self.input_probes.clear();
         self.playing = false;
+        self.playback_instance = self.playback_instance.wrapping_add(1);
+        self.publication_refresh_pending = None;
+        self.publication_rebuild_needed = false;
+        if matches!(
+            self.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::FullRestart)
+        ) {
+            self.deferred_publication_refresh = None;
+        }
+        self.clear_publication_failure();
         if self.recorder.is_some() {
             self.finish_recording();
         }
@@ -1026,6 +1054,7 @@ impl Studio {
         self.note_output_clock_reconfiguration("audio was restarted.");
         self.audio_health.engine_failed = false;
         self.error = None;
+        self.clear_publication_failure();
         self.drop_all_drivers();
         self.output_warm_attempted = self.playing || self.any_audio_armed() || !self.midi_connections.is_empty();
         self.restart_for_edit();

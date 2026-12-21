@@ -420,17 +420,41 @@ fn pending_retirement_count() -> usize {
         .len()
 }
 
+#[cfg(test)]
+static TEST_FAIL_TRANSPORT_SPAWN_RATE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+fn fail_next_media_transport_spawn(sample_rate: u32) {
+    TEST_FAIL_TRANSPORT_SPAWN_RATE.store(sample_rate, Ordering::Release);
+}
+
 fn ensure_live_transport(
     sample_rate: u32,
     transport: &mut Option<(u32, Arc<MediaTransport>)>,
     created: &mut Option<(u32, Arc<MediaTransport>)>,
-) -> Arc<MediaTransport> {
+) -> Result<Arc<MediaTransport>, String> {
     if transport.as_ref().map(|(rate, _)| *rate) != Some(sample_rate) {
-        let next = Arc::new(MediaTransport::new(sample_rate));
+        #[cfg(test)]
+        if TEST_FAIL_TRANSPORT_SPAWN_RATE
+            .compare_exchange(
+                sample_rate,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return Err("simulated media transport read-ahead thread spawn failure".into());
+        }
+        let next = Arc::new(
+            MediaTransport::try_new(sample_rate)
+                .map_err(|error| format!("could not start media read-ahead: {error}"))?,
+        );
         *transport = Some((sample_rate, Arc::clone(&next)));
         *created = Some((sample_rate, next));
     }
-    Arc::clone(&transport.as_ref().expect("transport exists").1)
+    Ok(Arc::clone(&transport.as_ref().expect("transport exists").1))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -879,7 +903,7 @@ impl Studio {
             .keys()
             .any(|id| matches!(assets[id].1.as_ref(), AudioAsset::Streamed(_)));
         if will_stream {
-            ensure_live_transport(sample_rate, &mut transport, &mut created_transport);
+            ensure_live_transport(sample_rate, &mut transport, &mut created_transport)?;
         }
         for (id, clip_group) in &clips {
             let (path, asset) = &assets[id];
@@ -888,7 +912,7 @@ impl Studio {
                     sample_rate,
                     &mut transport,
                     &mut created_transport,
-                );
+                )?;
                 prepared.include(prepare_streamed_clips_for(
                     path,
                     clip_group,
@@ -960,7 +984,7 @@ impl Studio {
                         sample_rate,
                         &mut transport,
                         &mut created_transport,
-                    );
+                    )?;
                     prepare_streamed_clips_for(
                         &path,
                         clip_group,

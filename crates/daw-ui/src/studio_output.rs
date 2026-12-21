@@ -163,7 +163,14 @@ impl Studio {
 
     /// Open a silent stream once at startup so the first Play reuses it.
     fn warm_output_once(&mut self) {
-        if self.output_warm_attempted || self.settings.calibration_job.is_some() || self.audio_health.lost_device.is_some() {
+        if self.output_warm_attempted
+            || self.playing
+            || self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.deferred_publication_refresh.is_some()
+            || self.settings.calibration_job.is_some()
+            || self.audio_health.lost_device.is_some()
+        {
             return;
         }
         self.output_warm_attempted = true;

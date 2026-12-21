@@ -1193,6 +1193,7 @@ impl Studio {
         if self.project.arrangement_loop != range {
             self.project.arrangement_loop = range;
             self.dirty = true;
+            self.note_recording_plan_changed();
         }
         if refresh {
             self.refresh_arrangement_schedule();
