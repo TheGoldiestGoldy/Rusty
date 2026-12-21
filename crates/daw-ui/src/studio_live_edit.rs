@@ -1314,10 +1314,17 @@ impl Studio {
     ) -> bool {
         self.publication_opening_rate = Some(expected_rate);
         self.publication_opening_aborted = None;
+        let bound_origin = origin.clone();
         self.restart_stream_now_with_origin(origin);
         if let Some(aborted) = self.publication_opening_aborted.take() {
             self.publication_opening_rate = None;
             self.pre_resolved_restart_origin = None;
+            if let Some(origin) = bound_origin {
+                // The resolved frame was in the expected rate's coordinates.
+                // Rebind it to the rate that actually opened before the
+                // deferred retry reads the raw playhead.
+                self.playhead_frame = origin.resolve(&self.project.tempo_map, aborted);
+            }
             if aborted != self.sample_rate {
                 self.switch_sample_rate(aborted);
             }
@@ -1620,7 +1627,6 @@ impl Studio {
                 PublicationRebuildPurpose::MonitorRefresh => !self.playing,
             };
         let mut effective_clock_changed = false;
-        let mut converted_restart_origin = None;
         if pre_valid
             && !active_take
             && matches!(
@@ -1631,11 +1637,6 @@ impl Studio {
             let effective = self.effective_output_sample_rate();
             if effective != job.expected_sample_rate {
                 effective_clock_changed = true;
-                if let Some(origin) = job.expected_restart_origin.as_ref() {
-                    let frame = origin.resolve(&self.project.tempo_map, effective);
-                    converted_restart_origin =
-                        Some(RestartOrigin::new(frame, effective, &self.project.tempo_map));
-                }
                 if effective != self.sample_rate {
                     self.switch_sample_rate(effective);
                 }
@@ -1645,8 +1646,21 @@ impl Studio {
         if !valid {
             let transport_replaced = !playback_instance_valid;
             let purpose = job.purpose;
-            if let Some(origin) = converted_restart_origin {
-                self.playhead_frame = origin.resolve(&self.project.tempo_map, self.sample_rate);
+            // A replacement clock or saved tempo map changes the coordinate
+            // system of a bound restart origin. Convert it once from its own
+            // source clock/map before the deferred retry reads the raw playhead.
+            let rebased_restart_origin = if matches!(purpose, PublicationRebuildPurpose::FullRestart)
+                && (effective_clock_changed || (!tempo_valid && !job.tempo_map_is_playback))
+            {
+                job.expected_restart_origin.as_ref().map(|origin| {
+                    let frame = origin.resolve(&self.project.tempo_map, self.sample_rate);
+                    RestartOrigin::new(frame, self.sample_rate, &self.project.tempo_map)
+                })
+            } else {
+                None
+            };
+            if let Some(origin) = rebased_restart_origin {
+                self.playhead_frame = origin.frame;
             }
             self.restore_publication_presentation(
                 job.preserve_error.clone(),

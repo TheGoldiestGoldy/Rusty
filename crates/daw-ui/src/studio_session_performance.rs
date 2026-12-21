@@ -330,6 +330,9 @@ impl Studio {
     }
 
     fn begin_arrangement_performance(&mut self) {
+        if !self.recording_output_clock_available() {
+            return;
+        }
         let start = self.midi_transport_frame();
         if self.performance_start_blocked(start) {
             return;
