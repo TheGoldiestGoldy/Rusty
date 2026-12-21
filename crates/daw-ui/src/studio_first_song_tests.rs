@@ -944,7 +944,7 @@ mod first_song_tests {
         let mut studio = midi_studio("delayed-seek-finalizing", TimeSignature::default());
         let preview = Arc::new(CapturePreview::new());
         let (sender, receiver) = std::sync::mpsc::channel();
-        preview.begin_finalization(1, receiver, None).unwrap();
+        preview.begin_finalization(1, receiver, None, None).unwrap();
         preview.control.lock().unwrap().queued = Some(QueuedRecordIntent {
             generation: 1,
             cursor_frame: 0,

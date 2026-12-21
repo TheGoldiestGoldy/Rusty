@@ -127,15 +127,19 @@ impl Studio {
         }).max_by_key(|clip| (Some(clip.id) == self.selected_clip, clip.start.ticks())).map(|clip| clip.id)
     }
 
-    fn start_midi_take(&mut self) {
+    fn start_midi_take(&mut self, track_id: u64) {
         if self.midi_take.is_some() || self.recorder.is_some() {
             return;
         }
-        let Some(track_id) = self.selected_track.filter(|id| self.project.tracks.iter()
-            .any(|track| track.id == *id && track.kind == TrackKind::Midi)) else {
+        if !self
+            .project
+            .tracks
+            .iter()
+            .any(|track| track.id == track_id && track.kind == TrackKind::Midi)
+        {
             self.error = Some("select a midi track before recording midi notes".into());
             return;
-        };
+        }
         if !self.arrangement_tracks_unfrozen([track_id]) {
             return;
         }
@@ -285,7 +289,7 @@ mod midi_take_tests {
         studio.selected_track = Some(1);
         let before = studio.project.clone();
 
-        studio.start_midi_take();
+        studio.start_midi_take(1);
         assert!(studio.midi_take.is_none());
         let start_error = studio.error.take();
 

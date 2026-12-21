@@ -3074,6 +3074,112 @@ mod beat_fx_panel_tests {
             export_level < 0.01,
             "export must keep saved 120 BPM phase .625 muted, got rms {export_level:.4}"
         );
+
+        // Equivalent resident and streamed clips at tick 1920 must both start
+        // on the followed map's frame, not saved frame 48,000.
+        let saved_audio_start = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1_920), rate)
+            .unwrap();
+        let followed_audio_start = followed
+            .sample_frame_at(MusicalTime::from_ticks(1_920), rate)
+            .unwrap();
+        assert_eq!(saved_audio_start, 48_000);
+        assert_ne!(followed_audio_start, saved_audio_start);
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-followed-tempo-audio-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("followed-audio.wav");
+        {
+            let mut wav = hound::WavWriter::create(
+                &wav_path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: rate,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for _ in 0..120_000 {
+                wav.write_sample(8_000_i16).unwrap();
+                wav.write_sample(-8_000_i16).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+        let mut audio_outputs = Vec::new();
+        for streaming in [false, true] {
+            let mut audio_studio = Studio::with_sample_rate(rate);
+            audio_studio.project =
+                Project::new("Followed audio", Tempo::from_bpm(120.0).unwrap());
+            audio_studio.project.tempo_map = saved_map.clone();
+            audio_studio.project.metronome_enabled = false;
+            audio_studio.view = View::Arrangement;
+            audio_studio.playback_view = View::Arrangement;
+            audio_studio.media_loader = MediaLoader::new(
+                dir.join(format!("cache-{streaming}")),
+                streaming,
+            )
+            .with_resident_threshold(0);
+            audio_studio.decode_cached(&wav_path).unwrap();
+            assert_eq!(
+                matches!(
+                    audio_studio.media[&wav_path].asset.as_ref(),
+                    AudioAsset::Streamed(_)
+                ),
+                streaming
+            );
+            let mut track = Track::new(1, "Audio", TrackKind::Audio);
+            track.clips.push(Clip {
+                id: 50,
+                start: MusicalTime::from_ticks(1_920),
+                duration: MusicalTime::from_ticks(480),
+                kind: ClipKind::Audio(AudioClip::new(wav_path.clone())),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+            audio_studio.project.tracks.push(track);
+            audio_studio.selected_track = Some(1);
+            audio_studio.adopt_followed_map(followed.clone());
+            let mut graph = audio_studio.compiled_graph().unwrap();
+            let saved_frames: Vec<_> = (saved_audio_start - 8..saved_audio_start + 8)
+                .map(|position| {
+                    let frame = graph.render_frame(position);
+                    (frame.left.to_bits(), frame.right.to_bits())
+                })
+                .collect();
+            assert!(
+                saved_frames.iter().all(|bits| *bits == (0, 0)),
+                "streaming={streaming}: tick 1920 must not start on saved frame {saved_audio_start}"
+            );
+            let followed_frames: Vec<_> = (followed_audio_start - 8..followed_audio_start + 24)
+                .map(|position| {
+                    let frame = graph.render_frame(position);
+                    (frame.left.to_bits(), frame.right.to_bits())
+                })
+                .collect();
+            let onset = followed_frames
+                .iter()
+                .position(|bits| *bits != (0, 0))
+                .map(|index| followed_audio_start - 8 + index as u64);
+            assert_eq!(
+                onset,
+                Some(followed_audio_start),
+                "streaming={streaming}: tick 1920 must start on followed frame {followed_audio_start}"
+            );
+            audio_outputs.push((saved_frames, followed_frames));
+        }
+        assert_eq!(
+            audio_outputs[0], audio_outputs[1],
+            "streamed clip onset/samples must match resident under followed tempo"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

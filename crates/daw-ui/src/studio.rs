@@ -298,6 +298,7 @@ pub struct Studio {
     publication_rebuild_job: Option<PublicationRebuildJob>,
     publication_rebuild_needed: bool,
     prepared_live_media_override: Option<PreparedLiveMedia>,
+    pending_queued_resume: Option<QueuedRecordIntent>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -816,6 +817,24 @@ fn compile_warp_map(
     project: &Project,
     output_rate: u32,
 ) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
+    compile_warp_map_in_tempo(
+        warp,
+        clip,
+        placement,
+        source_frames,
+        &project.tempo_map,
+        output_rate,
+    )
+}
+
+fn compile_warp_map_in_tempo(
+    warp: &daw_core::WarpSettings,
+    clip: &Clip,
+    placement: daw_engine::LaneClipPlacement,
+    source_frames: u64,
+    tempo_map: &daw_core::TempoMap,
+    output_rate: u32,
+) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
     let Some(map) = resolved_warp_map(
         warp,
         placement.source_offset_frames,
@@ -847,7 +866,7 @@ fn compile_warp_map(
     if source_end_at_output_rate > source_frames {
         return Err("warp map endpoint exceeds decoded source media".to_owned());
     }
-    let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, output_rate)
+    let timeline = daw_core::time::TempoTimeline::new(tempo_map, output_rate)
         .map_err(|error| error.to_string())?;
     let length = placement.end_frame.saturating_sub(placement.start_frame);
     let mut tick_at_output = BTreeMap::<u64, f64>::new();
@@ -874,7 +893,7 @@ fn compile_warp_map(
         }
         tick_at_output.insert(output_frame, anchor.tick as f64);
     }
-    let changes = project.tempo_map.changes().collect::<Vec<_>>();
+    let changes = tempo_map.changes().collect::<Vec<_>>();
     for (index, (at, _)) in changes.iter().enumerate() {
         let tick = at.ticks();
         if tick > clip_start_tick && tick < clip_end_tick {
@@ -888,7 +907,7 @@ fn compile_warp_map(
                 });
             }
         }
-        if project.tempo_map.is_ramp_start(*at)
+        if tempo_map.is_ramp_start(*at)
             && let Some((ramp_end, _)) = changes.get(index + 1)
         {
             let ramp_start_tick = tick.max(clip_start_tick);
@@ -1302,6 +1321,7 @@ impl Studio {
             publication_rebuild_job: None,
             publication_rebuild_needed: false,
             prepared_live_media_override: None,
+            pending_queued_resume: None,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -3208,58 +3228,68 @@ impl Studio {
                                     } else {
                                         daw_engine::WarpMode::Realtime
                                     };
-                                    let voice = compile_warp_map(
-                                        warp,
-                                        clip,
-                                        placement,
-                                        prepared.frames(),
-                                        &self.project,
-                                        self.sample_rate,
-                                    )
-                                    .and_then(|map| {
-                                        let frames = match asset {
-                                            AudioAsset::Resident(asset) => {
-                                                Arc::clone(&asset.frames)
-                                            }
-                                            AudioAsset::Streamed(asset)
-                                                if stream_live || stream_offline =>
-                                            {
-                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                    let voice = if stream_live
+                                        && matches!(asset, AudioAsset::Streamed(_))
+                                    {
+                                        live_media.warped.remove(&clip.id).unwrap_or_else(|| {
+                                            Err("missing prepared streamed warp voice".into())
+                                        })
+                                    } else {
+                                        compile_warp_map(
+                                            warp,
+                                            clip,
+                                            placement,
+                                            prepared.frames(),
+                                            &self.project,
+                                            self.sample_rate,
+                                        )
+                                        .and_then(|map| {
+                                            let frames = match asset {
+                                                AudioAsset::Resident(asset) => {
+                                                    Arc::clone(&asset.frames)
+                                                }
+                                                AudioAsset::Streamed(asset)
+                                                    if stream_live || stream_offline =>
+                                                {
+                                                    return new_streamed_warped_voice(
+                                                        &audio.source,
+                                                        placement,
+                                                        asset,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    );
+                                                }
+                                                AudioAsset::Streamed(_) => {
+                                                    Arc::clone(&resident_pcm[&audio.source])
+                                                }
+                                            };
+                                            match map {
+                                                Some(map) => {
+                                                    daw_engine::WarpedLaneClip::new_mapped(
+                                                        placement,
+                                                        frames,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    )
+                                                }
+                                                None => daw_engine::WarpedLaneClip::new(
                                                     placement,
-                                                    asset,
+                                                    frames,
                                                     self.sample_rate,
                                                     params,
                                                     mode,
                                                     self.playhead_frame,
-                                                    map,
-                                                )
-                                                .map_err(|error| error.to_string());
+                                                ),
                                             }
-                                            AudioAsset::Streamed(_) => {
-                                                Arc::clone(&resident_pcm[&audio.source])
-                                            }
-                                        };
-                                        match map {
-                                            Some(map) => daw_engine::WarpedLaneClip::new_mapped(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                                map,
-                                            ),
-                                            None => daw_engine::WarpedLaneClip::new(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                            ),
-                                        }
-                                        .map_err(|error| error.to_string())
-                                    });
+                                            .map_err(|error| error.to_string())
+                                        })
+                                    };
                                     match (voice, plugin_mode) {
                                         (Ok(voice), _) => Some(voice),
                                         // An export must not silently render a clip
@@ -3865,6 +3895,7 @@ impl Studio {
         if let Some(map) = self.external_clock.applied.take() {
             let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
             self.playhead_frame = self.tick_to_frame(tick);
+            self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
@@ -4029,6 +4060,7 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.pending_queued_resume = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -4055,6 +4087,7 @@ impl Studio {
 
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.pending_queued_resume = None;
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4820,6 +4853,7 @@ impl Studio {
         self.publication_rebuild_job = None;
         self.publication_rebuild_needed = false;
         self.prepared_live_media_override = None;
+        self.pending_queued_resume = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
@@ -5147,10 +5181,10 @@ impl Studio {
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
-                                let (label, help, enabled) = self.empty_audio_track_record_control();
+                                let (label, help, enabled) = self.empty_audio_track_record_control(id);
                                 if ui.add_enabled(enabled, egui::Button::new(label))
                                     .help("RECORD", help).clicked() {
-                                    self.record_empty_audio_track_action();
+                                    self.record_empty_audio_track_action(id);
                                 }
                             });
                         } else {
