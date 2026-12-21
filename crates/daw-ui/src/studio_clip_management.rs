@@ -1196,6 +1196,8 @@ impl Studio {
             ..Default::default()
         };
         let mut color = None;
+        let mut synthetic_lanes: std::collections::HashSet<(ControllerTarget, Option<u8>)> =
+            Default::default();
         for clip in &clips {
             let ClipKind::Midi(midi) = &clip.kind else { continue };
             let offset = clip.start.ticks() - start;
@@ -1248,12 +1250,18 @@ impl Studio {
                         .points
                         .last()
                         .is_some_and(|point| point.time.ticks() == window);
+                let lane_key = (lane.target, lane.midi_channel);
+                let was_synthetic = synthetic_lanes.remove(&lane_key);
                 let destination =
                     merged.controller_mut_for_channel(lane.target, lane.midi_channel);
                 if destination.points.is_empty() {
                     // If the first movement belongs to a later clip, begin at
                     // its own window rather than emitting an authored lane
                     // value from the merged clip's earlier start.
+                    destination.start_at_first = cropped.start_at_first || offset > 0;
+                } else if was_synthetic {
+                    // A synthetic internal reset created this lane before a
+                    // real lane with the same (target, channel) appeared.
                     destination.start_at_first = cropped.start_at_first || offset > 0;
                 } else if destination.start_at_first != cropped.start_at_first {
                     return Err("consolidate clips with incompatible controller timing".into());
@@ -1342,6 +1350,40 @@ impl Studio {
                         true,
                     );
                 }
+            }
+            // Materialize expression-derived and member-CC74 resets at this
+            // clip's internal boundary so removing the boundary during
+            // consolidation cannot leak pitch, timbre or pedal state into a
+            // later clip. Reset points are stepped holds, never ramps.
+            for reset in daw_core::clip_reset_events(midi, window) {
+                let at = offset.saturating_add(reset.tick);
+                let lane_channel = if reset.midi_channel == merged.midi_channel {
+                    None
+                } else {
+                    reset.midi_channel
+                };
+                let lane_key = (reset.target, lane_channel);
+                let was_empty = merged
+                    .controller_for_channel(reset.target, lane_channel)
+                    .is_none();
+                let destination = merged.controller_mut_for_channel(reset.target, lane_channel);
+                if was_empty {
+                    destination.start_at_first = true;
+                    synthetic_lanes.insert(lane_key);
+                }
+                if let Some(previous) = destination
+                    .points
+                    .iter_mut()
+                    .rev()
+                    .find(|point| point.time.ticks() < at)
+                {
+                    previous.step = true;
+                }
+                destination.set_point(
+                    at,
+                    destination.target.from_raw(reset.raw),
+                    true,
+                );
             }
         }
         merged.step_view = step_view;
@@ -2762,4 +2804,117 @@ mod consolidate_window_tests {
             );
         }
     }
+    #[test]
+    fn midi_consolidate_materializes_expression_only_internal_resets() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use daw_engine::live_plugin::LiveMidiMessage;
+        for gap in [false, true] {
+            let mut studio = merge_studio();
+            let first_duration = 480;
+            let second_duration = 240;
+            let second_start = first_duration + if gap { 240 } else { 0 };
+            studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
+            studio.project.tracks[0].clips[0].duration =
+                MusicalTime::from_ticks(first_duration);
+            studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(second_start);
+            studio.project.tracks[0].clips[1].duration =
+                MusicalTime::from_ticks(second_duration);
+            for clip in &mut studio.project.tracks[0].clips {
+                let ClipKind::Midi(midi) = &mut clip.kind else {
+                    panic!("demo is MIDI")
+                };
+                midi.controllers.clear();
+                midi.notes.clear();
+                midi.midi_channel = Some(2);
+            }
+            {
+                let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                    panic!("demo is MIDI")
+                };
+                first.notes.push(daw_core::MidiNote {
+                    expression: Some(NoteExpression {
+                        channel: Some(2),
+                        pitch: vec![
+                            NoteExpressionPoint {
+                                tick: 0,
+                                value: 12_288,
+                            },
+                            NoteExpressionPoint {
+                                tick: first_duration,
+                                value: 8192,
+                            },
+                        ],
+                        timbre: vec![
+                            NoteExpressionPoint {
+                                tick: 0,
+                                value: 110,
+                            },
+                            NoteExpressionPoint {
+                                tick: first_duration,
+                                value: 64,
+                            },
+                        ],
+                        ..Default::default()
+                    }),
+                    step: Default::default(),
+                    pitch: 60,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(first_duration),
+                    velocity: 100,
+                    muted: false,
+                });
+            }
+            {
+                let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else {
+                    panic!("demo is MIDI")
+                };
+                second.notes.push(daw_core::MidiNote {
+                    expression: None,
+                    step: Default::default(),
+                    pitch: 64,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(second_duration),
+                    velocity: 100,
+                    muted: false,
+                });
+            }
+            let trajectory = |studio: &Studio| {
+                studio
+                    .compiled_midi_events()
+                    .into_iter()
+                    .filter_map(|(frame, command)| match command {
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message,
+                            ..
+                        } => match message {
+                            LiveMidiMessage::PitchBend(_)
+                            | LiveMidiMessage::ControlChange(74, _) => Some((frame, message)),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let before = trajectory(&studio);
+            let boundary = studio.tick_to_frame(first_duration);
+            assert!(
+                before.iter().any(|&(frame, message)| {
+                    frame == boundary && message == LiveMidiMessage::PitchBend(8192)
+                }) && before.iter().any(|&(frame, message)| {
+                    frame == boundary && message == LiveMidiMessage::ControlChange(74, 64)
+                }),
+                "fixture must reset expression at the first clip end: {before:?}"
+            );
+            studio.arrangement_selection = vec![2, 8];
+            studio.selected_clip = Some(8);
+            studio.consolidate_midi_selection(1).unwrap();
+            let after = trajectory(&studio);
+            assert_eq!(
+                after, before,
+                "consolidating expression-only clips must preserve internal resets (gap={gap})"
+            );
+        }
+    }
+
 }

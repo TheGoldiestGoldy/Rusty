@@ -374,9 +374,17 @@ impl Studio {
             existing.notes.extend(midi.notes);
             existing.notes.sort_by_key(|note| note.start.ticks());
             for lane in midi.controllers {
-                let destination = existing.controller_mut_for_channel(lane.target, lane.midi_channel);
+                let destination =
+                    existing.controller_mut_for_channel(lane.target, lane.midi_channel);
+                if destination.points.is_empty() {
+                    destination.start_at_first = lane.start_at_first || phase != 0;
+                }
                 for point in lane.points {
-                    destination.set_point(phase_at(point.time.ticks()), point.value, point.step);
+                    destination.set_point(
+                        phase_at(point.time.ticks()),
+                        point.value,
+                        point.step,
+                    );
                 }
             }
             self.selected_track = Some(slot.track);

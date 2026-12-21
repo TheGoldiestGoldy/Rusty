@@ -428,10 +428,10 @@ impl SessionVoice {
                 }
             }
             events.sort_by_key(|e| (e.tick, e.order()));
-            resets = daw_core::clip_reset_events(midi, duration)
+            resets = daw_core::clip_release_reset_events(midi, duration)
                 .into_iter()
                 .filter_map(|event| {
-                    let channel = event.midi_channel.unwrap_or(0);
+                    let channel = event.midi_channel.or(clip_channel).unwrap_or(0);
                     (channel < 16).then(|| (channel, controller_message(event.target, event.raw)))
                 })
                 .collect();
@@ -3211,6 +3211,133 @@ mod tests {
                 && matches!(message, LiveMidiMessage::ControlChange(64, _))),
             "member reset leaked onto master: {:?}",
             voice.resets
+        );
+    }
+    #[test]
+    fn session_interrupted_clip_tracks_effective_expression_and_member_sustain_resets() {
+        use crate::instruments::Instrument;
+        use daw_core::controllers::{CC_SUSTAIN, ControllerLane, ControllerTarget};
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use std::sync::{Arc, Mutex};
+        type RecorderLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug, Default)]
+        struct Recorder {
+            log: RecorderLog,
+        }
+        impl Instrument for Recorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        let mut midi = daw_core::MidiClip::new(vec![daw_core::MidiNote {
+            expression: Some(NoteExpression {
+                channel: Some(2),
+                pitch: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: 12_288,
+                    },
+                    NoteExpressionPoint {
+                        tick: 480,
+                        value: 8192,
+                    },
+                ],
+                ..Default::default()
+            }),
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            velocity: 100,
+            muted: false,
+        }]);
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(CC_SUSTAIN));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(480, ControllerTarget::Cc(CC_SUSTAIN).from_raw(127), true);
+        lane.set_point(720, ControllerTarget::Cc(CC_SUSTAIN).from_raw(0), true);
+        midi.controllers.push(lane);
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        assert!(
+            !voice.events.iter().any(|event| event.tick == 0
+                && matches!(
+                    event.message,
+                    VoiceMessage::Member(1, LiveMidiMessage::ControlChange(64, 127))
+                )),
+            "late recorded sustain leaked to tick zero: {:?}",
+            voice.events
+        );
+        assert!(voice.events.iter().any(|event| event.tick == 480
+            && matches!(
+                event.message,
+                VoiceMessage::Member(1, LiveMidiMessage::ControlChange(64, 127))
+            )));
+        assert!(
+            voice
+                .resets
+                .contains(&(1, LiveMidiMessage::ControlChange(64, 0))),
+            "member sustain reset missing: {:?}",
+            voice.resets
+        );
+        assert!(
+            voice
+                .resets
+                .contains(&(2, LiveMidiMessage::PitchBend(8192))),
+            "exclusive-end expression reset missing on interruption: {:?}",
+            voice.resets
+        );
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let mut lane = SessionLane::new(clock, 0, vec![voice], None);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(1);
+        lane.queue(&launch, 0);
+        let mut source = Source::SoundFont {
+            instrument: Box::new(Recorder {
+                log: Arc::clone(&log),
+            }),
+        };
+        let mut effects = crate::effects::EffectRack::default();
+        let mut midi_fx = None;
+        for frame in 0..=6_000 {
+            lane.advance(frame, 48_000, &mut source, &mut effects, &mut midi_fx);
+        }
+        let mut stop = SessionLaunch::new(0);
+        stop.tracks[0] = TrackLaunch::Stop;
+        lane.queue(&stop, 6_001);
+        lane.advance(6_001, 48_000, &mut source, &mut effects, &mut midi_fx);
+        let messages = log.lock().unwrap().clone();
+        assert!(
+            messages.contains(&(2, 0xE0, 0, 64)),
+            "interrupted clip must reset member bend before its later neutral point: {messages:?}"
+        );
+        assert!(
+            messages.contains(&(1, 0xB0, 64, 0)),
+            "interrupted clip must reset member sustain: {messages:?}"
         );
     }
 }

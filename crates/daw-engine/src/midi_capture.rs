@@ -30,6 +30,9 @@ pub struct CapturedMidi {
     /// Input port that produced this event; per-port expression must not
     /// bleed across interleaved controllers.
     pub port: Arc<str>,
+    /// Live effective member channel assigned when the event was delivered,
+    /// so retrospective reconstruction keeps independent port ownership.
+    pub effective_channel: Option<u8>,
 }
 
 impl CapturedMidi {
@@ -96,6 +99,7 @@ mod tests {
             message: LiveMidiMessage::NoteOn(60, 100),
             position: CapturePosition::Stopped,
             port: Arc::from("Test"),
+            effective_channel: None,
         }
     }
 

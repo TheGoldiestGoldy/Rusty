@@ -457,69 +457,196 @@ pub fn clip_controller_events(
     out
 }
 
-/// Explicit rest events required at the clip end for effective per-channel
-/// controller and note-owned expression state. Shared by Arrangement
-/// scheduling, Session loop/release and SMF export so touching clips cannot
-/// leak bend, pressure, timbre or pedal state across boundaries.
-pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
-    let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
-    let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
-    let mut add = |channel: u8, target: ControllerTarget, raw: u16| {
-        let channel = channel.min(15);
-        let order = match target {
-            ControllerTarget::PitchBend => 200,
-            ControllerTarget::ChannelPressure => 201,
-            ControllerTarget::Cc(cc) => cc,
-        };
-        resets.entry((channel, order)).or_insert(ControllerEvent {
-            tick: len,
-            target,
-            raw,
-            midi_channel: Some(channel),
+/// Rest value for a controller that must be returned after a clip moved it.
+/// Member CC74 is timbre with neutral 64; master CC74 keeps its legacy
+/// non-resetting filter behaviour. None means the target does not leak.
+fn clip_reset_rest(target: ControllerTarget, channel: u8) -> Option<u16> {
+    match target {
+        ControllerTarget::PitchBend => Some(8192),
+        ControllerTarget::ChannelPressure => Some(0),
+        ControllerTarget::Cc(1) => Some(0),
+        ControllerTarget::Cc(64) => Some(0),
+        ControllerTarget::Cc(11) => Some(127),
+        ControllerTarget::Cc(74) if channel > 0 => Some(64),
+        _ => None,
+    }
+}
+
+fn clip_reset_order(target: ControllerTarget) -> u8 {
+    match target {
+        ControllerTarget::PitchBend => 200,
+        ControllerTarget::ChannelPressure => 201,
+        ControllerTarget::Cc(cc) => cc,
+    }
+}
+
+/// One effective reset obligation: the channel override the event carried
+/// (so SMF export can inherit the track channel for untagged lanes), and the
+/// neutral raw value.
+#[derive(Clone, Copy)]
+struct ClipResetState {
+    midi_channel: Option<u8>,
+    raw: u16,
+    moved: bool,
+}
+
+struct ClipResetMessage {
+    tick: i64,
+    source: u8,
+    sequence: u64,
+    channel: u8,
+    override_channel: Option<u8>,
+    target: ControllerTarget,
+    raw: u16,
+}
+
+fn clip_effective_reset_states(
+    midi: &crate::model::MidiClip,
+    len: i64,
+) -> std::collections::BTreeMap<(u8, u8), (ControllerTarget, ClipResetState)> {
+    // Lanes precede note-owned expression on a shared tick, matching
+    // Arrangement, Session and SMF export.
+    let mut events: Vec<ClipResetMessage> = Vec::new();
+    for event in clip_controller_events(&midi.controllers, len, false) {
+        if event.tick < 0 || event.tick >= len {
+            continue;
+        }
+        let resolved = event
+            .midi_channel
+            .or(midi.midi_channel)
+            .filter(|channel| *channel < 16)
+            .unwrap_or(0);
+        if clip_reset_rest(event.target, resolved).is_none() {
+            continue;
+        }
+        events.push(ClipResetMessage {
+            tick: event.tick,
+            source: 0,
+            sequence: events.len() as u64,
+            channel: resolved,
+            override_channel: event.midi_channel,
+            target: event.target,
+            raw: event.raw,
         });
-    };
-    for lane in &midi.controllers {
-        if !lane.target.resets_after_clip() {
-            continue;
-        }
-        let events = lane.crop(0, Some(len)).densify(len);
-        let Some(last) = events.last().copied() else {
-            continue;
-        };
-        let rest = lane.target.to_raw(lane.target.default_value());
-        if last.raw != rest {
-            add(
-                lane.midi_channel.or(clip_channel).unwrap_or(0),
-                lane.target,
-                rest,
-            );
-        }
     }
     for note in &midi.notes {
         let Some(expression) = note.expression.as_ref() else {
             continue;
         };
-        let duration = note.duration.ticks().max(1);
-        let expression = expression.cropped(0, duration);
+        let start = note.start.ticks();
+        if start < 0 || start >= len {
+            continue;
+        }
+        let duration = note.duration.ticks().min(len - start);
+        if duration <= 0 {
+            continue;
+        }
         let channel = expression
             .channel
             .filter(|channel| *channel < 16)
             .unwrap_or(0);
-        if expression
-            .pitch
-            .last()
-            .is_some_and(|point| point.value != 8192)
-        {
-            add(channel, ControllerTarget::PitchBend, 8192);
+        let override_channel = Some(channel);
+        for (offset, kind) in expression.events(duration) {
+            let (target, raw) = match kind {
+                crate::model::NoteExpressionKind::Pitch(value) => {
+                    (ControllerTarget::PitchBend, value)
+                }
+                crate::model::NoteExpressionKind::Timbre(value) => {
+                    (ControllerTarget::Cc(74), u16::from(value))
+                }
+                // Poly pressure is keyed per note and released with the note.
+                crate::model::NoteExpressionKind::Pressure(_) => continue,
+            };
+            if clip_reset_rest(target, channel).is_none() {
+                continue;
+            }
+            let tick = start.saturating_add(offset);
+            if tick < 0 || tick >= len {
+                continue;
+            }
+            events.push(ClipResetMessage {
+                tick,
+                source: 1,
+                sequence: events.len() as u64,
+                channel,
+                override_channel,
+                target,
+                raw,
+            });
         }
-        if channel > 0
-            && expression
-                .timbre
-                .last()
-                .is_some_and(|point| point.value != 64)
-        {
-            add(channel, ControllerTarget::Cc(74), 64);
+    }
+    events.sort_by_key(|event| (event.tick, event.source, event.sequence));
+    let mut states: std::collections::BTreeMap<(u8, u8), (ControllerTarget, ClipResetState)> =
+        Default::default();
+    for event in events {
+        let channel = event.channel.min(15);
+        let moved = clip_reset_rest(event.target, channel).is_some_and(|rest| event.raw != rest);
+        let key = (channel, clip_reset_order(event.target));
+        let prior_moved = states.get(&key).is_some_and(|(_, state)| state.moved);
+        states.insert(
+            key,
+            (
+                event.target,
+                ClipResetState {
+                    midi_channel: event.override_channel,
+                    raw: event.raw,
+                    moved: prior_moved || moved,
+                },
+            ),
+        );
+    }
+    states
+}
+
+/// Explicit rest events required at the clip end for effective per-channel
+/// controller and note-owned expression state. Derived from the messages the
+/// clip actually emits inside its window (note curves exclude their exclusive
+/// end), so terminal neutral points at a note boundary cannot hide a bent
+/// note. Shared by Arrangement scheduling and SMF export.
+pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+    let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
+    for ((channel, order), (target, state)) in clip_effective_reset_states(midi, len) {
+        let Some(rest) = clip_reset_rest(target, channel) else {
+            continue;
+        };
+        if state.raw == rest {
+            continue;
         }
+        resets.insert(
+            (channel, order),
+            ControllerEvent {
+                tick: len,
+                target,
+                raw: rest,
+                midi_channel: state.midi_channel,
+            },
+        );
+    }
+    resets.into_values().collect()
+}
+
+/// Rest events for a Session clip that may be interrupted before its final
+/// authored value. Every resetting controller/expression channel the clip can
+/// emit inside its window is returned to rest, even if the clip would later
+/// have neutralised it itself.
+pub fn clip_release_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+    let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
+    for ((channel, order), (target, state)) in clip_effective_reset_states(midi, len) {
+        let Some(rest) = clip_reset_rest(target, channel) else {
+            continue;
+        };
+        if !state.moved {
+            continue;
+        }
+        resets.insert(
+            (channel, order),
+            ControllerEvent {
+                tick: len,
+                target,
+                raw: rest,
+                midi_channel: state.midi_channel,
+            },
+        );
     }
     resets.into_values().collect()
 }
@@ -828,5 +955,121 @@ mod tests {
         let back: ControllerLane = serde_json::from_str(&text).unwrap();
         assert_eq!(back, lane);
         assert_eq!(pitch_bend_range_rpn(12)[2], (6, 12));
+    }
+
+    #[test]
+    fn clip_reset_events_use_effective_output_and_exclusive_expression_ends() {
+        use crate::model::{
+            MidiClip, MidiNote, NoteExpression, NoteExpressionKind, NoteExpressionPoint,
+        };
+        use crate::time::MusicalTime;
+        // Terminal neutral pitch at tick == note duration is excluded by
+        // NoteExpression::events(), so the emitted bend is still non-neutral.
+        let note = MidiNote {
+            expression: Some(NoteExpression {
+                channel: Some(1),
+                pitch: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: 12_288,
+                    },
+                    NoteExpressionPoint {
+                        tick: 480,
+                        value: 8192,
+                    },
+                ],
+                ..Default::default()
+            }),
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(480),
+            velocity: 100,
+            muted: false,
+        };
+        let midi = MidiClip::new(vec![note]);
+        assert!(
+            NoteExpression {
+                channel: Some(1),
+                pitch: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: 12_288,
+                    },
+                    NoteExpressionPoint {
+                        tick: 480,
+                        value: 8192,
+                    },
+                ],
+                ..Default::default()
+            }
+            .events(480)
+            .iter()
+            .all(|(_, kind)| !matches!(kind, NoteExpressionKind::Pitch(8192)))
+        );
+        let resets = clip_reset_events(&midi, 480);
+        assert!(
+            resets.iter().any(|event| {
+                event.tick == 480
+                    && event.target == ControllerTarget::PitchBend
+                    && event.raw == 8192
+                    && event.midi_channel == Some(1)
+            }),
+            "exclusive neutral endpoint must not hide the emitted bend: {resets:?}"
+        );
+
+        // A member CC74 lane is timbre automation with neutral 64.
+        let mut timbre = ControllerLane::new(ControllerTarget::Cc(74));
+        timbre.midi_channel = Some(2);
+        timbre.start_at_first = true;
+        timbre.set_point(0, ControllerTarget::Cc(74).from_raw(110), false);
+        timbre.set_point(110, ControllerTarget::Cc(74).from_raw(110), false);
+        let mut midi = MidiClip {
+            controllers: vec![timbre],
+            ..Default::default()
+        };
+        let resets = clip_reset_events(&midi, 110);
+        assert!(resets.iter().any(|event| {
+            event.tick == 110
+                && event.target == ControllerTarget::Cc(74)
+                && event.raw == 64
+                && event.midi_channel == Some(2)
+        }));
+        assert!(
+            clip_release_reset_events(&midi, 110)
+                .iter()
+                .any(|event| { event.target == ControllerTarget::Cc(74) && event.raw == 64 })
+        );
+
+        // Early interruption before the clip's own later neutral point still
+        // tracks everything it may have moved.
+        let mut bend = ControllerLane::new(ControllerTarget::PitchBend);
+        bend.start_at_first = true;
+        bend.set_point(0, ControllerTarget::PitchBend.from_raw(10_000), true);
+        bend.set_point(480, ControllerTarget::PitchBend.from_raw(8192), true);
+        midi.controllers = vec![bend];
+        assert!(
+            clip_reset_events(&midi, 960).is_empty(),
+            "final stored state is neutral"
+        );
+        assert!(
+            clip_release_reset_events(&midi, 960)
+                .iter()
+                .any(|event| { event.target == ControllerTarget::PitchBend && event.raw == 8192 })
+        );
+
+        // Gaps and trims use the effective emitted window only: hidden points
+        // are cropped, and a later note-owned timbre is reset on its channel.
+        let mut trimmed = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+        lane.midi_channel = Some(3);
+        lane.start_at_first = true;
+        lane.set_point(-120, ControllerTarget::Cc(74).from_raw(20), false);
+        lane.set_point(240, ControllerTarget::Cc(74).from_raw(90), false);
+        trimmed.controllers.push(lane);
+        let resets = clip_reset_events(&trimmed, 240);
+        assert!(resets.iter().any(|event| {
+            event.tick == 240 && event.midi_channel == Some(3) && event.raw == 64
+        }));
     }
 }

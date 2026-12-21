@@ -50,7 +50,7 @@ pub use commands::{Command, CommandError, RenameProject, UndoStack};
 pub use controllers::{
     COMMON_CONTROLLERS, CONTROLLER_RESOLUTION_TICKS, ControllerEvent, ControllerLane,
     ControllerPoint, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
-    clip_reset_events, pitch_bend_range_rpn,
+    clip_release_reset_events, clip_reset_events, pitch_bend_range_rpn,
 };
 pub use drum_rack::{
     DRUM_FIRST_NOTE, DRUM_PADS, DRUM_RACK_BANK, DrumPad, DrumRackState, PadRegion, SAMPLER_BANK,

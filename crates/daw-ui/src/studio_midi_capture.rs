@@ -86,115 +86,176 @@ fn midi_capture_tempo(events: &[CapturedMidi]) -> Option<Tempo> {
 impl MidiTake {
     /// A release for an unrelated track is harmless and does not add trailing silence.
     fn capture_message(&mut self, event: CapturedMidi, frame: u64) -> bool {
+        let port = event.port;
+        let channel = event.channel;
+        let effective_hint = event.effective_channel;
         match event.message {
             LiveMidiMessage::NoteOn(note, velocity) => {
-                self.note_on_from_port(event.channel, note, velocity, frame, Arc::clone(&event.port));
+                return self.note_on_from_port_with_channel(
+                    channel,
+                    note,
+                    velocity,
+                    frame,
+                    port,
+                    effective_hint,
+                );
             }
             LiveMidiMessage::NoteOff(note) => {
-                if !self.holds_port_note(&event.port, event.channel, note) {
+                if !self.holds_port_note(&port, channel, note) {
                     return false;
                 }
-                self.note_off_from_port(event.channel, note, frame, &event.port);
+                self.note_off_from_port(channel, note, frame, &port);
             }
             LiveMidiMessage::ChannelPanic | LiveMidiMessage::Panic => {
                 let global = event.message == LiveMidiMessage::Panic;
+                let key = (channel, Some(Arc::clone(&port)));
                 if global {
-                    for channel in 1..16u8 {
-                        self.reset_member_expression(channel, frame);
-                    }
-                } else if event.channel > 0 {
-                    self.reset_member_expression_from_port(
-                        event.channel,
-                        frame,
-                        &event.port,
+                    let mut effectives: std::collections::BTreeSet<u8> = self
+                        .group_channels
+                        .values()
+                        .copied()
+                        .filter(|effective| (1..16).contains(effective))
+                        .collect();
+                    effectives.extend(
+                        self.member_controllers
+                            .keys()
+                            .filter_map(|(effective, _)| {
+                                (1..16).contains(effective).then_some(*effective)
+                            }),
                     );
+                    for member in 1..16u8 {
+                        self.reset_member_expression(member, frame);
+                    }
+                    for effective in effectives {
+                        self.reset_member_lanes_effective(effective, frame);
+                    }
+                    self.group_sustain.clear();
+                } else if channel > 0 {
+                    let mut effectives = Vec::new();
+                    if let Some(effective) = effective_hint.filter(|effective| (1..16).contains(effective)) {
+                        effectives.push(effective);
+                    }
+                    if let Some(effective) = self.group_channels.get(&key).copied()
+                        && !effectives.contains(&effective)
+                    {
+                        effectives.push(effective);
+                    }
+                    self.reset_member_expression_from_port(channel, frame, &port);
+                    for effective in effectives {
+                        self.reset_controller_lanes(frame, channel, Some(effective));
+                    }
+                    self.group_sustain.remove(&key);
                 }
                 let notes = self
                     .held
                     .keys()
-                    .filter(|(channel, _, owner)| {
+                    .filter(|(held_channel, _, owner)| {
                         global
-                            || (*channel == event.channel
+                            || (*held_channel == channel
                                 && owner
                                     .as_ref()
-                                    .is_some_and(|saved| saved.as_ref() == event.port.as_ref()))
+                                    .is_some_and(|saved| saved.as_ref() == port.as_ref()))
                     })
                     .cloned()
                     .collect::<Vec<_>>();
-                if notes.is_empty() {
-                    return false;
+                let released = !notes.is_empty();
+                for note_key in notes {
+                    self.note_off_key(&note_key, frame);
                 }
-                for key in notes {
-                    self.note_off_key(&key, frame);
-                }
+                // Panic releases controller-only sustain reservations too.
+                let active_groups: std::collections::HashSet<_> = self
+                    .held
+                    .keys()
+                    .map(|(held_channel, _, owner)| (*held_channel, owner.clone()))
+                    .collect();
+                self.group_channels.retain(|group, _| {
+                    self.group_sustain.contains(group) || active_groups.contains(group)
+                });
+                // No held note means no note-off to record in the clip.
+                return released;
             }
             LiveMidiMessage::Sustain(value) => {
-                if self.mpe_enabled && event.channel > 0 {
-                    let port = Some(Arc::clone(&event.port));
-                    let effective = self
-                        .group_channels
-                        .get(&(event.channel, port.clone()))
-                        .copied()
-                        .or_else(|| self.allocate_channel(event.channel, &port))
-                        .unwrap_or(event.channel);
+                if self.mpe_enabled && channel > 0 {
+                    let key = (channel, Some(Arc::clone(&port)));
+                    let effective = if value >= 64 {
+                        let Some(effective) = effective_hint
+                            .filter(|effective| (1..16).contains(effective))
+                            .or_else(|| self.group_channels.get(&key).copied())
+                            .or_else(|| self.allocate_channel(channel, &key.1))
+                        else {
+                            return false;
+                        };
+                        self.group_channels.insert(key.clone(), effective);
+                        self.group_sustain.insert(key.clone());
+                        effective
+                    } else {
+                        self.group_sustain.remove(&key);
+                        let Some(effective) = effective_hint
+                            .filter(|effective| (1..16).contains(effective))
+                            .or_else(|| self.group_channels.get(&key).copied())
+                        else {
+                            self.release_idle_group(channel, &key.1);
+                            return false;
+                        };
+                        effective
+                    };
                     self.member_controller(
                         effective,
                         ControllerTarget::Cc(64),
                         u16::from(value),
                         frame,
                     );
+                    if value < 64 {
+                        self.release_idle_group(channel, &key.1);
+                    }
                 } else {
                     self.controller(ControllerTarget::Cc(64), u16::from(value), frame);
                 }
             }
             LiveMidiMessage::PitchBend(value) => {
-                if self.mpe_enabled && event.channel > 0 {
-                    self.member_expression_from_port(
-                        event.channel,
-                        0,
-                        value,
-                        frame,
-                        &event.port,
-                    );
+                if self.mpe_enabled && channel > 0 {
+                    self.member_expression_from_port(channel, 0, value, frame, &port);
                 } else {
                     self.controller(ControllerTarget::PitchBend, value, frame);
                 }
             }
             LiveMidiMessage::ControlChange(121, _) => {
-                if event.channel == 0 {
-                    self.reset_member_expression_from_port(0, frame, &event.port);
+                if channel == 0 {
+                    self.reset_member_expression_from_port(0, frame, &port);
                     self.reset_controller_lanes(frame, 0, None);
                 } else if self.mpe_enabled {
-                    let port = Some(Arc::clone(&event.port));
-                    let effective = self
-                        .group_channels
-                        .get(&(event.channel, port.clone()))
-                        .copied()
-                        .or_else(|| self.allocate_channel(event.channel, &port))
-                        .unwrap_or(event.channel);
-                    self.reset_member_expression_from_port(event.channel, frame, &event.port);
-                    self.reset_controller_lanes(frame, event.channel, Some(effective));
+                    let key = (channel, Some(Arc::clone(&port)));
+                    let mut effectives = Vec::new();
+                    if let Some(effective) = effective_hint.filter(|effective| (1..16).contains(effective)) {
+                        effectives.push(effective);
+                    }
+                    if let Some(effective) = self.group_channels.get(&key).copied()
+                        && !effectives.contains(&effective)
+                    {
+                        effectives.push(effective);
+                    }
+                    if effectives.is_empty() {
+                        effectives.push(channel);
+                    }
+                    self.reset_member_expression_from_port(channel, frame, &port);
+                    for effective in effectives {
+                        self.reset_controller_lanes(frame, channel, Some(effective));
+                    }
+                    self.group_sustain.remove(&key);
+                    self.release_idle_group(channel, &key.1);
                 } else {
-                    self.reset_controller_lanes(frame, event.channel, None);
+                    self.reset_controller_lanes(frame, channel, None);
                 }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
-                if self.mpe_enabled && event.channel > 0 && cc == 74 {
-                    self.member_expression_from_port(
-                        event.channel,
-                        2,
-                        u16::from(value),
-                        frame,
-                        &event.port,
-                    );
-                } else if self.mpe_enabled && event.channel > 0 {
-                    let port = Some(Arc::clone(&event.port));
-                    let effective = self
-                        .group_channels
-                        .get(&(event.channel, port.clone()))
-                        .copied()
-                        .or_else(|| self.allocate_channel(event.channel, &port))
-                        .unwrap_or(event.channel);
+                if self.mpe_enabled && channel > 0 && cc == 74 {
+                    self.member_expression_from_port(channel, 2, u16::from(value), frame, &port);
+                } else if self.mpe_enabled && channel > 0 {
+                    let Some(effective) =
+                        self.capture_member_effective(channel, &port, effective_hint)
+                    else {
+                        return false;
+                    };
                     self.member_controller(
                         effective,
                         ControllerTarget::Cc(cc),
@@ -206,23 +267,11 @@ impl MidiTake {
                 }
             }
             LiveMidiMessage::PolyPressure(note, value) => {
-                return self.poly_pressure_from_port(
-                    event.channel,
-                    note,
-                    value,
-                    frame,
-                    &event.port,
-                );
+                return self.poly_pressure_from_port(channel, note, value, frame, &port);
             }
             LiveMidiMessage::ChannelPressure(value) => {
-                if self.mpe_enabled && event.channel > 0 {
-                    self.member_expression_from_port(
-                        event.channel,
-                        1,
-                        u16::from(value),
-                        frame,
-                        &event.port,
-                    );
+                if self.mpe_enabled && channel > 0 {
+                    self.member_expression_from_port(channel, 1, u16::from(value), frame, &port);
                 } else {
                     self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
                 }
@@ -852,6 +901,7 @@ mod midi_capture_tests {
                 clock_origin,
             },
             port: Arc::from("Test"),
+            effective_channel: None,
         };
         let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
         let passage = recent_midi_passage(&events);
@@ -1025,6 +1075,176 @@ mod midi_capture_tests {
             assert_eq!(
                 ControllerTarget::Cc(64).to_raw(lane.points.last().unwrap().value),
                 0
+            );
+        }
+    }
+
+    #[test]
+    fn retrospective_keeps_sustained_owner_channel_when_another_port_plays() {
+        let mut studio = keys();
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let shared = studio.midi_live.clone();
+        let targets = Arc::clone(&studio.midi_live.targets);
+        let mut port_a = LiveMidiRouter::with_port(
+            shared.clone(),
+            "Port A".into(),
+            Arc::clone(&targets),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let mut port_b = LiveMidiRouter::with_port(
+            shared,
+            "Port B".into(),
+            targets,
+            Arc::new(AtomicBool::new(true)),
+        );
+        port_a.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            0,
+        );
+        port_a.route(
+            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            10_000_000,
+        );
+        port_a.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            20_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            30_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::PitchBend { channel: 1, value: 12_000 },
+            35_000_000,
+        );
+        port_a.route(
+            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            40_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::PitchBend { channel: 1, value: 7_000 },
+            45_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            50_000_000,
+        );
+        studio.capture_recent_midi(60_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let a = midi
+            .notes
+            .iter()
+            .find(|note| note.velocity == 90)
+            .expect("A note");
+        let b = midi
+            .notes
+            .iter()
+            .find(|note| note.velocity == 100)
+            .expect("B note");
+        assert_eq!(a.expression.as_ref().unwrap().channel, Some(1));
+        assert_eq!(
+            b.expression.as_ref().unwrap().channel,
+            Some(2),
+            "B must keep the channel it received while A sustained member 1"
+        );
+        let lanes: Vec<_> = midi
+            .controllers
+            .iter()
+            .filter(|lane| lane.target == ControllerTarget::Cc(64))
+            .collect();
+        assert_eq!(lanes.len(), 1, "only A pressed sustain: {lanes:?}");
+        assert_eq!(lanes[0].midi_channel, Some(1));
+        assert_eq!(
+            ControllerTarget::Cc(64).to_raw(lanes[0].points.first().unwrap().value),
+            127
+        );
+        assert_eq!(
+            ControllerTarget::Cc(64).to_raw(lanes[0].points.last().unwrap().value),
+            0
+        );
+        let bends: Vec<_> = b
+            .expression
+            .as_ref()
+            .unwrap()
+            .pitch
+            .iter()
+            .map(|point| point.value)
+            .collect();
+        assert!(bends.contains(&12_000) && bends.contains(&7_000), "{bends:?}");
+    }
+
+    #[test]
+    fn retrospective_controller_reservation_is_released_on_cc121_and_panic() {
+        for panic in [false, true] {
+            let mut studio = keys();
+            studio.midi_mpe_recording = true;
+            studio.sync_live_midi();
+            let shared = studio.midi_live.clone();
+            let targets = Arc::clone(&studio.midi_live.targets);
+            let mut port_a = LiveMidiRouter::with_port(
+                shared.clone(),
+                "Port A".into(),
+                Arc::clone(&targets),
+                Arc::new(AtomicBool::new(true)),
+            );
+            let mut port_b = LiveMidiRouter::with_port(
+                shared,
+                "Port B".into(),
+                targets,
+                Arc::new(AtomicBool::new(true)),
+            );
+            // Controller-only sustain reserves member 1 before any note.
+            port_a.route(
+                MidiInputEvent::Sustain { channel: 1, value: 127 },
+                0,
+            );
+            port_b.route(
+                MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 100 },
+                10_000_000,
+            );
+            if panic {
+                port_a.route(MidiInputEvent::AllNotesOff { channel: 1 }, 20_000_000);
+            } else {
+                port_a.route(
+                    MidiInputEvent::ControlChange {
+                        channel: 1,
+                        controller: 121,
+                        value: 0,
+                    },
+                    20_000_000,
+                );
+            }
+            port_b.route(
+                MidiInputEvent::PitchBend { channel: 1, value: 9_000 },
+                25_000_000,
+            );
+            port_b.route(
+                MidiInputEvent::NoteOff { channel: 1, note: 60 },
+                30_000_000,
+            );
+            studio.capture_recent_midi(40_000_000);
+            let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+                panic!("expected a MIDI clip")
+            };
+            let note = midi.notes.iter().find(|note| note.pitch == 60).expect("B note");
+            assert_eq!(note.expression.as_ref().unwrap().channel, Some(2));
+            let sustain = midi
+                .controllers
+                .iter()
+                .find(|lane| lane.target == ControllerTarget::Cc(64))
+                .expect("A sustain lane");
+            assert_eq!(sustain.midi_channel, Some(1));
+            assert_eq!(
+                ControllerTarget::Cc(64).to_raw(sustain.points.first().unwrap().value),
+                127
+            );
+            assert_eq!(
+                ControllerTarget::Cc(64).to_raw(sustain.points.last().unwrap().value),
+                0,
+                "panic={panic}: reservation reset must return the pedal to rest"
             );
         }
     }

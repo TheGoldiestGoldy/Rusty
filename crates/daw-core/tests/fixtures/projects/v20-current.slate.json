@@ -368,10 +368,13 @@
                       "value": 0.5
                     }
                   ],
+                  "start_at_first": true,
                   "target": "PitchBend"
                 },
                 {
+                  "midi_channel": 2,
                   "points": [],
+                  "start_at_first": true,
                   "target": {
                     "Cc": 1
                   }
@@ -798,10 +801,13 @@
                       "value": 0.5
                     }
                   ],
+                  "start_at_first": true,
                   "target": "PitchBend"
                 },
                 {
+                  "midi_channel": 2,
                   "points": [],
+                  "start_at_first": true,
                   "target": {
                     "Cc": 1
                   }

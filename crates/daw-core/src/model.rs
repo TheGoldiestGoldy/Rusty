@@ -1834,6 +1834,11 @@ impl Track {
                 if midi.midi_channel.is_some_and(|channel| channel >= 16) {
                     return Err("MIDI clip channel exceeds MIDI range");
                 }
+                for lane in &midi.controllers {
+                    if lane.midi_channel.is_some_and(|channel| channel >= 16) {
+                        return Err("MIDI controller lane channel exceeds MIDI range");
+                    }
+                }
                 for note in &midi.notes {
                     let Some(expression) = &note.expression else {
                         continue;
@@ -3334,6 +3339,62 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn controller_lane_channel_validation_accepts_midi_range_only() {
+        use super::{Clip, ClipKind, MidiClip, MusicalTime, TakeLane, Track, TrackKind};
+        use crate::controllers::{ControllerLane, ControllerTarget};
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.start_at_first = true;
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(MidiClip {
+                controllers: vec![lane],
+                ..Default::default()
+            }),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        };
+        track.clips.push(clip.clone());
+        for channel in 0..16u8 {
+            if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+                midi.controllers[0].midi_channel = Some(channel);
+            }
+            assert!(
+                track.validate_note_expression().is_ok(),
+                "channel {channel}"
+            );
+        }
+        for channel in [16u8, 255] {
+            if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+                midi.controllers[0].midi_channel = Some(channel);
+            }
+            assert_eq!(
+                track.validate_note_expression(),
+                Err("MIDI controller lane channel exceeds MIDI range")
+            );
+        }
+        if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+            midi.controllers[0].midi_channel = Some(42);
+        }
+        let invalid = track.clips[0].clone();
+        track.session_slots.insert(1, invalid.clone());
+        assert!(track.validate_note_expression().is_err());
+        track.session_slots.clear();
+        track.take_lanes.push(TakeLane {
+            id: 3,
+            take: invalid,
+            partial: false,
+        });
+        assert!(track.validate_note_expression().is_err());
     }
 
     #[test]

@@ -586,7 +586,9 @@ pub fn export_midi(
                 ));
             }
         }
-        for &(start, len, clip) in &track.clips {
+        let mut clips = track.clips.clone();
+        clips.sort_by_key(|&(start, _, _)| start);
+        for &(start, len, clip) in &clips {
             let len = len.max(1);
             let clip_channel = clip
                 .midi_channel
@@ -2225,6 +2227,166 @@ mod tests {
         assert!(
             first.is_some_and(|first| last.is_some_and(|last| first < last)),
             "lane bend must be exported before note expression: {bends_at_zero:?}"
+        );
+    }
+
+    #[test]
+    fn export_resets_inherited_lanes_on_the_assigned_track_or_member_channel() {
+        for track_channel in [1u8, 9u8] {
+            let mut clip = MidiClip::new(vec![note(60, 0, PPQ / 2, 100)]);
+            let mut bend = ControllerLane::new(ControllerTarget::PitchBend);
+            bend.start_at_first = true;
+            bend.set_point(0, ControllerTarget::PitchBend.from_raw(12_288), true);
+            clip.controllers.push(bend);
+            let mut pressure = ControllerLane::new(ControllerTarget::ChannelPressure);
+            pressure.midi_channel = Some(3);
+            pressure.start_at_first = true;
+            pressure.set_point(0, ControllerTarget::ChannelPressure.from_raw(100), true);
+            clip.controllers.push(pressure);
+            let bytes = export_midi(
+                120.0,
+                (4, 4),
+                &[ExportMidiTrack {
+                    name: "Assigned",
+                    channel: track_channel,
+                    pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                    clips: vec![(0, PPQ / 2, &clip)],
+                }],
+            )
+            .unwrap();
+            let smf = Smf::parse(&bytes).unwrap();
+            let mut tick = 0_i64;
+            let mut bends = Vec::new();
+            let mut pressures = Vec::new();
+            for event in &smf.tracks[1] {
+                tick += i64::from(event.delta.as_int());
+                if let TrackEventKind::Midi { channel, message } = event.kind {
+                    match message {
+                        MidiMessage::PitchBend { bend } => {
+                            bends.push((tick, channel.as_int(), bend.0.as_int()));
+                        }
+                        MidiMessage::ChannelAftertouch { vel } => {
+                            pressures.push((tick, channel.as_int(), vel.as_int()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                bends.contains(&(0, track_channel, 12_288))
+                    && bends.contains(&(PPQ / 2, track_channel, 8192)),
+                "inherited bend reset lost on track channel {track_channel}: {bends:?}"
+            );
+            assert!(
+                bends
+                    .iter()
+                    .all(|&(_, channel, _)| channel == track_channel),
+                "inherited bend leaked to another channel: {bends:?}"
+            );
+            assert!(
+                pressures.contains(&(0, 3, 100)) && pressures.contains(&(PPQ / 2, 3, 0)),
+                "explicit member pressure reset lost: {pressures:?}"
+            );
+            assert!(
+                pressures.iter().all(|&(_, channel, _)| channel == 3),
+                "explicit member pressure moved channels: {pressures:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_orders_reverse_stored_touching_clips_before_the_incoming_onset() {
+        let mut first = MidiClip::new(vec![note(60, 0, 480, 100)]);
+        let mut first_bend = ControllerLane::new(ControllerTarget::PitchBend);
+        first_bend.start_at_first = true;
+        first_bend.set_point(0, ControllerTarget::PitchBend.from_raw(12_288), true);
+        first.controllers.push(first_bend);
+        let mut second = MidiClip::new(vec![note(64, 0, 240, 100)]);
+        let mut second_bend = ControllerLane::new(ControllerTarget::PitchBend);
+        second_bend.start_at_first = true;
+        second_bend.set_point(0, ControllerTarget::PitchBend.from_raw(7_000), true);
+        second.controllers.push(second_bend);
+        let bytes = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Reverse",
+                channel: 2,
+                pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                // Stored later clip first, as can happen after project edits.
+                clips: vec![(480, 240, &second), (0, 480, &first)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let mut tick = 0_i64;
+        let mut at_boundary = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if tick == 480
+                && let TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::PitchBend { bend },
+                } = event.kind
+                && channel.as_int() == 2
+            {
+                at_boundary.push(bend.0.as_int());
+            }
+        }
+        assert_eq!(
+            at_boundary,
+            vec![8192, 7_000],
+            "outgoing reset must precede the next touching clip's value"
+        );
+    }
+
+    #[test]
+    fn export_resets_exclusive_expression_endpoint_on_member_channel() {
+        let mut note = note(60, 0, 480, 100);
+        note.expression = Some(crate::model::NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                crate::model::NoteExpressionPoint {
+                    tick: 0,
+                    value: 12_288,
+                },
+                crate::model::NoteExpressionPoint {
+                    tick: 480,
+                    value: 8192,
+                },
+            ],
+            ..Default::default()
+        });
+        let clip = MidiClip::new(vec![note]);
+        let bytes = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Endpoint",
+                channel: 0,
+                pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                clips: vec![(0, 480, &clip)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let mut tick = 0_i64;
+        let mut resets = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if tick == 480
+                && let TrackEventKind::Midi {
+                    channel,
+                    message: MidiMessage::PitchBend { bend },
+                } = event.kind
+                && channel.as_int() == 1
+            {
+                resets.push(bend.0.as_int());
+            }
+        }
+        assert!(
+            resets.contains(&8192),
+            "exclusive note-expression endpoint must still export a clip-end reset: {resets:?}"
         );
     }
 

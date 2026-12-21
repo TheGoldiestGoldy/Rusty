@@ -140,10 +140,12 @@
 .tracks[].clips[].kind.Audio.warped
 .tracks[].clips[].kind.Midi
 .tracks[].clips[].kind.Midi.controllers
+.tracks[].clips[].kind.Midi.controllers[].midi_channel
 .tracks[].clips[].kind.Midi.controllers[].points
 .tracks[].clips[].kind.Midi.controllers[].points[].step
 .tracks[].clips[].kind.Midi.controllers[].points[].time
 .tracks[].clips[].kind.Midi.controllers[].points[].value
+.tracks[].clips[].kind.Midi.controllers[].start_at_first
 .tracks[].clips[].kind.Midi.controllers[].target
 .tracks[].clips[].kind.Midi.controllers[].target.Cc
 .tracks[].clips[].kind.Midi.notes
@@ -413,10 +415,12 @@
 .tracks[].session_slots.1.kind
 .tracks[].session_slots.1.kind.Midi
 .tracks[].session_slots.1.kind.Midi.controllers
+.tracks[].session_slots.1.kind.Midi.controllers[].midi_channel
 .tracks[].session_slots.1.kind.Midi.controllers[].points
 .tracks[].session_slots.1.kind.Midi.controllers[].points[].step
 .tracks[].session_slots.1.kind.Midi.controllers[].points[].time
 .tracks[].session_slots.1.kind.Midi.controllers[].points[].value
+.tracks[].session_slots.1.kind.Midi.controllers[].start_at_first
 .tracks[].session_slots.1.kind.Midi.controllers[].target
 .tracks[].session_slots.1.kind.Midi.controllers[].target.Cc
 .tracks[].session_slots.1.kind.Midi.notes

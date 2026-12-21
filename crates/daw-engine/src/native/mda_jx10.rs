@@ -79,6 +79,7 @@ pub(super) struct MdaJx10 {
     cull_countdown: u32,
     // MIDI state.
     sustain: bool,
+    member_sustain: [bool; 16],
     volume: f32,
     mod_wheel: f32,
     filter_ctl: f32,
@@ -148,6 +149,7 @@ impl MdaJx10 {
             vib: 1.0,
             cull_countdown: 64,
             sustain: false,
+            member_sustain: [false; 16],
             volume: 0.0005,
             mod_wheel: 0.0,
             filter_ctl: 0.0,
@@ -292,7 +294,7 @@ impl MdaJx10 {
         self.mod_wheel = 0.0;
         if self.sustain {
             self.sustain = false;
-            self.release_note(SUSTAIN, None);
+            self.release_note(SUSTAIN, Some(0));
         }
         self.update_lfo_targets();
     }
@@ -426,7 +428,15 @@ impl MdaJx10 {
             if self.voices[index].note == note
                 && channel.is_none_or(|channel| self.voices[index].channel == channel)
             {
-                if self.sustain {
+                let voice_channel = self.voices[index].channel;
+                let sustained = if note == SUSTAIN {
+                    false
+                } else if voice_channel == 0 {
+                    self.sustain
+                } else {
+                    self.member_sustain[usize::from(voice_channel)]
+                };
+                if sustained {
                     self.voices[index].note = SUSTAIN;
                 } else {
                     Self::release_voice(
@@ -635,7 +645,7 @@ impl Instrument for MdaJx10 {
             0x40 => {
                 self.sustain = value & 0x40 != 0;
                 if !self.sustain {
-                    self.release_note(SUSTAIN, None);
+                    self.release_note(SUSTAIN, Some(0));
                 }
             }
             0x79 => self.reset_master_expression(),
@@ -699,10 +709,21 @@ impl Instrument for MdaJx10 {
                     self.member_bend_range[index] = f32::from(data2.min(48));
                     self.update_member_bend(index);
                 }
+                64 => {
+                    self.member_sustain[index] = data2 & 0x40 != 0;
+                    if !self.member_sustain[index] {
+                        self.release_note(SUSTAIN, Some(channel));
+                    }
+                }
                 74 => self.member_timbre[index] = (f32::from(data2 & 0x7F) - 64.0) * 0.02,
-                121 => self.reset_member_expression(index),
+                121 => {
+                    self.reset_member_expression(index);
+                    self.member_sustain[index] = false;
+                    self.release_note(SUSTAIN, Some(channel));
+                }
                 120 | 123 => {
                     self.reset_member_expression(index);
+                    self.member_sustain[index] = false;
                     for voice in &mut self.voices {
                         if voice.channel == channel {
                             Self::release_voice(voice, self.env_release, self.filter_release);
@@ -731,6 +752,7 @@ impl Instrument for MdaJx10 {
             voice.member_pressure = 0;
         }
         self.sustain = false;
+        self.member_sustain = [false; 16];
         // Stop/Seek must not leak member expression into later playback;
         // bend range is configuration and stays until re-authored.
         self.member_bend = [1.0; 16];
@@ -750,6 +772,7 @@ impl Instrument for MdaJx10 {
         }
         self.volume = 0.0005;
         self.sustain = false;
+        self.member_sustain = [false; 16];
         self.mod_wheel = 0.0;
         self.filter_ctl = 0.0;
         self.resonance_ctl = 1.0;
@@ -985,14 +1008,17 @@ mod tests {
         let volume = 0.000_000_05_f32 * 127.0 * 127.0;
         assert!((synth.volume - volume).abs() < 1e-12, "volume dropped");
         synth.midi_message(2, 0xB0, 64, 127);
-        assert!(synth.sustain, "sustain dropped on channel 2");
+        assert!(
+            synth.member_sustain[2] && !synth.sustain,
+            "member sustain must stay off the master flag"
+        );
         synth.midi_message(2, 0x90, 60, 100);
         synth.midi_message(2, 0x80, 60, 0);
         assert!(
             synth
                 .voices
                 .iter()
-                .any(|voice| voice.note == super::SUSTAIN),
+                .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN),
             "sustained note released immediately"
         );
         let before = synth.feed.values;
@@ -1006,6 +1032,95 @@ mod tests {
         );
         assert!(synth.member_timbre[2] > 0.0);
         assert_eq!(synth.member_timbre[1], 0.0);
+    }
+
+    #[test]
+    fn independent_member_pedals_keep_native_voice_audio_and_reset_isolation() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        synth.midi_message(1, 0x90, 60, 110);
+        synth.midi_message(2, 0x90, 64, 110);
+        synth.midi_message(1, 0xB0, 64, 127);
+        synth.midi_message(2, 0xB0, 64, 127);
+        assert!(synth.member_sustain[1] && synth.member_sustain[2]);
+        assert!(!synth.sustain);
+        synth.midi_message(1, 0x80, 60, 0);
+        synth.midi_message(2, 0x80, 64, 0);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 1 && voice.note == super::SUSTAIN)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN)
+        );
+        let mut left = vec![0.0_f32; 2048];
+        let mut right = vec![0.0_f32; 2048];
+        synth.render(&mut left, &mut right);
+        assert!(
+            left.iter().any(|sample| sample.abs() > 0.000_001),
+            "sustained member voices must still sound"
+        );
+
+        // Releasing member 1's pedal alone must not release member 2.
+        synth.midi_message(1, 0xB0, 64, 0);
+        assert!(!synth.member_sustain[1] && synth.member_sustain[2]);
+        assert!(
+            !synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 1 && voice.note == super::SUSTAIN)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN),
+            "member 1 pedal-up released member 2"
+        );
+
+        // Master pedal-up must not release independently sustained members.
+        synth.midi_message(0, 0xB0, 64, 127);
+        synth.midi_message(0, 0xB0, 64, 0);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN)
+        );
+
+        // Member 1 CC121 resets only its own state and pedal.
+        synth.midi_message(2, 0x90, 67, 100);
+        synth.midi_message(2, 0xB0, 64, 127);
+        synth.midi_message(2, 0x80, 67, 0);
+        synth.midi_message(1, 0xB0, 121, 0);
+        assert!(!synth.member_sustain[1]);
+        assert!(synth.member_sustain[2]);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 2 && voice.note == super::SUSTAIN)
+        );
+        synth.midi_message(2, 0xB0, 121, 0);
+        assert!(!synth.member_sustain[2]);
+        assert!(
+            !synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == super::SUSTAIN),
+            "member CC121 must release its own sustained voices"
+        );
+        // Global panic clears every member pedal state.
+        synth.midi_message(1, 0xB0, 64, 127);
+        synth.midi_message(2, 0xB0, 64, 127);
+        synth.all_notes_off();
+        assert!(!synth.member_sustain[1] && !synth.member_sustain[2]);
     }
 
     #[test]

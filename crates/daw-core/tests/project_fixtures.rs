@@ -151,15 +151,17 @@ fn full_project() -> Project {
         muted: false,
     }]);
     let mut bend = ControllerLane::new(ControllerTarget::PitchBend);
+    bend.start_at_first = true;
     bend.points.push(ControllerPoint {
         time: ticks(0),
         value: 0.5,
         step: true,
     });
     notes.controllers.push(bend);
-    notes
-        .controllers
-        .push(ControllerLane::new(ControllerTarget::Cc(1)));
+    let mut channel_lane = ControllerLane::new(ControllerTarget::Cc(1));
+    channel_lane.midi_channel = Some(2);
+    channel_lane.start_at_first = true;
+    notes.controllers.push(channel_lane);
     drums.clips.push(Clip {
         id: 20,
         start: ticks(0),
@@ -893,6 +895,47 @@ fn malformed_note_expression_is_rejected_on_load_and_save() {
         let raw = serde_json::to_vec(&project).unwrap();
         assert!(load_project_bytes(&raw).is_err(), "case {case}");
         assert!(project_to_json(&project, false).is_err(), "case {case}");
+    }
+}
+
+#[test]
+fn malformed_controller_lane_channels_are_rejected_in_every_clip_scope() {
+    let base = full_project();
+    let track_id = 2;
+    for location in ["arrangement", "session", "take"] {
+        let mut project = base.clone();
+        let drums = project.track_mut(track_id).unwrap();
+        let target_clip = match location {
+            "arrangement" => drums.clips.first_mut().unwrap(),
+            "session" => drums.session_slots.get_mut(&1).unwrap(),
+            _ => {
+                let take = drums.clips[0].clone();
+                drums.take_lanes.push(daw_core::TakeLane {
+                    id: 99_003,
+                    take,
+                    partial: false,
+                });
+                &mut drums.take_lanes.last_mut().unwrap().take
+            }
+        };
+        let ClipKind::Midi(midi) = &mut target_clip.kind else {
+            panic!("fixture target is MIDI");
+        };
+        midi.controllers[0].midi_channel = Some(16);
+        midi.controllers[0].start_at_first = true;
+        let raw = serde_json::to_vec(&project).unwrap();
+        assert!(
+            load_project_bytes(&raw).is_err(),
+            "{location} invalid lane channel loaded"
+        );
+        assert!(
+            project_to_json(&project, false).is_err(),
+            "{location} invalid lane channel saved"
+        );
+        assert!(
+            ProjectSnapshot::new(&project).to_json(false).is_err(),
+            "{location} snapshot accepted invalid lane channel"
+        );
     }
 }
 

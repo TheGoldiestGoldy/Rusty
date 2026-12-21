@@ -224,10 +224,27 @@ impl MidiCaptureInput {
             })
     }
 
-    fn feed(&mut self, event: MidiInputEvent, time_ns: u64, sender: Option<&LiveMidiSender>, port: Arc<str>) {
+    fn feed(
+        &mut self,
+        event: MidiInputEvent,
+        time_ns: u64,
+        sender: Option<&LiveMidiSender>,
+        port: Arc<str>,
+        effective_channel: Option<u8>,
+    ) {
         let Some((channel, message)) = event.capture_message() else { return };
         let position = self.position(time_ns, sender);
-        self.history.push(CapturedMidi { time_ns, channel, message, position, port }, Arc::clone(&self.targets));
+        self.history.push(
+            CapturedMidi {
+                time_ns,
+                channel,
+                message,
+                position,
+                port,
+                effective_channel,
+            },
+            Arc::clone(&self.targets),
+        );
     }
 }
 
@@ -251,6 +268,14 @@ struct LiveMidiShared {
     /// Serializes complete routing transactions (ownership transitions,
     /// controller restoration and engine enqueueing) across input ports.
     route_lock: Arc<Mutex<()>>,
+    /// Last delivery timestamp per (destination, effective channel), so a
+    /// thread that stamped an event earlier but acquires the route lock later
+    /// cannot sort ahead of ownership transitions already enqueued.
+    delivery_times: Arc<Mutex<std::collections::HashMap<(u32, u8), u64>>>,
+    /// Authoritative destinations that received live engine input since the
+    /// last release/overflow reset. Used for panic even when the UI notice
+    /// queue overflowed or was never drained.
+    active_destinations: Arc<Mutex<std::collections::HashSet<u32>>>,
     /// Last effective expression snapshot per destination, port and source
     /// channel. Persists across playback-start routing resets so live state
     /// matches a take seeded from these snapshots.
@@ -279,6 +304,8 @@ impl Default for LiveMidiShared {
             mpe_recording: Arc::default(),
             member_channels: Arc::new(Mutex::new(MemberChannelBook::default())),
             route_lock: Arc::new(Mutex::new(())),
+            delivery_times: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            active_destinations: Arc::new(Mutex::new(std::collections::HashSet::new())),
             member_expression: Arc::new(Mutex::new(std::collections::HashMap::new())),
             note_on_routes: Arc::new(Mutex::new(Vec::new())),
             control_routes: Arc::new(Mutex::new(Vec::new())),
@@ -316,6 +343,50 @@ struct ControlRouteNotice {
 }
 
 impl LiveMidiShared {
+    fn ordered_delivery_ns(&self, node: u32, channel: u8, time_ns: u64) -> u64 {
+        let Ok(mut times) = self.delivery_times.lock() else {
+            return time_ns;
+        };
+        let slot = times.entry((node, channel)).or_insert(time_ns);
+        if time_ns < *slot {
+            *slot
+        } else {
+            *slot = time_ns;
+            time_ns
+        }
+    }
+
+    fn mark_active_destination(&self, node: u32) {
+        if let Ok(mut active) = self.active_destinations.lock() {
+            active.insert(node);
+        }
+    }
+
+    fn send_timed(
+        &self,
+        sender: Option<&LiveMidiSender>,
+        node: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+        time_ns: u64,
+    ) -> bool {
+        let Some(sender) = sender else {
+            return false;
+        };
+        let time_ns = self.ordered_delivery_ns(node, channel, time_ns);
+        if sender.send(TimedLiveMidi {
+            time_ns,
+            node,
+            channel,
+            message,
+        }) {
+            self.mark_active_destination(node);
+            true
+        } else {
+            false
+        }
+    }
+
     fn record_note_route(
         &self,
         port: &Arc<str>,
@@ -403,6 +474,36 @@ impl LiveMidiShared {
         Some(routes.remove(index).effective)
     }
 
+    fn take_control_routes(
+        &self,
+        port: &Arc<str>,
+        time_ns: u64,
+        channel: u8,
+        kind: u8,
+        controller: u8,
+    ) -> Vec<u8> {
+        let Ok(mut routes) = self.control_routes.lock() else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut index = 0;
+        while index < routes.len() {
+            let route = &routes[index];
+            if route.port.as_ref() == port.as_ref()
+                && route.time_ns == time_ns
+                && route.channel == channel
+                && route.kind == kind
+                && route.controller == controller
+            {
+                matched.push(route.effective);
+                routes.remove(index);
+            } else {
+                index += 1;
+            }
+        }
+        matched
+    }
+
     fn clear_note_routes(&self, port: Option<&str>) {
         if let Ok(mut routes) = self.note_on_routes.lock() {
             if let Some(port) = port {
@@ -423,14 +524,6 @@ impl LiveMidiShared {
     fn clear_member_expression(&self) {
         if let Ok(mut states) = self.member_expression.lock() {
             states.clear();
-        }
-    }
-
-    fn clear_member_expression_port_channel(&self, port: &Arc<str>, channel: u8) {
-        if let Ok(mut states) = self.member_expression.lock() {
-            states.retain(|(_, stored_port, stored_channel), _| {
-                stored_port.as_ref() != port.as_ref() || *stored_channel != channel
-            });
         }
     }
 
@@ -630,6 +723,9 @@ struct LiveMidiRouter {
     groups: std::collections::HashMap<(u32, u8), RouterMemberGroup>,
     /// Last `shared.reset` generation this router applied.
     reset_seen: u64,
+    /// Effective member channel of the most recent delivered event, fed to
+    /// capture history so retrospective playback preserves live ownership.
+    last_effective: Option<u8>,
 }
 
 impl LiveMidiRouter {
@@ -664,6 +760,7 @@ impl LiveMidiRouter {
             sustain_effective: [0; 16],
             groups: std::collections::HashMap::new(),
             reset_seen: 0,
+            last_effective: None,
         }
     }
 
@@ -731,16 +828,7 @@ impl LiveMidiRouter {
         time_ns: u64,
         sender: Option<&LiveMidiSender>,
     ) -> bool {
-        let send = |message| {
-            sender.is_some_and(|sender| {
-                sender.send(TimedLiveMidi {
-                    time_ns,
-                    node,
-                    channel: effective,
-                    message,
-                })
-            })
-        };
+        let send = |message| self.shared.send_timed(sender, node, effective, message, time_ns);
         if !send(LiveMidiMessage::PitchBend(state.pitch)) {
             return false;
         }
@@ -769,14 +857,7 @@ impl LiveMidiRouter {
             delivered = self.send_restore(state, node, effective, time_ns, sender);
         }
         if delivered {
-            delivered = sender.is_some_and(|sender| {
-                sender.send(TimedLiveMidi {
-                    time_ns,
-                    node,
-                    channel: effective,
-                    message,
-                })
-            });
+            delivered = self.shared.send_timed(sender, node, effective, message, time_ns);
         }
         if delivered && let Some(updated) = state_update {
             self.set_member_state(node, source, updated);
@@ -838,11 +919,30 @@ impl LiveMidiRouter {
         }
     }
 
+    #[cfg(test)]
     fn route(&mut self, event: MidiInputEvent, time_ns: u64) -> RoutedMidi {
         let route_lock = Arc::clone(&self.shared.route_lock);
         let _route = route_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.route_locked(event, time_ns)
+    }
+
+    fn route_and_queue(
+        &mut self,
+        event: MidiInputEvent,
+        time_ns: u64,
+        queue: &std::sync::mpsc::SyncSender<RoutedMidi>,
+    ) -> bool {
+        let route_lock = Arc::clone(&self.shared.route_lock);
+        let _route = route_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let routed = self.route_locked(event, time_ns);
+        queue.try_send(routed).is_ok()
+    }
+
+    fn route_locked(&mut self, event: MidiInputEvent, time_ns: u64) -> RoutedMidi {
         self.shared.test_route_hook("route_locked");
         let generation = self.shared.reset.load(Ordering::Acquire);
         if generation != self.reset_seen {
@@ -854,12 +954,19 @@ impl LiveMidiRouter {
             self.groups.clear();
         }
         let sender = self.shared.sender.lock().ok().and_then(|slot| slot.clone());
+        self.last_effective = None;
         let (routed, rejected) = self.send(event, time_ns, sender.as_ref());
         if !rejected
             && self.track_enabled.load(Ordering::Acquire)
             && let Ok(mut capture) = self.shared.capture.lock()
         {
-            capture.feed(event, time_ns, sender.as_ref(), Arc::clone(&self.port));
+            capture.feed(
+                event,
+                time_ns,
+                sender.as_ref(),
+                Arc::clone(&self.port),
+                self.last_effective,
+            );
         }
         routed
     }
@@ -870,15 +977,9 @@ impl LiveMidiRouter {
         time_ns: u64,
         sender: Option<&LiveMidiSender>,
     ) -> (RoutedMidi, bool) {
+        let shared = self.shared.clone();
         let send = |node: u32, channel: u8, message: LiveMidiMessage| {
-            sender.is_some_and(|sender| {
-                sender.send(TimedLiveMidi {
-                    time_ns,
-                    node,
-                    channel,
-                    message,
-                })
-            })
+            shared.send_timed(sender, node, channel, message, time_ns)
         };
         let port = Arc::clone(&self.port);
         let routed = |node: Option<u32>, delivered: bool| RoutedMidi {
@@ -956,6 +1057,7 @@ impl LiveMidiRouter {
                             note,
                             RoutedMemberOutcome::Channel(effective),
                         );
+                        self.last_effective = Some(effective);
                         return (routed(Some(node), true), false);
                     }
                     // Delivery failed: never retain a reservation for a note
@@ -988,6 +1090,9 @@ impl LiveMidiRouter {
                 }
                 self.shared.test_route_hook("noteoff_before_send");
                 let delivered = send(old, effective, LiveMidiMessage::NoteOff(note));
+                if delivered && channel > 0 {
+                    self.last_effective = Some(effective);
+                }
                 (routed(Some(old), delivered), false)
             }
             MidiInputEvent::AllNotesOff { channel } => {
@@ -1055,8 +1160,18 @@ impl LiveMidiRouter {
                 }
                 self.shared.test_route_hook("panic_before_send");
                 let mut delivered = true;
+                let mut delivered_controls = Vec::new();
                 for (node, effective) in targets {
-                    delivered &= send(node, effective, LiveMidiMessage::ChannelPanic);
+                    let sent = send(node, effective, LiveMidiMessage::ChannelPanic);
+                    delivered &= sent;
+                    if sent && member && !delivered_controls.contains(&effective) {
+                        delivered_controls.push(effective);
+                    }
+                }
+                for effective in delivered_controls {
+                    self.shared.record_control_route(
+                        &self.port, time_ns, channel, 2, 0, effective,
+                    );
                 }
                 (routed(None, delivered), false)
             }
@@ -1069,6 +1184,7 @@ impl LiveMidiRouter {
                             let effective = self.sustain_effective[index];
                             let delivered = send(node, effective, LiveMidiMessage::Sustain(value));
                             if delivered {
+                                self.last_effective = Some(effective);
                                 self.shared.record_control_route(
                                     &self.port, time_ns, channel, 0, 64, effective,
                                 );
@@ -1096,6 +1212,7 @@ impl LiveMidiRouter {
                             group.sustain_down = true;
                             self.sustain[index] = node;
                             self.sustain_effective[index] = effective;
+                            self.last_effective = Some(effective);
                             self.shared.record_control_route(
                                 &self.port, time_ns, channel, 0, 64, effective,
                             );
@@ -1111,6 +1228,7 @@ impl LiveMidiRouter {
                         if delivered {
                             self.sustain[index] = NO_MIDI_NODE;
                             self.sustain_effective[index] = 0;
+                            self.last_effective = Some(effective);
                             self.shared.record_control_route(
                                 &self.port, time_ns, channel, 0, 64, effective,
                             );
@@ -1141,6 +1259,7 @@ impl LiveMidiRouter {
                         return (routed(None, false), true);
                     };
                     if delivered {
+                        self.last_effective = Some(effective);
                         self.shared.record_control_route(
                             &self.port, time_ns, channel, 0, 64, effective,
                         );
@@ -1173,7 +1292,7 @@ impl LiveMidiRouter {
                         pitch: value.min(16_383),
                         ..self.member_state(node, channel)
                     };
-                    let Some((delivered, _)) = self.deliver_member_controller(
+                    let Some((delivered, effective)) = self.deliver_member_controller(
                         node,
                         channel,
                         LiveMidiMessage::PitchBend(value),
@@ -1183,6 +1302,9 @@ impl LiveMidiRouter {
                     ) else {
                         return (routed(None, false), true);
                     };
+                    if delivered {
+                        self.last_effective = Some(effective);
+                    }
                     return (routed(Some(node), delivered), false);
                 }
                 let delivered = send(node, channel, LiveMidiMessage::PitchBend(value));
@@ -1200,6 +1322,9 @@ impl LiveMidiRouter {
                 }
                 let effective = self.held_effective[index];
                 let delivered = send(owner, effective, LiveMidiMessage::PolyPressure(note, value));
+                if delivered && channel > 0 {
+                    self.last_effective = Some(effective);
+                }
                 (routed(Some(owner), delivered), false)
             }
             MidiInputEvent::ChannelPressure { channel, value } => {
@@ -1211,7 +1336,7 @@ impl LiveMidiRouter {
                         pressure: value.min(127),
                         ..self.member_state(node, channel)
                     };
-                    let Some((delivered, _)) = self.deliver_member_controller(
+                    let Some((delivered, effective)) = self.deliver_member_controller(
                         node,
                         channel,
                         LiveMidiMessage::ChannelPressure(value),
@@ -1221,6 +1346,9 @@ impl LiveMidiRouter {
                     ) else {
                         return (routed(None, false), true);
                     };
+                    if delivered {
+                        self.last_effective = Some(effective);
+                    }
                     return (routed(Some(node), delivered), false);
                 }
                 let delivered = send(node, channel, LiveMidiMessage::ChannelPressure(value));
@@ -1231,48 +1359,117 @@ impl LiveMidiRouter {
                 controller: 121,
                 ..
             } => {
-                let Some((node, _)) = self.target(channel) else {
-                    return (routed(None, false), false);
+                let member = self.member_enabled(channel);
+                let index = usize::from(channel & 15);
+                let mut destinations: Vec<(u32, u8)> = Vec::new();
+                let add_destination = |destinations: &mut Vec<(u32, u8)>,
+                                           node: u32,
+                                           effective: u8| {
+                    let effective = if member { effective.clamp(1, 15) } else { channel };
+                    if node != NO_MIDI_NODE && !destinations.contains(&(node, effective)) {
+                        destinations.push((node, effective));
+                    }
                 };
-                if self.member_enabled(channel) {
-                    let strong = self
-                        .groups
-                        .get(&(node, channel))
-                        .is_some_and(|group| group.held > 0 || group.sustain_down);
-                    let Some((effective, new_binding)) =
-                        self.acquire_binding(node, channel, strong)
-                    else {
-                        return (routed(None, false), true);
-                    };
+                let mut current_new_binding: Option<(u32, bool)> = None;
+                let mut primary_effective = None;
+                if let Some((node, _)) = self.target(channel) {
+                    if member {
+                        let strong = self
+                            .groups
+                            .get(&(node, channel))
+                            .is_some_and(|group| group.held > 0 || group.sustain_down)
+                            || self.sustain[index] == node;
+                        if let Some((effective, new_binding)) =
+                            self.acquire_binding(node, channel, strong)
+                        {
+                            add_destination(&mut destinations, node, effective);
+                            primary_effective = Some(effective);
+                            current_new_binding = Some((node, new_binding));
+                        }
+                    } else {
+                        add_destination(&mut destinations, node, channel);
+                    }
+                }
+                if self.sustain[index] != NO_MIDI_NODE {
+                    let node = self.sustain[index];
+                    let effective = self.sustain_effective[index];
+                    add_destination(
+                        &mut destinations,
+                        node,
+                        if effective == 0 { channel } else { effective },
+                    );
+                }
+                if member {
+                    let generation = self.shared.reset.load(Ordering::Acquire);
+                    if let Ok(mut book) = self.shared.member_channels.lock() {
+                        for (node, effective) in book.entries_for(generation, self.token, channel) {
+                            add_destination(&mut destinations, node, effective);
+                        }
+                    }
+                }
+                for note in 0..128u32 {
+                    let slot = usize::from(channel & 15) * 128 + note as usize;
+                    let node = self.held[slot];
+                    if node != NO_MIDI_NODE {
+                        let effective = self.held_effective[slot];
+                        add_destination(
+                            &mut destinations,
+                            node,
+                            if member && (1..16).contains(&effective) {
+                                effective
+                            } else {
+                                channel
+                            },
+                        );
+                    }
+                }
+                if destinations.is_empty() {
+                    return (routed(None, false), false);
+                }
+                let primary = self
+                    .target(channel)
+                    .map(|(node, _)| node)
+                    .unwrap_or(destinations[0].0);
+                let mut all_delivered = true;
+                let mut any_delivered = false;
+                let mut delivered_effective = None;
+                for (node, effective) in destinations {
                     let mut delivered = true;
-                    for message in MEMBER_CC121_RESTS {
+                    let rests: &[LiveMidiMessage] = if member {
+                        &MEMBER_CC121_RESTS
+                    } else {
+                        &MASTER_CC121_RESTS
+                    };
+                    for &message in rests {
                         delivered &= send(node, effective, message);
                     }
                     delivered &= send(node, effective, LiveMidiMessage::ControlChange(121, 0));
                     if delivered {
-                        self.set_member_state(node, channel, MemberExpressionState::default());
+                        any_delivered = true;
+                        delivered_effective.get_or_insert(effective);
+                        if member {
+                            self.set_member_state(
+                                node,
+                                channel,
+                                MemberExpressionState::default(),
+                            );
+                            self.shared.record_control_route(
+                                &self.port, time_ns, channel, 1, 121, effective,
+                            );
+                        }
                         self.clear_reset_obligations(node, channel);
-                        self.shared.record_control_route(
-                            &self.port, time_ns, channel, 1, 121, effective,
-                        );
                     } else {
-                        self.rollback_binding_if_idle(node, channel, new_binding);
-                    }
-                    return (routed(Some(node), delivered), false);
-                }
-                let mut delivered = true;
-                for message in MASTER_CC121_RESTS {
-                    delivered &= send(node, channel, message);
-                }
-                delivered &= send(node, channel, LiveMidiMessage::ControlChange(121, 0));
-                if delivered {
-                    let index = usize::from(channel & 15);
-                    if self.sustain[index] == node {
-                        self.sustain[index] = NO_MIDI_NODE;
-                        self.sustain_effective[index] = 0;
+                        all_delivered = false;
+                        if current_new_binding == Some((node, true)) {
+                            self.rollback_binding_if_idle(node, channel, true);
+                        }
                     }
                 }
-                (routed(Some(node), delivered), false)
+                if member {
+                    self.last_effective = primary_effective.or(delivered_effective);
+                }
+                let delivered = any_delivered && all_delivered;
+                (routed(Some(primary), delivered), false)
             }
             MidiInputEvent::ControlChange {
                 channel,
@@ -1301,6 +1498,7 @@ impl LiveMidiRouter {
                         return (routed(None, false), true);
                     };
                     if delivered {
+                        self.last_effective = Some(effective);
                         self.shared.record_control_route(
                             &self.port,
                             time_ns,
@@ -1411,6 +1609,10 @@ impl Studio {
         let selected = selected_track_id.and_then(|id| Self::track_midi_node(id).ok());
         if self.midi_routed_node != selected {
             self.midi_routed_node = selected;
+            let route_lock = Arc::clone(&self.midi_live.route_lock);
+            let _route = route_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             self.reset_live_midi_expression();
         }
         // Default table: the selected MIDI track on every channel. Real ports
@@ -1553,29 +1755,6 @@ impl Studio {
         }
     }
 
-    fn reset_live_midi_expression_from_port(&mut self, node: u32, port: &Arc<str>, channel: u8) {
-        if channel >= 16 {
-            return;
-        }
-        self.midi_mpe_snapshots
-            .remove(&(node, Arc::clone(port), channel));
-        if let Ok(mut states) = self.midi_live.member_expression.lock() {
-            states.remove(&(node, Arc::clone(port), channel));
-        }
-        if self
-            .midi_mpe_route
-            .as_ref()
-            .is_some_and(|(owner, owner_port)| {
-                *owner == node && owner_port.as_ref() == port.as_ref()
-            })
-        {
-            let index = usize::from(channel);
-            self.midi_mpe_pitch[index] = 8192;
-            self.midi_mpe_pressure[index] = 0;
-            self.midi_mpe_timbre[index] = 64;
-        }
-    }
-
     fn reset_live_midi_expression_port_channel(&mut self, port: &Arc<str>, channel: u8) {
         if channel >= 16 {
             return;
@@ -1584,8 +1763,6 @@ impl Studio {
             .retain(|(_, stored_port, stored_channel), _| {
                 stored_port.as_ref() != port.as_ref() || *stored_channel != channel
             });
-        self.midi_live
-            .clear_member_expression_port_channel(port, channel);
         let index = usize::from(channel);
         self.midi_mpe_pitch[index] = 8192;
         self.midi_mpe_pressure[index] = 0;
@@ -1651,18 +1828,70 @@ impl Studio {
     }
 
     fn midi_release_held_notes(&mut self) {
+        self.midi_release_held_internal(Vec::new(), false);
+    }
+
+    fn midi_release_overflow(&mut self) {
+        self.midi_release_held_internal(Vec::new(), true);
+    }
+
+    fn midi_release_held_internal(&mut self, extra_nodes: Vec<u32>, drain_receivers: bool) {
+        let mut panic_nodes = extra_nodes;
         {
             let route_lock = Arc::clone(&self.midi_live.route_lock);
             let _route = route_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if drain_receivers {
+                // Old-generation notices are discarded while callbacks are
+                // blocked on the route lock; new callbacks can only enqueue
+                // after the reset generation advances below.
+                for (_, receiver) in &self.midi_receivers {
+                    while receiver.try_recv().is_ok() {}
+                }
+                for receiver in self.clock_receivers.values() {
+                    while receiver.try_recv().is_ok() {}
+                }
+            }
+            panic_nodes.extend(self.midi_pending_panics.iter().copied());
+            panic_nodes.extend(self.midi_held.values().copied());
+            panic_nodes.extend(self.midi_sustain_node.values().copied());
+            if let Ok(book) = self.midi_live.member_channels.lock() {
+                panic_nodes.extend(book.entries.iter().map(|entry| entry.node));
+            }
+            if let Ok(mut active) = self.midi_live.active_destinations.lock() {
+                panic_nodes.extend(active.drain());
+            }
+            if drain_receivers {
+                for track in &self.project.tracks {
+                    if track.kind == TrackKind::Midi
+                        && let Ok(node) = Self::track_midi_node(track.id)
+                    {
+                        panic_nodes.push(node);
+                    }
+                }
+            }
+            panic_nodes.sort_unstable();
+            panic_nodes.dedup();
             self.reset_live_midi_expression();
             self.midi_live.reset.fetch_add(1, Ordering::Release);
             self.midi_live.clear_note_routes(None);
-            self.midi_pending_panics
-                .extend(self.midi_held.drain().map(|(_, node)| node));
-            self.midi_pending_panics
-                .extend(self.midi_sustain_node.drain().map(|(_, node)| node));
+            self.midi_pending_panics.clear();
+            self.midi_held.clear();
+            self.midi_sustain_node.clear();
+            // Queue the authoritative panics before releasing the route lock
+            // so waiting callbacks cannot deliver new notes ahead of them.
+            if let Some(driver) = self.driver.as_mut() {
+                for node in panic_nodes {
+                    if driver
+                        .controller()
+                        .immediate(EngineCommand::AllNotesOff { node })
+                        .is_err()
+                    {
+                        self.midi_pending_panics.insert(node);
+                    }
+                }
+            }
         }
         self.computer_keyboard_release_all();
         let rack = std::mem::take(&mut self.keyboard_held);
@@ -1688,8 +1917,14 @@ impl Studio {
         self.midi_receivers.retain(|(name, _)| name != port);
         self.midi_port_targets.remove(port);
         self.midi_port_track_flags.remove(port);
-        self.midi_live.clear_note_routes(Some(port));
-        self.midi_live.clear_member_expression_port(port);
+        {
+            let route_lock = Arc::clone(&self.midi_live.route_lock);
+            let _route = route_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.midi_live.clear_note_routes(Some(port));
+            self.midi_live.clear_member_expression_port(port);
+        }
         self.finish_midi_take();
         self.midi_release_held_notes();
         if !self.playing && self.midi_connections.is_empty() {
@@ -1746,7 +1981,7 @@ impl Studio {
                     return;
                 }
                 if let Some(message) = decode_midi_message(bytes)
-                    && sender.try_send(router.route(message, time_ns)).is_err() {
+                    && !router.route_and_queue(message, time_ns, &sender) {
                         overflow.store(true, Ordering::Release);
                     }
             }, ()).map_err(|e| format!("connect midi: {e}"))
@@ -2010,6 +2245,13 @@ impl Studio {
         self.midi_sync_connections();
         self.sync_live_midi();
         self.midi_retry_panics();
+        if self.midi_overflow.swap(false, Ordering::AcqRel) {
+            self.finish_midi_take();
+            self.reset_incoming_clock();
+            self.midi_release_overflow();
+            self.error = Some("midi input overflow. active notes were released.".into());
+            return;
+        }
         let mut events = Vec::new();
         for (port, receiver) in &self.midi_receivers {
             for _ in 0..256 {
@@ -2022,21 +2264,6 @@ impl Studio {
                     }
                 }
             }
-        }
-        if self.midi_overflow.swap(false, Ordering::AcqRel) {
-            for (_, receiver) in &self.midi_receivers {
-                for _ in 0..1024 {
-                    if receiver.try_recv().is_err() {
-                        break;
-                    }
-                }
-            }
-            for receiver in self.clock_receivers.values() { for _ in receiver.try_iter().take(256) {} }
-            self.reset_incoming_clock();
-            self.finish_midi_take();
-            self.midi_release_held_notes();
-            self.error = Some("midi input overflow. active notes were released.".into());
-            return;
         }
         self.poll_incoming_clock();
         self.follow_incoming_tempo();
@@ -2590,22 +2817,31 @@ impl Studio {
             Some(RoutedMemberOutcome::Channel(channel)) => Some(channel),
             _ => None,
         };
-        let routed_control = match routed.event {
+        let routed_controls: Vec<u8> = match routed.event {
             MidiInputEvent::Sustain { channel, .. } => self
                 .midi_live
-                .take_control_route(&routed.port, routed.time_ns, channel, 0, 64),
+                .take_control_route(&routed.port, routed.time_ns, channel, 0, 64)
+                .into_iter()
+                .collect(),
+            MidiInputEvent::AllNotesOff { channel } => self.midi_live.take_control_routes(
+                &routed.port,
+                routed.time_ns,
+                channel,
+                2,
+                0,
+            ),
             MidiInputEvent::ControlChange {
                 channel,
                 controller,
                 ..
-            } => self.midi_live.take_control_route(
+            } => self.midi_live.take_control_routes(
                 &routed.port,
                 routed.time_ns,
                 channel,
                 1,
                 controller,
             ),
-            _ => None,
+            _ => Vec::new(),
         };
         let session_take = self.session_record_target.is_some();
         if routed.delivered
@@ -2787,10 +3023,19 @@ impl Studio {
             MidiInputEvent::AllNotesOff { channel } => {
                 if channel > 0 {
                     self.reset_live_midi_expression_port_channel(&routed.port, channel);
-                    if let Some(take) = self.midi_take.as_mut()
-                        && let Some(frame) = frame
-                    {
+                }
+                if let Some(take) = self.midi_take.as_mut()
+                    && let Some(frame) = frame
+                {
+                    if channel > 0 {
                         take.reset_member_expression_from_port(channel, frame, &routed.port);
+                    }
+                    if routed_controls.is_empty() {
+                        take.reset_controller_lanes(frame, channel, None);
+                    } else {
+                        for effective in &routed_controls {
+                            take.reset_controller_lanes(frame, channel, Some(*effective));
+                        }
                     }
                 }
                 if let Some(take) = self.midi_take.as_mut()
@@ -2836,7 +3081,7 @@ impl Studio {
                 {
                     if take.mpe_enabled && channel > 0 {
                         take.member_controller(
-                            routed_control.unwrap_or(channel),
+                            routed_controls.first().copied().unwrap_or(channel),
                             ControllerTarget::Cc(64),
                             u16::from(value),
                             frame,
@@ -2920,15 +3165,25 @@ impl Studio {
             } => {
                 if routed.delivered {
                     if controller == 121 {
-                        if let Some(node) = routed.node {
-                            self.reset_live_midi_expression_from_port(node, &routed.port, channel);
-                        }
+                        self.reset_live_midi_expression_port_channel(&routed.port, channel);
                         if let Some(take) = self.midi_take.as_mut()
                             && let Some(frame) = frame
                         {
                             take.reset_member_expression_from_port(channel, frame, &routed.port);
-                            take.reset_controller_lanes(frame, channel, routed_control);
+                            if routed_controls.is_empty() {
+                                take.reset_controller_lanes(frame, channel, None);
+                            } else {
+                                for effective in &routed_controls {
+                                    take.reset_controller_lanes(
+                                        frame,
+                                        channel,
+                                        Some(*effective),
+                                    );
+                                }
+                            }
                         }
+                        self.midi_sustain_node
+                            .remove(&(Arc::clone(&routed.port), channel));
                     } else {
                         if controller == 74
                             && let Some(node) = routed.node
@@ -2956,7 +3211,7 @@ impl Studio {
                                 );
                             } else if take.mpe_enabled && channel > 0 {
                                 take.member_controller(
-                                    routed_control.unwrap_or(channel),
+                                    routed_controls.first().copied().unwrap_or(channel),
                                     ControllerTarget::Cc(controller),
                                     u16::from(value),
                                     frame,
@@ -4330,6 +4585,7 @@ mod midi_input_tests {
             message,
             position: CapturePosition::Stopped,
             port: Arc::from("Port A"),
+            effective_channel: None,
         };
         assert!(retrospective.capture_message(
             captured(0, LiveMidiMessage::NoteOn(60, 90)),
@@ -7341,6 +7597,510 @@ mod live_midi_router_tests {
         studio.midi_release_held_notes();
         assert!(studio.midi_sustain_node.is_empty());
         studio.drop_all_drivers();
+    }
+
+    #[test]
+    fn inverted_timestamps_preserve_engine_order_across_owner_reassignment() {
+        for panic in [false, true] {
+            let mut fixture = member_router_fixture();
+            let base = live_clock_ns();
+            let routed = fixture.port_a.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 90,
+                },
+                base,
+            );
+            assert!(routed.delivered);
+            let a_time = base + 200_000;
+            let b_time = base + 100_000;
+            let a_routed = fixture.port_a.route(
+                if panic {
+                    MidiInputEvent::AllNotesOff { channel: 1 }
+                } else {
+                    MidiInputEvent::NoteOff {
+                        channel: 1,
+                        note: 60,
+                    }
+                },
+                a_time,
+            );
+            assert!(a_routed.delivered, "A release/panic failed: {a_routed:?}");
+            // B stamped earlier but only acquires the released channel after
+            // A's later-stamped release/panic transaction completed.
+            let b_routed = fixture.port_b.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 100,
+                },
+                b_time,
+            );
+            assert!(b_routed.delivered, "B note failed: {b_routed:?}");
+            assert!(
+                matches!(
+                    fixture.port_b.shared.take_note_route(
+                        &Arc::from("Port B"),
+                        b_time,
+                        1,
+                        60
+                    ),
+                    Some(RoutedMemberOutcome::Channel(1))
+                ),
+                "B should reclaim channel 1 (panic={panic})"
+            );
+            process_engine(&mut fixture.engine, base + 10_000_000);
+            let log = fixture.messages.lock().unwrap().clone();
+            let a_done = log
+                .iter()
+                .position(|&(channel, command, data1, data2)| {
+                    channel == 1
+                        && if panic {
+                            command == 0xB0 && data1 == 120 && data2 == 0
+                        } else {
+                            command == 0x80 && data1 == 60
+                        }
+                })
+                .unwrap_or_else(|| panic!("A release/panic missing (panic={panic}): {log:?}"));
+            let b_note = log
+                .iter()
+                .position(|&(channel, command, data1, data2)| {
+                    channel == 1 && command == 0x90 && data1 == 60 && data2 == 100
+                })
+                .unwrap_or_else(|| panic!("B note missing (panic={panic}): {log:?}"));
+            let restore_bend = log
+                .iter()
+                .enumerate()
+                .skip(a_done + 1)
+                .find(|&(_, &(channel, command, data1, data2))| {
+                    channel == 1
+                        && command == 0xE0
+                        && (u16::from(data1) | (u16::from(data2) << 7)) == 8192
+                })
+                .map(|(index, _)| index)
+                .unwrap_or_else(|| panic!("B restoration bend missing (panic={panic}): {log:?}"));
+            assert!(
+                a_done < restore_bend && restore_bend < b_note,
+                "inverted timestamp reordered ownership transaction (panic={panic}): {log:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflow_and_disconnect_panic_unmirrored_delivered_destinations_and_drain_stale_notices() {
+        #[derive(Debug, Default)]
+        struct PanicRecorder {
+            panics: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl daw_engine::instruments::Instrument for PanicRecorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {
+                self.panics.fetch_add(1, Ordering::SeqCst);
+            }
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, _: u8, _: u8, _: u8, _: u8) {}
+        }
+        for overflow in [true, false] {
+            let panics = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.backend = Backend::Alsa;
+            studio.project = Project::new("Unsaved destination", Tempo::default());
+            studio.view = View::Arrangement;
+            studio.playing = true;
+            // No project MIDI track: the destination exists only in the live
+            // router's authoritative ownership/ledger.
+            let node = 77;
+            let mut builder = GraphBuilder::new(48_000);
+            let mut spec = NodeSpec::midi(node);
+            spec.source = Source::SoundFont {
+                instrument: Box::new(PanicRecorder {
+                    panics: Arc::clone(&panics),
+                }),
+            };
+            builder.add_node(spec).add_node(NodeSpec::master(9));
+            builder.route(node, 9, 1.0);
+            let config = DriverConfig {
+                backend_preference: Backend::Alsa,
+                promote_realtime: false,
+                ..DriverConfig::default()
+            };
+            let driver = AudioDriver::start(builder.build().unwrap(), &config)
+                .expect("private ALSA null playback driver");
+            studio.driver = Some(driver);
+            studio.sync_live_midi();
+            let mut router = LiveMidiRouter::with_port(
+                studio.midi_live.clone(),
+                "Port A".into(),
+                table(&[(0, node, 1)]),
+                Arc::new(AtomicBool::new(true)),
+            );
+            let routed = router.route(
+                MidiInputEvent::NoteOn {
+                    channel: 0,
+                    note: 60,
+                    velocity: 90,
+                },
+                live_clock_ns(),
+            );
+            assert!(routed.delivered);
+            assert!(studio.midi_held.is_empty(), "notice intentionally unmirrored");
+            let (stale_tx, stale_rx) = std::sync::mpsc::sync_channel::<RoutedMidi>(2048);
+            for index in 0..1500 {
+                stale_tx
+                    .send(RoutedMidi {
+                        port: Arc::from("Virtual"),
+                        event: MidiInputEvent::NoteOn {
+                            channel: 0,
+                            note: (index % 120) as u8,
+                            velocity: 100,
+                        },
+                        time_ns: index as u64,
+                        node: Some(node),
+                        delivered: true,
+                    })
+                    .unwrap();
+            }
+            studio.midi_receivers.push(("Virtual".into(), stale_rx));
+            if overflow {
+                studio.midi_overflow.store(true, Ordering::Release);
+                studio.poll_midi_events();
+                let receiver = &studio.midi_receivers[0].1;
+                assert!(
+                    receiver.try_recv().is_err(),
+                    "overflow recovery must drain every old-generation notice"
+                );
+            } else {
+                studio.midi_disconnect_port("Virtual", true);
+            }
+            assert!(studio.midi_held.is_empty());
+            assert_eq!(studio.midi_sustain_node.len(), 0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while panics.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                panics.load(Ordering::SeqCst) > 0,
+                "unmirrored delivered note was not panicked (overflow={overflow})"
+            );
+            studio.drop_all_drivers();
+        }
+    }
+
+    #[test]
+    fn batched_live_resets_do_not_erase_newer_router_expression_on_reassignment() {
+        for panic in [false, true] {
+            let mut fixture = member_router_fixture();
+            let mut time = live_clock_ns();
+            fixture.studio.playhead_frame = 0;
+            let mut take = MidiTake::new(1, 0, 48_000, fixture.studio.project.tempo_map.clone());
+            take.mpe_enabled = true;
+            fixture.studio.midi_take = Some(take);
+            let mut routed = fixture.port_a.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 90,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            fixture.studio.apply_routed_midi(routed);
+            routed = fixture.port_a.route(
+                MidiInputEvent::PitchBend {
+                    channel: 1,
+                    value: 10_000,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            fixture.studio.apply_routed_midi(routed);
+            routed = fixture.port_a.route(
+                MidiInputEvent::NoteOff {
+                    channel: 1,
+                    note: 60,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            fixture.studio.apply_routed_midi(routed);
+            let reset_routed = fixture.port_a.route(
+                if panic {
+                    MidiInputEvent::AllNotesOff { channel: 1 }
+                } else {
+                    MidiInputEvent::ControlChange {
+                        channel: 1,
+                        controller: 121,
+                        value: 0,
+                    }
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(reset_routed.delivered);
+            let bend_routed = fixture.port_a.route(
+                MidiInputEvent::PitchBend {
+                    channel: 1,
+                    value: 13_000,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(bend_routed.delivered);
+            // Process both historical notices in one UI poll.
+            fixture.studio.playhead_frame = 12_000;
+            fixture.studio.apply_routed_midi(reset_routed);
+            fixture.studio.apply_routed_midi(bend_routed);
+            assert_eq!(
+                fixture
+                    .studio
+                    .midi_live
+                    .member_expression
+                    .lock()
+                    .unwrap()
+                    .get(&(fixture._node, Arc::from("Port A"), 1))
+                    .map(|state| state.pitch),
+                Some(13_000),
+                "delayed reset erased the newer router expression (panic={panic})"
+            );
+            assert_eq!(
+                fixture
+                    .studio
+                    .midi_mpe_snapshots
+                    .get(&(fixture._node, Arc::from("Port A"), 1))
+                    .map(|state| state.0),
+                Some(13_000)
+            );
+            fixture.studio.playhead_frame = 24_000;
+            let b_routed = fixture.port_b.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 64,
+                    velocity: 100,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(b_routed.delivered);
+            fixture.studio.apply_routed_midi(b_routed);
+            fixture.studio.playhead_frame = 36_000;
+            let a_again = fixture.port_a.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 65,
+                    velocity: 100,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(a_again.delivered);
+            fixture.studio.apply_routed_midi(a_again);
+            process_engine(&mut fixture.engine, time + 10_000_000);
+            let log = fixture.messages.lock().unwrap().clone();
+            let restore = log
+                .iter()
+                .position(|&(channel, command, data1, data2)| {
+                    channel == 2
+                        && command == 0xE0
+                        && (u16::from(data1) | (u16::from(data2) << 7)) == 13_000
+                })
+                .unwrap_or_else(|| panic!("channel-2 restore lost 13000: {log:?}"));
+            let note = log
+                .iter()
+                .position(|&(channel, command, data1, data2)| {
+                    channel == 2 && command == 0x90 && data1 == 65 && data2 == 100
+                })
+                .unwrap_or_else(|| panic!("channel-2 note missing: {log:?}"));
+            assert!(restore < note, "restore must precede reallocated note: {log:?}");
+            let off_a = fixture.port_a.route(
+                MidiInputEvent::NoteOff {
+                    channel: 1,
+                    note: 65,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(off_a.delivered);
+            fixture.studio.apply_routed_midi(off_a);
+            let off_b = fixture.port_b.route(
+                MidiInputEvent::NoteOff {
+                    channel: 1,
+                    note: 64,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(off_b.delivered);
+            fixture.studio.apply_routed_midi(off_b);
+            let (_, clip, _) = fixture.studio.midi_take.take().unwrap().finish(48_000);
+            let recorded = clip
+                .notes
+                .iter()
+                .find(|note| note.pitch == 65)
+                .expect("recorded A re-entry");
+            let expression = recorded.expression.as_ref().expect("A expression");
+            assert_eq!(expression.channel, Some(2));
+            assert_eq!(
+                expression.pitch.first().map(|point| point.value),
+                Some(13_000),
+                "recorded A re-entry must start from the batched live gesture"
+            );
+        }
+    }
+
+    #[test]
+    fn cc121_follows_saved_member_pedal_destination_after_reroute() {
+        for available in [true, false] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Reroute", Tempo::default());
+            studio
+                .project
+                .tracks
+                .push(Track::new(1, "A", TrackKind::Midi));
+            studio
+                .project
+                .tracks
+                .push(Track::new(2, "B", TrackKind::Midi));
+            studio.selected_track = Some(1);
+            studio.midi_mpe_recording = true;
+            studio.next_id = 10;
+            studio.view = View::Arrangement;
+            let node1 = Studio::track_midi_node(1).unwrap();
+            let node2 = Studio::track_midi_node(2).unwrap();
+            let log1: MidiLog = Arc::new(Mutex::new(Vec::new()));
+            let log2: MidiLog = Arc::new(Mutex::new(Vec::new()));
+            let mut builder = GraphBuilder::new(48_000);
+            let mut spec1 = NodeSpec::midi(node1);
+            spec1.source = Source::SoundFont {
+                instrument: Box::new(MidiRecorder {
+                    messages: Arc::clone(&log1),
+                }),
+            };
+            let mut spec2 = NodeSpec::midi(node2);
+            spec2.source = Source::SoundFont {
+                instrument: Box::new(MidiRecorder {
+                    messages: Arc::clone(&log2),
+                }),
+            };
+            builder.add_node(spec1).add_node(spec2).add_node(NodeSpec::master(9));
+            builder.route(node1, 9, 1.0).route(node2, 9, 1.0);
+            let (controller, mut engine) = daw_engine::create_engine(builder.build().unwrap());
+            studio.sync_live_midi();
+            let shared = studio.midi_live.clone();
+            *shared.sender.lock().unwrap() = Some(controller.live_midi_sender());
+            let table_a = table(&[(1, node1, 1)]);
+            let table_b = table(&[(1, node1, 1)]);
+            let mut port_a = LiveMidiRouter::with_port(
+                shared.clone(),
+                "Port A".into(),
+                Arc::clone(&table_a),
+                Arc::new(AtomicBool::new(true)),
+            );
+            let mut port_b = LiveMidiRouter::with_port(
+                shared.clone(),
+                "Port B".into(),
+                table_b,
+                Arc::new(AtomicBool::new(true)),
+            );
+            let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+            take.mpe_enabled = true;
+            studio.midi_take = Some(take);
+            let mut time = live_clock_ns();
+            studio.playhead_frame = 0;
+            let mut routed = port_a.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 90,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            studio.apply_routed_midi(routed);
+            routed = port_a.route(
+                MidiInputEvent::Sustain {
+                    channel: 1,
+                    value: 127,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            studio.apply_routed_midi(routed);
+            assert!(studio.midi_sustain_node.contains_key(&(Arc::from("Port A"), 1)));
+            routed = port_a.route(
+                MidiInputEvent::NoteOff {
+                    channel: 1,
+                    note: 60,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered);
+            studio.apply_routed_midi(routed);
+            table_a.lock().unwrap()[1] = if available {
+                (node2, 2)
+            } else {
+                (NO_MIDI_NODE, 0)
+            };
+            studio.playhead_frame = 12_000;
+            routed = port_a.route(
+                MidiInputEvent::ControlChange {
+                    channel: 1,
+                    controller: 121,
+                    value: 0,
+                },
+                advance_router_time(&mut time),
+            );
+            assert!(routed.delivered, "CC121 must reset the saved pedal node");
+            studio.apply_routed_midi(routed);
+            assert!(
+                !studio.midi_sustain_node.contains_key(&(Arc::from("Port A"), 1)),
+                "UI pedal mirror must clear after CC121 (available={available})"
+            );
+            let (_, clip, _) = studio.midi_take.take().unwrap().finish(24_000);
+            let sustain = clip
+                .controllers
+                .iter()
+                .find(|lane| lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1))
+                .expect("recorded member sustain lane");
+            assert_eq!(
+                ControllerTarget::Cc(64).to_raw(sustain.points.last().unwrap().value),
+                0,
+                "CC121 take reset must reach the saved member sustain lane"
+            );
+            let b_time = advance_router_time(&mut time);
+            let b_routed = port_b.route(
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 64,
+                    velocity: 100,
+                },
+                b_time,
+            );
+            assert!(b_routed.delivered);
+            assert!(matches!(
+                shared.take_note_route(&Arc::from("Port B"), b_time, 1, 64),
+                Some(RoutedMemberOutcome::Channel(1))
+            ), "saved node channel 1 must be reclaimed (available={available})");
+            process_engine(&mut engine, time + 10_000_000);
+            let log1 = log1.lock().unwrap().clone();
+            let log2 = log2.lock().unwrap().clone();
+            assert!(
+                log1.contains(&(1, 0xB0, 64, 0))
+                    && log1.contains(&(1, 0xB0, 121, 0)),
+                "saved pedal destination did not receive CC121 rests: {log1:?}"
+            );
+            assert!(log1.contains(&(1, 0x90, 64, 100)));
+            if available {
+                assert!(
+                    log2.contains(&(1, 0xB0, 121, 0)),
+                    "current rerouted destination did not receive CC121: {log2:?}"
+                );
+            } else {
+                assert!(
+                    log2.is_empty(),
+                    "unavailable target should not receive resets: {log2:?}"
+                );
+            }
+        }
     }
 }
 
