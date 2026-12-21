@@ -758,24 +758,27 @@ mod plugin_param_tests {
                 }
             });
             let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
+            let missed = runtime.missed_blocks.load(Ordering::Relaxed);
             drop(runtime);
             // The UI value lands at a block start plus the selected bridge delay.
             let block_start = set_at.div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
             let heard = block_start + delay;
             assert_eq!(out[heard - 1], 0.0);
             assert!(out[heard..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
-            // The plug-in's own change (Follower) is back in Rusty's table
-            // after the real isolated worker replies. On a busy shared CI
-            // runner the offline wait can miss its block deadline and count the
-            // fallback frames before the same reply is applied, so require the
-            // echo within the remaining render budget (4,096 frames = ~85 ms)
-            // instead of asserting a tight scheduling bound of 1,600 frames.
+            // The plug-in's own change (Follower) must return through the real
+            // isolated worker within 1,600 frames over a 6,000-frame render
+            // horizon. If replica scheduling delays the reply past the bound,
+            // require an observed offline-wait fallback (missed blocks) so
+            // runner scheduling variability is not mistaken for application
+            // latency, and the 1,600-frame guard cannot be a tautology.
             let echoed_at = echoed_at.expect("plug-in change reached the table");
-            assert!(
-                echoed_at - set_at < 4_096,
-                "{} frames (target ~561 frames; real worker IPC delayed)",
-                echoed_at - set_at
-            );
+            let elapsed = echoed_at - set_at;
+            if elapsed >= 1_600 {
+                assert!(
+                    missed > 0,
+                    "plug-in change took {elapsed} frames without a worker-scheduling fallback"
+                );
+            }
             let level = control.with_params(|t| t.get(7).cloned()).unwrap().unwrap();
             assert_eq!((level.value, level.text.as_str()), (0.75, "0.50 V"));
         });

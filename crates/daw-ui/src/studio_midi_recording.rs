@@ -148,6 +148,22 @@ impl MidiTake {
     /// same value are dropped; switches (sustain) hold as steps, continuous
     /// controllers ramp between the recorded points.
     fn controller(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        self.controller_internal(target, raw, frame, false);
+    }
+
+    /// Synthetic ownership restoration is instantaneous: hold the previous
+    /// value at its existing breakpoint until the transition tick, then step.
+    fn controller_discontinuous(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        self.controller_internal(target, raw, frame, true);
+    }
+
+    fn controller_internal(
+        &mut self,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+        discontinuous: bool,
+    ) {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         if let ControllerTarget::Cc(cc) = target
             && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
@@ -162,11 +178,25 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if Self::controller_duplicate(lane, tick, value) {
+        if !discontinuous && Self::controller_duplicate(lane, tick, value) {
             return;
         }
-        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        if discontinuous {
+            Self::hold_before_discontinuity(lane, tick);
+        }
+        let step = discontinuous || target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
         lane.set_point(tick, value, step);
+    }
+
+    fn hold_before_discontinuity(lane: &mut ControllerLane, tick: i64) {
+        if let Some(previous) = lane
+            .points
+            .iter_mut()
+            .rev()
+            .find(|point| point.time.ticks() < tick)
+        {
+            previous.step = true;
+        }
     }
 
     /// True when inserting `value` at `tick` changes no sample. A delayed
@@ -190,7 +220,17 @@ impl MidiTake {
         raw: u16,
         frame: u64,
     ) {
-        self.member_controller_with(channel, target, raw, frame, false);
+        self.member_controller_with(channel, target, raw, frame, false, false);
+    }
+
+    fn member_controller_restore(
+        &mut self,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        self.member_controller_with(channel, target, raw, frame, false, true);
     }
 
     /// `preserve_ownership_tail` keeps post-key-release expression as a
@@ -204,9 +244,14 @@ impl MidiTake {
         raw: u16,
         frame: u64,
         preserve_ownership_tail: bool,
+        discontinuous: bool,
     ) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
-            self.controller(target, raw, frame);
+            if discontinuous {
+                self.controller_discontinuous(target, raw, frame);
+            } else {
+                self.controller(target, raw, frame);
+            }
             return;
         }
         if self.timing.is_some_and(|plan| {
@@ -231,10 +276,17 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if !preserve_ownership_tail && Self::controller_duplicate(lane, tick, value) {
+        if !preserve_ownership_tail
+            && !discontinuous
+            && Self::controller_duplicate(lane, tick, value)
+        {
             return;
         }
-        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        if discontinuous {
+            Self::hold_before_discontinuity(lane, tick);
+        }
+        let step = discontinuous
+            || target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
         lane.set_point(tick, value, step);
     }
 
@@ -726,7 +778,7 @@ impl MidiTake {
             1 => ControllerTarget::ChannelPressure,
             _ => ControllerTarget::Cc(74),
         };
-        self.member_controller_with(effective, target, value, frame, true);
+        self.member_controller_with(effective, target, value, frame, true, false);
     }
 
     fn note_off_key(&mut self, key: &NoteKey, frame: u64) {
@@ -1464,6 +1516,7 @@ mod midi_recording_late_event_tests {
             port: Arc::clone(&port),
             effective_channel: effective,
             sequence: 0,
+            restore: false,
         };
         assert!(replay.capture_message(
             captured(frame_at(&studio, 0), LiveMidiMessage::NoteOn(60, 90), Some(1)),

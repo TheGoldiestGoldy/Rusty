@@ -488,6 +488,18 @@ impl Studio {
         }
     }
 
+    /// Register an ordinary hardware release/pedal/CC121 send failure for
+    /// emergency retry on the original output.
+    fn midi_schedule_output_panic(&mut self, port: &str) {
+        let stable = daw_core::midi_map::stable_midi_port_name(port);
+        if stable.is_empty() {
+            return;
+        }
+        self.midi_pending_output_panics.insert(stable.to_owned());
+        self.midi_output_panic_retry_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(50));
+    }
+
     fn midi_retry_output_panics(&mut self) {
         if self.midi_pending_output_panics.is_empty() {
             self.midi_output_panic_retry_at = None;

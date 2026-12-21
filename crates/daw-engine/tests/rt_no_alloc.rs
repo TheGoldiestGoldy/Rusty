@@ -3670,6 +3670,7 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
                 port: Arc::from("Test"),
                 effective_channel: None,
                 sequence: 0,
+                restore: false,
             },
             Arc::clone(&targets),
         );

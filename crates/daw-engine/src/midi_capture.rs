@@ -35,6 +35,9 @@ pub struct CapturedMidi {
     pub effective_channel: Option<u8>,
     /// Authoritative route-lock transaction sequence across input ports.
     pub sequence: u64,
+    /// True for synthetic destination-ownership restoration messages, whose
+    /// recorded transitions are instantaneous preserves of the prior value.
+    pub restore: bool,
 }
 
 impl CapturedMidi {
@@ -93,32 +96,153 @@ impl MidiCaptureHistory {
 
     pub fn for_node(&self, node: u32, now_ns: u64) -> Vec<CapturedMidi> {
         let oldest = now_ns.saturating_sub(WINDOW_NS);
-        let mut owned: Vec<(Arc<str>, u8)> = Vec::new();
-        self.events
-            .iter()
-            .filter_map(|(event, targets)| {
-                if !(oldest..=now_ns).contains(&event.time_ns) {
-                    return None;
-                }
-                let target = targets.iter().find(|(target, _)| *target == node).copied();
-                let ownership = (Arc::clone(&event.port), event.channel);
-                if target.is_none() {
-                    // A release may have been routed after selection changed;
-                    // close only destinations whose port/channel this node
-                    // already owns. Independent ports cannot pollute it.
-                    if !event.is_release() || !owned.contains(&ownership) {
-                        return None;
+        #[derive(Clone)]
+        struct OutstandingNote {
+            port: Arc<str>,
+            channel: u8,
+            note: u8,
+            effective: Option<u8>,
+        }
+        #[derive(Clone)]
+        struct OutstandingSustain {
+            port: Arc<str>,
+            channel: u8,
+            effective: Option<u8>,
+        }
+        let mut notes: Vec<OutstandingNote> = Vec::new();
+        let mut sustains: Vec<OutstandingSustain> = Vec::new();
+        let mut out = Vec::new();
+        for (event, targets) in &self.events {
+            if !(oldest..=now_ns).contains(&event.time_ns) {
+                continue;
+            }
+            let target = targets.iter().find(|(target, _)| *target == node).copied();
+            let targeted = target.is_some();
+            let targeted_effective = target.and_then(|(_, effective)| effective);
+            let port = &event.port;
+            let channel = event.channel;
+            let effective = targeted_effective.or(event.effective_channel);
+            let same_port_channel = |stored: &Arc<str>, stored_channel: u8| {
+                stored.as_ref() == port.as_ref() && stored_channel == channel
+            };
+            let selected_effective = match event.message {
+                LiveMidiMessage::NoteOn(note, _) => {
+                    if !targeted {
+                        continue;
                     }
-                    return Some(event.clone());
+                    notes.retain(|item| {
+                        !(item.port.as_ref() == port.as_ref()
+                            && item.channel == channel
+                            && item.note == note)
+                    });
+                    notes.push(OutstandingNote {
+                        port: Arc::clone(port),
+                        channel,
+                        note,
+                        effective,
+                    });
+                    effective
                 }
-                if !owned.contains(&ownership) {
-                    owned.push(ownership);
+                LiveMidiMessage::NoteOff(note) => {
+                    let stored = notes
+                        .iter()
+                        .position(|item| {
+                            item.port.as_ref() == port.as_ref()
+                                && item.channel == channel
+                                && item.note == note
+                        })
+                        .map(|index| notes.remove(index).effective);
+                    if targeted {
+                        stored.unwrap_or(effective)
+                    } else if let Some(stored) = stored {
+                        stored
+                    } else {
+                        continue;
+                    }
                 }
-                let mut selected = event.clone();
-                selected.effective_channel = target.unwrap().1;
-                Some(selected)
-            })
-            .collect()
+                LiveMidiMessage::Sustain(value) if value >= 64 => {
+                    if !targeted {
+                        continue;
+                    }
+                    sustains.retain(|item| {
+                        !(item.port.as_ref() == port.as_ref() && item.channel == channel)
+                    });
+                    sustains.push(OutstandingSustain {
+                        port: Arc::clone(port),
+                        channel,
+                        effective,
+                    });
+                    effective
+                }
+                LiveMidiMessage::Sustain(_) => {
+                    let stored = sustains
+                        .iter()
+                        .position(|item| {
+                            item.port.as_ref() == port.as_ref() && item.channel == channel
+                        })
+                        .map(|index| sustains.remove(index).effective);
+                    if targeted {
+                        sustains.retain(|item| {
+                            !(item.port.as_ref() == port.as_ref() && item.channel == channel)
+                        });
+                        stored.unwrap_or(effective)
+                    } else if let Some(stored) = stored {
+                        stored
+                    } else {
+                        continue;
+                    }
+                }
+                LiveMidiMessage::ControlChange(121, _) | LiveMidiMessage::ChannelPanic => {
+                    let had_obligation = notes
+                        .iter()
+                        .any(|item| same_port_channel(&item.port, item.channel))
+                        || sustains
+                            .iter()
+                            .any(|item| same_port_channel(&item.port, item.channel));
+                    if !targeted && !had_obligation {
+                        continue;
+                    }
+                    let obligation_effective = notes
+                        .iter()
+                        .find(|item| same_port_channel(&item.port, item.channel))
+                        .map(|item| item.effective)
+                        .or_else(|| {
+                            sustains
+                                .iter()
+                                .find(|item| same_port_channel(&item.port, item.channel))
+                                .map(|item| item.effective)
+                        });
+                    let selected = obligation_effective.unwrap_or(effective);
+                    notes.retain(|item| !same_port_channel(&item.port, item.channel));
+                    sustains.retain(|item| !same_port_channel(&item.port, item.channel));
+                    selected
+                }
+                LiveMidiMessage::Panic => {
+                    let had_obligation = !notes.is_empty() || !sustains.is_empty();
+                    if !targeted && !had_obligation {
+                        continue;
+                    }
+                    let obligation_effective = notes
+                        .first()
+                        .map(|item| item.effective)
+                        .or_else(|| sustains.first().map(|item| item.effective));
+                    let selected = obligation_effective.unwrap_or(effective);
+                    notes.clear();
+                    sustains.clear();
+                    selected
+                }
+                _ => {
+                    if !targeted {
+                        continue;
+                    }
+                    effective
+                }
+            };
+            let mut selected = event.clone();
+            selected.effective_channel = selected_effective;
+            out.push(selected);
+        }
+        out
     }
 
     pub fn clear(&mut self) {
@@ -139,6 +263,7 @@ mod tests {
             port: Arc::from("Test"),
             effective_channel: None,
             sequence: 0,
+            restore: false,
         }
     }
 
@@ -183,6 +308,7 @@ mod routed_capture_tests {
             port: Arc::from("P"),
             effective_channel: None,
             sequence,
+            restore: false,
         }
     }
 
@@ -224,6 +350,49 @@ mod routed_capture_tests {
                 (1, LiveMidiMessage::NoteOn(60, 100), Some(2)),
                 (2, LiveMidiMessage::Sustain(0), Some(2)),
                 (4, LiveMidiMessage::ControlChange(11, 127), Some(2)),
+            ]
+        );
+    }
+
+    #[test]
+    fn ownership_expires_on_release_and_preserves_outstanding_effective_channel() {
+        let mut history = MidiCaptureHistory::default();
+        let p_note: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+        let mut on = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
+        on.effective_channel = Some(2);
+        history.push_routed(on, Arc::clone(&p_note));
+        let mut off = captured(20, LiveMidiMessage::NoteOff(60), 2);
+        off.effective_channel = None;
+        let p_off: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, None)]);
+        history.push_routed(off, p_off);
+        // A later pedal-up from P to another destination must not inherit
+        // A's historical port presence.
+        let q_sustain: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(3))]);
+        let mut sustain_on = captured(30, LiveMidiMessage::Sustain(127), 3);
+        sustain_on.port = Arc::from("Q");
+        sustain_on.effective_channel = Some(3);
+        history.push_routed(sustain_on, q_sustain);
+        let b_pedal: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(2, Some(3))]);
+        let mut old_p_pedal = captured(40, LiveMidiMessage::Sustain(0), 4);
+        old_p_pedal.port = Arc::from("P");
+        history.push_routed(old_p_pedal, Arc::clone(&b_pedal));
+        let mut q_pedal = captured(50, LiveMidiMessage::Sustain(0), 5);
+        q_pedal.port = Arc::from("Q");
+        q_pedal.effective_channel = None;
+        history.push_routed(q_pedal, b_pedal);
+        let a = history.for_node(1, 100);
+        assert_eq!(
+            a.iter()
+                .map(|event| (event.sequence, event.message, event.effective_channel))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, LiveMidiMessage::NoteOn(60, 100), Some(2)),
+                (2, LiveMidiMessage::NoteOff(60), Some(2)),
+                (3, LiveMidiMessage::Sustain(127), Some(3)),
+                // Q's release is admitted matching its outstanding sustain
+                // and takes the outstanding effective channel, not a stale
+                // default or P's expired ownership.
+                (5, LiveMidiMessage::Sustain(0), Some(3)),
             ]
         );
     }

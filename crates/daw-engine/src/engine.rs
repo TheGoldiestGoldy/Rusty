@@ -1708,13 +1708,14 @@ impl RenderEngine {
     }
 
     /// Add a command to the time-ordered pending store (stable for equal
-    /// frames). A full store counts an overflow and drops the command.
-    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) {
+    /// frames). A full store counts an overflow and reports failure so live
+    /// input can fail closed instead of silently losing a release.
+    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) -> bool {
         if self.pending_len == MAX_PENDING_COMMANDS {
             self.telemetry
                 .pending_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
         let mut index = self.pending_len;
         while index > 0
@@ -1726,6 +1727,7 @@ impl RenderEngine {
         }
         self.pending[index] = Some(PendingCommand { event, arrangement });
         self.pending_len += 1;
+        true
     }
 
     /// Move timestamped live MIDI into the pending store at the frame its
@@ -1743,18 +1745,24 @@ impl RenderEngine {
                 .live_clock
                 .frame_at(event.time_ns, latency)
                 .max(self.engine_frame);
-            self.insert_pending(
+            let command = EngineCommand::LiveInputMidi {
+                node: event.node,
+                channel: event.channel,
+                message: event.message,
+                generation: event.generation,
+            };
+            if !self.insert_pending(
                 ScheduledCommand {
                     at_engine_frame,
-                    command: EngineCommand::LiveInputMidi {
-                        node: event.node,
-                        channel: event.channel,
-                        message: event.message,
-                        generation: event.generation,
-                    },
+                    command,
                 },
                 false,
-            );
+            ) {
+                // Callback-side admission must fail closed: an accepted live
+                // release/controller cannot be dropped because non-live work
+                // filled the pending store.
+                self.apply_command(command);
+            }
         }
     }
 
@@ -4950,5 +4958,66 @@ mod ownership_recovery_regression_tests {
             "recovery All Notes Off must silence the held voice: {out:?}"
         );
         assert!(ui.recovery_applied() >= silence && barrier < silence);
+    }
+}
+
+#[cfg(test)]
+mod followup_review2_engine_tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec};
+    use crate::live_plugin::LiveMidiMessage;
+
+    fn engine_fixture() -> (Controller, RenderEngine) {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(2))
+            .add_node(NodeSpec::master(9))
+            .route(2, 9, 1.0);
+        create_engine(builder.build().unwrap())
+    }
+
+    #[test]
+    fn accepted_live_release_lost_to_full_pending_store_fails_closed() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut sounding = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut sounding, 2, start);
+        assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
+        // Fill the 1,024-entry pending store with future non-live commands.
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut drain, 2, start + 1_000_000);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        // A normal timestamped release accepted by the live ring must not be
+        // silently discarded by insert_pending when the store is full.
+        let sender = ui.live_midi_sender();
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: start + 2_000_000,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOff(60),
+            generation: 0,
+        }));
+        let mut released = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut released, 2, start + 3_000_000);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert!(
+            released.iter().all(|sample| *sample == 0.0),
+            "callback pending-store loss must fail closed and release the voice"
+        );
     }
 }

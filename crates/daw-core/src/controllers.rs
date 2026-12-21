@@ -422,7 +422,11 @@ impl ControllerLane {
                 // repeated value that restores state after a note-owned curve.
                 emit(at, point.value, true, &mut out);
             } else if at > 0 {
-                emit(at, point.value, false, &mut out);
+                // A stepped breakpoint is an explicit transition (for example
+                // a materialized boundary reset), even when its value equals
+                // the preceding lane value but intervening note expression
+                // moved the instrument away.
+                emit(at, point.value, point.step, &mut out);
             }
             let Some(next) = self.points.get(i + 1) else {
                 break;
