@@ -44,6 +44,9 @@ struct ProjectHistory {
     last: ProjectSnapshot,
     last_selection: EditorSelection,
     pending: Option<HistorySnapshot>,
+    // A held fader still owns its write after passing through the start value.
+    gesture_faders: BTreeSet<(u64, AutomationTarget)>,
+    mapped_controls: BTreeSet<(u64, AutomationTarget)>,
     undo: std::collections::VecDeque<HistorySnapshot>,
     redo: Vec<HistorySnapshot>,
     bytes: usize,
@@ -57,6 +60,7 @@ struct ProjectHistory {
 impl ProjectHistory {
     fn new(project: &Project) -> Self {
         Self { last: ProjectSnapshot::new(project), last_selection: EditorSelection::default(),
+            gesture_faders: BTreeSet::new(), mapped_controls: BTreeSet::new(),
             pending: None, undo: Default::default(), redo: Vec::new(), bytes: 0,
             memory_limit: HISTORY_MEMORY_LIMIT, revision: 0, checked: Instant::now() }
     }
@@ -73,6 +77,20 @@ impl ProjectHistory {
                     bytes: 0,
                     label: String::new(),
                 });
+            }
+            if let Some(start) = &self.pending {
+                if start.project.master().volume != next.master().volume {
+                    self.gesture_faders.insert((MASTER_CHANNEL_KEY, AutomationTarget::MasterVolume));
+                }
+                for (a, b) in start.project.tracks().zip(next.tracks()) {
+                    if a.id != b.id || std::ptr::eq(a, b) { continue; }
+                    if a.volume != b.volume {
+                        self.gesture_faders.insert((a.id, AutomationTarget::Volume));
+                    }
+                    if a.pan != b.pan {
+                        self.gesture_faders.insert((a.id, AutomationTarget::Pan));
+                    }
+                }
             }
             self.last = next;
             self.revision += 1;
@@ -97,11 +115,17 @@ impl ProjectHistory {
     }
 
     fn commit(&mut self) {
-        let Some(mut before) = self.pending.take() else { return };
+        self.gesture_faders.clear();
+        let Some(before) = self.pending.take() else { return };
+        self.record_edit(before, None);
+    }
+
+    fn record_edit(&mut self, mut before: HistorySnapshot, projected: Option<&ProjectSnapshot>) {
+        let after = projected.unwrap_or(&self.last);
         // A gesture that ends where it started leaves no entry.
-        if self.last.same_as(&before.project) { return; }
-        before.bytes = before.project.unshared_bytes(Some(&self.last));
-        before.label = before.project.change_label(&self.last);
+        if after.same_as(&before.project) { return; }
+        before.bytes = before.project.unshared_bytes(Some(after));
+        before.label = before.project.change_label(after);
         self.push_undo(before);
         self.redo.clear();
     }
@@ -252,6 +276,37 @@ impl Studio {
             && self.midi_detail_open();
         self.piano_note_owned = owned;
         self.piano_keyboard_focus = owned;
+    }
+
+    /// MIDI runs before editor input. Group a burst in one frame, and keep a
+    /// disjoint write separate even when another control is still being dragged.
+    fn finish_mapped_controls(&mut self) {
+        if self.history.mapped_controls.is_empty() { return; }
+        let controls = std::mem::take(&mut self.history.mapped_controls);
+        let selection = self.editor_selection();
+        let Some(start) = &mut self.history.pending else {
+            self.history.observe(&mut self.project, selection, false);
+            return;
+        };
+        // Project only the mapped fields onto the gesture baseline. Pushing
+        // the live project here would capture an intermediate drag value.
+        let mut projected = start.project.clone();
+        for (owner, target) in controls {
+            if self.history.gesture_faders.contains(&(owner, target))
+                || self.automation_gesture.as_ref().is_some_and(|g| g.track == owner && g.target == target)
+            {
+                continue;
+            }
+            project_mapped_control(&mut projected, &self.history.last, &self.project, owner, target);
+        }
+        if !projected.same_as(&start.project) {
+            let before = start.clone();
+            start.project = projected.clone();
+            self.history.record_edit(before, Some(&projected));
+        }
+        // Keep the gesture open and make subsequent comparisons see this
+        // frame's MIDI values, including same-target writes and net-zero edits.
+        self.history.observe(&mut self.project, selection, true);
     }
 
     fn history_step(&mut self, redo: bool) {

@@ -291,6 +291,9 @@ struct PadLoadPending {
     library_hot_swap: bool,
     started: Arc<PadAtomicBool>,
     pin_token: Option<PadPinToken>,
+    // Keep the result with its original intent and lineage pin until the
+    // gesture ends. A newer request cancels both through the normal path.
+    decoded: Option<NativeSample>,
     receiver: std::sync::mpsc::Receiver<Result<NativeSample, String>>,
 }
 
@@ -2220,6 +2223,7 @@ impl Studio {
             library_hot_swap: job_library_hot_swap,
             started,
             pin_token: None,
+            decoded: None,
             receiver,
         };
         if let Err(error) = self.library.pad_load.submit(job, pending) {
@@ -2276,11 +2280,10 @@ impl Studio {
             self.prune_native_sample_cache();
             return;
         }
-        if self.drop_track_frozen_blocked(pending.target.track, pending.view) {
-            self.status = "pad unchanged: unfreeze the track in arrangement before editing its pad".into();
-            self.prune_native_sample_cache();
-            return;
-        }
+        // A successful delivery is a discrete edit, even if an earlier
+        // change and a later recipe confirmation share this frame.
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
         self.native_samples.set_rate(self.sample_rate);
         self.native_samples.slots.insert(
             pending.sample.clone(),
@@ -2309,6 +2312,8 @@ impl Studio {
         {
             self.soundfont_rebuild_pending = true;
         }
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
         self.record_pad_commit(&pending.target, pending.intent_seq);
         let refreshed = !matches!(pending.sample, SampleRef::Factory { .. });
         self.status = match mutation {
@@ -2384,6 +2389,25 @@ impl Studio {
         }
     }
 
+    /// Also called after a release frame finalizes the gesture. Never
+    /// receive twice or unpin while the result is waiting behind a newer drop.
+    fn drain_decoded_pad(&mut self) {
+        let manager = &self.library.pad_load;
+        let Some(pending) = manager.pending.as_ref() else { return };
+        if pending.decoded.is_none()
+            || self.history.pending.is_some()
+            || self.automation_gesture.is_some()
+            || self.tap.burst_active(Instant::now())
+            || (!pending.latest_from_drop && manager.pending_superseded_by_newer_os_pad(pending))
+        {
+            return;
+        }
+        let mut pending = self.library.pad_load.take_pending().expect("checked above");
+        let decoded = pending.decoded.take().expect("checked above");
+        self.finish_pad_swap(pending, decoded);
+        self.prune_idle_lineage();
+    }
+
     /// Called once per frame from `poll_factory`: resolve the one current pad
     /// load, discard stale results after project replacement, and prune old
     /// buffers. Decoding never runs on the UI or audio thread.
@@ -2417,19 +2441,17 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_millis(30));
             return;
         }
-        let received = self.library.pad_load.pending.as_ref().map(|pending| {
-            pending.receiver.try_recv()
+        let received = self.library.pad_load.pending.as_ref().and_then(|pending| {
+            pending.decoded.is_none().then(|| pending.receiver.try_recv())
         });
         match received {
-            Some(Ok(result)) => {
-                let pending = self.library.pad_load.take_pending().expect("checked above");
-                match result {
-                    Ok(decoded) => self.finish_pad_swap(pending, decoded),
-                    Err(error) => {
-                        self.status = format!("pad unchanged: {error}");
-                        self.prune_native_sample_cache();
-                    }
-                }
+            Some(Ok(Ok(decoded))) => {
+                self.library.pad_load.pending.as_mut().expect("checked above").decoded = Some(decoded);
+            }
+            Some(Ok(Err(error))) => {
+                self.library.pad_load.take_pending();
+                self.status = format!("pad unchanged: {error}");
+                self.prune_native_sample_cache();
             }
             Some(Err(std::sync::mpsc::TryRecvError::Empty)) => {
                 ctx.request_repaint_after(Duration::from_millis(30));
@@ -2443,6 +2465,8 @@ impl Studio {
         }
         if had_pending && self.library.pad_load.pending.is_none() {
             self.prune_idle_lineage();
+        } else {
+            self.drain_decoded_pad();
         }
     }
 
@@ -12061,13 +12085,21 @@ mod library_dnd_tests {
         }
     }
 
+    fn suppress_history_test_midi(studio: &mut Studio) {
+        // The discovery guard uses saturating elapsed time. Keep it closed
+        // well beyond the test timeout, without disabling injected receivers.
+        studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
+        studio.midi_ports.clear();
+        studio.midi_global_mappings.clear();
+    }
+
     fn locate_master_fader_slot(
         ctx: &egui::Context,
         studio: &mut Studio,
         frame: &mut eframe::Frame,
     ) -> Rect {
         for _ in 0..3 {
-            studio.midi_last_scan = Some(Instant::now());
+            studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
             let output = ctx.run(full_frame_raw(Vec::new()), |ctx| {
                 eframe::App::update(studio, ctx, frame)
             });
@@ -12118,7 +12150,7 @@ mod library_dnd_tests {
         );
         let (mut studio, track, dir) = drum_rack_studio(&tag);
         let _scratch = ScratchDir(dir.clone());
-        studio.midi_last_scan = Some(Instant::now());
+        suppress_history_test_midi(&mut studio);
         let old_kick = dir.join("old-kick.wav");
         let new_path = dir.join("frame-new.wav");
         write_test_wav(&old_kick, 2_400, 48_000);
@@ -12407,7 +12439,7 @@ mod library_dnd_tests {
         };
         let (mut studio, track, dir) = drum_rack_studio(tag);
         let _scratch = ScratchDir(dir.clone());
-        studio.midi_last_scan = Some(Instant::now());
+        suppress_history_test_midi(&mut studio);
         let old_kick = dir.join("old-kick.wav");
         let new_path = dir.join("frame-drag-new.wav");
         write_test_wav(&old_kick, 2_400, 48_000);
@@ -12580,7 +12612,7 @@ mod library_dnd_tests {
         };
         let (mut studio, track, dir) = drum_rack_studio(tag);
         let _scratch = ScratchDir(dir.clone());
-        studio.midi_last_scan = Some(Instant::now());
+        suppress_history_test_midi(&mut studio);
         write_test_wav(&dir.join("old-kick.wav"), 2_400, 48_000);
         studio.view = View::Arrangement;
         studio.detail = Detail::Mixer;
@@ -12652,7 +12684,7 @@ mod library_dnd_tests {
                 delivered: false,
             })
             .unwrap();
-        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
         let _ = ctx.run(full_frame_raw(Vec::new()), |ctx| {
             eframe::App::update(&mut studio, ctx, &mut frame)
         });
@@ -12755,7 +12787,7 @@ mod library_dnd_tests {
     ) -> StagedDragHarness {
         let (mut studio, track, dir) = drum_rack_studio(tag);
         let scratch = ScratchDir(dir.clone());
-        studio.midi_last_scan = Some(Instant::now());
+        suppress_history_test_midi(&mut studio);
         let old_kick = dir.join("old-kick.wav");
         let new_path = dir.join("frame-drag-new.wav");
         write_test_wav(&old_kick, 2_400, 48_000);
@@ -12831,20 +12863,162 @@ mod library_dnd_tests {
         }
     }
 
+    fn release_staged_drag(ctx: &egui::Context, h: &mut StagedDragHarness) {
+        let release = egui::Event::PointerButton {
+            pos: h.drag_pos, button: egui::PointerButton::Primary, pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = full_frame_step(ctx, &mut h.studio, &mut h.frame, vec![release], Vec::new(), None);
+    }
+
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs same-write-target policy for held fader drag + MIDI CC"]
+    fn staged_pad_rechecks_release_and_drops_cancelled_or_replaced_work() {
+        for case in ["cancel", "replace", "rate", "freeze"] {
+            let ctx = eg_test_context();
+            let mut h = setup_active_drag_with_staged_library_x(&ctx, &format!("staged-{case}"));
+            let studio = &mut h.studio;
+            let pending = studio.library.pad_load.pending.as_ref().unwrap();
+            assert!(pending.decoded.is_some());
+            let pin = pending.pin_token.unwrap();
+            match case {
+                "cancel" => studio.library.pad_load.cancel_pending(),
+                "replace" => {
+                    let mut replacement = studio.project.clone();
+                    replacement.name = "same rack and pad IDs".into();
+                    studio.install_project_at(None, replacement, HashMap::new(), Vec::new());
+                    assert!(studio.library.pad_load.pending.is_none());
+                }
+                "rate" => studio.sample_rate = 44_100,
+                "freeze" => {
+                    studio.project.track_mut(h.track).unwrap().frozen = Some(daw_core::FrozenRender {
+                        path: h._scratch.0.join("freeze.wav"), frames: 48_000,
+                    });
+                }
+                _ => unreachable!(),
+            }
+            release_staged_drag(&ctx, &mut h);
+            pump_full_frame_idle(&ctx, &mut h.studio, &mut h.frame);
+            assert_eq!(pad_sample(&h.studio, h.track, 3), Some(h.old_ref), "{case}");
+            assert!(h.studio.library.pad_load.pending.is_none());
+            assert!(h.studio.library.pad_load.lineage.pads.get(&pin.key).is_none_or(|entry| entry.pins == 0));
+            assert_eq!(h.studio.history.undo_len(), usize::from(case != "replace"), "{case}");
+        }
+    }
+
+    #[test]
+    fn staged_pad_held_through_release_until_newer_classifier_decides() {
+        let ctx = eg_test_context();
+        let mut h = setup_active_drag_with_staged_library_x(&ctx, "staged-while-classifying");
+        let studio = &mut h.studio;
+        let pending = studio.library.pad_load.pending.as_ref().unwrap();
+        let identity = (pending.pin_token, pending.accepted_epoch, pending.intent_seq);
+        let started = Arc::clone(&pending.started);
+        let y_path = h._scratch.0.join("superseding.wav");
+        write_test_wav(&y_path, 2400, 48_000);
+        prepare_pad_drop_ui(studio, h.track);
+        let (entered, release) = inject_blocked_drop_classifier(studio);
+        send_drop_at(studio, &eg_test_context(), Pos2::new(30.0, 20.0), y_path.clone());
+        assert_eq!(entered.recv_timeout(Duration::from_secs(2)).unwrap(), y_path);
+        studio.detail = Detail::Mixer;
+        release_staged_drag(&ctx, &mut h);
+        let studio = &mut h.studio;
+        let pending = studio.library.pad_load.pending.as_ref().unwrap();
+        assert_eq!((pending.pin_token, pending.accepted_epoch, pending.intent_seq), identity);
+        assert!(Arc::ptr_eq(&started, &pending.started) && pending.decoded.is_some());
+        assert!(studio.library.pad_load.pending_superseded_by_newer_os_pad(pending));
+        assert_eq!(pad_sample(studio, h.track, 3), Some(h.old_ref.clone()));
+        assert_eq!(studio.history.undo_len(), 1);
+        release.send(()).unwrap();
+        wait_drop_classifier_idle(studio, &ctx);
+        h.pad_entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.pad_release_tx.send(()).unwrap();
+        h.pad_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        pump_full_frame_idle(&ctx, studio, &mut h.frame);
+        assert_eq!(pad_sample(studio, h.track, 3), Some(SampleRef::File { path: y_path }));
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        assert_eq!(pad_sample(studio, h.track, 3), Some(h.old_ref));
+        assert_eq!(studio.project.master.volume, h.dragged_volume);
+    }
+
+    #[test]
+    fn staged_pad_waits_for_tap_or_latch_to_end_then_undoes_separately() {
+        for latch in [false, true] {
+            let ctx = eg_test_context();
+            let (mut studio, track, dir) = drum_rack_studio(&format!("staged-tap-latch-{latch}"));
+            let _scratch = ScratchDir(dir.clone());
+            suppress_history_test_midi(&mut studio);
+            let old = pad_sample(&studio, track, 3);
+            let path = dir.join("deferred.wav");
+            write_test_wav(&path, 2400, 48_000);
+            let new = SampleRef::File { path };
+            let (worker, entered, release, done) = barrier_pad_worker();
+            studio.library.pad_load.worker = Some(worker);
+            studio.request_pad_sample_swap(track, daw_core::drum_rack::DrumBank::A, 3, new.clone(), false);
+            entered.recv_timeout(Duration::from_secs(2)).unwrap();
+            let original = studio.project.clone();
+            let mut frame = eframe::Frame::_new_kittest();
+            let pos = Pos2::new(2.0, 2.0);
+            let button = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            if latch {
+                studio.automation_record_mode = AutomationRecordMode::Latch;
+                studio.automation_armed = true;
+                studio.playing = true;
+                studio.playback_view = View::Arrangement;
+                studio.automation_knob_change(track, AutomationTarget::Pan, 0.3);
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, vec![button(true)], Vec::new(), None);
+            } else {
+                let now = Instant::now();
+                studio.tap_tempo(now - Duration::from_millis(600));
+                assert!(studio.tap_tempo(now));
+            }
+            release.send(()).unwrap();
+            done.recv_timeout(Duration::from_secs(2)).unwrap();
+            let events = if latch { vec![button(false)] } else { Vec::new() };
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, events, Vec::new(), None);
+            assert_eq!(studio.history.undo_len(), 0);
+            assert!(studio.library.pad_load.pending.as_ref().unwrap().decoded.is_some());
+            assert_eq!(pad_sample(&studio, track, 3), old);
+            if latch {
+                assert!(studio.automation_gesture.as_ref().unwrap().latch_holding);
+                studio.playhead_frame = studio.tick_to_frame(960);
+                let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+                assert_eq!(studio.history.undo_len(), 0);
+                studio.toggle_automation_arm();
+                studio.playing = false;
+            } else {
+                studio.tap.taps.clear();
+            }
+            let edited = studio.project.clone();
+            assert_ne!(original, edited);
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            assert_eq!(studio.history.undo_len(), 2);
+            assert_eq!(pad_sample(&studio, track, 3), Some(new));
+            let complete = studio.project.clone();
+            studio.history_step(false);
+            assert_eq!(studio.project, edited);
+            studio.history_step(false);
+            assert_eq!(studio.project, original);
+            studio.history_step(true);
+            assert_eq!(studio.project, edited);
+            studio.history_step(true);
+            assert_eq!(studio.project, complete);
+        }
+    }
+
+    #[test]
     fn held_master_drag_midi_same_parameter_follows_same_target_policy() {
         run_held_drag_midi_case(true);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs edit-specific isolation for held fader drag + disjoint MIDI CC"]
     fn held_master_drag_midi_disjoint_parameter_stays_independent() {
         run_held_drag_midi_case(false);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs staged pad lifecycle: supersession by newer OS Y"]
     fn staged_pad_x_superseded_by_newer_os_y_leaves_pad_and_history_untouched() {
         let ctx = eg_test_context();
         let StagedDragHarness {
@@ -12912,6 +13086,7 @@ mod library_dnd_tests {
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             y_path
         );
+        studio.detail = Detail::Mixer;
         release_tx.send(()).unwrap();
         wait_drop_classifier_idle(&mut studio, &ctx);
         pad_entered_rx
@@ -12972,7 +13147,6 @@ mod library_dnd_tests {
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs staged revalidation after target edit/restore and History jump"]
     fn staged_pad_rejects_target_edit_restore_and_history_jump() {
         let ctx = eg_test_context();
         let StagedDragHarness {
@@ -13047,12 +13221,11 @@ mod library_dnd_tests {
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs staged pad revalidation must preserve newer navigation"]
     fn staged_os_pad_preserves_newer_navigation_on_release() {
         let ctx = eg_test_context();
         let (mut studio, track, dir) = drum_rack_studio("staged-route-nav");
         let _scratch = ScratchDir(dir.clone());
-        studio.midi_last_scan = Some(Instant::now());
+        suppress_history_test_midi(&mut studio);
         let old_path = dir.join("old-kick.wav");
         let new_path = dir.join("staged-os-x.wav");
         write_test_wav(&old_path, 2_400, 48_000);
@@ -13105,6 +13278,7 @@ mod library_dnd_tests {
             entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
             new_path
         );
+        studio.detail = Detail::Mixer;
         release_tx.send(()).unwrap();
         wait_drop_classifier_idle(&mut studio, &ctx);
         pad_entered_rx
@@ -13157,37 +13331,31 @@ mod library_dnd_tests {
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs robust transaction semantics for pad+recipe release frame"]
     fn async_pad_commit_and_recipe_release_frame_are_separate_undo_steps() {
         run_pad_recipe_frame_case(false, false);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs robust transaction semantics for pad+recipe pointer-held press frame"]
     fn async_pad_commit_and_recipe_pointer_press_frame_are_separate_undo_steps() {
         run_pad_recipe_frame_case(true, false);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs active-gesture transaction separation for master fader drag"]
     fn active_master_level_drag_keeps_pad_undo_independent() {
         run_active_master_drag_case(false);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs active-gesture transaction separation for net-zero master drag"]
     fn active_master_level_drag_returning_to_origin_does_not_swallow_pad_undo() {
         run_active_master_drag_case(true);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs + studio_midi_map.rs discrete transaction boundary before pad/recipe"]
     fn same_frame_discrete_midi_edit_pad_and_recipe_release_frame_are_separate_undo_steps() {
         run_pad_recipe_frame_case(false, true);
     }
 
     #[test]
-    #[ignore = "blocked on reserved studio_history.rs + studio_midi_map.rs discrete transaction boundary before pad/recipe"]
     fn same_frame_discrete_midi_edit_pad_and_recipe_pointer_press_frame_are_separate_undo_steps() {
         run_pad_recipe_frame_case(true, true);
     }
@@ -13347,8 +13515,17 @@ mod library_dnd_tests {
 
     #[test]
     fn history_jump_rejects_active_pending_pad_decoder_after_restore_cycle() {
+        history_jump_during_pad(false);
+    }
+
+    #[test]
+    fn history_jump_rejects_staged_pad_after_restore_cycle() {
+        history_jump_during_pad(true);
+    }
+
+    fn history_jump_during_pad(staged: bool) {
         let ctx = eg_test_context();
-        let (mut studio, track, dir) = drum_rack_studio("history-pending-decoder");
+        let (mut studio, track, dir) = drum_rack_studio(&format!("history-pending-decoder-{staged}"));
         let _scratch = ScratchDir(dir.clone());
         studio.midi_last_scan = Some(Instant::now());
         let old_path = dir.join("old-kick.wav");
@@ -13401,6 +13578,22 @@ mod library_dnd_tests {
             .as_ref()
             .expect("pending decode retained");
         assert_eq!(pending.sample, x_ref);
+        let identity = (pending.pin_token, pending.accepted_epoch, pending.intent_seq);
+        let deliver = || {
+            pad_release_tx.send(()).unwrap();
+            pad_done_rx.recv_timeout(Duration::from_secs(2)).expect("X decode result delivered");
+        };
+        if staged {
+            studio.project.master.volume = 1.7;
+            let selection = studio.editor_selection();
+            studio.history.observe(&mut studio.project, selection, true);
+            deliver();
+            studio.poll_factory(&ctx);
+            let held = studio.library.pad_load.pending.as_ref().unwrap();
+            assert!(held.decoded.is_some());
+            assert_eq!((held.pin_token, held.accepted_epoch, held.intent_seq), identity);
+            assert_eq!(studio.history.position(), 2);
+        }
         let clock_before = studio.library.pad_load.lineage.clock;
         // The jump restores temp then old without a poll between steps. Both
         // states must synchronously advance the pad target lineage so the
@@ -13415,10 +13608,7 @@ mod library_dnd_tests {
             "each successful history restore synchronizes drop lineage"
         );
         let after_jump = studio.project.clone();
-        pad_release_tx.send(()).unwrap();
-        pad_done_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("X decode result delivered");
+        if !staged { deliver(); }
         studio.poll_factory(&ctx);
         assert!(studio.library.pad_load.pending.is_none());
         assert_eq!(
@@ -13431,6 +13621,16 @@ mod library_dnd_tests {
             "{}",
             studio.status
         );
+        if staged {
+            studio.history_jump_to(3);
+            assert_eq!(studio.history.position(), 3);
+            studio.history_jump_to(0);
+            let mut frame = eframe::Frame::_new_kittest();
+            pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+            assert_eq!(studio.project, after_jump);
+            assert_eq!(studio.history.position(), 0);
+            assert!(studio.history.can_redo());
+        }
         drop(release_tx);
     }
 
@@ -14889,7 +15089,7 @@ mod library_dnd_tests {
                 ..Default::default()
             })
             .collect();
-        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_last_scan = Some(Instant::now() + Duration::from_secs(86_400));
         ctx.run(raw, |ctx| eframe::App::update(studio, ctx, frame))
     }
 
