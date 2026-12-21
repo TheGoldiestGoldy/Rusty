@@ -59,21 +59,25 @@ fn main() {
         std::process::exit(2);
     }
     let (mut candidates, missing, mut excluded) = select_candidates(&args, &library);
-    // The exact-package contract for --set accepted is the complete accepted
-    // instrument/kit scope, independent of --pack/--limit navigation. Reject
-    // unrelated native/one-shot/loop records in a reused destination.
-    let exact_allowed: Option<BTreeSet<String>> =
-        (args.selection == Selection::Accepted).then(|| {
-            candidates
-                .iter()
-                .map(|candidate| candidate.item.id.clone())
-                .chain(excluded.iter().map(|item| item.id.clone()))
-                .collect()
-        });
+    // The exact-package contract for --set accepted is globally accepted
+    // instruments/kits plus only the stale exclusions selected for this
+    // operation (after --pack navigation). Out-of-navigation exclusions must
+    // be refused/flagged rather than silently retained as package members.
+    let globally_accepted: BTreeSet<String> = candidates
+        .iter()
+        .map(|candidate| candidate.item.id.clone())
+        .collect();
     if let Some(pack) = &args.pack {
         candidates.retain(|candidate| candidate.item.pack == *pack);
         excluded.retain(|item| item.pack == *pack);
     }
+    let exact_allowed: Option<BTreeSet<String>> =
+        (args.selection == Selection::Accepted).then(|| {
+            globally_accepted
+                .into_iter()
+                .chain(excluded.iter().map(|item| item.id.clone()))
+                .collect()
+        });
     candidates.sort_by(|a, b| a.item.id.cmp(&b.item.id));
     if let Some(limit) = args.limit {
         candidates.truncate(limit);
@@ -250,13 +254,242 @@ fn existing_manifest(root: &Path) -> Result<PreviewManifest, String> {
     }
 }
 
+/// Exact accepted operations must validate the unsanitized manifest: a
+/// malformed/duplicate record must never be silently dropped before exact
+/// inventory and cleanup checks.
+fn load_exact_manifest_raw(root: &Path) -> Result<Option<PreviewManifest>, String> {
+    let path = daw_core::preview::manifest_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Read {}: {error}", path.display())),
+    };
+    let manifest: PreviewManifest = serde_json::from_str(&text)
+        .map_err(|error| format!("Parse {}: {error}", path.display()))?;
+    let mut seen = BTreeSet::new();
+    for (index, item) in manifest.items.iter().enumerate() {
+        if item.id.is_empty() {
+            return Err(format!(
+                "malformed manifest item #{}: missing id",
+                index + 1
+            ));
+        }
+        if !daw_core::preview::safe_relative(&item.path) {
+            return Err(format!(
+                "malformed manifest item #{} ({}): unsafe path {:?}",
+                index + 1,
+                item.id,
+                item.path
+            ));
+        }
+        if item.fingerprint.len() < 8 {
+            return Err(format!(
+                "malformed manifest item #{} ({}): fingerprint too short",
+                index + 1,
+                item.id
+            ));
+        }
+        if !seen.insert(item.id.clone()) {
+            return Err(format!(
+                "malformed manifest item #{} ({}): duplicate id",
+                index + 1,
+                item.id
+            ));
+        }
+    }
+    Ok(Some(manifest))
+}
+
+fn queue_previous(previous: &mut BTreeMap<String, Vec<PreviewItem>>, item: PreviewItem) {
+    previous.entry(item.path.clone()).or_default().push(item);
+}
+
+fn manifest_for_check(
+    root: &Path,
+    exact_allowed: Option<&BTreeSet<String>>,
+) -> Result<PreviewManifest, String> {
+    if exact_allowed.is_some() {
+        Ok(load_exact_manifest_raw(root)?.unwrap_or_default())
+    } else {
+        existing_manifest(root)
+    }
+}
+
+/// Inventory regular/symlinked `.ogg` files under `previews/` for exact
+/// physical-integrity checks. Symlinked directories or unexpected entries are
+/// reported as errors rather than followed.
+fn preview_ogg_files(root: &Path) -> Result<BTreeSet<String>, String> {
+    let previews = root.join(PREVIEW_DIR);
+    let mut out = BTreeSet::new();
+    match std::fs::symlink_metadata(&previews) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "{} is not a real preview directory",
+                    previews.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(out),
+        Err(error) => return Err(format!("preview directory metadata: {error}")),
+    }
+    let mut stack = vec![(previews, String::from(PREVIEW_DIR))];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|error| format!("read {}: {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("read dir entry: {error}"))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let relative = format!("{prefix}/{name}");
+            let meta = std::fs::symlink_metadata(entry.path())
+                .map_err(|error| format!("inspect {relative}: {error}"))?;
+            if meta.file_type().is_symlink() {
+                if name.to_ascii_lowercase().ends_with(".ogg") {
+                    out.insert(relative);
+                } else {
+                    return Err(format!("unexpected symlink in previews: {relative}"));
+                }
+            } else if meta.is_dir() {
+                stack.push((entry.path(), relative));
+            } else if meta.is_file() && name.to_ascii_lowercase().ends_with(".ogg") {
+                out.insert(relative);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check_physical_inventory(
+    root: &Path,
+    manifest: &PreviewManifest,
+) -> Result<Vec<String>, String> {
+    let physical = preview_ogg_files(root)?;
+    let mut referenced = BTreeSet::new();
+    for item in &manifest.items {
+        if let Some(normalized) = normalized_preview_relative(&item.path) {
+            referenced.insert(normalized);
+        } else {
+            referenced.insert(item.path.clone());
+        }
+    }
+    Ok(physical
+        .into_iter()
+        .filter(|path| !referenced.contains(path))
+        .collect())
+}
+
+/// Validate the actual output destination and every existing parent/temp
+/// component before any renderer mutation. External files stay byte-identical
+/// when a symlinked preview directory or pack subdirectory is refused.
+fn validate_preview_destination(
+    root: &Path,
+    candidates: &[PreviewCandidate],
+) -> Result<(), String> {
+    if std::fs::symlink_metadata(root).is_err() {
+        std::fs::create_dir_all(root)
+            .map_err(|error| format!("create content root {}: {error}", root.display()))?;
+    }
+    let root_meta = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("content root {}: {error}", root.display()))?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(format!(
+            "content root {} is not a real directory",
+            root.display()
+        ));
+    }
+    let root_canonical = root
+        .canonicalize()
+        .map_err(|error| format!("content root: {error}"))?;
+    let previews = root.join(PREVIEW_DIR);
+    match std::fs::symlink_metadata(&previews) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "{} is not a real preview directory",
+                    previews.display()
+                ));
+            }
+            let canonical = previews
+                .canonicalize()
+                .map_err(|error| format!("preview directory: {error}"))?;
+            if !canonical.starts_with(&root_canonical) {
+                return Err(format!(
+                    "preview directory {} escapes the content root",
+                    previews.display()
+                ));
+            }
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("preview directory metadata: {error}")),
+    }
+    let manifest_path = daw_core::preview::manifest_path(root);
+    let manifest_temp = manifest_path.with_extension("json.tmp");
+    for path in [&manifest_path, &manifest_temp] {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(format!("{} is not a regular file", path.display()));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("inspect {}: {error}", path.display())),
+        }
+    }
+    for candidate in candidates {
+        let fingerprint = candidate.fingerprint();
+        let relative = candidate.preview_path(&fingerprint);
+        let Some(normalized) = normalized_preview_relative(&relative) else {
+            return Err(format!(
+                "unsafe generated output path {relative} for {}",
+                candidate.item.id
+            ));
+        };
+        if normalized != relative {
+            return Err(format!(
+                "non-normal generated output path {relative} for {}",
+                candidate.item.id
+            ));
+        }
+        let components: Vec<_> = Path::new(&normalized).components().collect();
+        let mut current = root.to_path_buf();
+        for (index, component) in components.iter().enumerate() {
+            let Component::Normal(part) = component else {
+                return Err(format!("unsafe output component in {normalized}"));
+            };
+            current.push(part);
+            let is_file_target = index + 1 == components.len();
+            match std::fs::symlink_metadata(&current) {
+                Ok(meta) => {
+                    if is_file_target {
+                        if meta.file_type().is_symlink() || !meta.is_file() {
+                            return Err(format!(
+                                "output target {} is not a regular file",
+                                current.display()
+                            ));
+                        }
+                    } else if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(format!(
+                            "output directory {} is not a real directory",
+                            current.display()
+                        ));
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::NotFound => break,
+                Err(error) => {
+                    return Err(format!("inspect output {}: {error}", current.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check(
     args: &Args,
     candidates: &[PreviewCandidate],
     excluded: &[ExcludedPreview],
     exact_allowed: Option<&BTreeSet<String>>,
 ) {
-    let manifest = match existing_manifest(&args.root) {
+    let manifest = match manifest_for_check(&args.root, exact_allowed) {
         Ok(manifest) => manifest,
         Err(error) => {
             eprintln!("FAILED reading preview manifest: {error}");
@@ -315,6 +548,18 @@ fn check(
                 unexpected += 1;
             }
         }
+        match check_physical_inventory(&args.root, &manifest) {
+            Ok(extra) => {
+                for path in extra {
+                    println!("UNEXPECTED FILE {path} (not referenced by manifest)");
+                    unexpected += 1;
+                }
+            }
+            Err(error) => {
+                eprintln!("FAILED checking preview inventory: {error}");
+                std::process::exit(1);
+            }
+        }
     }
     println!(
         "checked {}: {ok} ok, {stale} stale, {missing_files} missing file(s), {invalid_audio} invalid audio, {unexpected} unexpected; {} excluded instrument(s)",
@@ -333,7 +578,7 @@ fn render(
     missing: &[String],
     exact_allowed: Option<&BTreeSet<String>>,
 ) {
-    let mut manifest = match existing_manifest(&args.root) {
+    let mut manifest = match manifest_for_check(&args.root, exact_allowed) {
         Ok(manifest) => manifest,
         Err(error) => {
             eprintln!("FAILED reading preview manifest: {error}");
@@ -353,6 +598,42 @@ fn render(
         );
         std::process::exit(1);
     }
+    if let Err(error) = validate_preview_destination(&args.root, candidates) {
+        eprintln!("FAILED unsafe preview destination: {error}");
+        std::process::exit(1);
+    }
+    if exact_allowed.is_some() {
+        let mut expected: BTreeSet<String> = manifest
+            .items
+            .iter()
+            .map(|item| {
+                normalized_preview_relative(&item.path).unwrap_or_else(|| item.path.clone())
+            })
+            .collect();
+        for candidate in candidates {
+            let fingerprint = candidate.fingerprint();
+            let relative = candidate.preview_path(&fingerprint);
+            expected.insert(normalized_preview_relative(&relative).unwrap_or(relative));
+        }
+        match preview_ogg_files(&args.root) {
+            Ok(files) => {
+                for path in files {
+                    if !expected.contains(&path) {
+                        eprintln!(
+                            "FAILED --set accepted found unexpected preview file {path} \
+                             (not referenced by the manifest or selected candidates); \
+                             use a clean destination or resolve it manually"
+                        );
+                        std::process::exit(1);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("FAILED checking preview inventory: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let manifest_existed =
         std::fs::symlink_metadata(daw_core::preview::manifest_path(&args.root)).is_ok();
     let mut items: BTreeMap<String, PreviewItem> = manifest
@@ -365,10 +646,10 @@ fn render(
     let mut failed = 0_usize;
     let mut failed_ids = Vec::new();
     let mut written_bytes = 0_u64;
-    let mut previous_paths = BTreeSet::new();
+    let mut previous_paths: BTreeMap<String, Vec<PreviewItem>> = BTreeMap::new();
     for item in excluded {
         if let Some(old) = items.remove(&item.id) {
-            previous_paths.insert(old.path);
+            queue_previous(&mut previous_paths, old);
         }
     }
     for candidate in candidates {
@@ -401,7 +682,7 @@ fn render(
                 if let Some(old) = items.get(&candidate.item.id)
                     && old.path != item.path
                 {
-                    previous_paths.insert(old.path.clone());
+                    queue_previous(&mut previous_paths, old.clone());
                 }
                 items.insert(item.id.clone(), item);
                 rendered += 1;
@@ -417,22 +698,15 @@ fn render(
                 if let Some(old) = items.get(&candidate.item.id)
                     && (old.silent || old.fingerprint != fingerprint)
                 {
-                    previous_paths.insert(old.path.clone());
+                    queue_previous(&mut previous_paths, old.clone());
                     items.remove(&candidate.item.id);
                 }
             }
         }
     }
-    manifest.items = items.into_values().collect();
-    if (manifest_existed || !manifest.items.is_empty())
-        && let Err(error) = manifest.save(&args.root)
-    {
-        eprintln!("FAILED writing manifest: {error}");
-        std::process::exit(1);
-    }
     let mut retained_normalized = BTreeSet::new();
     let mut retained_canonical = BTreeSet::new();
-    for item in &manifest.items {
+    for item in items.values() {
         if let Some(normalized) = normalized_preview_relative(&item.path) {
             retained_normalized.insert(normalized);
         }
@@ -443,17 +717,47 @@ fn render(
         }
     }
     let mut cleanup_failed = 0_usize;
-    for old in &previous_paths {
-        match remove_previous_preview(&args.root, old, &retained_normalized, &retained_canonical) {
+    for (relative, old_items) in &previous_paths {
+        match remove_previous_preview(
+            &args.root,
+            relative,
+            old_items,
+            &retained_normalized,
+            &retained_canonical,
+        ) {
             Ok(CleanupOutcome::Removed | CleanupOutcome::Absent) => {}
             Ok(CleanupOutcome::Protected(reason)) => {
-                println!("SKIPPED cleanup {old} ({reason})");
+                println!("SKIPPED cleanup {relative} ({reason})");
             }
             Err(error) => {
                 cleanup_failed += 1;
-                eprintln!("FAILED cleanup {old}: {error}");
+                eprintln!("FAILED cleanup {relative}: {error}");
             }
         }
+    }
+    if cleanup_failed > 0 {
+        // Keep the previous manifest intact so a failed cleanup remains
+        // recorded and retryable. Candidate files already written are
+        // deterministic and will be reused/overwritten by the retry.
+        let storage = folder_size(&args.root.join(PREVIEW_DIR));
+        println!(
+            "rendered {rendered}, skipped {skipped}, failed {failed}, cleanup failed {cleanup_failed}, excluded {}, missing fixtures {}, wrote {} this run, previews folder {:.1} MB",
+            excluded.len(),
+            missing.len(),
+            format_bytes(written_bytes),
+            storage as f64 / 1.0e6
+        );
+        if !failed_ids.is_empty() {
+            println!("failed ids: {}", failed_ids.join(", "));
+        }
+        std::process::exit(1);
+    }
+    manifest.items = items.into_values().collect();
+    if (manifest_existed || !manifest.items.is_empty())
+        && let Err(error) = manifest.save(&args.root)
+    {
+        eprintln!("FAILED writing manifest: {error}");
+        std::process::exit(1);
     }
     let storage = folder_size(&args.root.join(PREVIEW_DIR));
     println!(
@@ -466,7 +770,7 @@ fn render(
     if !failed_ids.is_empty() {
         println!("failed ids: {}", failed_ids.join(", "));
     }
-    if failed > 0 || cleanup_failed > 0 || !missing.is_empty() {
+    if failed > 0 || !missing.is_empty() {
         std::process::exit(1);
     }
 }
@@ -506,9 +810,27 @@ fn normalized_preview_relative(relative: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// The exact path a record's generated preview would occupy, verified from
+/// its own kind/pack/name/fingerprint. Cleanup refuses anything else.
+fn owned_generated_path(item: &PreviewItem) -> Option<String> {
+    if item.fingerprint.len() != 64
+        || !item
+            .fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let expected =
+        daw_core::preview::preview_rel_path(&item.kind, &item.pack, &item.name, &item.fingerprint);
+    let normalized = normalized_preview_relative(&expected)?;
+    (normalized == expected).then_some(normalized)
+}
+
 fn remove_previous_preview(
     root: &Path,
     relative: &str,
+    old_items: &[PreviewItem],
     retained_normalized: &BTreeSet<String>,
     retained_canonical: &BTreeSet<PathBuf>,
 ) -> Result<CleanupOutcome, String> {
@@ -517,6 +839,15 @@ fn remove_previous_preview(
             "not a generated preview Ogg path",
         ));
     };
+    if old_items.is_empty()
+        || !old_items
+            .iter()
+            .all(|item| owned_generated_path(item).as_deref() == Some(normalized.as_str()))
+    {
+        return Ok(CleanupOutcome::Protected(
+            "path does not match generated preview metadata",
+        ));
+    }
     if retained_normalized.contains(&normalized) {
         return Ok(CleanupOutcome::Protected(
             "still referenced by the manifest",

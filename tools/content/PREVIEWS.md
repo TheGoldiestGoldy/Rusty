@@ -17,11 +17,24 @@ files that resolve inside the real `previews/` directory, protects retained
 manifest references and reserved files, and exits nonzero if cleanup fails.
 
 `--set accepted` is an exact package contract over all accepted instruments
-plus installed kits, independent of `--pack`/`--limit` navigation. Rendering
-into a destination whose existing manifest contains unrelated native,
-one-shot, loop or uncatalogued items is refused; `--check` reports them as
-`UNEXPECTED` and fails. Ordinary selections stay incremental and tolerate
-unrelated manifest entries.
+plus installed kits, plus only the stale exclusions selected for the current
+operation (after `--pack` navigation). Rendering into a destination whose
+existing manifest contains unrelated native/one-shot/loop/uncatalogued items
+or out-of-navigation excluded records is refused; `--check` reports them as
+`UNEXPECTED` and fails. Exact operations validate the unsanitized manifest
+(malformed/duplicate records are refused rather than silently dropped) and
+report unreferenced physical `.ogg` files as `UNEXPECTED FILE`/refusal rather
+than deleting files of uncertain ownership. Ordinary selections stay
+incremental and tolerate unrelated manifest entries.
+
+Before any write, the destination is validated: `previews/` and pack
+subdirectories must be real directories (symlink redirection is refused with
+`unsafe preview destination`), and existing targets/temporary paths must not be
+symlinks. Stale cleanup carries each old record's metadata and deletes only a
+regular `.ogg` whose path exactly matches `preview_rel_path` for that record's
+kind/pack/name and full 64-hex fingerprint; unrecognised legacy paths are
+conservatively preserved. Cleanup runs before replacing the manifest, so a
+failed removal keeps the old record for retry and exits nonzero.
 
 ## Generate
 
@@ -174,12 +187,18 @@ the patch is not accepted. A ready generated preview is played immediately
 without reading or parsing the SFZ; raw mapping resolution runs on a single
 cancellable worker with latest-request-wins stale protection. Raw mapping and
 kit pad paths are resolved against the canonical content-pack boundary,
-including includes; unreadable or missing mappings report source errors rather
-than becoming decoder input. A manifest whose Ogg is missing reports a broken
-preview install (`preview file missing`), a missing raw fallback reports the
-missing source file, and an unreadable existing manifest stays reported (also
-when a raw fallback still plays) instead of looking like an absent one. A
-missing manifest with no fallback keeps the honest "no preview yet" state.
+including includes, and validated audio results are delivered as canonical
+paths without UI-side re-probing; missing-source outcomes stay terminal until a
+new request even if the file later appears. WAV variants rejected by the
+Symphonia parser but known in the installed catalogue (such as VCSL's 20-byte
+PCM `fmt ` chunk) are decoded by the same bounded, cancellable preview path.
+Unreadable or missing mappings report source errors rather than becoming
+decoder input. A manifest whose Ogg is missing reports a broken preview install
+(`preview file missing`), a missing raw fallback reports the missing source
+file, and an unreadable existing manifest stays reported (also when raw
+fallback still plays) and is combined with later raw mapping failures instead
+of being lost. A missing manifest with no fallback keeps the honest "no preview
+yet" state.
 
 The player has its own small output stream. It does not mutate the project,
 push undo, recompile the project graph or feed the master/export path.

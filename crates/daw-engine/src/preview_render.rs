@@ -1115,9 +1115,12 @@ pub fn write_preview_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     };
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("Create {}: {error}", parent.display()))?;
-    let temporary = path.with_extension("ogg.tmp");
+    let temporary = path.with_extension(format!("ogg.tmp-{}", std::process::id()));
     {
-        let mut file = std::fs::File::create(&temporary)
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
             .map_err(|error| format!("Create {}: {error}", temporary.display()))?;
         file.write_all(bytes)
             .map_err(|error| format!("Write {}: {error}", temporary.display()))?;

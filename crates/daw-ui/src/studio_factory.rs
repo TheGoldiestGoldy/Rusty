@@ -725,7 +725,7 @@ fn resolve_instrument_raw_fallback(
                         .as_ref()
                         .is_none_or(|(best, _)| distance < *best)
                     {
-                        best_existing = Some((distance, path));
+                        best_existing = Some((distance, canonical));
                     }
                 } else if first_missing.is_none() {
                     first_missing = Some(path);
@@ -792,7 +792,7 @@ fn resolve_kit_raw_fallback(
                     ));
                 }
                 if canonical.is_file() {
-                    return RawFallbackResult::Audio(path);
+                    return RawFallbackResult::Audio(canonical);
                 }
                 if first_missing.is_none() {
                     first_missing = Some(path);
@@ -1244,6 +1244,192 @@ fn decode_preview(
     })
 }
 
+/// Bounded streaming fallback for known WAV PCM headers that Symphonia's
+/// pinned parser rejects (for example VCSL's 20-byte PCM `fmt ` chunk).
+/// It reads at most the 60-second preview prefix, checks cancellation between
+/// chunks and delivers normal-rate frames through the same consumer callback.
+fn decode_plain_wav_preview(
+    path: &Path,
+    output_rate: u32,
+    cancel: &PreviewAtomicBool,
+    consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), daw_engine::AudioLoadError>,
+) -> Result<(), daw_engine::AudioLoadError> {
+    use daw_engine::AudioLoadError;
+    use std::io::Read as _;
+
+    if preview_cancelled(cancel) {
+        return Err(AudioLoadError::Decode("preview cancelled".into()));
+    }
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut header = [0_u8; 12];
+    reader
+        .read_exact(&mut header)
+        .map_err(|error| AudioLoadError::Decode(format!("wav header: {error}")))?;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err(AudioLoadError::Decode("not a RIFF WAVE file".into()));
+    }
+    let max_frames = u64::from(output_rate) * MAX_PREVIEW_SECONDS as u64;
+    let mut fmt: Option<(u16, usize, u32, usize)> = None;
+    loop {
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        let mut chunk_header = [0_u8; 8];
+        match reader.read_exact(&mut chunk_header) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(error) => {
+                return Err(AudioLoadError::Decode(format!(
+                    "wav chunk header: {error}"
+                )));
+            }
+        }
+        let id = [
+            chunk_header[0],
+            chunk_header[1],
+            chunk_header[2],
+            chunk_header[3],
+        ];
+        let size = u64::from(u32::from_le_bytes([
+            chunk_header[4],
+            chunk_header[5],
+            chunk_header[6],
+            chunk_header[7],
+        ]));
+        if id == *b"fmt " {
+            let read_len = size.min(4096) as usize;
+            let mut body = vec![0_u8; read_len];
+            reader
+                .read_exact(&mut body)
+                .map_err(|error| AudioLoadError::Decode(format!("wav fmt: {error}")))?;
+            if size > read_len as u64 {
+                let skip = size - read_len as u64;
+                std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())?;
+            }
+            if size & 1 == 1 {
+                let mut pad = [0_u8; 1];
+                let _ = reader.read_exact(&mut pad);
+            }
+            if body.len() < 16 {
+                return Err(AudioLoadError::Decode("wav: short fmt chunk".into()));
+            }
+            let u16_at = |at: usize| u16::from_le_bytes([body[at], body[at + 1]]);
+            let u32_at = |at: usize| {
+                u32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+            };
+            let mut tag = u16_at(0);
+            if tag == 0xFFFE && body.len() >= 26 {
+                tag = u16_at(24);
+            }
+            fmt = Some((
+                tag,
+                usize::from(u16_at(2)),
+                u32_at(4),
+                usize::from(u16_at(14)),
+            ));
+            continue;
+        }
+        if id != *b"data" {
+            let skip = size + (size & 1);
+            let copied =
+                std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())?;
+            if copied < skip {
+                break;
+            }
+            continue;
+        }
+        let (tag, file_channels, input_rate, bits) =
+            fmt.ok_or_else(|| AudioLoadError::Decode("wav: data before fmt".into()))?;
+        if file_channels == 0 || input_rate == 0 || bits == 0 || bits % 8 != 0 {
+            return Err(AudioLoadError::Decode("wav: unsupported format".into()));
+        }
+        let width = bits / 8;
+        let channels = file_channels.min(2);
+        let frame_bytes = width * file_channels;
+        let input_frames_needed = (max_frames
+            .saturating_mul(u64::from(input_rate))
+            .div_ceil(u64::from(output_rate)))
+        .max(1);
+        let mut remaining_bytes = size;
+        let mut byte_buf = vec![0_u8; frame_bytes * 4096];
+        let mut raw = Vec::<StereoFrame>::new();
+        let mut frames_read = 0_u64;
+        while remaining_bytes >= frame_bytes as u64 && frames_read < input_frames_needed {
+            if preview_cancelled(cancel) {
+                return Err(AudioLoadError::Decode("preview cancelled".into()));
+            }
+            let to_read = remaining_bytes.min(byte_buf.len() as u64) as usize;
+            let aligned = to_read - (to_read % frame_bytes);
+            if aligned == 0 {
+                break;
+            }
+            match reader.read_exact(&mut byte_buf[..aligned]) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                Err(error) => {
+                    return Err(AudioLoadError::Decode(format!("wav data: {error}")));
+                }
+            }
+            remaining_bytes -= aligned as u64;
+            for frame in byte_buf[..aligned].chunks_exact(frame_bytes) {
+                if frames_read >= input_frames_needed {
+                    break;
+                }
+                let sample = |channel: usize| -> Result<f32, AudioLoadError> {
+                    let bytes = &frame[channel * width..(channel + 1) * width];
+                    Ok(match (tag, width) {
+                        (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
+                        (1, 2) => {
+                            f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0
+                        }
+                        (1, 3) => {
+                            (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32
+                                / 8_388_608.0
+                        }
+                        (1, 4) => {
+                            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
+                                / 2_147_483_648.0
+                        }
+                        (3, 4) => f32::from_le_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3],
+                        ]),
+                        (3, 8) => f64::from_le_bytes([
+                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                            bytes[6], bytes[7],
+                        ]) as f32,
+                        _ => {
+                            return Err(AudioLoadError::Decode(
+                                "wav: unsupported sample format".into(),
+                            ));
+                        }
+                    })
+                };
+                let left = sample(0)?;
+                let right = if channels > 1 { sample(1)? } else { left };
+                raw.push(StereoFrame { left, right });
+                frames_read += 1;
+            }
+        }
+        if raw.is_empty() {
+            return Err(AudioLoadError::Empty);
+        }
+        let resampled = if input_rate == output_rate {
+            raw
+        } else {
+            daw_engine::audio_file::resample_band_limited(&raw, input_rate, output_rate)?
+        };
+        for chunk in resampled.chunks(4096) {
+            if preview_cancelled(cancel) {
+                return Err(AudioLoadError::Decode("preview cancelled".into()));
+            }
+            consume(chunk)?;
+        }
+        return Ok(());
+    }
+    Err(AudioLoadError::Decode("wav: no data chunk".into()))
+}
+
 /// Bounded, cancellable preview job. `decode_to_chunks` streams the file and
 /// stops at the 60-second prefix, so a long source never spends memory/time
 /// decoding and resampling its unusable tail. Cancellation is checked between
@@ -1262,32 +1448,55 @@ fn decode_preview_job(
     }
     let max_frames = rate as usize * MAX_PREVIEW_SECONDS;
     let mut frames = Vec::<StereoFrame>::new();
-    let mut limit_reached = false;
-    let decoded = daw_engine::audio_file::decode_to_chunks(path, rate, |chunk| {
-        if preview_cancelled(cancel) {
-            return Err(daw_engine::AudioLoadError::Decode(
-                "preview cancelled".into(),
-            ));
+    let decoded = {
+        let limit_reached = std::cell::Cell::new(false);
+        let delivered_any = std::cell::Cell::new(false);
+        let mut consume = |chunk: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
+            if preview_cancelled(cancel) {
+                return Err(daw_engine::AudioLoadError::Decode(
+                    "preview cancelled".into(),
+                ));
+            }
+            let remaining = max_frames.saturating_sub(frames.len());
+            if remaining == 0 {
+                limit_reached.set(true);
+                return Err(daw_engine::AudioLoadError::TooLong);
+            }
+            let take = remaining.min(chunk.len());
+            frames.extend_from_slice(&chunk[..take]);
+            if take > 0 {
+                delivered_any.set(true);
+            }
+            if frames.len() >= max_frames {
+                limit_reached.set(true);
+                return Err(daw_engine::AudioLoadError::TooLong);
+            }
+            Ok(())
+        };
+        match daw_engine::audio_file::decode_to_chunks(path, rate, &mut consume) {
+            Ok(count) => Ok(count),
+            Err(daw_engine::AudioLoadError::TooLong) if limit_reached.get() => Ok(0),
+            Err(_error)
+                if !delivered_any.get()
+                    && !preview_cancelled(cancel)
+                    && path
+                        .extension()
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("wav")) =>
+            {
+                match decode_plain_wav_preview(path, rate, cancel, &mut consume) {
+                    Ok(()) => Ok(0),
+                    Err(daw_engine::AudioLoadError::TooLong) if limit_reached.get() => Ok(0),
+                    Err(fallback_error) => Err(fallback_error),
+                }
+            }
+            Err(error) => Err(error),
         }
-        let remaining = max_frames.saturating_sub(frames.len());
-        if remaining == 0 {
-            limit_reached = true;
-            return Err(daw_engine::AudioLoadError::TooLong);
-        }
-        let take = remaining.min(chunk.len());
-        frames.extend_from_slice(&chunk[..take]);
-        if frames.len() >= max_frames {
-            limit_reached = true;
-            return Err(daw_engine::AudioLoadError::TooLong);
-        }
-        Ok(())
-    });
+    };
     if preview_cancelled(cancel) {
         return Err(PreviewFailure::Cancelled);
     }
     match decoded {
         Ok(_) => {}
-        Err(daw_engine::AudioLoadError::TooLong) if limit_reached => {}
         Err(error) => return Err(PreviewFailure::message(error)),
     }
     if frames.is_empty() {
@@ -2154,6 +2363,17 @@ enum GeneratedPreviewState {
     Absent,
 }
 
+fn generated_preview_failure_messages(state: &GeneratedPreviewState) -> Vec<String> {
+    match state {
+        GeneratedPreviewState::MissingFile(path) => vec![format!(
+            "preview file is missing: {} (the manifest points to a file that is not installed; regenerate or reinstall previews)",
+            path.display()
+        )],
+        GeneratedPreviewState::Problem(reason) => vec![reason.clone()],
+        GeneratedPreviewState::Ready(_) | GeneratedPreviewState::Absent => Vec::new(),
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1_000_000_000 {
         format!("{:.1} GB", bytes as f64 / 1e9)
@@ -2473,26 +2693,126 @@ impl Studio {
         let Some((id, name, hint, result)) = self.factory.previewer.poll_raw_fallback() else {
             return false;
         };
+        let generated = self.factory.generated_preview_state(&id);
+        let manifest_error = self.factory.preview_error.clone();
         match result {
-            RawFallbackResult::Audio(path) | RawFallbackResult::MissingSource(path) => {
-                self.start_factory_preview_with(&id, &name, Some(path), hint);
+            RawFallbackResult::Audio(path) => match generated {
+                GeneratedPreviewState::Ready(generated_path) => {
+                    let tempo_match = self.preview_tempo_request_for(hint);
+                    self.factory.previewer.set_volume(self.factory.volume);
+                    self.factory.previewer.play_track(
+                        generated_path,
+                        id,
+                        name.clone(),
+                        tempo_match,
+                        hint,
+                    );
+                    self.status = format!("previewing {name}");
+                }
+                other => {
+                    self.play_validated_raw_fallback(
+                        &id,
+                        &name,
+                        &path,
+                        hint,
+                        &other,
+                        manifest_error.as_deref(),
+                    );
+                }
+            },
+            RawFallbackResult::MissingSource(path) => {
+                self.report_raw_fallback_failure(
+                    &name,
+                    &generated,
+                    manifest_error.as_deref(),
+                    format!("source file is missing: {}", path.display()),
+                    true,
+                );
             }
             RawFallbackResult::Error(message) => {
-                self.factory.previewer.forget_item();
-                let manifest_error = self.factory.preview_error.clone();
-                let combined = match &manifest_error {
-                    Some(error) => format!("preview manifest is unreadable: {error}; {message}"),
-                    None => message.clone(),
-                };
-                self.factory.previewer.error = Some(combined);
-                self.status = if manifest_error.is_some() {
-                    format!("preview manifest unreadable and source unavailable for {name}")
-                } else {
-                    format!("preview source error for {name}: {message}")
-                };
+                self.report_raw_fallback_failure(
+                    &name,
+                    &generated,
+                    manifest_error.as_deref(),
+                    message,
+                    false,
+                );
             }
         }
         true
+    }
+
+    fn play_validated_raw_fallback(
+        &mut self,
+        id: &str,
+        name: &str,
+        path: &Path,
+        hint: PreviewSoundHint,
+        generated: &GeneratedPreviewState,
+        manifest_error: Option<&str>,
+    ) {
+        let tempo_match = self.preview_tempo_request_for(hint);
+        self.factory.previewer.set_volume(self.factory.volume);
+        self.factory.previewer.play_track(
+            path.to_path_buf(),
+            id.to_string(),
+            name.to_string(),
+            tempo_match,
+            hint,
+        );
+        let mut status = match generated {
+            GeneratedPreviewState::MissingFile(_) => {
+                format!("auditioning {name} · preview file missing, playing raw source")
+            }
+            GeneratedPreviewState::Problem(_) => {
+                format!("auditioning {name} · preview unavailable, playing raw source")
+            }
+            _ => format!("auditioning {name} · no generated preview"),
+        };
+        let mut errors = generated_preview_failure_messages(generated);
+        if let Some(error) = manifest_error {
+            errors.push(format!("preview manifest is unreadable: {error}"));
+            status.push_str(" · preview manifest unreadable");
+        }
+        if !errors.is_empty() {
+            if let Some(existing) = self.factory.previewer.error.take()
+                && !existing.is_empty()
+            {
+                errors.push(existing);
+            }
+            self.factory.previewer.error = Some(errors.join("; "));
+        }
+        self.status = status;
+    }
+
+    fn report_raw_fallback_failure(
+        &mut self,
+        name: &str,
+        generated: &GeneratedPreviewState,
+        manifest_error: Option<&str>,
+        raw_error: String,
+        missing_source: bool,
+    ) {
+        self.factory.previewer.forget_item();
+        let mut errors = generated_preview_failure_messages(generated);
+        let mut status_parts = Vec::new();
+        if let Some(error) = manifest_error {
+            errors.push(format!("preview manifest is unreadable: {error}"));
+            status_parts.push("preview manifest unreadable");
+        }
+        match generated {
+            GeneratedPreviewState::MissingFile(_) => status_parts.push("preview file missing"),
+            GeneratedPreviewState::Problem(_) => status_parts.push("generated preview unavailable"),
+            _ => {}
+        }
+        errors.push(raw_error);
+        if missing_source {
+            status_parts.push("source file is missing");
+        } else {
+            status_parts.push("source mapping failed");
+        }
+        self.factory.previewer.error = Some(errors.join("; "));
+        self.status = format!("{name}: {}", status_parts.join(", "));
     }
 
     /// Start the generated preview for a factory item, or fall back to a raw
@@ -3002,27 +3322,37 @@ impl Studio {
                 p as usize
             }
         };
-        let Some(pack) = library.packs.get(pack_index) else { return };
-        let pack_id = pack.manifest.id.clone();
         match row {
             FactoryRow::Sound(_, a) => {
-                let Some(asset) = pack.assets.get(a as usize) else { return };
-                let hint = PreviewSoundHint {
-                    loop_kind: Some(asset.kind == "loop"),
-                    bpm: asset.bpm.map(f64::from),
+                let prepared = library.packs.get(pack_index).and_then(|pack| {
+                    let asset = pack.assets.get(a as usize)?;
+                    Some((
+                        asset.id.clone(),
+                        asset.name.clone(),
+                        pack.file(&asset.path),
+                        PreviewSoundHint {
+                            loop_kind: Some(asset.kind == "loop"),
+                            bpm: asset.bpm.map(f64::from),
+                        },
+                    ))
+                });
+                let Some((id, name, fallback, hint)) = prepared else {
+                    return;
                 };
-                self.start_factory_preview_with(
-                    &asset.id,
-                    &asset.name,
-                    pack.file(&asset.path),
-                    hint,
-                );
+                self.start_factory_preview_with(&id, &name, fallback, hint);
             }
             FactoryRow::Instrument(_, i) => {
-                let Some(inst) = pack.manifest.instruments.get(i as usize) else { return };
-                let name = format!("{} {}", pack.manifest.name, inst.name);
-                let id = instrument_id(&pack_id, &inst.sfz);
-                if let Err(reason) = instrument_preview_gate(&pack_id, &inst.sfz) {
+                let prepared = library.packs.get(pack_index).and_then(|pack| {
+                    let inst = pack.manifest.instruments.get(i as usize)?;
+                    let name = format!("{} {}", pack.manifest.name, inst.name);
+                    let id = instrument_id(&pack.manifest.id, &inst.sfz);
+                    let gate = instrument_preview_gate(&pack.manifest.id, &inst.sfz);
+                    Some((name, id, gate))
+                });
+                let Some((name, id, gate)) = prepared else {
+                    return;
+                };
+                if let Err(reason) = gate {
                     self.factory.previewer.forget_item();
                     self.factory.previewer.error =
                         Some(format!("{name} is not an accepted recorded patch: {reason}"));
@@ -3050,9 +3380,15 @@ impl Studio {
                 self.status = format!("resolving raw source for {}", name.trim());
             }
             FactoryRow::Kit(_, k) => {
-                let Some(kit) = pack.manifest.kits.get(k as usize) else { return };
-                let name = format!("{} · {}", pack.manifest.name, kit.name);
-                let id = kit_id(&pack_id, &kit.name);
+                let prepared = library.packs.get(pack_index).and_then(|pack| {
+                    let kit = pack.manifest.kits.get(k as usize)?;
+                    let name = format!("{} · {}", pack.manifest.name, kit.name);
+                    let id = kit_id(&pack.manifest.id, &kit.name);
+                    Some((name, id))
+                });
+                let Some((name, id)) = prepared else {
+                    return;
+                };
                 let hint = PreviewSoundHint {
                     loop_kind: Some(true),
                     bpm: None,
@@ -3845,7 +4181,10 @@ mod factory_tests {
             .track()
             .expect("accepted instrument fallback");
         assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
-        assert_eq!(track.path, ganjo_dir.join("tone.wav"));
+        assert_eq!(
+            track.path,
+            ganjo_dir.join("tone.wav").canonicalize().unwrap()
+        );
         assert!(
             studio.status.contains("no generated preview"),
             "{}",
@@ -3859,7 +4198,7 @@ mod factory_tests {
             .track()
             .expect("kit raw pad fallback");
         assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
-        assert_eq!(track.path, kit_dir.join("kick.wav"));
+        assert_eq!(track.path, kit_dir.join("kick.wav").canonicalize().unwrap());
         assert!(
             studio.status.contains("no generated preview"),
             "{}",
@@ -3993,7 +4332,7 @@ mod factory_tests {
             .track()
             .expect("newest raw resolution");
         assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
-        assert_eq!(track.path, kit_dir.join("kick.wav"));
+        assert_eq!(track.path, kit_dir.join("kick.wav").canonicalize().unwrap());
         studio.preview_factory_row(FactoryRow::Instrument(0, 0));
         studio.factory.previewer.stop();
         assert!(!studio.factory.previewer.is_resolving_raw());
@@ -4087,6 +4426,134 @@ mod factory_tests {
             matches!(&result, RawFallbackResult::Error(message) if message.contains("kit pad escapes the content pack")),
             "{result:?}"
         );
+        // In-pack symlink is validated and delivered as its canonical path.
+        let inside_link = pack_dir.join("link.wav");
+        std::os::unix::fs::symlink(pack_dir.join("tone.wav"), &inside_link).unwrap();
+        fs::write(
+            pack_dir.join("ganjo.sfz"),
+            "<region> sample=link.wav key=60\n",
+        )
+        .unwrap();
+        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
+        let expected = pack_dir.join("tone.wav").canonicalize().unwrap();
+        assert!(
+            matches!(&result, RawFallbackResult::Audio(path) if path == &expected),
+            "{result:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_wav_with_20_byte_fmt_chunk_decodes_audible_preview_frames() {
+        let root = q18_temp_dir("fmt20-wav");
+        let path = root.join("ball-whistle.wav");
+        let frames = 4_800_u32;
+        let data_bytes = frames * 2;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(4 + 28 + 8 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&20_u32.to_le_bytes()); // length Symphonia rejects
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&88_200_u32.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame as f32 * 0.12).sin() * 15_000.0) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        fs::write(&path, wav).unwrap();
+        let decoded = decode_preview(&path, 48_000, None).expect("20-byte fmt WAV decodes");
+        assert!(decoded.frames.len() > 4_000, "{}", decoded.frames.len());
+        let peak = decoded
+            .frames
+            .iter()
+            .fold(0.0_f32, |peak, frame| peak.max(frame.left.abs().max(frame.right.abs())));
+        assert!(peak > 0.1, "peak {peak}");
+        assert!(decoded.peaks.iter().any(|peak| *peak > 0.1));
+        let cancel = PreviewAtomicBool::new(true);
+        let cancelled = decode_preview_job(&path, 48_000, None, &cancel);
+        assert!(matches!(cancelled, Err(PreviewFailure::Cancelled)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_mapping_outcome_stays_terminal_if_source_appears_before_delivery() {
+        let root = q18_temp_dir("missing-terminal");
+        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
+        let sfz = ganjo_dir.join("ganjo.sfz");
+        fs::remove_file(&sfz).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(RawFallbackResult::MissingSource(sfz.clone()))
+            .unwrap();
+        studio.factory.previewer.raw_fallback = Some(RawFallbackPending {
+            id: "ganjo:instrument:ganjo.sfz".into(),
+            name: "Ganjo ganjo".into(),
+            hint: PreviewSoundHint {
+                loop_kind: Some(true),
+                bpm: None,
+            },
+            receiver,
+            cancel: Arc::new(PreviewAtomicBool::new(false)),
+        });
+        // The source appears after resolution but before the UI consumes it.
+        fs::write(&sfz, "<region> sample=tone.wav key=60\n").unwrap();
+        assert!(sfz.is_file());
+        assert!(studio.poll_preview_fallback());
+        assert!(
+            studio.factory.previewer.track().is_none(),
+            "missing mapping must stay terminal, not become raw audio"
+        );
+        assert!(
+            studio
+                .factory
+                .previewer
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("source file is missing"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
+        assert!(studio.status.contains("source file is missing"), "{}", studio.status);
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_generated_preview_diagnostic_survives_raw_mapping_error() {
+        let root = q18_temp_dir("combined-diagnostics");
+        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
+        fs::write(ganjo_dir.join("ganjo.sfz"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: "ganjo:instrument:ganjo.sfz".into(),
+                path: "previews/missing-ganjo.ogg".into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        settle_raw_preview(&mut studio);
+        assert!(studio.factory.previewer.track().is_none());
+        let error = studio.factory.previewer.error.clone().unwrap_or_default();
+        assert!(error.contains("preview file is missing"), "{error}");
+        assert!(error.contains("cannot read instrument mapping"), "{error}");
+        assert!(studio.status.contains("preview file missing"), "{}", studio.status);
+        assert!(studio.status.contains("source mapping failed"), "{}", studio.status);
+        drop(studio);
         let _ = fs::remove_dir_all(&root);
     }
 
