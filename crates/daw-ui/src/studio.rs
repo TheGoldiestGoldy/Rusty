@@ -324,6 +324,11 @@ pub struct Studio {
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
     media_transport: Option<(u32, Arc<MediaTransport>)>,
+    /// Bounds active preparation and retirement ownership for this Studio.
+    media_ownership: Arc<MediaOwnershipBudget>,
+    /// Retirements that could not be dispatched because the executor queue
+    /// was full. They retain their ownership permit until dispatched.
+    deferred_retirements: Vec<RetirementJob>,
     publication_rebuild_job: Option<PublicationRebuildJob>,
     publication_rebuild_needed: bool,
     deferred_publication_refresh: Option<DeferredPublicationRefresh>,
@@ -339,6 +344,10 @@ pub struct Studio {
     /// Authoritative saved-map restart frame supplied by a publication job.
     /// start_playback_inner uses it without re-translating a followed map.
     pre_resolved_restart_origin: Option<u64>,
+    /// Renderer stop acknowledgement in flight for a FullRestart handover.
+    pending_driver_handover: Option<PendingDriverHandover>,
+    /// Monotonic ticket for checked renderer stop acknowledgements.
+    handover_ticket: u32,
     /// Increments whenever a playback transport instance is created or
     /// replaced. Publication jobs bound to an older instance are obsolete.
     playback_instance: u64,
@@ -1393,6 +1402,8 @@ impl Studio {
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
+            media_ownership: MediaOwnershipBudget::new(STUDIO_MEDIA_OWNERSHIP_LIMIT),
+            deferred_retirements: Vec::new(),
             publication_rebuild_job: None,
             publication_rebuild_needed: false,
             deferred_publication_refresh: None,
@@ -1404,6 +1415,8 @@ impl Studio {
             pending_queued_resume: None,
             explicit_restart_destination: None,
             pre_resolved_restart_origin: None,
+            pending_driver_handover: None,
+            handover_ticket: 0,
             playback_instance: 0,
             audio_reconfig_generation: 0,
             recording_plan_revision: 0,
@@ -1807,7 +1820,11 @@ impl Studio {
     }
 
     fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
-        if self.media.contains_key(path) {
+        if self
+            .media
+            .get(path)
+            .is_some_and(|media| media.asset.id().sample_rate.get() == self.sample_rate)
+        {
             return Ok(());
         }
         let prepared = Self::prepare_audio_file(&mut self.media_loader, path, self.sample_rate)?;
@@ -1820,7 +1837,7 @@ impl Studio {
             })
             .cloned()
             .unwrap_or(prepared);
-        self.media.insert(path.to_path_buf(), prepared);
+        self.commit_prepared_media(path, prepared);
         Ok(())
     }
 
@@ -1851,12 +1868,22 @@ impl Studio {
     }
 
     /// Insert an asset prepared off the UI thread after generation and project
-    /// checks pass. The path may have held different audio before.
+    /// checks pass. The path may have held different audio before. A capture-
+    /// rate asset is never placed in the active playback-rate map: it is kept
+    /// only in the matching alternate-rate cache, or its source file remains
+    /// available for active-rate preparation.
     fn commit_prepared_media(&mut self, path: &Path, prepared: PreparedAudio) {
-        if let Some(replaced) = self.media.get(path) {
-            self.tempo_analyses.forget(replaced.asset.id());
+        let rate = prepared.asset.id().sample_rate.get();
+        if rate == self.sample_rate {
+            if let Some(replaced) = self.media.get(path) {
+                self.tempo_analyses.forget(replaced.asset.id());
+            }
+            self.media.insert(path.to_path_buf(), prepared);
+        } else if let Some((cached_rate, media)) = self.media_other_rate.as_mut()
+            && *cached_rate == rate
+        {
+            media.insert(path.to_path_buf(), prepared);
         }
-        self.media.insert(path.to_path_buf(), prepared);
     }
 
     /// Imports into the selected AUDIO lane, if any. A user-created empty
@@ -4160,6 +4187,7 @@ impl Studio {
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
+        self.pending_driver_handover = None;
         self.playback_view = self.view;
         self.midi_reset_routing_preserving_expression();
         self.playback_instance = self.playback_instance.wrapping_add(1);
@@ -4336,6 +4364,7 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.pending_driver_handover = None;
         self.cancel_pending_queued_recording(None);
         self.explicit_restart_destination = None;
         self.publication_refresh_pending = None;
@@ -4374,6 +4403,7 @@ impl Studio {
 
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.pending_driver_handover = None;
         self.cancel_pending_queued_recording(None);
         self.explicit_restart_destination = None;
         self.publication_refresh_pending = None;
@@ -4415,6 +4445,7 @@ impl Studio {
     /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
     fn publication_transaction_blocks_restart(&self) -> bool {
         self.publication_rebuild_job.is_some()
+            || self.pending_driver_handover.is_some()
             || self.publication_rebuild_needed
             || self.pending_queued_resume.is_some()
             || self.recorder_is_finalizing()
@@ -4956,7 +4987,9 @@ impl Studio {
                 Err(_) => {}
             }
         }
-        self.install_project(path, project, media, missing);
+        if !self.install_project(path, project, media, missing) {
+            return false;
+        }
         self.write_own_lock();
         if let Some(reason) = read_only {
             let mut shown = reason.clone();
@@ -5078,8 +5111,8 @@ impl Studio {
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
-    ) {
-        self.install_project_at(Some(path), project, media, missing);
+    ) -> bool {
+        self.install_project_at(Some(path), project, media, missing)
     }
 
     /// Make a validated project current. `path` is None for a new unsaved
@@ -5091,7 +5124,23 @@ impl Studio {
         project: Project,
         media: HashMap<PathBuf, PreparedAudio>,
         missing: Vec<crate::project_media::MissingMedia>,
-    ) {
+    ) -> bool {
+        // Replacing a project retires its blocking media transport off the UI
+        // thread. Defer the replacement when that bounded ownership is full.
+        let transport_permit = if self.media_transport.is_some() {
+            match self.media_ownership.try_acquire() {
+                Some(permit) => Some(permit),
+                None => {
+                    self.error = Some(
+                        "audio cleanup is still running; wait and retry opening the project."
+                            .into(),
+                    );
+                    return false;
+                }
+            }
+        } else {
+            None
+        };
         self.error = None;
         // Media copies made for a template instance belong to the project
         // being replaced, not to this one.
@@ -5213,11 +5262,13 @@ impl Studio {
         self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
-        if let Some((_, transport)) = self.media_transport.take() {
-            retire_media_transport(transport);
+        if let Some((_, transport)) = self.media_transport.take()
+            && let Err(job) = retire_media_transport(transport, transport_permit)
+        {
+            self.deferred_retirements.push(job);
         }
         if let Some(job) = self.publication_rebuild_job.take() {
-            retire_publication_job(job);
+            self.defer_retirement_job(publication_retirement_job(job));
         }
         self.publication_rebuild_needed = false;
         self.deferred_publication_refresh = None;
@@ -5229,6 +5280,7 @@ impl Studio {
         self.pending_queued_resume = None;
         self.explicit_restart_destination = None;
         self.pre_resolved_restart_origin = None;
+        self.pending_driver_handover = None;
         self.playback_instance = self.playback_instance.wrapping_add(1);
         self.recording_plan_revision = self.recording_plan_revision.wrapping_add(1);
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
@@ -5293,6 +5345,7 @@ impl Studio {
         if let Ok(mut capture) = self.midi_live.capture.lock() {
             capture.history.clear();
         }
+        true
     }
 
     fn selected_clip_pair(&self) -> Option<(&Track, &Clip)> {

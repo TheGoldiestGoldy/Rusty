@@ -261,7 +261,11 @@ impl Studio {
         if self.settings.calibration_job.is_some() {
             return;
         }
-        if self.playing || self.driver.is_some() || self.session_performance.is_some() {
+        if self.playing
+            || self.driver.is_some()
+            || self.session_performance.is_some()
+            || self.recorder.is_some()
+        {
             return;
         }
         self.midi_reset_routing();

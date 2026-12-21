@@ -88,6 +88,11 @@ pub enum EngineCommand {
         ticket: u32,
     },
     Stop,
+    /// Stop playback and publish `stop_ack` plus the next unrendered project
+    /// frame for a checked renderer handover boundary.
+    StopWithAck {
+        ticket: u32,
+    },
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
     /// Monitoring-only master comparison: play the chain's aligned dry
@@ -373,6 +378,11 @@ pub struct EngineTelemetry {
     pub stream_underruns: AtomicU64,
     /// Last Arrangement seek rendered; acquire after reading this before using position.
     pub arrangement_seek_revision: AtomicU64,
+    /// Last StopWithAck ticket applied by the callback. Read with Acquire
+    /// before reading `stop_ack_frame`.
+    pub stop_ack: AtomicU32,
+    /// Next unrendered project frame when the acknowledged stop took effect.
+    pub stop_ack_frame: AtomicU64,
     pub queue_overflows: AtomicU64,
     pub pending_overflows: AtomicU64,
     pub gain_ramp_overflows: AtomicU64,
@@ -1803,6 +1813,20 @@ impl RenderEngine {
         }
     }
 
+    fn stop_transport(&mut self) {
+        self.end_session_trace();
+        self.clear_count_in();
+        self.telemetry.recording_start.store(0, Ordering::Release);
+        self.playing = false;
+        self.graph.clear_native_effect_automation();
+        self.graph.retain_plugin_automation(None);
+        self.graph.release_session_mixer();
+        self.graph.reset();
+        if let Some(old) = &mut self.fading {
+            old.release_midi_fx_notes();
+        }
+    }
+
     /// Apply one engine command now (queued, scheduled or from the sequencer).
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
@@ -1885,18 +1909,14 @@ impl RenderEngine {
                 self.telemetry.master_clip.store(false, Ordering::Relaxed);
                 self.graph.reset_clip_meters();
             }
-            EngineCommand::Stop => {
-                self.end_session_trace();
-                self.clear_count_in();
-                self.telemetry.recording_start.store(0, Ordering::Release);
-                self.playing = false;
-                self.graph.clear_native_effect_automation();
-                self.graph.retain_plugin_automation(None);
-                self.graph.release_session_mixer();
-                self.graph.reset();
-                if let Some(old) = &mut self.fading {
-                    old.release_midi_fx_notes();
-                }
+            EngineCommand::Stop => self.stop_transport(),
+            EngineCommand::StopWithAck { ticket } => {
+                self.stop_transport();
+                self.monitoring = false;
+                self.telemetry
+                    .stop_ack_frame
+                    .store(self.project_frame, Ordering::Relaxed);
+                self.telemetry.stop_ack.store(ticket, Ordering::Release);
             }
             EngineCommand::Seek { project_frame } => {
                 self.invalidate_session_trace();
@@ -3688,6 +3708,40 @@ mod tests {
         }
         assert_eq!(ui.immediate(EngineCommand::Stop), Err(QueueError::Full));
         assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn stop_with_ack_publishes_handover_frame_and_rejects_when_queue_full() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(ui.telemetry().project_frame.load(Ordering::Relaxed), 4);
+        ui.immediate(EngineCommand::StopWithAck { ticket: 7 })
+            .unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 7);
+        assert_eq!(ui.telemetry().stop_ack_frame.load(Ordering::Relaxed), 4);
+        assert_eq!(silent, [0.0; 8], "StopWithAck must apply before rendering");
+        assert_eq!(ui.telemetry().project_frame.load(Ordering::Relaxed), 4);
+        assert!(!engine.playing());
+
+        let (mut ui, mut engine) = fixture();
+        for _ in 0..COMMAND_RING_CAPACITY {
+            ui.immediate(EngineCommand::Play).unwrap();
+        }
+        assert_eq!(
+            ui.immediate(EngineCommand::StopWithAck { ticket: 9 }),
+            Err(QueueError::Full)
+        );
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+        assert!(
+            engine.playing(),
+            "rejected StopWithAck must not stop playback"
+        );
     }
 
     #[test]

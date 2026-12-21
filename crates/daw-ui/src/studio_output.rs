@@ -44,8 +44,19 @@ impl Studio {
         if let Some(take) = &self.session_performance {
             controller.stop_session_capture(take.ticket);
         } else {
-            let _ = controller.immediate(EngineCommand::Stop);
-            let _ = controller.immediate(EngineCommand::SetMonitoring(false));
+            let stopped = controller.immediate(EngineCommand::Stop).is_ok()
+                && controller.immediate(EngineCommand::SetMonitoring(false)).is_ok();
+            if !stopped {
+                // Never retain a stream whose stop command was rejected: close
+                // the device instead and report the failed handover.
+                drop(driver);
+                self.error = Some(
+                    "could not queue the stop command on the audio engine; closed the output stream."
+                        .into(),
+                );
+                self.sync_live_midi();
+                return;
+            }
         }
         controller.collect_retired();
         let callbacks_at_park = driver.telemetry().callbacks.load(Ordering::Relaxed);
@@ -73,6 +84,7 @@ impl Studio {
         }
         self.external_clock.pending = None;
         self.external_clock.last_queued = None;
+        self.pending_driver_handover = None;
         self.pending_performance_scene = None;
         self.spatial_ui.readers.clear();
         self.spatial_ui.resident_bytes = 0;

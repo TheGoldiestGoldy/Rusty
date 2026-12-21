@@ -62,6 +62,7 @@ impl Studio {
         let Ok(tempo) = Tempo::from_bpm(bpm) else { return false };
         let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
         self.dirty = true;
+        self.note_recording_plan_changed();
         true
     }
 }

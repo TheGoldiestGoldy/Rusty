@@ -234,6 +234,53 @@ impl Studio {
             .iter()
             .map(|(_, take)| take.frames())
             .sum::<u64>();
+        if passes.limit_reached.load(Ordering::Acquire) {
+            // The writer stopped at the first loop boundary that would exceed
+            // the track's remaining lane capacity. Preserve every completed
+            // pass as a finalized WAV file, but leave the track, existing comp
+            // and media cache untouched; the user can import the files.
+            let held = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == recording.track_id)
+                .map_or(0, |track| track.take_lanes.len());
+            let mut saved = Vec::new();
+            for (path, take) in written {
+                let partial = partial_path(&path);
+                let outcome = take
+                    .verify_path(&partial)
+                    .map_err(|error| {
+                        format!(
+                            "verify the finalized pass {}: {error}",
+                            partial.display()
+                        )
+                    })
+                    .and_then(|_| finalize_take(&partial, &path));
+                match outcome {
+                    Ok(()) => saved.push(path),
+                    Err(error) => problems.push(error),
+                }
+            }
+            let first = saved
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("{} (no finalized pass file)", passes.base.display()));
+            let mut message = format!(
+                "loop recording stopped at the take lane limit: this track holds {held} of {} take lanes. saved {} completed pass{} as files beside {}; not added to the track and the existing comp is unchanged. first pass: {first}",
+                daw_core::session::MAX_TAKE_LANES_PER_TRACK,
+                saved.len(),
+                if saved.len() == 1 { "" } else { "es" },
+                passes.base.display(),
+            );
+            if !problems.is_empty() {
+                message.push(' ');
+                message.push_str(&problems.join(" "));
+            }
+            self.error = Some(message);
+            self.status = "loop takes saved as files; lane limit reached".into();
+            return;
+        }
         let mut published = Vec::new();
         for (path, take) in written {
             let partial = partial_path(&path);
@@ -373,10 +420,7 @@ impl Studio {
             problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
         }
         let warning = (!problems.is_empty()).then(|| problems.join(" "));
-        if self.playing {
-            self.schedule_publication_live_rebuild(warning.clone());
-        }
-        self.merge_publication_warning(warning);
+        self.restart_after_publication(warning);
     }
 
     /// Drag-select gesture: put `take` into the comp over `start..end` ticks

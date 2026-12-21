@@ -331,6 +331,9 @@ impl Studio {
         };
         if changed {
             self.dirty = true;
+            if !matches!(edit, TempoLaneEdit::Meter(0, _)) {
+                self.note_recording_plan_changed();
+            }
             if meter_edit {
                 self.live_meter_pending = true;
                 self.flush_live_meter();
@@ -955,6 +958,7 @@ impl Studio {
                         if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0) {
                             let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
                             self.dirty = true;
+                            self.note_recording_plan_changed();
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
@@ -1395,6 +1399,7 @@ impl Studio {
         }
         self.project.time_signature = signature;
         self.dirty = true;
+        self.note_recording_plan_changed();
         true
     }
 

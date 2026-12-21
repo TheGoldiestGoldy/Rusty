@@ -325,6 +325,8 @@ impl Studio {
         // intermediate state cannot be skipped by an equal final state. Only
         // successful restores reach this point; no-op/refused paths return
         // above and no History step is added.
+        let plan_inputs_changed =
+            Self::recording_plan_inputs_differ(&before, &self.project);
         let restored_project = std::mem::replace(&mut self.project, before);
         self.sync_os_drop_lineage();
         self.project = restored_project;
@@ -334,6 +336,9 @@ impl Studio {
             self.project.tracks.iter().any(|t| t.id == *track && t.session_slots.values().any(|c|c.id == *clip)));
         self.dirty = true;
         self.status = if redo {"redid project edit".into()} else {"undid project edit".into()};
+        if plan_inputs_changed {
+            self.note_recording_plan_changed();
+        }
         // Automation point indices refer to the pre-undo lanes.
         self.automation_selected.clear();
         self.sync_native_handles();
