@@ -741,7 +741,9 @@ impl Studio {
                 help_region(ui, ui.max_rect(), "TOP BAR");
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                let recording = self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some();
+                let recording = self.recorder.is_some()
+                    || self.midi_take.is_some()
+                    || self.session_performance.is_some();
                 let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
                         .any(|track| track.id == id && track.kind == TrackKind::Midi));
                 // ---- Row 1: brand · mode keys · transport keys · LCDs · meters
@@ -796,22 +798,9 @@ impl Studio {
                         }).clicked() {
                         action = Some(if is_playing { "pause" } else { "play" });
                     }
-                    if eg_key(ui, "record", transport, if recording { "■" } else { "●" }, recording, EgKeyStyle::Record)
-                        .help("RECORD", if self.midi_take.is_some() {
-                            "finish and keep the midi take."
-                        } else if self.recorder.is_some() {
-                            "stop and keep the take as a wav clip."
-                        } else if self.session_performance.is_some() {
-                            "finish recording the session into arrangement."
-                        } else if self.playing && self.playback_view == View::Session {
-                            "record session launches into arrangement."
-                        } else if !self.playing && self.view == View::Session {
-                            "start arrangement recording, then launch session clips."
-                        } else if midi_track_selected {
-                            "record your midi keyboard. enable ovr to add to an existing clip."
-                        } else {
-                            "record the mic into the selected audio track."
-                        }).clicked() { action = Some("record"); }
+                    let record_control = self.transport_record_control();
+                    if eg_key(ui, "record", transport, record_control.icon, record_control.on, EgKeyStyle::Record)
+                        .help("RECORD", record_control.help).clicked() { action = Some("record"); }
                     // COUNT, AUTO, PUNCH and CLICK form one contiguous
                     // two-row block; Session adds Loop on the upper row.
                     let block_plan = plan_transport_block(ui, &metrics, self.view);

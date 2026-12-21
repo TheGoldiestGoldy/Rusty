@@ -3879,6 +3879,17 @@ impl Studio {
             self.playing = false;
             return;
         };
+        // Validate any shared input-calibration offset against the actual
+        // acquired output before releasing the transport or installing the
+        // timed gate. A differing channel map with an applicable correction
+        // must fail preflight here, not apply one lane's offset to all lanes.
+        if let Some((_, Some(input))) = &recording
+            && let Err(error) = input.validate_calibration(self, &driver)
+        {
+            self.error = Some(error);
+            self.playing = false;
+            return;
+        }
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
         let loop_pass = recording.as_ref().and_then(|(plan, _)| plan.loop_pass);
@@ -3923,7 +3934,7 @@ impl Studio {
             telemetry.recording_start.store(0, Ordering::Release);
             telemetry.count_in_remaining.store(0, Ordering::Release);
             if let Some(input) = clock {
-                let offset = self.input_offset(input.source, input.channels, &driver);
+                let offset = input.gate_offset();
                 let _ = input.clock.timed_gate.set(TimedInputGate {
                     telemetry: Arc::clone(telemetry),
                     rate: self.sample_rate,
@@ -5092,11 +5103,9 @@ impl Studio {
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
-                                if ui.button(if self.recorder.is_some() {
-                                    "■ stop recording and keep take"
-                                } else {
-                                    "arm and record this track"
-                                }).help("RECORD", "arm this track and record. click again to stop.").clicked() {
+                                let (label, help, enabled) = self.empty_audio_track_record_control();
+                                if ui.add_enabled(enabled, egui::Button::new(label))
+                                    .help("RECORD", help).clicked() {
                                     if self.recorder.is_none()
                                         && !self.project.track_mut(id).is_some_and(|t| t.armed) {
                                         self.toggle_arm(id);

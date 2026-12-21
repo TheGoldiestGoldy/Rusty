@@ -108,25 +108,40 @@ impl Studio {
         }
     }
 
-    /// The loop a running take records over, which playback must keep.
+    /// The loop an actively capturing take records over, which playback must
+    /// keep. A draining finalizer no longer owns the transport boundary.
     fn active_loop_pass(&self) -> Option<(u64, u64)> {
-        self.recorder.as_ref()?.timing?.loop_pass
+        self.recorder
+            .as_ref()
+            .filter(|take| !take.preview.is_finalizing())?
+            .timing?
+            .loop_pass
     }
 
     fn active_recording_plan(&self) -> Option<RecordingPlan> {
         self.recorder
             .as_ref()
+            .filter(|take| !take.preview.is_finalizing())
             .and_then(|take| take.timing)
             .or_else(|| self.midi_take.as_ref().and_then(|take| take.timing))
     }
 
+    /// Whether an engine that has not yet acknowledged the planned take start
+    /// should interpret Record as cancel-the-waiting-start. A draining
+    /// recorder is deliberately excluded: rebuilding a stopped monitor driver
+    /// gives `recording_start == 0`, which must not turn the next Record into
+    /// Pause while the previous take finishes.
+    fn recording_start_pending_with(&self, telemetry: &EngineTelemetry) -> bool {
+        self.active_recording_plan().is_some() && {
+            let start = telemetry.recording_start.load(Ordering::Acquire);
+            start == 0 || telemetry.rendered_frames.load(Ordering::Acquire) < start
+        }
+    }
+
     fn waiting_for_record_start(&self) -> bool {
-        self.active_recording_plan().is_some()
-            && self.driver.as_ref().is_some_and(|driver| {
-                let telemetry = driver.telemetry();
-                let start = telemetry.recording_start.load(Ordering::Acquire);
-                start == 0 || telemetry.rendered_frames.load(Ordering::Acquire) < start
-            })
+        self.driver
+            .as_ref()
+            .is_some_and(|driver| self.recording_start_pending_with(driver.telemetry()))
     }
 
     fn count_in_display(&self) -> Option<String> {
