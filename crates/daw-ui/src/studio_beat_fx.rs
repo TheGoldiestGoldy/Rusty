@@ -2692,6 +2692,772 @@ mod beat_fx_panel_tests {
         }
     }
 
+    fn tempo_synced_studio(
+        map: daw_core::TempoMap,
+        meters: &[(u32, daw_core::TimeSignature)],
+        sync: daw_core::LfoSync,
+    ) -> Studio {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        studio.project.tempo_map = map;
+        studio.project.meter_changes = meters.to_vec();
+        let mut track = Track::new(1, "Sync Mod", TrackKind::Midi);
+        let duration = daw_core::MusicalTime::from_ticks(32 * PPQ);
+        let note = MidiNote {
+            step: Default::default(),
+            pitch: 69,
+            start: daw_core::MusicalTime::ZERO,
+            duration,
+            velocity: 100,
+            muted: false,
+        };
+        track.clips.push(Clip {
+            id: 2,
+            start: daw_core::MusicalTime::ZERO,
+            duration,
+            kind: ClipKind::Midi(MidiClip::new(vec![note])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        let mut effect = BuiltinEffect::new(BuiltinEffectKind::AutoPan);
+        effect.beat.auto_pan.mode = daw_core::AutoPanMode::Tremolo;
+        effect.beat.auto_pan.shape = daw_core::ModShape::Square;
+        effect.beat.auto_pan.sync = sync;
+        effect.beat.auto_pan.rate_hz = 1.0;
+        effect.beat.auto_pan.depth = 1.0;
+        effect.beat.auto_pan.phase_deg = 0.0;
+        track.effects.push(effect);
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio
+    }
+
+    fn render_live_graph(graph: daw_engine::AudioGraph, frames: usize) -> Vec<f32> {
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = Vec::with_capacity(frames);
+        let mut buffer = [0.0_f32; 512];
+        while samples.len() < frames {
+            let take = (frames - samples.len()).min(buffer.len() / 2);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        samples
+    }
+
+    fn render_export_graph(graph: daw_engine::AudioGraph, frames: usize) -> Vec<f32> {
+        let mut samples = Vec::with_capacity(frames);
+        daw_engine::render_offline(graph, frames as u64, &[], |chunk| {
+            samples.extend(chunk.chunks_exact(2).map(|frame| frame[0]));
+            Ok::<(), String>(())
+        })
+        .unwrap();
+        samples
+    }
+
+    fn studio_timeline_rms(samples: &[f32], center: usize, half: usize) -> f32 {
+        let start = center.saturating_sub(half);
+        let end = (center + half).min(samples.len());
+        (samples[start..end]
+            .iter()
+            .map(|sample| sample * sample)
+            .sum::<f32>()
+            / (end - start).max(1) as f32)
+            .sqrt()
+    }
+
+    fn check_studio_timeline(
+        samples: &[f32],
+        label: &str,
+        phase_at: impl Fn(usize) -> f64,
+    ) -> String {
+        let mut checked = 0;
+        let mut audible_peak = 0.0_f32;
+        for frame in (4_000..samples.len() - 500).step_by(3_000) {
+            let phase = phase_at(frame).rem_euclid(1.0);
+            let level = studio_timeline_rms(samples, frame, 96);
+            if (0.10..=0.40).contains(&phase) {
+                if level <= 0.02 {
+                    return format!(
+                        "{label} frame {frame} phase {phase:.3}: expected audible, got rms {level:.4}"
+                    );
+                }
+                audible_peak = audible_peak.max(level);
+                checked += 1;
+            } else if (0.60..=0.90).contains(&phase) {
+                if level >= 0.01 {
+                    return format!(
+                        "{label} frame {frame} phase {phase:.3}: expected muted, got rms {level:.4}"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        if checked < 4 || audible_peak <= 0.02 {
+            format!("{label}: too few checked windows ({checked}), peak {audible_peak:.4}")
+        } else {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn studio_live_and_export_follow_tempo_steps_ramps_and_meter_changes() {
+        use daw_core::time::{Tempo, TempoTimeline};
+        use daw_core::{LfoSync, MusicalTime, TempoMap, TimeSignature};
+
+        let check = |label: &str,
+                     map: &TempoMap,
+                     meters: &[(u32, TimeSignature)],
+                     sync: LfoSync,
+                     frames: usize,
+                     phase_at: &dyn Fn(usize) -> f64| {
+            let mut live_studio = tempo_synced_studio(map.clone(), meters, sync);
+            let live_schedule = live_studio.compiled_arrangement_schedule();
+            let mut live_graph = live_studio.compiled_graph_with_live(false).unwrap();
+            live_graph.set_sequencer(daw_engine::ArrangementSequencer::new(&live_schedule));
+            let live = render_live_graph(live_graph, frames);
+            let mut export_studio = tempo_synced_studio(map.clone(), meters, sync);
+            let export_schedule = export_studio.compiled_arrangement_schedule();
+            let mut compiled_export = export_studio.compiled_plugin_export_graph().unwrap();
+            compiled_export
+                .graph
+                .set_sequencer(daw_engine::ArrangementSequencer::new(&export_schedule));
+            let exported = render_export_graph(compiled_export.graph, frames);
+            let live_issue = check_studio_timeline(&live, &format!("live {label}"), phase_at);
+            let export_issue =
+                check_studio_timeline(&exported, &format!("export {label}"), phase_at);
+            assert!(
+                live_issue.is_empty() && export_issue.is_empty(),
+                "{live_issue}\n{export_issue}"
+            );
+            assert_eq!(live, exported, "{label}: export must match live playback");
+        };
+
+        // Step: 120 -> 60 bpm at half a quarter note.
+        let mut step_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        step_map
+            .insert(
+                MusicalTime::from_ticks(480),
+                Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        let step_timeline = TempoTimeline::new(&step_map, 48_000).unwrap();
+        check("tempo step", &step_map, &[], LfoSync::L2, 150_000, &|frame| {
+            let (tick, _) = step_timeline.position_at_frame(frame as f64);
+            (tick / PPQ as f64) / 2.0
+        });
+
+        // Ramp: 120 -> 60 bpm linearly over four quarters.
+        let mut ramp_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        ramp_map
+            .insert(
+                MusicalTime::from_ticks(3_840),
+                Tempo::from_bpm(60.0).unwrap(),
+            )
+            .unwrap();
+        assert!(ramp_map.set_ramp(MusicalTime::ZERO, true));
+        let ramp_timeline = TempoTimeline::new(&ramp_map, 48_000).unwrap();
+        check("tempo ramp", &ramp_map, &[], LfoSync::L2, 180_000, &|frame| {
+            let (tick, _) = ramp_timeline.position_at_frame(frame as f64);
+            (tick / PPQ as f64) / 2.0
+        });
+
+        // Meter: 4/4 for bar 0, then 3/4 from bar 1 with a bar-synced LFO.
+        let meter_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let changes = [(1_u32, TimeSignature::new(3, 4).unwrap())];
+        check("meter change", &meter_map, &changes, LfoSync::Bar, 180_000, &|frame| {
+            if frame < 96_000 {
+                frame as f64 / 96_000.0
+            } else {
+                (1.0 + (frame - 96_000) as f64 / 72_000.0).rem_euclid(1.0)
+            }
+        });
+    }
+
+    #[test]
+    fn studio_live_meter_change_updates_modulation_timeline() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, TimeSignature};
+
+        let mut studio = tempo_synced_studio(
+            TempoMap::new(Tempo::from_bpm(120.0).unwrap()),
+            &[],
+            LfoSync::Bar,
+        );
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = Vec::with_capacity(44_000);
+        let mut buffer = [0.0_f32; 256];
+        while samples.len() < 36_000 {
+            let take = (36_000 - samples.len()).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        studio.project.time_signature = TimeSignature::new(3, 4).unwrap();
+        let update = studio.meter_clock_update().unwrap();
+        controller.schedule_session_scene(update).unwrap();
+        while samples.len() < 44_000 {
+            let take = (44_000 - samples.len()).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            samples.extend(buffer[..take * 2].chunks_exact(2).map(|frame| frame[0]));
+        }
+        let level = studio_timeline_rms(&samples, 42_000, 96);
+        assert!(
+            level < 0.01,
+            "live meter change frame 42000: expected muted at 3/4 phase .583, got rms {level:.4} (stale 4/4 phase .438 is audible)"
+        );
+    }
+
+    #[test]
+    fn studio_live_rebuild_keeps_followed_tempo_and_export_keeps_saved_tempo() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime, TimeSignature};
+        use daw_engine::session::{SessionLaunch, SessionSceneClockUpdate};
+
+        let rate = 48_000;
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let mut studio = tempo_synced_studio(saved_map.clone(), &[], LfoSync::Bar);
+        {
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        let initial_schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&initial_schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = vec![0.0_f32; 60_100];
+        let mut buffer = [0.0_f32; 128 * 2];
+        let mut rendered = 0usize;
+        while rendered < 24_000 {
+            let take = (24_000 - rendered).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            for (dst, frame) in samples[rendered..rendered + take]
+                .iter_mut()
+                .zip(buffer[..take * 2].chunks_exact(2))
+            {
+                *dst = frame[0];
+            }
+            rendered += take;
+        }
+        assert_eq!(
+            controller.telemetry().project_frame.load(Ordering::Acquire),
+            24_000
+        );
+        let update = SessionSceneClockUpdate::new(
+            11,
+            24_000,
+            960,
+            SessionLaunch::new(0),
+            &followed,
+            rate,
+            TimeSignature::default(),
+            &[],
+        )
+        .unwrap()
+        .external(None);
+        controller.schedule_session_scene(update).unwrap();
+        engine.process_interleaved(&mut buffer[..128 * 2], 2);
+        for (dst, frame) in samples[rendered..rendered + 128]
+            .iter_mut()
+            .zip(buffer[..128 * 2].chunks_exact(2))
+        {
+            *dst = frame[0];
+        }
+        rendered += 128;
+        assert_eq!(
+            controller
+                .telemetry()
+                .external_clock_applied
+                .load(Ordering::Acquire),
+            11
+        );
+        studio.adopt_followed_map(followed.clone());
+
+        // Insert an unrelated effect and compile/swap a live replacement.
+        studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        let LiveReplacement {
+            graph: mut replacement,
+            schedule,
+            loop_frames,
+        } = studio.compile_live_replacement().unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), rate)
+            .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), rate)
+            .unwrap();
+        assert_ne!(followed_note, saved_note);
+        assert!(
+            schedule.events().iter().any(|(frame, action)| {
+                *frame == followed_note
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            }),
+            "replacement schedule must place tick 1200 at followed frame {followed_note}, not saved {saved_note}"
+        );
+        replacement.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        replacement.set_live_arrangement_loop(loop_frames);
+        assert!(controller.replace_graph_live(replacement, 1).is_ok());
+        while rendered < samples.len() {
+            let take = (samples.len() - rendered).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            for (dst, frame) in samples[rendered..rendered + take]
+                .iter_mut()
+                .zip(buffer[..take * 2].chunks_exact(2))
+            {
+                *dst = frame[0];
+            }
+            rendered += take;
+        }
+        controller.collect_retired();
+        let level = studio_timeline_rms(&samples, 60_000, 96);
+        assert!(
+            level > 0.02,
+            "live replacement must keep followed 60 BPM phase .438 audible, got rms {level:.4}"
+        );
+
+        // Export still compiles against the saved project map, not the followed map.
+        let export_schedule = studio.compiled_arrangement_schedule();
+        assert!(
+            export_schedule.events().iter().any(|(frame, action)| {
+                *frame == saved_note
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            }),
+            "export schedule must keep saved 120 BPM frame {saved_note}"
+        );
+        let mut compiled_export = studio.compiled_plugin_export_graph().unwrap();
+        compiled_export
+            .graph
+            .set_sequencer(daw_engine::ArrangementSequencer::new(&export_schedule));
+        let exported = render_export_graph(compiled_export.graph, 60_100);
+        let export_level = studio_timeline_rms(&exported, 60_000, 96);
+        assert!(
+            export_level < 0.01,
+            "export must keep saved 120 BPM phase .625 muted, got rms {export_level:.4}"
+        );
+    }
+
+    #[test]
+    fn studio_live_rebuild_defers_for_pending_external_clock_and_reconciles() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime};
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let has_note_at = |schedule: &daw_engine::ArrangementSchedule, frame: u64| {
+            schedule.events().iter().any(|(at, action)| {
+                *at == frame
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            })
+        };
+        let studio_with_note = || {
+            let mut studio = tempo_synced_studio(saved_map.clone(), &[], LfoSync::Bar);
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+            studio.view = View::Arrangement;
+            studio.playback_view = View::Arrangement;
+            studio.playing = true;
+            studio
+        };
+
+        // Pending update not yet observed by the UI: do not compile a stale
+        // replacement while the renderer may apply the followed clock.
+        let mut studio = studio_with_note();
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 11,
+            map: followed.clone(),
+            schedule: None,
+            frame: 35_975,
+        });
+        studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        let compiles = studio.graph_compiles;
+        assert!(studio.live_rebuild(), "pending clock must defer the live rebuild");
+        assert!(studio.fx_rebuild_pending);
+        assert_eq!(studio.graph_compiles, compiles, "no stale graph compile");
+        assert!(!studio.live_swap_pending);
+
+        // Rejection keeps the saved map.
+        assert!(!studio.settle_external_clock(0, 11, 0));
+        assert!(studio.external_clock.pending.is_none());
+        studio.fx_rebuild_pending = false;
+        let rejected = studio.compile_live_replacement().unwrap();
+        assert!(
+            has_note_at(&rejected.schedule, saved_note),
+            "rejected clock update must compile against saved map {saved_note}"
+        );
+
+        // Acceptance uses the followed map once reconciled.
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 12,
+            map: followed.clone(),
+            schedule: None,
+            frame: 35_975,
+        });
+        assert!(studio.live_rebuild());
+        assert!(studio.fx_rebuild_pending);
+        assert!(!studio.settle_external_clock(12, 0, 0));
+        assert_eq!(studio.external_clock.applied, Some(followed));
+        let accepted = studio.compile_live_replacement().unwrap();
+        assert!(
+            has_note_at(&accepted.schedule, followed_note),
+            "accepted clock update must compile against followed map {followed_note}, not saved {saved_note}"
+        );
+    }
+
+    #[test]
+    fn studio_schedule_refresh_defers_for_pending_external_clock_and_uses_confirmed_map() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime};
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let has_note_at = |schedule: &daw_engine::ArrangementSchedule, frame: u64| {
+            schedule.events().iter().any(|(at, action)| {
+                *at == frame
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            })
+        };
+        let mut studio = tempo_synced_studio(saved_map, &[], LfoSync::Bar);
+        {
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        studio.playing = true;
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(has_note_at(&studio.schedule, saved_note));
+
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 21,
+            map: followed.clone(),
+            schedule: None,
+            frame: 35_975,
+        });
+        studio.refresh_arrangement_schedule();
+        assert!(studio.schedule_refresh_pending);
+        assert!(has_note_at(&studio.schedule, saved_note), "stale schedule kept while pending");
+
+        // Rejection compiles the saved map.
+        assert!(!studio.settle_external_clock(0, 21, 0));
+        assert!(studio.external_clock.pending.is_none());
+        let rejected = studio.compiled_playback_schedule();
+        assert!(has_note_at(&rejected, saved_note));
+
+        // Acceptance compiles the confirmed followed map.
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 22,
+            map: followed.clone(),
+            schedule: None,
+            frame: 35_975,
+        });
+        studio.schedule_refresh_pending = false;
+        studio.refresh_arrangement_schedule();
+        assert!(studio.schedule_refresh_pending);
+        assert!(!studio.settle_external_clock(22, 0, 0));
+        assert_eq!(studio.external_clock.applied, Some(followed));
+        let accepted = studio.compiled_playback_schedule();
+        assert!(
+            has_note_at(&accepted, followed_note),
+            "confirmed schedule must place tick 1200 at followed frame {followed_note}, not saved {saved_note}"
+        );
+    }
+
+    #[test]
+    fn accepted_external_schedule_replaces_the_comparison_cache() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{
+            AutomationLane, AutomationPoint, AutomationSegment, AutomationTarget, MusicalTime,
+        };
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.clear();
+        studio.project.tempo_map = saved_map.clone();
+        studio.project.master.automation.clear();
+        let mut lane = AutomationLane::new(AutomationTarget::MasterVolume);
+        lane.points = vec![
+            AutomationPoint {
+                time: MusicalTime::ZERO,
+                value: 0.5,
+                segment: AutomationSegment::Linear,
+            },
+            AutomationPoint {
+                time: MusicalTime::from_ticks(1441),
+                value: 0.5,
+                segment: AutomationSegment::Linear,
+            },
+        ];
+        studio.project.master.automation.push(lane);
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        studio.playing = true;
+        let saved_schedule = studio.compiled_arrangement_schedule();
+        let saved_endpoint = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1441), 48_000)
+            .unwrap();
+        let followed_endpoint = followed
+            .sample_frame_at(MusicalTime::from_ticks(1441), 48_000)
+            .unwrap();
+        let edited_endpoint = followed
+            .sample_frame_at(MusicalTime::from_ticks(1201), 48_000)
+            .unwrap();
+        assert_eq!(saved_endpoint, 36_025);
+        assert_eq!(followed_endpoint, 48_025);
+        assert_eq!(edited_endpoint, saved_endpoint);
+        let endpoint = |schedule: &daw_engine::ArrangementSchedule| {
+            schedule
+                .curves()
+                .iter()
+                .find_map(|curve| curve.points.last().map(|point| point.0))
+                .unwrap()
+        };
+        assert_eq!(endpoint(&saved_schedule), saved_endpoint);
+
+        studio.adopt_followed_map(followed.clone());
+        let projected_schedule = studio.compiled_playback_schedule();
+        assert_eq!(endpoint(&projected_schedule), followed_endpoint);
+        studio.external_clock.applied = None;
+        studio.schedule = saved_schedule;
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 31,
+            map: followed.clone(),
+            schedule: Some(projected_schedule.clone()),
+            frame: 0,
+        });
+        assert!(!studio.settle_external_clock(31, 0, 0));
+        assert_eq!(studio.external_clock.applied, Some(followed.clone()));
+        assert_eq!(studio.schedule, projected_schedule);
+        assert_eq!(endpoint(&studio.schedule), followed_endpoint);
+
+        studio.project.master.automation[0].points[1].time = MusicalTime::from_ticks(1201);
+        let edited = studio.compiled_playback_schedule();
+        assert_eq!(endpoint(&edited), edited_endpoint);
+        assert_ne!(
+            edited, studio.schedule,
+            "accepted schedule cache must not suppress the edited replacement"
+        );
+    }
+
+    #[test]
+    fn unreachable_external_clock_update_is_rejected_and_pending_edits_drain() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{ArrangementLoop, LfoSync, MusicalTime, TimeSignature};
+        use daw_engine::session::{SessionLaunch, SessionSceneClockUpdate};
+        use std::sync::atomic::Ordering;
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let mut studio = tempo_synced_studio(saved_map, &[], LfoSync::Bar);
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        studio.playing = true;
+        studio.project.arrangement_loop = Some(ArrangementLoop {
+            start: MusicalTime::ZERO,
+            end: MusicalTime::from_ticks(3840),
+            enabled: true,
+        });
+        studio.display_loop = Some((0, 96_000));
+        assert!(!studio.external_update_reachable(98_000, 95_000));
+        assert!(studio.external_update_reachable(4_000, 100));
+
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        controller
+            .immediate(daw_engine::EngineCommand::SetArrangementLoop {
+                start: 0,
+                end: 96_000,
+                enabled: true,
+            })
+            .unwrap();
+        let mut buffer = [0.0_f32; 128 * 2];
+        let mut rendered = 0usize;
+        while rendered < 95_000 {
+            let take = (95_000 - rendered).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            rendered += take;
+        }
+        assert_eq!(
+            controller.telemetry().project_frame.load(Ordering::Acquire),
+            95_000
+        );
+        let update = SessionSceneClockUpdate::new(
+            7,
+            98_000,
+            3840,
+            SessionLaunch::new(0),
+            &followed,
+            48_000,
+            TimeSignature::default(),
+            &[],
+        )
+        .unwrap()
+        .external(None);
+        controller.schedule_session_scene(update).unwrap();
+        studio.external_clock.pending = Some(PendingExternalClock {
+            ticket: 7,
+            map: followed,
+            schedule: None,
+            frame: 98_000,
+        });
+        for _ in 0..20 {
+            engine.process_interleaved(&mut buffer, 2);
+        }
+        let telemetry = controller.telemetry();
+        assert_eq!(
+            telemetry.external_clock_rejected.load(Ordering::Acquire),
+            0,
+            "unreachable update must still be waiting before cancellation"
+        );
+        let now = telemetry.project_frame.load(Ordering::Acquire);
+        assert!(
+            studio.settle_external_clock(
+                telemetry.external_clock_applied.load(Ordering::Acquire),
+                telemetry.external_clock_rejected.load(Ordering::Acquire),
+                now,
+            ),
+            "target beyond the loop end must be cancelled"
+        );
+        controller.cancel_external_clock();
+        for _ in 0..4 {
+            engine.process_interleaved(&mut buffer, 2);
+        }
+        assert_eq!(
+            telemetry.external_clock_rejected.load(Ordering::Acquire),
+            7,
+            "cancelled ticket must settle as rejected"
+        );
+        assert!(!studio.settle_external_clock(
+            telemetry.external_clock_applied.load(Ordering::Acquire),
+            telemetry.external_clock_rejected.load(Ordering::Acquire),
+            telemetry.project_frame.load(Ordering::Acquire),
+        ));
+        assert!(studio.external_clock.pending.is_none());
+
+        // Both deferred edits drain once the pending ticket settles. Without
+        // an audio device, flush clears the flags and the production compile
+        // helpers accept the effect edit and the Loop-off edit.
+        studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        studio.project.arrangement_loop = None;
+        studio.fx_rebuild_pending = true;
+        studio.schedule_refresh_pending = true;
+        studio.playing = false;
+        studio.flush_pending_edits(false);
+        assert!(!studio.fx_rebuild_pending);
+        assert!(!studio.schedule_refresh_pending);
+        let replacement = studio.compile_live_replacement().unwrap();
+        assert!(replacement.graph.node_keys().len() > 2);
+        assert!(studio.playback_loop_frames().is_none());
+        let _ = studio.compiled_playback_schedule();
+    }
+
     #[test]
     fn disabled_stepped_knob_ignores_wheel_and_drag_until_reenabled() {
         let ctx = eg_test_context();

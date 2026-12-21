@@ -317,6 +317,7 @@ pub struct Studio {
     session_input_channels: HashMap<u64, InputChannelMap>,
     hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
+    schedule_refresh_pending: bool,
     spatial_ui: SpatialUi,
     /// The MASTER strip is selected (its chain shows in the CHANNEL tab).
     /// Holds the track selection at that moment: selecting any track
@@ -1290,6 +1291,7 @@ impl Studio {
             session_input_channels: HashMap::new(),
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
+            schedule_refresh_pending: false,
             spatial_ui: SpatialUi::default(),
             master_focus: None,
             live_routes: Vec::new(),
@@ -2108,7 +2110,9 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_export_routing(plugin_mode, allow_adoption, None)
+        self.with_playback_tempo_map(|studio| {
+            studio.compiled_export_routing(plugin_mode, allow_adoption, None)
+        })
     }
 
     fn compiled_export_routing(
@@ -2263,11 +2267,13 @@ impl Studio {
         }
         let mut trace_readers = Vec::new();
         let mut builder = GraphBuilder::new(self.sample_rate);
-        let click_source = builder.project_timeline(
-            &self.project.tempo_map,
-            self.project.time_signature,
-            &self.project.meter_changes,
-        );
+        let click_source = builder
+            .project_timeline(
+                &self.project.tempo_map,
+                self.project.time_signature,
+                &self.project.meter_changes,
+            )
+            .map_err(|err| format!("cannot compile project timeline: {err:?}"))?;
         let bpm = self
             .project
             .tempo_map
@@ -4060,6 +4066,21 @@ impl Studio {
         }
     }
 
+    /// Reconcile deferred live edits once no external clock update is pending.
+    fn flush_pending_edits(&mut self, pointer_down: bool) {
+        if self.fx_rebuild_pending || self.schedule_refresh_pending {
+            self.observe_clock_adoption();
+        }
+        if self.fx_rebuild_pending && self.external_clock.pending.is_none() && !pointer_down {
+            self.fx_rebuild_pending = false;
+            self.restart_for_edit();
+        }
+        if self.schedule_refresh_pending && self.external_clock.pending.is_none() {
+            self.schedule_refresh_pending = false;
+            self.refresh_arrangement_schedule();
+        }
+    }
+
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
     fn playback_upkeep(&mut self) {
@@ -5480,10 +5501,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
-        if self.fx_rebuild_pending && !ctx.input(|i| i.pointer.any_down()) {
-            self.fx_rebuild_pending = false;
-            self.restart_for_edit();
-        }
+        self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
             && self.midi_take.is_none()
