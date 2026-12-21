@@ -789,7 +789,7 @@ impl Studio {
         take
     }
 
-    fn start_midi_take(&mut self) {
+    fn start_midi_take(&mut self, track_id: u64) {
         if self.midi_take.is_some() || self.recorder.is_some() {
             return;
         }
@@ -1592,7 +1592,7 @@ mod recording_start_snapshot_tests {
                     bars: None,
                 });
             } else {
-                studio.start_midi_take();
+                studio.start_midi_take(1);
             }
             assert!(
                 studio.playing && studio.midi_take.is_some(),
