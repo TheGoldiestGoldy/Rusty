@@ -853,8 +853,7 @@ impl Studio {
                     let block = transport_block_ui(ui, &block_layout, &specs);
                     let count = block.count.help("COUNT-IN", "cycle off, one, two or four bars before recording.");
                     if count.clicked() {
-                        self.project.count_in_bars = if count_bars == 0 { 1 } else if count_bars == 4 { 0 } else { count_bars * 2 };
-                        self.dirty = true;
+                        self.cycle_count_in_bars();
                     }
                     let auto = block.auto.help("AUTOMATION ARM", if self.automation_armed {
                         "armed: while playing, knob moves write into their automation lanes."
@@ -866,12 +865,7 @@ impl Studio {
                     }
                     let punch = block.punch.help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.");
                     if punch.clicked() {
-                        let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                            || self.playhead_bar_range(1),
-                            |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                        );
-                        self.project.punch_range = Some(range);
-                        self.dirty = true;
+                        self.toggle_punch_range();
                     }
                     let click = block.click.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
                         self.project.metronome_volume * 100.0));
@@ -3795,7 +3789,11 @@ impl Studio {
         }
         if self.ruler_gesture.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if let Some(gesture) = self.ruler_gesture.take() {
+                let before = (self.project.arrangement_loop, self.project.punch_range);
                 (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
+                if before != (self.project.arrangement_loop, self.project.punch_range) {
+                    self.note_recording_plan_changed();
+                }
             }
             self.loop_drag = None;
             self.punch_drag = None;
@@ -3807,9 +3805,12 @@ impl Studio {
         if let Some(edit) = tempo_edit {
             self.apply_tempo_lane_edit(edit);
         }
-        if let Some(range) = punch_edit {
+        if let Some(range) = punch_edit
+            && self.project.punch_range != range
+        {
             self.project.punch_range = range;
             self.dirty = true;
+            self.note_recording_plan_changed();
         }
         if let Some(range) = loop_edit {
             self.set_arrangement_loop(range, loop_finished);

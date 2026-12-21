@@ -378,8 +378,13 @@ impl SessionVoice {
                     },
                 });
             }
-            for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed))
-            {
+            let played =
+                groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed));
+            let reset_notes: Vec<daw_core::ClipResetNote> = played
+                .iter()
+                .map(|note| (note.index, note.start, note.end))
+                .collect();
+            for note in played {
                 let expression = midi.notes[note.index].expression.as_ref();
                 let channel = match expression {
                     Some(expression) => Some(
@@ -428,7 +433,7 @@ impl SessionVoice {
                 }
             }
             events.sort_by_key(|e| (e.tick, e.order()));
-            resets = daw_core::clip_release_reset_events(midi, duration)
+            resets = daw_core::clip_release_reset_events_for_notes(midi, duration, &reset_notes, 0)
                 .into_iter()
                 .filter_map(|event| {
                     let channel = event.midi_channel.or(clip_channel).unwrap_or(0);

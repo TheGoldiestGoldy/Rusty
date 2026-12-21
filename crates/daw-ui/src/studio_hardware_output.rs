@@ -2,6 +2,17 @@
 
 const HARDWARE_OUTPUT_OFFSET: u32 = 910_000;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_HARDWARE_OUTPUT_DEVICE: std::cell::RefCell<Option<(cpal::DeviceId, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn set_test_hardware_output_device(device: Option<(cpal::DeviceId, usize)>) {
+    TEST_HARDWARE_OUTPUT_DEVICE.with(|slot| *slot.borrow_mut() = device);
+}
+
 /// Live monitor destinations, bound to the selected device for this project
 /// session. The versioned project and the offline graph keep their stereo mix.
 #[derive(Default)]
@@ -94,6 +105,12 @@ fn hardware_output_picker(
 
 impl Studio {
     fn hardware_output_device(&self) -> Option<(cpal::DeviceId, usize)> {
+        #[cfg(test)]
+        if let Some(override_device) =
+            TEST_HARDWARE_OUTPUT_DEVICE.with(|slot| slot.borrow().clone())
+        {
+            return Some(override_device);
+        }
         let driver = self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|driver| &driver.driver))?;
         let info = driver.info();
         let id = info.device_id.parse::<cpal::DeviceId>().ok()?;
@@ -109,6 +126,9 @@ impl Studio {
             self.error = Some("stop recording before changing physical outputs".into());
             return;
         }
+        let before_master = self.hardware_outputs.master;
+        let before_device = self.hardware_outputs.device.clone();
+        let before_tracks = self.hardware_outputs.tracks.clone();
         if let Some(pair) = pair {
             let Some((device, _)) = self.hardware_output_device().filter(|(_, pairs)| pair < *pairs) else {
                 self.error = Some("the selected physical output pair is unavailable".into());
@@ -127,6 +147,12 @@ impl Studio {
         }
         if self.hardware_outputs.tracks.is_empty() && self.hardware_outputs.master.is_none() {
             self.hardware_outputs.device = None;
+        }
+        if before_master != self.hardware_outputs.master
+            || before_device != self.hardware_outputs.device
+            || before_tracks != self.hardware_outputs.tracks
+        {
+            self.note_output_clock_reconfiguration("the physical output route changed.");
         }
         // An intentional physical destination change uses the ordinary
         // stopped graph replacement, so a fade cannot leak the old pair.

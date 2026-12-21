@@ -16,7 +16,7 @@ use midly::{
 
 use crate::controllers::{
     ControllerLane, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
-    clip_reset_events, pitch_bend_range_rpn,
+    clip_reset_events_for_notes, effective_clip_reset_notes, pitch_bend_range_rpn,
 };
 use crate::model::{MidiClip, MidiNote, push_note_expression_point};
 use crate::time::{MusicalTime, PPQ};
@@ -593,13 +593,20 @@ pub fn export_midi(
             let clip_channel = clip
                 .midi_channel
                 .map(|midi_channel| u4::new(midi_channel.min(15)));
+            let default_channel = track.channel.min(15);
+            let effective_notes = effective_clip_reset_notes(clip, len);
             // Unowned lane controllers precede note-owned expression on a
             // shared tick so Arrangement, Session and SMF export converge on
-            // the same effective controller state. Shared resets include
-            // expression-only note curves and channel-tagged member lanes.
+            // the same effective controller state. Shared resets derive from
+            // the notes and lanes this export path actually emits.
             for event in clip_controller_events(&clip.controllers, len, false)
                 .into_iter()
-                .chain(clip_reset_events(clip, len))
+                .chain(clip_reset_events_for_notes(
+                    clip,
+                    len,
+                    &effective_notes,
+                    default_channel,
+                ))
             {
                 let message = match event.target {
                     ControllerTarget::Cc(cc) => MidiMessage::Controller {
@@ -619,12 +626,8 @@ pub fn export_midi(
                 };
                 timed.push((start + event.tick, event_channel, message));
             }
-            for note in clip.notes.iter().filter(|n| !n.muted) {
-                let on = note.start.ticks();
-                if on < 0 || on >= len {
-                    continue;
-                }
-                let off = on.saturating_add(note.duration.ticks().max(1)).min(len);
+            for &(index, on, off) in &effective_notes {
+                let note = &clip.notes[index];
                 let expression = note.expression.as_ref();
                 let note_channel = match expression {
                     Some(expression) => u4::new(expression.channel.unwrap_or(0).min(15)),
@@ -2292,6 +2295,56 @@ mod tests {
                 "explicit member pressure moved channels: {pressures:?}"
             );
         }
+    }
+
+    #[test]
+    fn export_resets_an_inherited_lane_even_when_an_explicit_channel_zero_lane_is_neutral() {
+        let mut clip = MidiClip::new(Vec::new());
+        let mut inherited = ControllerLane::new(ControllerTarget::PitchBend);
+        inherited.start_at_first = true;
+        inherited.set_point(0, ControllerTarget::PitchBend.from_raw(12_288), true);
+        clip.controllers.push(inherited);
+        let mut explicit_zero = ControllerLane::new(ControllerTarget::PitchBend);
+        explicit_zero.midi_channel = Some(0);
+        explicit_zero.start_at_first = true;
+        explicit_zero.set_point(240, ControllerTarget::PitchBend.from_raw(8192), true);
+        clip.controllers.push(explicit_zero);
+        let bytes = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Mixed channels",
+                channel: 1,
+                pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                clips: vec![(0, 480, &clip)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let mut tick = 0_i64;
+        let mut bends = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if let TrackEventKind::Midi {
+                channel,
+                message: MidiMessage::PitchBend { bend },
+            } = event.kind
+            {
+                bends.push((tick, channel.as_int(), bend.0.as_int()));
+            }
+        }
+        assert!(
+            bends.contains(&(0, 1, 12_288)) && bends.contains(&(480, 1, 8192)),
+            "track channel 1 kept its inherited bend without a reset: {bends:?}"
+        );
+        assert!(
+            bends.contains(&(240, 0, 8192)),
+            "explicit channel-zero bend missing: {bends:?}"
+        );
+        assert!(
+            !bends.contains(&(480, 0, 8192)),
+            "already-neutral channel zero must not gain a redundant reset: {bends:?}"
+        );
     }
 
     #[test]

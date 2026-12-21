@@ -265,7 +265,14 @@ impl Studio {
             return;
         }
         self.midi_reset_routing();
-        if self.follows_stream_rate() {
+        let publication_opening_rate = self.publication_opening_rate.take();
+        if let Some(expected) = publication_opening_rate
+            && self.sample_rate != expected
+        {
+            self.publication_opening_aborted = Some(self.sample_rate);
+            return;
+        }
+        if publication_opening_rate.is_none() && self.follows_stream_rate() {
             let rate = self.play_sample_rate();
             if rate != self.sample_rate {
                 self.switch_sample_rate(rate);
@@ -278,6 +285,13 @@ impl Studio {
         let Some(mut driver) = self.apply_error(acquired) else {
             return;
         };
+        if let Some(expected) = publication_opening_rate
+            && driver.info().sample_rate != expected
+        {
+            self.publication_opening_aborted = Some(driver.info().sample_rate);
+            drop(driver);
+            return;
+        }
         if driver
             .controller()
             .immediate(EngineCommand::SetMonitoring(true))

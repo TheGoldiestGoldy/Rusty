@@ -319,6 +319,7 @@ mod arrangement_streaming_tests {
             .unwrap();
         assert!(exported.iter().any(|s| s.abs() > 1e-3), "the warped clip is silent");
         let schedule = streamed.compiled_arrangement_schedule();
+        daw_engine::graph::test_clear_warp_voice_registry();
         let mut graph = streamed.compiled_graph().unwrap();
         graph.set_sequencer(ArrangementSequencer::new(&schedule));
         let (mut controller, mut engine) = daw_engine::create_engine(graph);
@@ -328,6 +329,13 @@ mod arrangement_streaming_tests {
         let mut played = Vec::new();
         let mut buffer = vec![0.0_f32; 441 * 2];
         while played.len() < exported.len() {
+            assert!(
+                daw_engine::graph::test_wait_warp_voices_ahead(
+                    512,
+                    std::time::Duration::from_secs(5)
+                ),
+                "warp worker did not stay ahead of realtime playback"
+            );
             engine.process_interleaved(&mut buffer, 2);
             played.extend_from_slice(&buffer);
             std::thread::sleep(Duration::from_micros(9_188));

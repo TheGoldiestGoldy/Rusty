@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded MIDI dependencies between a track's clip/monitor lane and its instruments.
 use super::{MAX_BLOCK, NodeSpec, Source, deliver_live_input_midi, deliver_live_midi};
-use crate::live_plugin::LiveMidiMessage;
+use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage};
 
-const PENDING_EVENTS: usize =
-    crate::engine::COMMAND_RING_CAPACITY + 2 * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
-const BLOCK_EVENTS: usize = MAX_BLOCK * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
+// Match the worker's per-block MIDI capacity end-to-end. One extra slot keeps
+// the fail-closed panic when the first excess event is rejected, without
+// letting any stage frame/block allocation grow beyond the effective limit.
+const PENDING_EVENTS: usize = LIVE_MIDI_CAPACITY + 1;
+const BLOCK_EVENTS: usize = LIVE_MIDI_CAPACITY + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum MidiRackMessage {
@@ -542,5 +544,124 @@ mod tests {
             }),
             "rack compatibility leaked into an unrelated raw branch: {raw:?}"
         );
+    }
+    fn capacity_graph_with_midi_fx_and_nested_rack()
+    -> (crate::AudioGraph, crate::live_plugin::LivePluginWorker) {
+        use crate::graph::{GraphBuilder, NodeSpec, Source};
+        use crate::live_plugin::live_plugin_pair;
+        let (plugin_effect, worker) = live_plugin_pair();
+        let mut nested_chain = RackChain::new(4);
+        nested_chain.instrument = Some(RackInstrument::Sine);
+        let nested = DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![nested_chain],
+            macros: Default::default(),
+        };
+        let mut root_chain = RackChain::new(3);
+        root_chain.instrument = Some(RackInstrument::Rack(Box::new(nested)));
+        let definition = DeviceRack {
+            uid: 1,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![root_chain],
+            macros: Default::default(),
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        let mut input = NodeSpec::rack_midi(10);
+        let pitch = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Pitch);
+        input.midi_fx = Some(Box::new(crate::MidiFxChain::from_effects(&[pitch], 0)));
+        builder.add_node(input);
+        let mut leaf_effect = Some(plugin_effect);
+        let prepared = builder
+            .add_instrument_rack(
+                10,
+                &definition,
+                &mut |_, id| {
+                    let mut node = NodeSpec::midi(id);
+                    node.source = Source::Silence;
+                    node.effects
+                        .set_input_instrument(leaf_effect.take().unwrap(), 0);
+                    Ok(node)
+                },
+                &mut |_, _| unreachable!(),
+            )
+            .unwrap();
+        builder
+            .add_node(NodeSpec::returns(11))
+            .route(prepared.output, 11, 1.0)
+            .route(11, 20, 1.0)
+            .add_node(NodeSpec::master(20));
+        (builder.build().unwrap(), worker)
+    }
+
+    fn send_capacity_controllers(graph: &mut crate::AudioGraph, count: usize) {
+        for index in 0..count {
+            let channel = (index % 15 + 1) as u8;
+            let slot = (index / 15) % 118;
+            let controller = (if slot >= 63 { slot + 2 } else { slot + 1 }) as u8;
+            let mut value = 20 + (index % 80) as u8;
+            if value == 64 {
+                value = 65;
+            }
+            graph.live_input_midi_at(
+                0,
+                10,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            );
+        }
+    }
+
+    #[test]
+    fn rack_staging_delivers_exact_worker_capacity_through_midi_fx_and_nested_rack() {
+        use crate::live_plugin::LIVE_MIDI_CAPACITY;
+        let (mut graph, mut worker) = capacity_graph_with_midi_fx_and_nested_rack();
+        send_capacity_controllers(&mut graph, LIVE_MIDI_CAPACITY);
+        let (mut controller, mut engine) = crate::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker receives the capacity block");
+        assert_eq!(
+            usize::from(sent.midi_count),
+            LIVE_MIDI_CAPACITY,
+            "exactly 4096 ordinary controllers must reach the leaf"
+        );
+        assert_eq!(worker.missed_blocks(), 0);
+        assert!(
+            sent.midi[..LIVE_MIDI_CAPACITY]
+                .iter()
+                .all(|event| event.kind == 6),
+            "no overflow panic may replace a valid controller at the limit"
+        );
+    }
+
+    #[test]
+    fn rack_staging_first_excess_event_becomes_panic_and_stays_bounded() {
+        use crate::live_plugin::LIVE_MIDI_CAPACITY;
+        let (mut graph, mut worker) = capacity_graph_with_midi_fx_and_nested_rack();
+        send_capacity_controllers(&mut graph, LIVE_MIDI_CAPACITY + 1);
+        let (mut controller, mut engine) = crate::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker receives the overflow block");
+        let count = usize::from(sent.midi_count);
+        assert!(
+            count <= LIVE_MIDI_CAPACITY,
+            "packet grew past capacity: {count}"
+        );
+        assert_eq!(count, LIVE_MIDI_CAPACITY);
+        assert!(
+            sent.midi[..count].iter().any(|event| event.kind == 2),
+            "first excess event must fail closed with a panic"
+        );
+        assert!(worker.missed_blocks() > 0, "overflow must be counted");
     }
 }

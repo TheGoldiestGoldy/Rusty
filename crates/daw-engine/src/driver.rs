@@ -350,6 +350,8 @@ impl AudioDriver {
         ));
         let render_workers = processor.render_workers();
         let audio_telemetry = Arc::clone(controller.telemetry());
+        #[cfg(feature = "test-gates")]
+        crate::media::test_gates::install_pending_output_capture(&audio_telemetry);
         let error_telemetry = Arc::clone(controller.telemetry());
         let sample_rate = info.sample_rate;
         let pulse_period = (info.backend == "PulseAudio").then(|| {
@@ -404,6 +406,8 @@ impl AudioDriver {
                     });
                     #[cfg(not(feature = "rt-guard"))]
                     health.guarded_process(&mut processor, data, channels);
+                    #[cfg(feature = "test-gates")]
+                    crate::media::test_gates::maybe_capture_output(&audio_telemetry, data);
                 },
                 // Runs on a backend thread, never the render callback. The
                 // UI reads the counters and shows the message.
@@ -581,7 +585,15 @@ impl AudioDriver {
         {
             return Err(Box::new(graph));
         }
-        self.controller.replace_graph(graph)
+        let result = self.controller.replace_graph(graph);
+        if result.is_ok() {
+            #[cfg(feature = "test-gates")]
+            {
+                let telemetry = Arc::clone(self.controller.telemetry());
+                crate::media::test_gates::install_pending_output_capture(&telemetry);
+            }
+        }
+        result
     }
 
     /// Swap in a new graph while playing (see `Controller::replace_graph_live`).
@@ -599,7 +611,15 @@ impl AudioDriver {
         {
             return Err(Box::new(graph));
         }
-        self.controller.replace_graph_live(graph, revision)
+        let result = self.controller.replace_graph_live(graph, revision);
+        if result.is_ok() {
+            #[cfg(feature = "test-gates")]
+            {
+                let telemetry = Arc::clone(self.controller.telemetry());
+                crate::media::test_gates::install_pending_output_capture(&telemetry);
+            }
+        }
+        result
     }
 
     pub fn stop(self) {}
@@ -607,6 +627,10 @@ impl AudioDriver {
 
 /// Read the JACK server's rate without starting a server.
 pub fn jack_sample_rate() -> Option<u32> {
+    #[cfg(feature = "test-gates")]
+    if let Some(rate) = crate::media::test_gates::next_test_jack_sample_rate() {
+        return Some(rate);
+    }
     if devices::has_jack_control() {
         return Some(JackGraph::open()?.sample_rate);
     }
