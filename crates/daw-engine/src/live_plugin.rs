@@ -1044,10 +1044,10 @@ pub struct LivePluginEffect {
     pending_sidechain: [StereoFrame; LIVE_BLOCK],
     /// Key slot in `KeyInputs`; `usize::MAX` when this insert is unkeyed.
     sidechain_slot: usize,
-    pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
-    pending_midi_reset: [bool; LIVE_MIDI_CAPACITY],
-    pending_midi_superseded: [bool; LIVE_MIDI_CAPACITY],
-    pending_midi_droppable: [bool; LIVE_MIDI_CAPACITY],
+    pending_midi: Box<[LiveMidiEvent]>,
+    pending_midi_reset: Box<[bool]>,
+    pending_midi_superseded: Box<[bool]>,
+    pending_midi_droppable: Box<[bool]>,
     pending_midi_count: u16,
     /// Known non-default controller state since construction/reset so clean
     /// rest messages can be reclaimed when a packet reaches capacity.
@@ -1079,8 +1079,8 @@ pub struct LivePluginEffect {
     memory: [(u32, f64); PARAM_MEMORY],
     memory_len: usize,
     memory_next: usize,
-    selected_output: Option<LiveAudioBlock>,
-    next_output: Option<LiveAudioBlock>,
+    selected_output: Box<Option<LiveAudioBlock>>,
+    next_output: Box<Option<LiveAudioBlock>>,
     prepared_output: bool,
     audible_latency: Option<u32>,
     dry: Box<[StereoFrame]>,
@@ -1227,9 +1227,13 @@ impl LivePluginEffect {
                     && prior.kind == event.kind
                     && (event.kind == 4 || prior.note == event.note);
                 if same_controller {
+                    // A new note lifecycle on the same channel/key creates a
+                    // fresh voice: its pressure must not be deduplicated
+                    // against the previous voice's identical pressure.
                     if prior.offset == event.offset
                         && prior.note == event.note
                         && prior.velocity == event.velocity
+                        && !(event.kind == 8 && note_between)
                     {
                         return;
                     }
@@ -1649,7 +1653,7 @@ impl LivePluginEffect {
         self.prepared_output = true;
         let output_frame = self.position - self.bridge_delay as u64;
         let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
-        self.selected_output = None;
+        *self.selected_output = None;
         // Playback performs at most 64 lock-free reads. An export may
         // wait for its fresh worker, but only to a fixed deadline.
         let deadline = self
@@ -1668,9 +1672,9 @@ impl LivePluginEffect {
                     if let Some(timing) = block.timing {
                         self.audible_latency = Some(timing.latency);
                     }
-                    self.selected_output = Some(block);
+                    *self.selected_output = Some(block);
                 } else {
-                    self.next_output = Some(block);
+                    *self.next_output = Some(block);
                 }
                 break;
             }
@@ -1771,7 +1775,11 @@ impl LivePluginEffect {
                 sidechain: self.pending_sidechain,
                 has_sidechain: self.has_sidechain(),
                 midi_count: self.pending_midi_count,
-                midi: self.pending_midi,
+                midi: self
+                    .pending_midi
+                    .as_ref()
+                    .try_into()
+                    .expect("fixed live MIDI capacity"),
                 param_count: self.pending_param_count,
                 params: self.pending_params,
             };
@@ -1810,7 +1818,7 @@ impl LivePluginEffect {
                 self.prepare_output();
                 self.prepared_output = false;
             }
-            if let Some(block) = &self.selected_output {
+            if let Some(block) = self.selected_output.as_ref() {
                 block.frames[index]
             } else {
                 let delay = self.declared_latency_samples();
@@ -1877,8 +1885,8 @@ impl LivePluginEffect {
                 }
             }
         }
-        self.selected_output = None;
-        self.next_output = None;
+        *self.selected_output = None;
+        *self.next_output = None;
         self.offline_failed = false;
         // reset_controllers() runs immediately after the reset and its rests
         // may be superseded at offset zero by the following Arrangement chase.
@@ -1956,10 +1964,10 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_input: [StereoFrame::ZERO; LIVE_BLOCK],
         pending_sidechain: [StereoFrame::ZERO; LIVE_BLOCK],
         sidechain_slot: usize::MAX,
-        pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
-        pending_midi_reset: [false; LIVE_MIDI_CAPACITY],
-        pending_midi_superseded: [false; LIVE_MIDI_CAPACITY],
-        pending_midi_droppable: [false; LIVE_MIDI_CAPACITY],
+        pending_midi: vec![LiveMidiEvent::default(); LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_reset: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_superseded: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_droppable: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
         pending_midi_count: 0,
         cc_dirty: [0; 16],
         bend_dirty: [false; 16],
@@ -1979,8 +1987,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         memory: [(0, 0.0); PARAM_MEMORY],
         memory_len: 0,
         memory_next: 0,
-        selected_output: None,
-        next_output: None,
+        selected_output: Box::new(None),
+        next_output: Box::new(None),
         prepared_output: false,
         audible_latency: None,
         bridge_delay: LIVE_DELAY,
@@ -2349,6 +2357,35 @@ mod live_instrument_event_tests {
             .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
             .collect();
         assert_eq!(bends, vec![8192, 8193, 8192]);
+    }
+
+    #[test]
+    fn retriggered_voice_poly_pressure_survives_dedup() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.midi(1, LiveMidiMessage::NoteOn(60, 100));
+        effect.midi(1, LiveMidiMessage::PolyPressure(60, 80));
+        effect.midi(1, LiveMidiMessage::NoteOff(60));
+        effect.midi(1, LiveMidiMessage::NoteOn(60, 100));
+        effect.midi(1, LiveMidiMessage::PolyPressure(60, 80));
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        let events = &block.midi[..usize::from(block.midi_count)];
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.kind, event.note, event.velocity))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, 60, 100),
+                (8, 60, 80),
+                (0, 60, 0),
+                (1, 60, 100),
+                (8, 60, 80)
+            ],
+            "a note lifecycle must break identical poly-pressure deduplication"
+        );
     }
 
     #[test]

@@ -681,16 +681,21 @@ def check_explicit_controller_resets(executable, bundle, directory):
         }
         for param_id, wanted in stale.items():
             assert abs(latest[param_id][2] - wanted) < 1e-6, (param_id, latest[param_id], wanted)
-        # Explicit rests restore every mapped state used by the arrangement
-        # chase, including member-channel expression.
+        # Live CC121 expands to explicit backend-neutral mapped rests before
+        # the original CC121, restoring master/member parameters on VST3.
         rests = [
             (0, *bend(8192), 0, 4),
             (0, 1, 0, 0, 6),
             (0, 0, 0, 0, 7),
             (0, 0, 0, 0, 3),
+            (0, 11, 127, 0, 6),
             (0, *bend(8192), 1, 4),
+            (0, 1, 0, 1, 6),
             (0, 0, 0, 1, 7),
+            (0, 0, 0, 1, 3),
             (0, 74, 64, 1, 6),
+            (0, 121, 0, 0, 6),
+            (0, 121, 0, 1, 6),
         ]
         pcm, _, _, _ = worker.exchange(0.0, midi_events=rests)
         assert set(pcm) == {0.0}, set(pcm)
@@ -711,7 +716,39 @@ def check_explicit_controller_resets(executable, bundle, directory):
         assert worker.substitutions == 0
     print(
         f"{bundle.stem} instrument: unmapped CC121 left stale state and "
-        "explicit mapped-controller rests restored master/member parameters",
+        "expanded live CC121 mapped-controller rests restored master/member parameters",
+        flush=True,
+    )
+
+
+def check_retriggered_poly_pressure_keeps_second_voice_expression(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(executable, bundle, directory, True, observe=True) as worker:
+        retrigger = [
+            (0, 60, 100, 0, 1),
+            (0, 60, 80, 0, 8),
+            (0, 60, 0, 0, 0),
+            (0, 60, 100, 0, 1),
+            (0, 60, 80, 0, 8),
+        ]
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=retrigger)
+        # The final retriggered note remains held by design, so the fixture
+        # instrument renders its gain-scaled tone while pressure is observed.
+        assert set(pcm) == {0.125}, set(pcm)
+        _, events, params = decode_observation(worker.snapshot())
+        expected = [
+            (0, 0, 0, 0, 60, 100),
+            (0, 0, 2, 0, 60, 80),
+            (0, 0, 1, 0, 60, 0),
+            (0, 0, 0, 0, 60, 100),
+            (0, 0, 2, 0, 60, 80),
+        ]
+        assert events == expected, events
+        assert params == [], params
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: retriggered note kept both poly-pressure "
+        "expressions on the observed worker event list",
         flush=True,
     )
 
@@ -1284,6 +1321,9 @@ def main():
             )
             check_explicit_controller_resets(
                 options.worker.resolve(), bundle, root / f"{name}-controller-resets"
+            )
+            check_retriggered_poly_pressure_keeps_second_voice_expression(
+                options.worker.resolve(), bundle, root / f"{name}-retrigger-pressure"
             )
             check_cross_packet_same_pitch(
                 options.worker.resolve(), bundle, root / f"{name}-cross-packet"

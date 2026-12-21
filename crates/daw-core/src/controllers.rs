@@ -153,6 +153,10 @@ pub struct ControllerPoint {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControllerLane {
     pub target: ControllerTarget,
+    /// Optional MIDI channel override for this lane (recorded MPE member
+    /// sustain/controller gestures). `None` inherits the clip's channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_channel: Option<u8>,
     #[serde(default)]
     pub points: Vec<ControllerPoint>,
     /// Imported MIDI starts emitting at its first recorded point instead of
@@ -167,12 +171,15 @@ pub struct ControllerEvent {
     pub tick: i64,
     pub target: ControllerTarget,
     pub raw: u16,
+    /// Channel override carried by the source lane (member recording).
+    pub midi_channel: Option<u8>,
 }
 
 impl ControllerLane {
     pub fn new(target: ControllerTarget) -> Self {
         Self {
             target,
+            midi_channel: None,
             points: Vec::new(),
             start_at_first: false,
         }
@@ -259,6 +266,7 @@ impl ControllerLane {
     pub fn shifted(&self, delta: i64) -> Self {
         Self {
             target: self.target,
+            midi_channel: self.midi_channel,
             points: self
                 .points
                 .iter()
@@ -279,6 +287,7 @@ impl ControllerLane {
     pub fn crop(&self, from: i64, to: Option<i64>) -> Self {
         let mut lane = Self {
             target: self.target,
+            midi_channel: self.midi_channel,
             points: Vec::new(),
             start_at_first: self.start_at_first,
         };
@@ -376,6 +385,7 @@ impl ControllerLane {
                     tick,
                     target: self.target,
                     raw,
+                    midi_channel: self.midi_channel,
                 });
             }
         };
@@ -439,11 +449,79 @@ pub fn clip_controller_events(
                 tick: len,
                 target: lane.target,
                 raw: rest,
+                midi_channel: lane.midi_channel,
             });
         }
     }
     out.sort_by_key(|e| e.tick);
     out
+}
+
+/// Explicit rest events required at the clip end for effective per-channel
+/// controller and note-owned expression state. Shared by Arrangement
+/// scheduling, Session loop/release and SMF export so touching clips cannot
+/// leak bend, pressure, timbre or pedal state across boundaries.
+pub fn clip_reset_events(midi: &crate::model::MidiClip, len: i64) -> Vec<ControllerEvent> {
+    let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
+    let mut resets: std::collections::BTreeMap<(u8, u8), ControllerEvent> = Default::default();
+    let mut add = |channel: u8, target: ControllerTarget, raw: u16| {
+        let channel = channel.min(15);
+        let order = match target {
+            ControllerTarget::PitchBend => 200,
+            ControllerTarget::ChannelPressure => 201,
+            ControllerTarget::Cc(cc) => cc,
+        };
+        resets.entry((channel, order)).or_insert(ControllerEvent {
+            tick: len,
+            target,
+            raw,
+            midi_channel: Some(channel),
+        });
+    };
+    for lane in &midi.controllers {
+        if !lane.target.resets_after_clip() {
+            continue;
+        }
+        let events = lane.crop(0, Some(len)).densify(len);
+        let Some(last) = events.last().copied() else {
+            continue;
+        };
+        let rest = lane.target.to_raw(lane.target.default_value());
+        if last.raw != rest {
+            add(
+                lane.midi_channel.or(clip_channel).unwrap_or(0),
+                lane.target,
+                rest,
+            );
+        }
+    }
+    for note in &midi.notes {
+        let Some(expression) = note.expression.as_ref() else {
+            continue;
+        };
+        let duration = note.duration.ticks().max(1);
+        let expression = expression.cropped(0, duration);
+        let channel = expression
+            .channel
+            .filter(|channel| *channel < 16)
+            .unwrap_or(0);
+        if expression
+            .pitch
+            .last()
+            .is_some_and(|point| point.value != 8192)
+        {
+            add(channel, ControllerTarget::PitchBend, 8192);
+        }
+        if channel > 0
+            && expression
+                .timbre
+                .last()
+                .is_some_and(|point| point.value != 64)
+        {
+            add(channel, ControllerTarget::Cc(74), 64);
+        }
+    }
+    resets.into_values().collect()
 }
 
 /// RPN 0 (pitch-bend sensitivity) as a sequence of control changes:
@@ -477,6 +555,7 @@ mod crop_tests {
     fn lane(points: &[(i64, f32)]) -> ControllerLane {
         ControllerLane {
             target: ControllerTarget::PitchBend,
+            midi_channel: None,
             points: points
                 .iter()
                 .map(|&(t, value)| ControllerPoint {
@@ -529,6 +608,7 @@ mod crop_tests {
     fn hidden_points_are_windowed_out_of_playback() {
         let lane = ControllerLane {
             target: ControllerTarget::Cc(CC_MOD_WHEEL),
+            midi_channel: None,
             points: vec![
                 ControllerPoint {
                     time: MusicalTime::from_ticks(-240),
@@ -567,6 +647,7 @@ mod crop_tests {
     fn crop_preserves_imported_step_mode_at_both_sides() {
         let lane = ControllerLane {
             target: ControllerTarget::PitchBend,
+            midi_channel: None,
             points: vec![
                 ControllerPoint {
                     time: MusicalTime::ZERO,
@@ -681,7 +762,8 @@ mod tests {
             ControllerEvent {
                 tick: 0,
                 target: lane.target,
-                raw: 0
+                raw: 0,
+                midi_channel: None,
             }
         );
         assert_eq!(events.last().unwrap().raw, 127);

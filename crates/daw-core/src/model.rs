@@ -1838,7 +1838,10 @@ impl Track {
                     let Some(expression) = &note.expression else {
                         continue;
                     };
-                    if expression.channel.is_some_and(|channel| !(1..16).contains(&channel)) {
+                    if expression
+                        .channel
+                        .is_some_and(|channel| !(1..16).contains(&channel))
+                    {
                         return Err("note expression channel must be a member channel 1-15");
                     }
                     let duration = note.duration.ticks();
@@ -2893,6 +2896,38 @@ impl MidiClip {
             None => {
                 self.controllers
                     .push(crate::controllers::ControllerLane::new(target));
+                self.controllers.len() - 1
+            }
+        };
+        &mut self.controllers[index]
+    }
+
+    /// Exact channel-owned controller lane (recorded member gestures).
+    pub fn controller_for_channel(
+        &self,
+        target: crate::controllers::ControllerTarget,
+        midi_channel: Option<u8>,
+    ) -> Option<&crate::controllers::ControllerLane> {
+        self.controllers
+            .iter()
+            .find(|lane| lane.target == target && lane.midi_channel == midi_channel)
+    }
+
+    pub fn controller_mut_for_channel(
+        &mut self,
+        target: crate::controllers::ControllerTarget,
+        midi_channel: Option<u8>,
+    ) -> &mut crate::controllers::ControllerLane {
+        let index = match self
+            .controllers
+            .iter()
+            .position(|lane| lane.target == target && lane.midi_channel == midi_channel)
+        {
+            Some(index) => index,
+            None => {
+                let mut lane = crate::controllers::ControllerLane::new(target);
+                lane.midi_channel = midi_channel;
+                self.controllers.push(lane);
                 self.controllers.len() - 1
             }
         };

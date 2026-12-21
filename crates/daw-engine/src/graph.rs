@@ -1038,6 +1038,22 @@ pub(crate) fn deliver_live_midi(
     effects.live_midi(channel, message);
 }
 
+/// Ordinary live input delivery: keep its provenance across rack levels so
+/// only the addressed native SYN-1 leaf applies the MPE-disabled CC74 rule.
+pub(super) fn deliver_live_input_midi(
+    source: &mut Source,
+    effects: &mut EffectRack,
+    channel: u8,
+    message: LiveMidiMessage,
+    sample_rate: u32,
+) {
+    if let Source::RackMidi(source) = source {
+        source.push(MidiRackMessage::LiveMidi(channel, message));
+        return;
+    }
+    deliver_live_midi(source, effects, channel, message, sample_rate);
+}
+
 /// Controller messages that return an instrument to rest.
 const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
     LiveMidiMessage::PitchBend(8192),
@@ -1342,7 +1358,40 @@ impl NodeSpec {
         } else {
             channel
         };
-        self.deliver_live_midi_with_scale_at(frame, channel, message, sample_rate, scale);
+        self.deliver_live_input_with_scale_at(frame, channel, message, sample_rate, scale);
+    }
+
+    fn deliver_live_input_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
+        let Some(chain) = &mut self.midi_fx else {
+            deliver_live_input_midi(
+                &mut self.source,
+                &mut self.effects,
+                channel,
+                message,
+                sample_rate,
+            );
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.input_with_scale(frame, channel, message, scale, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_input_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
     }
 
     fn deliver_live_midi_with_scale_at(

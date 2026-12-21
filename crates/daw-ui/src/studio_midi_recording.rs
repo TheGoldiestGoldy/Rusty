@@ -31,6 +31,9 @@ struct MidiTake {
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
+    /// Recorded member-channel ordinary controllers (notably sustain) kept
+    /// on their effective playback channel instead of collapsing to master.
+    member_controllers: std::collections::BTreeMap<(u8, ControllerTarget), ControllerLane>,
 }
 
 impl MidiTake {
@@ -43,7 +46,7 @@ impl MidiTake {
             held: HashMap::new(), expression: HashMap::new(), group_channels: HashMap::new(),
             mpe_enabled: false, mpe_pitch: [8192; 16], mpe_pressure: [0; 16], mpe_timbre: [64; 16],
             mpe_port: std::array::from_fn(|_| None), port_states: HashMap::new(), notes: Vec::new(),
-            controllers: Default::default(),
+            controllers: Default::default(), member_controllers: Default::default(),
         }
     }
 
@@ -51,7 +54,26 @@ impl MidiTake {
     /// applicable ordinary lane that had moved. Anchor the previous value one
     /// tick earlier as a hold and put the rest on the reset frame so later
     /// replay cannot ramp toward neutral ahead of the gesture.
-    fn reset_controller_lanes(&mut self, frame: u64, channel: u8) {
+    fn reset_lane_at(lane: &mut ControllerLane, target: ControllerTarget, rest: u16, tick: i64) {
+        let Some(last) = lane.points.last().copied() else {
+            return;
+        };
+        if target.to_raw(last.value) == rest {
+            return;
+        }
+        if last.time.ticks() < tick {
+            if tick > 0 {
+                lane.set_point(tick - 1, last.value, true);
+            }
+            lane.set_point(tick, target.from_raw(rest), true);
+        } else {
+            // A controller already recorded at the reset frame is replaced by
+            // the instantaneous final state at that frame.
+            lane.set_point(tick, target.from_raw(rest), true);
+        }
+    }
+
+    fn reset_controller_lanes(&mut self, frame: u64, channel: u8, effective: Option<u8>) {
         if self.timing.is_some_and(|plan| {
             !plan.includes(frame)
                 || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
@@ -59,39 +81,34 @@ impl MidiTake {
             return;
         }
         let tick = self.ticks_at(frame);
-        let mut resets = Vec::new();
+        let mut resets = vec![
+            (ControllerTarget::PitchBend, 8192_u16),
+            (ControllerTarget::ChannelPressure, 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
+            (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
+        ];
         if channel == 0 || !self.mpe_enabled {
-            resets.extend([
-                (ControllerTarget::PitchBend, 8192_u16),
-                (ControllerTarget::ChannelPressure, 0),
-                (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
-                (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
-                (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
-            ]);
-        }
-        if channel > 0 && !self.mpe_enabled {
-            resets.push((ControllerTarget::Cc(74), 64));
-        }
-        for (target, rest) in resets {
-            let value = target.from_raw(rest);
-            let Some(lane) = self.controllers.get_mut(&target) else {
-                continue;
-            };
-            let Some(last) = lane.points.last().copied() else {
-                continue;
-            };
-            if target.to_raw(last.value) == rest {
-                continue;
+            if channel > 0 {
+                resets.push((ControllerTarget::Cc(74), 64));
             }
-            if last.time.ticks() < tick {
-                if tick > 0 {
-                    lane.set_point(tick - 1, last.value, true);
+            for (target, rest) in resets {
+                if let Some(lane) = self.controllers.get_mut(&target) {
+                    Self::reset_lane_at(lane, target, rest, tick);
                 }
-                lane.set_point(tick, value, true);
-            } else {
-                // A controller already recorded at the reset frame is replaced
-                // by the instantaneous final state at that frame.
-                lane.set_point(tick, value, true);
+            }
+            return;
+        }
+        // MPE member CC121 resets that member's ordinary lanes (including
+        // sustain captured on its effective channel), never master lanes.
+        let effective = effective.unwrap_or(channel);
+        if !(1..16).contains(&effective) {
+            return;
+        }
+        resets.push((ControllerTarget::Cc(74), 64));
+        for (target, rest) in resets {
+            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
+                Self::reset_lane_at(lane, target, rest, tick);
             }
         }
     }
@@ -109,6 +126,45 @@ impl MidiTake {
         let tick = self.ticks_at(frame);
         let lane = self.controllers.entry(target)
             .or_insert_with(|| ControllerLane::new(target));
+        let value = target.from_raw(raw);
+        if lane.points.last().is_some_and(|point| point.value == value) {
+            return;
+        }
+        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        lane.set_point(tick, value, step);
+    }
+
+    fn member_controller(
+        &mut self,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            self.controller(target, raw, frame);
+            return;
+        }
+        if self.timing.is_some_and(|plan| {
+            !plan.includes(frame)
+                || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
+        }) {
+            return;
+        }
+        if let ControllerTarget::Cc(cc) = target
+            && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
+        {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let lane = self
+            .member_controllers
+            .entry((channel, target))
+            .or_insert_with(|| {
+                let mut lane = ControllerLane::new(target);
+                lane.midi_channel = Some(channel);
+                lane
+            });
         let value = target.from_raw(raw);
         if lane.points.last().is_some_and(|point| point.value == value) {
             return;
@@ -610,7 +666,11 @@ impl MidiTake {
         ).max(1);
         let clip = MidiClip {
             notes: self.notes,
-            controllers: self.controllers.into_values().collect(),
+            controllers: self
+                .controllers
+                .into_values()
+                .chain(self.member_controllers.into_values())
+                .collect(),
             midi_channel: None,
             step_view: None,
         };
@@ -1054,5 +1114,178 @@ mod midi_take_tests {
         assert!(clip.controller(ControllerTarget::Cc(1)).is_some());
         assert!(clip.controller(ControllerTarget::Cc(101)).is_none());
         assert_eq!(clip.notes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod recording_start_snapshot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn monitor_router(studio: &Studio, port: &str) -> LiveMidiRouter {
+        LiveMidiRouter::with_port(
+            studio.midi_live.clone(),
+            Arc::from(port),
+            Arc::clone(&studio.midi_live.targets),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    #[test]
+    fn stopped_arrangement_and_session_record_start_preserve_live_and_take_snapshots() {
+        for (session, count_in, punch) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.backend = Backend::Alsa;
+            studio.project =
+                Project::new("Stopped record snapshots", Tempo::from_bpm(120.0).unwrap());
+            studio.project.session = Some(daw_core::Session::default());
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            track.armed = true;
+            studio.project.tracks.push(track);
+            studio.selected_track = Some(1);
+            studio.midi_mpe_recording = true;
+            studio.computer_keyboard = true;
+            studio.next_id = 10;
+            studio.view = if session {
+                View::Session
+            } else {
+                View::Arrangement
+            };
+            if count_in {
+                studio.project.count_in_bars = 1;
+            }
+            if punch {
+                studio.project.punch_range = Some(daw_core::ArrangementLoop {
+                    start: MusicalTime::from_ticks(0),
+                    end: MusicalTime::from_ticks(4 * PPQ),
+                    enabled: true,
+                });
+            }
+            studio.sync_live_midi();
+            studio.start_monitor_driver();
+            assert!(
+                studio.driver.is_some(),
+                "private ALSA monitor stream did not start: {:?}",
+                studio.error
+            );
+            let mut port_a = monitor_router(&studio, "Port A");
+            let mut port_b = monitor_router(&studio, "Port B");
+            let mut time = live_clock_ns();
+            for (port, bend, pressure, timbre) in
+                [(&mut port_a, 13_000, 80, 110), (&mut port_b, 7_000, 20, 30)]
+            {
+                for event in [
+                    MidiInputEvent::PitchBend {
+                        channel: 1,
+                        value: bend,
+                    },
+                    MidiInputEvent::ChannelPressure {
+                        channel: 1,
+                        value: pressure,
+                    },
+                    MidiInputEvent::ControlChange {
+                        channel: 1,
+                        controller: 74,
+                        value: timbre,
+                    },
+                ] {
+                    time = time.saturating_add(100_000);
+                    let routed = port.route(event, time);
+                    assert!(routed.delivered, "monitor delivery failed: {routed:?}");
+                    studio.apply_routed_midi(routed);
+                }
+            }
+            assert_eq!(studio.midi_expression_snapshots_for(1).len(), 2);
+            let node = Studio::track_midi_node(1).unwrap();
+            for (port, state) in [("Port A", (13_000, 80, 110)), ("Port B", (7_000, 20, 30))] {
+                assert_eq!(
+                    studio
+                        .midi_live
+                        .member_expression
+                        .lock()
+                        .unwrap()
+                        .get(&(node, Arc::from(port), 1))
+                        .map(|state| (state.pitch, state.pressure, state.timbre)),
+                    Some(state),
+                    "live expression store before record"
+                );
+            }
+
+            if session {
+                studio.start_session_midi_take(SessionRecordTarget {
+                    track: 1,
+                    scene: 1,
+                    overdub: None,
+                    bars: None,
+                });
+            } else {
+                studio.start_midi_take();
+            }
+            assert!(
+                studio.playing && studio.midi_take.is_some(),
+                "stopped record start did not run (session={session}, count_in={count_in}, punch={punch}): {:?}",
+                studio.error
+            );
+            let take = studio.midi_take.as_ref().unwrap();
+            for (port, state) in [("Port A", (13_000, 80, 110)), ("Port B", (7_000, 20, 30))] {
+                assert_eq!(
+                    take.port_states.get(&(1, Arc::from(port))).copied(),
+                    Some(state),
+                    "take seed lost pre-record state (session={session}, count_in={count_in}, punch={punch})"
+                );
+                assert_eq!(
+                    studio
+                        .midi_live
+                        .member_expression
+                        .lock()
+                        .unwrap()
+                        .get(&(node, Arc::from(port), 1))
+                        .map(|state| (state.pitch, state.pressure, state.timbre)),
+                    Some(state),
+                    "live state lost across record playback start (session={session}, count_in={count_in}, punch={punch})"
+                );
+            }
+            if !session && !count_in && !punch {
+                let mut routed = port_a.route(
+                    MidiInputEvent::NoteOn {
+                        channel: 1,
+                        note: 60,
+                        velocity: 90,
+                    },
+                    time + 100_000,
+                );
+                assert!(routed.delivered);
+                // No routing notice is needed here because the take is the
+                // active recipient and all live member input lands in it.
+                studio.apply_routed_midi(routed);
+                routed = port_a.route(
+                    MidiInputEvent::NoteOff {
+                        channel: 1,
+                        note: 60,
+                    },
+                    time + 200_000,
+                );
+                studio.apply_routed_midi(routed);
+                let (_, clip, _) = studio.midi_take.take().unwrap().finish(48_000);
+                let recorded = clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+                let expression = recorded.expression.as_ref().unwrap();
+                assert_eq!(
+                    (
+                        expression.pitch[0].value,
+                        expression.pressure[0].value,
+                        expression.timbre[0].value
+                    ),
+                    (13_000, 80, 110),
+                    "Arrangement take must record the pre-record snapshots"
+                );
+            }
+            studio.stop_playback();
+            studio.drop_all_drivers();
+        }
     }
 }

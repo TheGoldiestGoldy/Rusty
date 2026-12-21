@@ -129,7 +129,23 @@ impl MidiTake {
                 }
             }
             LiveMidiMessage::Sustain(value) => {
-                self.controller(ControllerTarget::Cc(64), u16::from(value), frame)
+                if self.mpe_enabled && event.channel > 0 {
+                    let port = Some(Arc::clone(&event.port));
+                    let effective = self
+                        .group_channels
+                        .get(&(event.channel, port.clone()))
+                        .copied()
+                        .or_else(|| self.allocate_channel(event.channel, &port))
+                        .unwrap_or(event.channel);
+                    self.member_controller(
+                        effective,
+                        ControllerTarget::Cc(64),
+                        u16::from(value),
+                        frame,
+                    );
+                } else {
+                    self.controller(ControllerTarget::Cc(64), u16::from(value), frame);
+                }
             }
             LiveMidiMessage::PitchBend(value) => {
                 if self.mpe_enabled && event.channel > 0 {
@@ -144,12 +160,22 @@ impl MidiTake {
                     self.controller(ControllerTarget::PitchBend, value, frame);
                 }
             }
-            LiveMidiMessage::ControlChange(121, value) => {
-                if event.channel == 0 || (self.mpe_enabled && event.channel > 0) {
+            LiveMidiMessage::ControlChange(121, _) => {
+                if event.channel == 0 {
+                    self.reset_member_expression_from_port(0, frame, &event.port);
+                    self.reset_controller_lanes(frame, 0, None);
+                } else if self.mpe_enabled {
+                    let port = Some(Arc::clone(&event.port));
+                    let effective = self
+                        .group_channels
+                        .get(&(event.channel, port.clone()))
+                        .copied()
+                        .or_else(|| self.allocate_channel(event.channel, &port))
+                        .unwrap_or(event.channel);
                     self.reset_member_expression_from_port(event.channel, frame, &event.port);
-                    self.reset_controller_lanes(frame, event.channel);
+                    self.reset_controller_lanes(frame, event.channel, Some(effective));
                 } else {
-                    self.controller(ControllerTarget::Cc(121), u16::from(value), frame);
+                    self.reset_controller_lanes(frame, event.channel, None);
                 }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
@@ -160,6 +186,20 @@ impl MidiTake {
                         u16::from(value),
                         frame,
                         &event.port,
+                    );
+                } else if self.mpe_enabled && event.channel > 0 {
+                    let port = Some(Arc::clone(&event.port));
+                    let effective = self
+                        .group_channels
+                        .get(&(event.channel, port.clone()))
+                        .copied()
+                        .or_else(|| self.allocate_channel(event.channel, &port))
+                        .unwrap_or(event.channel);
+                    self.member_controller(
+                        effective,
+                        ControllerTarget::Cc(cc),
+                        u16::from(value),
+                        frame,
                     );
                 } else {
                     self.controller(ControllerTarget::Cc(cc), u16::from(value), frame);
@@ -865,4 +905,128 @@ mod midi_capture_tests {
             assert_eq!(studio.project.tracks[0].clips.len(), 1);
         }
     }
+    #[test]
+    fn retrospective_disabled_mpe_nonzero_cc121_resets_ordinary_lanes() {
+        let mut studio = keys();
+        studio.midi_mpe_recording = false;
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        router.route(
+            MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 90 },
+            0,
+        );
+        router.route(
+            MidiInputEvent::Sustain { channel: 2, value: 127 },
+            50_000_000,
+        );
+        router.route(
+            MidiInputEvent::PitchBend { channel: 2, value: 12_000 },
+            60_000_000,
+        );
+        router.route(
+            MidiInputEvent::ControlChange { channel: 2, controller: 121, value: 0 },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff { channel: 2, note: 60 },
+            200_000_000,
+        );
+        studio.capture_recent_midi(300_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let sustain = midi
+            .controller(ControllerTarget::Cc(64))
+            .expect("recorded sustain lane");
+        assert_eq!(
+            ControllerTarget::Cc(64).to_raw(sustain.points.last().unwrap().value),
+            0,
+            "disabled-MPE nonzero-channel CC121 must reset sustain"
+        );
+        let bend = midi
+            .controller(ControllerTarget::PitchBend)
+            .expect("recorded bend lane");
+        assert_eq!(
+            ControllerTarget::PitchBend.to_raw(bend.points.last().unwrap().value),
+            8192,
+            "disabled-MPE nonzero-channel CC121 must reset pitch bend"
+        );
+    }
+
+    #[test]
+    fn retrospective_member_sustain_keeps_effective_port_channels() {
+        let mut studio = keys();
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let shared = studio.midi_live.clone();
+        let targets = Arc::clone(&studio.midi_live.targets);
+        let mut port_a = LiveMidiRouter::with_port(
+            shared.clone(),
+            "Port A".into(),
+            Arc::clone(&targets),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let mut port_b = LiveMidiRouter::with_port(
+            shared,
+            "Port B".into(),
+            targets,
+            Arc::new(AtomicBool::new(true)),
+        );
+        port_a.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            0,
+        );
+        port_a.route(
+            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            10_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            20_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            30_000_000,
+        );
+        port_a.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            200_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            210_000_000,
+        );
+        port_a.route(
+            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            220_000_000,
+        );
+        port_b.route(
+            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            230_000_000,
+        );
+        studio.capture_recent_midi(300_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let mut lanes: Vec<_> = midi
+            .controllers
+            .iter()
+            .filter(|lane| lane.target == ControllerTarget::Cc(64))
+            .collect();
+        lanes.sort_by_key(|lane| lane.midi_channel);
+        assert_eq!(lanes.len(), 2, "captured sustain lanes missing");
+        assert_eq!(lanes[0].midi_channel, Some(1));
+        assert_eq!(lanes[1].midi_channel, Some(2));
+        for lane in lanes {
+            assert_eq!(
+                ControllerTarget::Cc(64).to_raw(lane.points.first().unwrap().value),
+                127
+            );
+            assert_eq!(
+                ControllerTarget::Cc(64).to_raw(lane.points.last().unwrap().value),
+                0
+            );
+        }
+    }
+
 }

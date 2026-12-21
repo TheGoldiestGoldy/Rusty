@@ -2535,4 +2535,40 @@ mod midi_tests {
                 .all(|event| event.as_event::<NoteOnEvent>().is_some())
         );
     }
+    #[test]
+    fn retriggered_note_keeps_fresh_poly_pressure_expression() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (time, kind, note, value) in [
+            (0, 1, 60, 100),
+            (1, 8, 60, 80),
+            (2, 0, 60, 0),
+            (3, 1, 60, 100),
+            (4, 8, 60, 80),
+        ] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, 1, kind, note, value),
+                false,
+                &mut states,
+            );
+        }
+        let pressures: Vec<_> = buffer
+            .iter()
+            .filter_map(|event| event.as_event::<NoteExpressionEvent>())
+            .filter(|expression| expression.expression_type() == Some(NoteExpressionType::Pressure))
+            .map(|expression| expression.value())
+            .collect();
+        assert_eq!(
+            pressures.len(),
+            2,
+            "fresh voice pressure must not be deduplicated"
+        );
+        assert!(
+            pressures
+                .iter()
+                .all(|value| (*value - 80.0 / 127.0).abs() < 1e-12)
+        );
+    }
 }

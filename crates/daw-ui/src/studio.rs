@@ -424,8 +424,8 @@ pub struct Studio {
     computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
-    midi_held: HashMap<(u8, u8), u32>,
-    midi_sustain_node: [Option<u32>; 16],
+    midi_held: HashMap<(Arc<str>, u8, u8), u32>,
+    midi_sustain_node: HashMap<(Arc<str>, u8), u32>,
     midi_pending_panics: std::collections::BTreeSet<u32>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
@@ -1363,7 +1363,7 @@ impl Studio {
             computer_velocity: computer_keys.velocity,
             midi_live: LiveMidiShared::default(),
             midi_held: HashMap::new(),
-            midi_sustain_node: [None; 16],
+            midi_sustain_node: HashMap::new(),
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_overflow: Arc::default(),
             midi_take: None,
@@ -3753,8 +3753,14 @@ impl Studio {
                     continue;
                 };
                 // Controller lanes play as they are drawn: never swung.
-                for event in
-                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
+                let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
+                for event in daw_core::clip_controller_events(
+                    &midi.controllers,
+                    clip.duration.ticks(),
+                    false,
+                )
+                .into_iter()
+                .chain(daw_core::clip_reset_events(midi, clip.duration.ticks()))
                 {
                     if let Ok(frame) = self.project.tempo_map.sample_frame_at(
                         MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
@@ -3764,10 +3770,7 @@ impl Studio {
                             frame,
                             EngineCommand::LiveMidi {
                                 node,
-                                channel: midi
-                                    .midi_channel
-                                    .filter(|channel| *channel < 16)
-                                    .unwrap_or(0),
+                                channel: event.midi_channel.or(clip_channel).unwrap_or(0),
                                 message: daw_engine::session::controller_message(
                                     event.target,
                                     event.raw,
@@ -3973,7 +3976,7 @@ impl Studio {
         self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.playback_view = self.view;
-        self.midi_reset_routing();
+        self.midi_reset_routing_preserving_expression();
         self.park_driver();
         // USB interfaces can share a hardware clock with an already-open
         // microphone. If the input was switched between 44.1/48 kHz while

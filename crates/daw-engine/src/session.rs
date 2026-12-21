@@ -358,6 +358,7 @@ impl SessionVoice {
     ) -> Self {
         let duration = clip.session_loop_ticks();
         let mut events = Vec::new();
+        let mut resets: Vec<(u8, LiveMidiMessage)> = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
             let seed = clip
                 .session_capture
@@ -371,7 +372,7 @@ impl SessionVoice {
                 let message = controller_message(event.target, event.raw);
                 events.push(NoteEvent {
                     tick: event.tick,
-                    message: match clip_channel {
+                    message: match event.midi_channel.or(clip_channel) {
                         Some(channel) if channel > 0 => VoiceMessage::Member(channel, message),
                         _ => VoiceMessage::Midi(message),
                     },
@@ -427,73 +428,23 @@ impl SessionVoice {
                 }
             }
             events.sort_by_key(|e| (e.tick, e.order()));
-        }
-        // Derive reset obligations from the effective channel messages the
-        // clip actually emits: controller lanes, note-owned expression, and
-        // synthetic member snapshots alike. Poly pressure is per sounding key
-        // and ends with its NoteOff; channel state returns to rest on wrap.
-        let mut resets: Vec<(u8, LiveMidiMessage)> = Vec::new();
-        let mut reset_keys: Vec<(u8, u8)> = Vec::new();
-        for event in &events {
-            let (channel, message) = match event.message {
-                VoiceMessage::Midi(message) => (0_u8, message),
-                VoiceMessage::Member(channel, message) => (channel, message),
-                VoiceMessage::NoteOn(..) | VoiceMessage::NoteOff(..) => continue,
-            };
-            if matches!(message, LiveMidiMessage::ControlChange(121, _)) {
-                for target in [
-                    ControllerTarget::PitchBend,
-                    ControllerTarget::ChannelPressure,
-                    ControllerTarget::Cc(1),
-                    ControllerTarget::Cc(11),
-                    ControllerTarget::Cc(64),
-                ] {
-                    let reset_key = match target {
-                        ControllerTarget::PitchBend => 200,
-                        ControllerTarget::ChannelPressure => 201,
-                        ControllerTarget::Cc(cc) => cc,
-                    };
-                    if !reset_keys.contains(&(channel, reset_key)) {
-                        reset_keys.push((channel, reset_key));
-                        let rest = target.to_raw(target.default_value());
-                        resets.push((channel, controller_message(target, rest)));
-                    }
-                }
-                continue;
-            }
-            let target = match message {
-                LiveMidiMessage::PitchBend(_) => ControllerTarget::PitchBend,
-                LiveMidiMessage::ChannelPressure(_) => ControllerTarget::ChannelPressure,
-                LiveMidiMessage::ControlChange(1, _) => ControllerTarget::Cc(1),
-                LiveMidiMessage::ControlChange(11, _) => ControllerTarget::Cc(11),
-                LiveMidiMessage::ControlChange(64, _) => ControllerTarget::Cc(64),
-                LiveMidiMessage::ControlChange(74, _) if channel > 0 => ControllerTarget::Cc(74),
-                _ => continue,
-            };
-            let reset_key = match target {
-                ControllerTarget::PitchBend => 200,
-                ControllerTarget::ChannelPressure => 201,
-                ControllerTarget::Cc(cc) => cc,
-            };
-            if !reset_keys.contains(&(channel, reset_key)) {
-                reset_keys.push((channel, reset_key));
-                let rest = if channel > 0 && target == ControllerTarget::Cc(74) {
-                    64
-                } else {
-                    target.to_raw(target.default_value())
+            resets = daw_core::clip_reset_events(midi, duration)
+                .into_iter()
+                .filter_map(|event| {
+                    let channel = event.midi_channel.unwrap_or(0);
+                    (channel < 16).then(|| (channel, controller_message(event.target, event.raw)))
+                })
+                .collect();
+            resets.sort_by_key(|(channel, message)| {
+                let target = match message {
+                    LiveMidiMessage::PitchBend(_) => 200,
+                    LiveMidiMessage::ChannelPressure(_) => 201,
+                    LiveMidiMessage::ControlChange(cc, _) => *cc,
+                    _ => u8::MAX,
                 };
-                resets.push((channel, controller_message(target, rest)));
-            }
+                (*channel, target)
+            });
         }
-        resets.sort_by_key(|(channel, message)| {
-            let target = match message {
-                LiveMidiMessage::PitchBend(_) => 200,
-                LiveMidiMessage::ChannelPressure(_) => 201,
-                LiveMidiMessage::ControlChange(cc, _) => *cc,
-                _ => u8::MAX,
-            };
-            (*channel, target)
-        });
         Self {
             clip: clip.id,
             meter: Arc::new(SlotMeter::default()),
@@ -3212,5 +3163,54 @@ mod tests {
         launch(&mut lane, 0, 0, TrackLaunch::Clip(1));
         run_all(&mut lane, 0, 96_001);
         assert_eq!(lane.active_clip(), Some(3), "scene 13 is clip 3");
+    }
+    #[test]
+    fn member_sustain_lane_plays_and_resets_on_its_recorded_channel() {
+        let mut lane = daw_core::ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(2);
+        lane.set_point(0, 1.0, true);
+        let mut midi = daw_core::MidiClip::new(Vec::new());
+        midi.controllers.push(lane);
+        let clip = Clip {
+            id: 9,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(480),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        assert!(voice.events.iter().any(|event| matches!(
+            (event.tick, event.message),
+            (
+                0,
+                VoiceMessage::Member(2, LiveMidiMessage::ControlChange(64, 127))
+            )
+        )));
+        assert!(
+            !voice.events.iter().any(|event| matches!(
+                event.message,
+                VoiceMessage::Midi(LiveMidiMessage::ControlChange(64, _))
+            )),
+            "member sustain lane leaked onto master: {:?}",
+            voice.events
+        );
+        assert!(
+            voice
+                .resets
+                .contains(&(2, LiveMidiMessage::ControlChange(64, 0))),
+            "member sustain reset missing: {:?}",
+            voice.resets
+        );
+        assert!(
+            !voice.resets.iter().any(|&(channel, message)| channel == 0
+                && matches!(message, LiveMidiMessage::ControlChange(64, _))),
+            "member reset leaked onto master: {:?}",
+            voice.resets
+        );
     }
 }

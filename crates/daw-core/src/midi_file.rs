@@ -16,7 +16,7 @@ use midly::{
 
 use crate::controllers::{
     ControllerLane, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
-    pitch_bend_range_rpn,
+    clip_reset_events, pitch_bend_range_rpn,
 };
 use crate::model::{MidiClip, MidiNote, push_note_expression_point};
 use crate::time::{MusicalTime, PPQ};
@@ -593,8 +593,12 @@ pub fn export_midi(
                 .map(|midi_channel| u4::new(midi_channel.min(15)));
             // Unowned lane controllers precede note-owned expression on a
             // shared tick so Arrangement, Session and SMF export converge on
-            // the same effective controller state.
-            for event in clip_controller_events(&clip.controllers, len, true) {
+            // the same effective controller state. Shared resets include
+            // expression-only note curves and channel-tagged member lanes.
+            for event in clip_controller_events(&clip.controllers, len, false)
+                .into_iter()
+                .chain(clip_reset_events(clip, len))
+            {
                 let message = match event.target {
                     ControllerTarget::Cc(cc) => MidiMessage::Controller {
                         controller: u7c(u16::from(cc)),
@@ -607,7 +611,11 @@ pub fn export_midi(
                         vel: u7c(event.raw),
                     },
                 };
-                timed.push((start + event.tick, clip_channel.unwrap_or(channel), message));
+                let event_channel = match event.midi_channel {
+                    Some(midi_channel) => u4::new(midi_channel.min(15)),
+                    None => clip_channel.unwrap_or(channel),
+                };
+                timed.push((start + event.tick, event_channel, message));
             }
             for note in clip.notes.iter().filter(|n| !n.muted) {
                 let on = note.start.ticks();
@@ -1482,8 +1490,10 @@ mod tests {
                     bend.0.as_int()
                 ),
                 MidiMessage::Controller { controller, value } => {
+                    // 20/110 are the authored gestures; 64 is the explicit
+                    // clip-end neutral timbre reset.
                     assert!(
-                        controller.as_int() != 74 || matches!(value.as_int(), 20 | 110),
+                        controller.as_int() != 74 || matches!(value.as_int(), 20 | 64 | 110),
                         "unexpected interpolated timbre {} at tick {tick}",
                         value.as_int()
                     );

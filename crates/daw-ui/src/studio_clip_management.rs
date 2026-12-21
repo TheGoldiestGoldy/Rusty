@@ -1248,7 +1248,8 @@ impl Studio {
                         .points
                         .last()
                         .is_some_and(|point| point.time.ticks() == window);
-                let destination = merged.controller_mut(lane.target);
+                let destination =
+                    merged.controller_mut_for_channel(lane.target, lane.midi_channel);
                 if destination.points.is_empty() {
                     // If the first movement belongs to a later clip, begin at
                     // its own window rather than emitting an authored lane
@@ -1256,6 +1257,30 @@ impl Studio {
                     destination.start_at_first = cropped.start_at_first || offset > 0;
                 } else if destination.start_at_first != cropped.start_at_first {
                     return Err("consolidate clips with incompatible controller timing".into());
+                }
+                // A touching clip replaces the prior lane's endpoint at this
+                // offset. Densify the outgoing trajectory first for every
+                // controller, resetting or not, so changing that endpoint can
+                // never alter the values heard before the edit boundary.
+                let writes_start = !cropped.start_at_first
+                    || cropped
+                        .points
+                        .iter()
+                        .any(|point| point.time.ticks() == 0);
+                if writes_start
+                    && destination
+                        .points
+                        .iter()
+                        .any(|point| point.time.ticks() == offset)
+                {
+                    let previous = destination.densify(offset);
+                    for event in previous.into_iter().filter(|event| event.tick < offset) {
+                        destination.set_point(
+                            event.tick,
+                            destination.target.from_raw(event.raw),
+                            true,
+                        );
+                    }
                 }
                 let hold_before = |lane: &mut daw_core::ControllerLane, tick: i64| {
                     if let Some(previous) = lane
@@ -2650,5 +2675,91 @@ mod consolidate_window_tests {
                 ClipKind::Audio(audio) => audio.crossfade_in_ms,
                 ClipKind::Midi(_) => None,
             })
+    }
+
+    #[test]
+    fn midi_consolidate_preserves_touching_non_resetting_cc_ramps() {
+        for target in [ControllerTarget::Cc(7), ControllerTarget::Cc(10)] {
+            let mut studio = merge_studio();
+            let duration = 480;
+            studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
+            studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(duration);
+            studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(duration);
+            studio.project.tracks[0].clips[1].duration = MusicalTime::from_ticks(240);
+            for clip in &mut studio.project.tracks[0].clips {
+                let ClipKind::Midi(midi) = &mut clip.kind else {
+                    panic!("demo is MIDI")
+                };
+                midi.notes.clear();
+                midi.controllers.clear();
+                midi.midi_channel = None;
+            }
+            {
+                let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                    panic!("demo is MIDI")
+                };
+                let lane = first.controller_mut(target);
+                lane.set_point(0, target.from_raw(20), false);
+                lane.set_point(duration, target.from_raw(100), false);
+            }
+            {
+                let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else {
+                    panic!("demo is MIDI")
+                };
+                second
+                    .controller_mut(target)
+                    .set_point(0, target.from_raw(40), false);
+            }
+            let trajectory = |studio: &Studio| {
+                let mut clips: Vec<_> = studio.project.tracks[0].clips.iter().collect();
+                clips.sort_by_key(|clip| clip.start.ticks());
+                let mut events = Vec::new();
+                for clip in clips {
+                    let ClipKind::Midi(midi) = &clip.kind else {
+                        continue;
+                    };
+                    for event in daw_core::clip_controller_events(
+                        &midi.controllers,
+                        clip.duration.ticks(),
+                        true,
+                    ) {
+                        if event.target == target {
+                            events.push((clip.start.ticks() + event.tick, event.raw));
+                        }
+                    }
+                }
+                events
+            };
+            let before = trajectory(&studio);
+            assert!(
+                before.len() > 8,
+                "expected a densified authored ramp, not a flat lane: {before:?}"
+            );
+            assert!(
+                before.iter().any(|&(tick, raw)| tick < duration && raw > target.to_raw(target.from_raw(50))),
+                "authored ramp should rise toward 100 before the boundary: {before:?}"
+            );
+            studio.arrangement_selection = vec![2, 8];
+            studio.selected_clip = Some(8);
+            studio.consolidate_midi_selection(1).unwrap();
+            let after = trajectory(&studio);
+            assert_eq!(
+                after, before,
+                "consolidating touching non-resetting {target:?} ramps must preserve every earlier sampled value"
+            );
+            let ClipKind::Midi(merged) = &studio.project.tracks[0].clips[0].kind else {
+                panic!("merged is MIDI")
+            };
+            let lane = merged.controller(target).expect("merged lane");
+            assert_eq!(
+                target.to_raw(lane.value_at(duration - 1).unwrap()),
+                before
+                    .iter()
+                    .rfind(|&&(tick, _)| tick < duration)
+                    .map(|&(_, raw)| raw)
+                    .unwrap(),
+                "the earlier ramp endpoint must stay held until the new clip's start value"
+            );
+        }
     }
 }

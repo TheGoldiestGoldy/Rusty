@@ -767,7 +767,7 @@ impl ParamState {
 
 const ATOM_WORDS: usize = ATOM_BYTES / std::mem::size_of::<u64>();
 const _: () = assert!(
-    ATOM_BYTES % std::mem::size_of::<u64>() == 0,
+    ATOM_BYTES.is_multiple_of(std::mem::size_of::<u64>()),
     "LV2 atom storage is aligned to u64 words"
 );
 

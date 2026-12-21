@@ -374,7 +374,7 @@ impl Studio {
             existing.notes.extend(midi.notes);
             existing.notes.sort_by_key(|note| note.start.ticks());
             for lane in midi.controllers {
-                let destination = existing.controller_mut(lane.target);
+                let destination = existing.controller_mut_for_channel(lane.target, lane.midi_channel);
                 for point in lane.points {
                     destination.set_point(phase_at(point.time.ticks()), point.value, point.step);
                 }

@@ -327,8 +327,10 @@ mod midi_file_ui_tests {
                         );
                     }
                     daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, value) => {
+                        // 20/110 are the authored discrete values; 64 is the
+                        // explicit clip-end neutral timbre reset.
                         assert!(
-                            matches!(*value, 20 | 110),
+                            matches!(*value, 20 | 64 | 110),
                             "interpolated timbre {value} at frame {frame}"
                         );
                     }
@@ -336,6 +338,14 @@ mod midi_file_ui_tests {
                 }
             }
         }
+        let clip_end = studio.project.tracks[0].clips[0].duration.ticks();
+        assert!(
+            live(
+                studio.tick_to_frame(clip_end),
+                daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 64)
+            ),
+            "expression-only timbre must reset at the clip end"
+        );
         let _ = fs::remove_file(path);
     }
 
@@ -784,5 +794,229 @@ mod midi_file_ui_tests {
         if let Some(piano) = preset_for_program(0, false) {
             assert!(!piano.is_drum());
         }
+    }
+
+    #[test]
+    fn expression_only_clips_reset_across_arrangement_gaps_and_smf_export() {
+        use daw_core::model::NoteExpressionKind;
+        type Log = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug, Default)]
+        struct Recorder {
+            log: Log,
+        }
+        impl daw_engine::instruments::Instrument for Recorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        // Channel-2 clip with no controller lanes: only the second note owns
+        // bend 12288 and CC74=110.
+        let mut track = Vec::new();
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        test_delta(&mut track, 120);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        test_delta(&mut track, 120);
+        track.extend_from_slice(&[0x92, 64, 100]);
+        test_delta(&mut track, 60);
+        track.extend_from_slice(&[0xE2, 0x00, 0x60]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xB2, 74, 110]);
+        test_delta(&mut track, 180);
+        track.extend_from_slice(&[0x82, 64, 0]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let path =
+            std::env::temp_dir().join(format!("rusty-expression-reset-{}.mid", std::process::id()));
+        fs::write(&path, test_smf(track)).unwrap();
+        for gap in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Expression resets", Tempo::default());
+            studio.view = View::Arrangement;
+            studio.import_midi_file(&path, None);
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            let first = studio.project.tracks[0].clips[0].clone();
+            let ClipKind::Midi(midi) = &first.kind else {
+                panic!("expected imported MIDI clip")
+            };
+            assert!(midi.controllers.is_empty());
+            assert!(midi.notes.iter().any(|note| {
+                note.expression.as_ref().is_some_and(|expression| {
+                    expression
+                        .events(note.duration.ticks())
+                        .iter()
+                        .any(|(_, kind)| {
+                            matches!(
+                                kind,
+                                NoteExpressionKind::Pitch(12_288) | NoteExpressionKind::Timbre(110)
+                            )
+                        })
+                })
+            }));
+            let mut second = first.clone();
+            second.id = 90;
+            let duration = first.duration.ticks();
+            let second_start_tick = duration + if gap { 4 * PPQ } else { 0 };
+            second.start = MusicalTime::from_ticks(second_start_tick);
+            studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
+            studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(duration);
+            studio.project.tracks[0].clips.push(second);
+            let first_end = studio.tick_to_frame(duration);
+            let second_start = studio.tick_to_frame(second_start_tick);
+            let events = studio.compiled_midi_events();
+            let command = |frame: u64, wanted: daw_engine::live_plugin::LiveMidiMessage| {
+                events.iter().any(|(at, command)| {
+                    *at == frame
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message,
+                                ..
+                            } if *message == wanted
+                        )
+                })
+            };
+            assert!(command(
+                first_end,
+                daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192)
+            ));
+            assert!(command(
+                first_end,
+                daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 64)
+            ));
+            let reset_timbre = events
+                .iter()
+                .position(|(at, command)| {
+                    *at == first_end
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(
+                                    74, 64
+                                ),
+                                ..
+                            }
+                        )
+                })
+                .unwrap();
+            let reset_bend = events
+                .iter()
+                .position(|(at, command)| {
+                    *at == first_end
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192),
+                                ..
+                            }
+                        )
+                })
+                .unwrap();
+            let next_note = events
+                .iter()
+                .position(|(at, command)| {
+                    *at == second_start
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100),
+                                ..
+                            }
+                        )
+                })
+                .unwrap_or_else(|| panic!("second clip note missing (gap={gap})"));
+            assert!(
+                reset_bend < next_note && reset_timbre < next_note,
+                "resets must precede next clip"
+            );
+
+            // Offline MidiRecorder destination sees the resets before the next note.
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let track_id = studio.project.tracks[0].id;
+            let node = Studio::track_midi_node(track_id).unwrap();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut spec = NodeSpec::midi(node);
+            spec.source = Source::SoundFont {
+                instrument: Box::new(Recorder {
+                    log: Arc::clone(&log),
+                }),
+            };
+            builder.add_node(spec).add_node(NodeSpec::master(9));
+            builder.route(node, 9, 1.0);
+            let schedule = studio.compiled_arrangement_schedule();
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = daw_engine::create_engine(graph);
+            controller
+                .immediate(EngineCommand::SetGain {
+                    node: METRONOME_ID,
+                    gain: 0.0,
+                })
+                .unwrap();
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            for _ in 0..=(second_start / 128 + 2) {
+                engine.process_interleaved(&mut block, 2);
+            }
+            let messages = log.lock().unwrap().clone();
+            let next_pos = messages
+                .iter()
+                .enumerate()
+                .filter_map(|(index, &(channel, command, note, velocity))| {
+                    (channel == 2 && command == 0x90 && note == 60 && velocity == 100)
+                        .then_some(index)
+                })
+                .nth(1)
+                .unwrap_or_else(|| panic!("offline second note missing: {messages:?}"));
+            let bend_pos = messages
+                .iter()
+                .position(|&(channel, command, d1, d2)| {
+                    channel == 2
+                        && command == 0xE0
+                        && (u16::from(d1) | (u16::from(d2) << 7)) == 8192
+                })
+                .expect("offline bend reset missing");
+            let timbre_pos = messages
+                .iter()
+                .position(|&(channel, command, controller, value)| {
+                    channel == 2 && command == 0xB0 && controller == 74 && value == 64
+                })
+                .expect("offline timbre reset missing");
+            assert!(
+                bend_pos < next_pos && timbre_pos < next_pos,
+                "offline destination played second clip without resets (gap={gap}): {messages:?}"
+            );
+
+            let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+            let imported = daw_core::import_midi(&bytes).unwrap();
+            let channel_2: Vec<_> = imported
+                .tracks
+                .iter()
+                .filter(|track| track.channel == 2)
+                .collect();
+            assert!(
+                channel_2
+                    .iter()
+                    .any(|track| track.clip.controller(ControllerTarget::Cc(74)).is_some()),
+                "exported SMF lost expression-only timbre reset (gap={gap}): {imported:?}"
+            );
+        }
+        let _ = fs::remove_file(path);
     }
 }
