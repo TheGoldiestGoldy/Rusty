@@ -166,9 +166,32 @@ def breakdown(data):
             lines.append(f"| {r['id']} | {title} | {total}% |")
     return chr(10).join(lines)+chr(10)
 
+def validate_roster(data, roster):
+    def identity(groups):
+        return [(name, [(row["id"], row["desc"]) for row in rows]) for name, rows in groups]
+
+    groups = identity(data["groups"])
+    ids = [task_id for _, rows in groups for task_id, _ in rows]
+    if len(groups) < 2 or not ids or not all(rows for _, rows in groups):
+        raise ValueError("Expected at least two nonempty launch groups")
+    if len(set(ids)) != len(ids):
+        raise ValueError("Launch brief IDs must be unique")
+    if roster is None:
+        if data.get("plan_id"):
+            raise ValueError("A versioned launch plan requires --roster")
+        if len(ids) != 65:
+            raise ValueError("Expected 65 legacy IDs or an explicit --roster")
+        return
+    if not roster.get("plan_id") or roster["plan_id"] != data.get("plan_id"):
+        raise ValueError("Roster and dataset plan IDs do not match")
+    if groups != identity(roster["groups"]):
+        raise ValueError("Dataset must match the roster groups, brief IDs, order and titles")
+
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("patch",nargs="?",help="JSON patch: append sessions, set asof/note, append positive gains by stable task id")
+    p.add_argument("--roster", type=Path, help="Verified ordered brief roster for a versioned plan")
     p.add_argument("--prior",help="Earlier chart PNG containing its embedded baseline")
     p.add_argument("--rendered-at",help="Optional ISO 8601 snapshot time, with timezone")
     p.add_argument("-o","--output",default="Rusty-Launch-Progress.png")
@@ -187,6 +210,11 @@ def main():
     first_time=set()
     if a.prior:
         with Image.open(a.prior) as prior: data=json.loads(prior.info["Rusty launch chart dataset"])
+    try:
+        roster = json.loads(a.roster.read_text(encoding="utf-8")) if a.roster else None
+        validate_roster(data, roster)
+    except (ValueError, KeyError, TypeError) as exc:
+        p.error(str(exc))
     if a.patch:
         patch=json.loads(Path(a.patch).read_text(encoding="utf-8"))
         prior_count=len(data["sessions"])
@@ -208,9 +236,6 @@ def main():
                 seen.add(session)
                 first_time.add(session)
             lookup[key]["segments"]+=pairs
-    ids=[r["id"] for _,rr in data["groups"] for r in rr]
-    if len(ids)!=65 or len(set(ids))!=65:
-        p.error("Expected 65 unique launch task IDs")
     apply_palette(data,now,first_time)
     render(data,a.output)
     if a.write_dataset:

@@ -15,7 +15,7 @@ True black, ember orange for what is live, lamp-red keys you can see are pressab
 
 [**Take the interactive tour**](https://thegoldiestgoldy.github.io/Rusty/) · [**Read the manual**](https://thegoldiestgoldy.github.io/Rusty/manual/) ([PDF](https://thegoldiestgoldy.github.io/Rusty/manual/rusty-architecture-explainer.pdf)) · [Architecture explainer](docs/ARCHITECTURE_EXPLAINER.md) · [Build it](#build-and-run) · [Where it's going](#where-its-going) · [Support Rusty](#free-for-life) · [**Support on Ko-fi**](https://ko-fi.com/rustydaw) · [Press kit](#press-kit)
 
-[**Launch progress: all 65 tasks**](docs/launch-progress/README.md)
+[**Launch progress and chart format**](docs/launch-progress/README.md)
 
 <br>
 

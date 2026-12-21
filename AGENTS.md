@@ -1,6 +1,6 @@
 ## Rusty launch bar chart
 
-When a request mentions the Rusty bar chart or launch progress, use the [chart standard and current snapshot](docs/launch-progress/README.md) and [all 65 published scores](docs/launch-progress/SCORES.md). Use one widescreen chart for all tasks; report dated, evidence-backed gains by stable task ID. Do not equate merges with owner acceptance.
+For the Rusty bar chart, follow the [plan cutover and chart standard](docs/launch-progress/README.md). Use the stable brief ID and exact title from the active optimized launch plan in work reports; label any old ID as legacy. The 65-task snapshot is historical. Do not copy a legacy score to an optimized brief just because its ID or title overlaps. Report dated evidence and distinguish merge, installed verification, and owner acceptance.
 
 # Publication snapshot — 22 November 2026
 
