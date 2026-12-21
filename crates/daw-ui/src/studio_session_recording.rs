@@ -251,6 +251,10 @@ impl Studio {
             self.playback_tempo_map().clone(),
         );
         take.timing = Some(plan);
+        take.mpe_enabled = self.midi_mpe_recording;
+        take.mpe_pitch = self.midi_mpe_pitch;
+        take.mpe_pressure = self.midi_mpe_pressure;
+        take.mpe_timbre = self.midi_mpe_timbre;
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
                 let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {
@@ -371,7 +375,11 @@ impl Studio {
             for note in &mut midi.notes {
                 let start = phase_at(note.start.ticks());
                 note.start = MusicalTime::from_ticks(start);
-                note.duration = MusicalTime::from_ticks(note.duration.ticks().min(length - start));
+                let length = note.duration.ticks().min(length - start).max(1);
+                note.duration = MusicalTime::from_ticks(length);
+                if let Some(expression) = &note.expression {
+                    note.expression = Some(expression.cropped(0, length));
+                }
             }
             existing.notes.extend(midi.notes);
             existing.notes.sort_by_key(|note| note.start.ticks());

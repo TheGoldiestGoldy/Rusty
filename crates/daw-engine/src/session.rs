@@ -210,6 +210,8 @@ enum VoiceMessage {
     NoteOff(u8),
     /// Controller lane data (CC, pitch bend, pressure).
     Midi(LiveMidiMessage),
+    /// A note or expression message on its recorded member channel.
+    Member(u8, LiveMidiMessage),
 }
 
 #[derive(Debug)]
@@ -225,6 +227,10 @@ impl NoteEvent {
             VoiceMessage::NoteOff(_) => 0,
             VoiceMessage::Midi(_) => 1,
             VoiceMessage::NoteOn(..) => 2,
+            VoiceMessage::Member(_, LiveMidiMessage::NoteOff(_)) => 0,
+            VoiceMessage::Member(_, LiveMidiMessage::NoteOn(..)) => 2,
+            VoiceMessage::Member(_, LiveMidiMessage::PolyPressure(..)) => 3,
+            VoiceMessage::Member(..) => 1,
         }
     }
 }
@@ -359,14 +365,45 @@ impl SessionVoice {
                 .map_or(clip.id, |capture| capture.source_clip);
             for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed))
             {
+                let expression = midi.notes[note.index].expression.as_ref();
+                let channel =
+                    expression.map(|e| e.channel.filter(|channel| *channel < 16).unwrap_or(0));
+                let on =
+                    channel.map_or(VoiceMessage::NoteOn(note.pitch, note.velocity), |channel| {
+                        VoiceMessage::Member(
+                            channel,
+                            LiveMidiMessage::NoteOn(note.pitch, note.velocity),
+                        )
+                    });
+                let off = channel.map_or(VoiceMessage::NoteOff(note.pitch), |channel| {
+                    VoiceMessage::Member(channel, LiveMidiMessage::NoteOff(note.pitch))
+                });
                 events.push(NoteEvent {
                     tick: note.start,
-                    message: VoiceMessage::NoteOn(note.pitch, note.velocity),
+                    message: on,
                 });
                 events.push(NoteEvent {
                     tick: note.end,
-                    message: VoiceMessage::NoteOff(note.pitch),
+                    message: off,
                 });
+                if let (Some(expression), Some(channel)) = (expression, channel) {
+                    for (offset, value) in expression.events(note.end.saturating_sub(note.start)) {
+                        use daw_core::model::NoteExpressionKind;
+                        let message = match value {
+                            NoteExpressionKind::Pitch(value) => LiveMidiMessage::PitchBend(value),
+                            NoteExpressionKind::Pressure(value) => {
+                                LiveMidiMessage::PolyPressure(note.pitch, value)
+                            }
+                            NoteExpressionKind::Timbre(value) => {
+                                LiveMidiMessage::ControlChange(74, value)
+                            }
+                        };
+                        events.push(NoteEvent {
+                            tick: note.start.saturating_add(offset),
+                            message: VoiceMessage::Member(channel, message),
+                        });
+                    }
+                }
             }
             // Controller lanes are not swung. Each pass restarts from the
             // lane's value at tick 0, so a loop wrap restores the start.
@@ -1244,6 +1281,7 @@ impl SessionLane {
                         effects,
                         rate,
                         self.voices[index].scale_override,
+                        0,
                     );
                 }
                 VoiceMessage::NoteOff(pitch) => {
@@ -1258,6 +1296,18 @@ impl SessionLane {
                 }
                 VoiceMessage::Midi(message) => {
                     emit_midi(midi_fx, frame, message, source, effects, rate);
+                }
+                VoiceMessage::Member(channel, message) => {
+                    emit_midi_scaled(
+                        midi_fx,
+                        frame,
+                        message,
+                        source,
+                        effects,
+                        rate,
+                        self.voices[index].scale_override,
+                        channel,
+                    );
                 }
             }
             self.next_event += 1;
@@ -1515,7 +1565,7 @@ fn emit_midi(
     effects: &mut crate::effects::EffectRack,
     rate: u32,
 ) {
-    emit_midi_scaled(midi_fx, frame, message, source, effects, rate, None);
+    emit_midi_scaled(midi_fx, frame, message, source, effects, rate, None, 0);
 }
 
 fn emit_midi_scaled(
@@ -1526,13 +1576,14 @@ fn emit_midi_scaled(
     effects: &mut crate::effects::EffectRack,
     rate: u32,
     scale: Option<daw_core::ScaleDefinition>,
+    channel: u8,
 ) {
     let Some(chain) = midi_fx else {
-        deliver_live_midi(source, effects, 0, message, rate);
+        deliver_live_midi(source, effects, channel, message, rate);
         return;
     };
     let mut output = MidiFxEventBuffer::default();
-    chain.input_with_scale(frame, 0, message, scale, &mut output);
+    chain.input_with_scale(frame, channel, message, scale, &mut output);
     for event in output.as_slice() {
         if let Some(message) = event.message {
             deliver_live_midi(source, effects, event.channel, message, rate);
@@ -1594,11 +1645,202 @@ mod tests {
     }
 
     #[test]
+    fn session_keeps_pressure_and_equal_pitches_on_their_member_channels() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use daw_core::{MidiClip, MidiNote};
+        let make_note = |channel, pressure| MidiNote {
+            expression: Some(NoteExpression {
+                channel: Some(channel),
+                pressure: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: pressure,
+                    },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: pressure + 1,
+                    },
+                ],
+                ..Default::default()
+            }),
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            velocity: 100,
+            muted: false,
+        };
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![make_note(1, 50), make_note(2, 70)])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        let messages: Vec<_> = voice
+            .events
+            .iter()
+            .map(|event| (event.tick, event.message))
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                (0, VoiceMessage::Member(1, LiveMidiMessage::NoteOn(60, 100))),
+                (0, VoiceMessage::Member(2, LiveMidiMessage::NoteOn(60, 100))),
+                (
+                    0,
+                    VoiceMessage::Member(1, LiveMidiMessage::PolyPressure(60, 50))
+                ),
+                (
+                    0,
+                    VoiceMessage::Member(2, LiveMidiMessage::PolyPressure(60, 70))
+                ),
+                (
+                    PPQ / 2,
+                    VoiceMessage::Member(1, LiveMidiMessage::PolyPressure(60, 51))
+                ),
+                (
+                    PPQ / 2,
+                    VoiceMessage::Member(2, LiveMidiMessage::PolyPressure(60, 71))
+                ),
+                (PPQ, VoiceMessage::Member(1, LiveMidiMessage::NoteOff(60))),
+                (PPQ, VoiceMessage::Member(2, LiveMidiMessage::NoteOff(60))),
+            ]
+        );
+    }
+
+    #[test]
+    fn session_voice_emits_member_pitch_timbre_and_pressure_per_channel() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        use daw_core::{MidiClip, MidiNote};
+        let make_note = |channel, pitch_end, timbre_end, pressure_end| MidiNote {
+            expression: Some(NoteExpression {
+                channel: Some(channel),
+                pitch: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: 8192,
+                    },
+                    NoteExpressionPoint {
+                        tick: 60,
+                        value: pitch_end,
+                    },
+                ],
+                pressure: vec![
+                    NoteExpressionPoint { tick: 0, value: 10 },
+                    NoteExpressionPoint {
+                        tick: 60,
+                        value: pressure_end,
+                    },
+                ],
+                timbre: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: if channel == 1 { 40 } else { 64 },
+                    },
+                    NoteExpressionPoint {
+                        tick: 60,
+                        value: timbre_end,
+                    },
+                ],
+            }),
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(60),
+            velocity: 100,
+            muted: false,
+        };
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![
+                make_note(1, 9000, 90, 60),
+                make_note(2, 4000, 100, 90),
+            ])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        let messages: Vec<_> = voice
+            .events
+            .iter()
+            .map(|event| (event.tick, event.message))
+            .collect();
+        for expected in [
+            (0, VoiceMessage::Member(1, LiveMidiMessage::PitchBend(8192))),
+            (
+                30,
+                VoiceMessage::Member(1, LiveMidiMessage::PitchBend(8596)),
+            ),
+            (0, VoiceMessage::Member(2, LiveMidiMessage::PitchBend(8192))),
+            (
+                30,
+                VoiceMessage::Member(2, LiveMidiMessage::PitchBend(6096)),
+            ),
+            (
+                0,
+                VoiceMessage::Member(1, LiveMidiMessage::ControlChange(74, 40)),
+            ),
+            (
+                30,
+                VoiceMessage::Member(1, LiveMidiMessage::ControlChange(74, 65)),
+            ),
+            (
+                0,
+                VoiceMessage::Member(2, LiveMidiMessage::ControlChange(74, 64)),
+            ),
+            (
+                30,
+                VoiceMessage::Member(2, LiveMidiMessage::ControlChange(74, 82)),
+            ),
+            (
+                0,
+                VoiceMessage::Member(1, LiveMidiMessage::PolyPressure(60, 10)),
+            ),
+            (
+                30,
+                VoiceMessage::Member(1, LiveMidiMessage::PolyPressure(60, 35)),
+            ),
+            (
+                0,
+                VoiceMessage::Member(2, LiveMidiMessage::PolyPressure(60, 10)),
+            ),
+            (
+                30,
+                VoiceMessage::Member(2, LiveMidiMessage::PolyPressure(60, 50)),
+            ),
+        ] {
+            assert!(messages.contains(&expected), "missing {expected:?}");
+        }
+        assert!(messages.iter().all(|(_, message)| match message {
+            VoiceMessage::Member(channel, _) => (1..=2).contains(channel),
+            _ => true,
+        }));
+        assert!(messages.contains(&(0, VoiceMessage::Member(1, LiveMidiMessage::NoteOn(60, 100)))));
+        assert!(messages.contains(&(0, VoiceMessage::Member(2, LiveMidiMessage::NoteOn(60, 100)))));
+        assert!(messages.contains(&(60, VoiceMessage::Member(1, LiveMidiMessage::NoteOff(60)))));
+        assert!(messages.contains(&(60, VoiceMessage::Member(2, LiveMidiMessage::NoteOff(60)))));
+    }
+
+    #[test]
     fn grooved_session_voice_swings_off_beats_and_keeps_every_note() {
         use daw_core::{GrooveGrid, MidiClip, MidiNote};
         let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
         let notes = (0..16)
             .map(|i| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 42,
                 start: MusicalTime::from_ticks(i * PPQ / 4),
@@ -1655,6 +1897,7 @@ mod tests {
         let notes = (0..8)
             .flat_map(|i| {
                 [36, 42].map(|pitch| MidiNote {
+                    expression: None,
                     step: Default::default(),
                     pitch,
                     start: MusicalTime::from_ticks(i * PPQ / 4),
@@ -1704,6 +1947,7 @@ mod tests {
         use daw_core::{GrooveGrid, MidiClip, MidiNote};
         let map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
         let mut midi = MidiClip::new(vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 60,
             start: MusicalTime::from_ticks(PPQ / 4),
@@ -2131,6 +2375,7 @@ mod tests {
             kind: ClipKind::Midi(MidiClip::new(
                 (0..4)
                     .map(|step| MidiNote {
+                        expression: None,
                         step: Default::default(),
                         pitch: 60,
                         start: MusicalTime::from_ticks(step * PPQ),
@@ -2370,6 +2615,7 @@ mod tests {
         use daw_core::{MidiClip, MidiNote};
         let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
         let mut midi = MidiClip::new(vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 60,
             start: MusicalTime::ZERO,

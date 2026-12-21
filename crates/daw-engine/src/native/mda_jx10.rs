@@ -28,6 +28,8 @@ const SUSTAIN: i32 = -1;
 #[derive(Clone, Copy, Default)]
 struct Voice {
     note: i32,
+    channel: u8,
+    member_pressure: u8,
     period: f32,
     target: f32,
     detune: f32,
@@ -84,6 +86,12 @@ pub(super) struct MdaJx10 {
     pressure: f32,
     pitch_bend: f32,
     inverse_pitch_bend: f32,
+    member_bend: [f32; 16],
+    member_bend_raw: [u16; 16],
+    member_bend_range: [f32; 16],
+    member_rpn: [(u8, u8); 16],
+    member_timbre: [f32; 16],
+    member_pressure: [u8; 16],
     // Derived parameters.
     mode: i32,
     osc_mix: f32,
@@ -147,6 +155,12 @@ impl MdaJx10 {
             pressure: 0.0,
             pitch_bend: 1.0,
             inverse_pitch_bend: 1.0,
+            member_bend: [1.0; 16],
+            member_bend_raw: [8192; 16],
+            member_bend_range: [2.0; 16],
+            member_rpn: [(127, 127); 16],
+            member_timbre: [0.0; 16],
+            member_pressure: [0; 16],
             mode: 0,
             osc_mix: 0.0,
             detune: 1.0,
@@ -248,7 +262,14 @@ impl MdaJx10 {
         p
     }
 
-    fn start_note(&mut self, note: i32, velocity: i32) {
+    fn update_member_bend(&mut self, index: usize) {
+        let delta = i32::from(self.member_bend_raw[index]) - 8192;
+        let divisor = if delta >= 0 { 8191.0 } else { 8192.0 };
+        let semitones = delta as f32 / divisor * self.member_bend_range[index];
+        self.member_bend[index] = 2.0_f32.powf(-semitones / 12.0);
+    }
+
+    fn start_note(&mut self, note: i32, velocity: i32, channel: u8) {
         let velocity = if self.ignore_velocity { 80 } else { velocity };
         let mut held = 0;
         let mut v = 0;
@@ -256,6 +277,7 @@ impl MdaJx10 {
             if self.voices[0].note > 0 {
                 for index in (1..NVOICES).rev() {
                     self.voices[index].note = self.voices[index - 1].note;
+                    self.voices[index].channel = self.voices[index - 1].channel;
                 }
                 let p = self.half_period(note, 0);
                 let voice = &mut self.voices[0];
@@ -266,6 +288,8 @@ impl MdaJx10 {
                 voice.fc = (self.velocity_sensitivity * (velocity - 64) as f32).exp() / p;
                 voice.env += SILENCE + SILENCE;
                 voice.note = note;
+                voice.channel = channel;
+                voice.member_pressure = self.member_pressure[usize::from(channel)];
                 return;
             }
         } else {
@@ -303,6 +327,8 @@ impl MdaJx10 {
         voice.detune = detune;
         voice.period = glide_period.max(3.0);
         voice.note = note;
+        voice.channel = channel;
+        voice.member_pressure = self.member_pressure[usize::from(channel)];
         voice.fc = velocity_fc / p;
         voice.lev1 = level;
         voice.lev2 = level * osc_mix;
@@ -337,8 +363,11 @@ impl MdaJx10 {
         voice.note = 0;
     }
 
-    fn release_note(&mut self, note: i32) {
-        if self.mode & 4 != 0 && self.voices[0].note == note {
+    fn release_note(&mut self, note: i32, channel: Option<u8>) {
+        if self.mode & 4 != 0
+            && self.voices[0].note == note
+            && channel.is_none_or(|channel| self.voices[0].channel == channel)
+        {
             let mut held = 0;
             for index in (1..NVOICES).rev() {
                 if self.voices[index].note > 0 {
@@ -347,11 +376,14 @@ impl MdaJx10 {
             }
             if held > 0 {
                 let next = self.voices[held].note;
+                let next_channel = self.voices[held].channel;
                 self.voices[held].note = 0;
                 let p = self.half_period(next, 0);
                 let glide = self.mode & 2 != 0;
                 let voice = &mut self.voices[0];
                 voice.note = next;
+                voice.channel = next_channel;
+                voice.member_pressure = self.member_pressure[usize::from(next_channel)];
                 voice.target = p;
                 if !glide {
                     voice.period = p;
@@ -363,7 +395,9 @@ impl MdaJx10 {
             return;
         }
         for index in 0..NVOICES {
-            if self.voices[index].note == note {
+            if self.voices[index].note == note
+                && channel.is_none_or(|channel| self.voices[index].channel == channel)
+            {
                 if self.sustain {
                     self.voices[index].note = SUSTAIN;
                 } else {
@@ -473,7 +507,8 @@ impl Instrument for MdaJx10 {
                 if voice.env <= SILENCE {
                     continue;
                 }
-                let period1 = voice.period * vib * pitch_bend;
+                let member_bend = self.member_bend[usize::from(voice.channel)];
+                let period1 = voice.period * vib * pitch_bend * member_bend;
                 let x1 = Self::oscillator(
                     &mut voice.p1,
                     &mut voice.dp1,
@@ -485,7 +520,7 @@ impl Instrument for MdaJx10 {
                     voice.lev1,
                     period1,
                 );
-                let period2 = voice.period * voice.detune * pwm * pitch_bend;
+                let period2 = voice.period * voice.detune * pwm * pitch_bend * member_bend;
                 let x2 = Self::oscillator(
                     &mut voice.p2,
                     &mut voice.dp2,
@@ -511,9 +546,12 @@ impl Instrument for MdaJx10 {
                         voice.fenvl = self.filter_sustain;
                     }
                     self.filter_zip += 0.005 * (self.fmod - self.filter_zip);
+                    let member_mod = self.member_timbre[usize::from(voice.channel)]
+                        + 0.000_01 * f32::from(voice.member_pressure).powi(2) * self.lfo.sin();
                     let y = voice.fc
-                        * (self.filter_zip + self.filter_env_depth * voice.fenv).exp()
-                        * inverse_bend;
+                        * (self.filter_zip + member_mod + self.filter_env_depth * voice.fenv).exp()
+                        * inverse_bend
+                        / member_bend;
                     voice.ff = y.max(0.005);
                     voice.period += self.glide_rate * (voice.target - voice.period);
                 }
@@ -543,14 +581,14 @@ impl Instrument for MdaJx10 {
 
     fn note_on(&mut self, note: u8, velocity: u8) {
         if velocity == 0 {
-            self.release_note(i32::from(note & 0x7F));
+            self.release_note(i32::from(note & 0x7F), Some(0));
         } else {
-            self.start_note(i32::from(note & 0x7F), i32::from(velocity & 0x7F));
+            self.start_note(i32::from(note & 0x7F), i32::from(velocity & 0x7F), 0);
         }
     }
 
     fn note_off(&mut self, note: u8) {
-        self.release_note(i32::from(note & 0x7F));
+        self.release_note(i32::from(note & 0x7F), Some(0));
     }
 
     fn pitch_bend(&mut self, value: u16) {
@@ -569,7 +607,7 @@ impl Instrument for MdaJx10 {
             0x40 => {
                 self.sustain = value & 0x40 != 0;
                 if !self.sustain {
-                    self.release_note(SUSTAIN);
+                    self.release_note(SUSTAIN, None);
                 }
             }
             c if c > 0x7A => self.all_notes_off(),
@@ -584,14 +622,82 @@ impl Instrument for MdaJx10 {
         }
     }
 
-    fn midi_message(&mut self, _channel: u8, command: u8, data1: u8, data2: u8) {
+    fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+        let channel = channel & 15;
+        if channel == 0 {
+            match command & 0xF0 {
+                0x80 => self.note_off(data1),
+                0x90 => self.note_on(data1, data2),
+                0xA0 => {
+                    for voice in &mut self.voices {
+                        if voice.channel == 0 && voice.note == i32::from(data1 & 0x7F) {
+                            voice.member_pressure = data2 & 0x7F;
+                        }
+                    }
+                }
+                0xB0 => self.control_change(data1, data2),
+                0xC0 => self.program_change(data1),
+                0xD0 => self.pressure = 0.000_01 * f32::from(data1 & 0x7F).powi(2),
+                0xE0 => self.pitch_bend(u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7)),
+                _ => {}
+            }
+            return;
+        }
+        let index = usize::from(channel);
         match command & 0xF0 {
-            0x80 => self.note_off(data1),
-            0x90 => self.note_on(data1, data2),
-            0xB0 => self.control_change(data1, data2),
-            0xC0 => self.program_change(data1),
-            0xD0 => self.pressure = 0.000_01 * f32::from(data1 & 0x7F).powi(2),
-            0xE0 => self.pitch_bend(u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7)),
+            0x80 => self.release_note(i32::from(data1 & 0x7F), Some(channel)),
+            0x90 if data2 == 0 => self.release_note(i32::from(data1 & 0x7F), Some(channel)),
+            0x90 => self.start_note(i32::from(data1 & 0x7F), i32::from(data2 & 0x7F), channel),
+            0xA0 => {
+                for voice in &mut self.voices {
+                    if voice.channel == channel && voice.note == i32::from(data1 & 0x7F) {
+                        voice.member_pressure = data2 & 0x7F;
+                    }
+                }
+            }
+            0xD0 => {
+                self.member_pressure[index] = data1 & 0x7F;
+                for voice in &mut self.voices {
+                    if voice.channel == channel && voice.note > 0 {
+                        voice.member_pressure = data1 & 0x7F;
+                    }
+                }
+            }
+            0xB0 => match data1 {
+                101 => self.member_rpn[index].0 = data2 & 0x7F,
+                100 => self.member_rpn[index].1 = data2 & 0x7F,
+                6 if self.member_rpn[index] == (0, 0) => {
+                    self.member_bend_range[index] = f32::from(data2.min(48));
+                    self.update_member_bend(index);
+                }
+                74 => self.member_timbre[index] = (f32::from(data2 & 0x7F) - 64.0) * 0.02,
+                121 => {
+                    self.member_bend_raw[index] = 8192;
+                    self.member_bend[index] = 1.0;
+                    self.member_bend_range[index] = 2.0;
+                    self.member_rpn[index] = (127, 127);
+                    self.member_timbre[index] = 0.0;
+                    self.member_pressure[index] = 0;
+                    for voice in &mut self.voices {
+                        if voice.channel == channel {
+                            voice.member_pressure = 0;
+                        }
+                    }
+                }
+                120 | 123 => {
+                    for voice in &mut self.voices {
+                        if voice.channel == channel {
+                            Self::release_voice(voice, self.env_release, self.filter_release);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            0xE0 => {
+                self.member_bend_raw[index] =
+                    u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7);
+                self.update_member_bend(index);
+            }
             _ => {}
         }
     }
@@ -602,8 +708,16 @@ impl Instrument for MdaJx10 {
             voice.envd = 0.0;
             voice.envl = 0.0;
             voice.note = 0;
+            voice.channel = 0;
+            voice.member_pressure = 0;
         }
         self.sustain = false;
+        // Stop/Seek must not leak member expression into later playback;
+        // bend range is configuration and stays until re-authored.
+        self.member_bend = [1.0; 16];
+        self.member_bend_raw = [8192; 16];
+        self.member_timbre = [0.0; 16];
+        self.member_pressure = [0; 16];
     }
 
     fn reset(&mut self) {
@@ -622,6 +736,12 @@ impl Instrument for MdaJx10 {
         self.pressure = 0.0;
         self.pitch_bend = 1.0;
         self.inverse_pitch_bend = 1.0;
+        self.member_bend = [1.0; 16];
+        self.member_bend_raw = [8192; 16];
+        self.member_bend_range = [2.0; 16];
+        self.member_rpn = [(127, 127); 16];
+        self.member_timbre = [0.0; 16];
+        self.member_pressure = [0; 16];
         self.lfo = 0.0;
         self.lfo_step = 0;
         self.filter_zip = 0.0;
@@ -658,6 +778,124 @@ mod tests {
             }
             assert!(peak < 8.0, "patch {} peak {peak}", preset.name);
         }
+    }
+
+    #[test]
+    fn mpe_same_pitch_channels_and_key_pressure_are_isolated() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0; // Polyphonic mode.
+        let store = NativeParamStore::new(&values);
+        let mut synth = super::MdaJx10::new(44_100.0, store);
+        synth.midi_message(1, 0x90, 60, 100);
+        synth.midi_message(2, 0x90, 60, 100);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 1)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 2)
+        );
+        synth.midi_message(1, 0xA0, 60, 90);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 1 && voice.member_pressure == 90)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 2 && voice.member_pressure == 0)
+        );
+        synth.midi_message(1, 0xB0, 101, 0);
+        synth.midi_message(1, 0xB0, 100, 0);
+        synth.midi_message(1, 0xB0, 6, 12);
+        synth.midi_message(1, 0xE0, 0, 96);
+        synth.midi_message(2, 0xB0, 74, 100);
+        assert!((synth.member_bend[1] - 2.0_f32.powf(-4096.0 / 8191.0)).abs() < 1e-5);
+        assert_eq!(synth.member_bend[2], 1.0);
+        assert_eq!(synth.member_timbre[1], 0.0);
+        assert!(synth.member_timbre[2] > 0.0);
+        let mut left = [0.0; 1024];
+        let mut right = [0.0; 1024];
+        synth.render(&mut left, &mut right);
+        assert!(left.iter().all(|sample| sample.is_finite()));
+        assert!(left.iter().any(|sample| sample.abs() > 0.000_001));
+        synth.midi_message(1, 0x80, 60, 0);
+        assert!(
+            !synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 1)
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == 60 && voice.channel == 2)
+        );
+    }
+
+    #[test]
+    fn member_pitch_pressure_and_timbre_change_only_the_target_voice() {
+        fn render(change: Option<(u8, u8, u8, u8)>) -> Vec<f32> {
+            let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+            values[3] = 0.0;
+            let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+            synth.midi_message(1, 0x90, 60, 110);
+            if let Some((channel, command, a, b)) = change {
+                synth.midi_message(channel, command, a, b);
+            }
+            let mut left = vec![0.0; 4096];
+            let mut right = vec![0.0; 4096];
+            synth.render(&mut left, &mut right);
+            left
+        }
+        let baseline = render(None);
+        assert_eq!(baseline, render(Some((2, 0xA0, 60, 127))));
+        for change in [(1, 0xE0, 0, 96), (1, 0xA0, 60, 127), (1, 0xB0, 74, 120)] {
+            let changed = render(Some(change));
+            let difference: f64 = baseline
+                .iter()
+                .zip(&changed)
+                .map(|(a, b)| f64::from((a - b).abs()))
+                .sum();
+            assert!(
+                difference > 0.000_1,
+                "gesture {change:?} made no audible difference"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_reset_clears_member_expression_state() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        synth.midi_message(1, 0xE0, 0, 96);
+        synth.midi_message(1, 0xB0, 74, 100);
+        synth.midi_message(1, 0xD0, 90, 0);
+        synth.midi_message(1, 0xA0, 60, 88);
+        assert_ne!(synth.member_bend_raw[1], 8192);
+        assert_ne!(synth.member_timbre[1], 0.0);
+        assert_eq!(synth.member_pressure[1], 90);
+        synth.all_notes_off();
+        assert_eq!(synth.member_bend_raw[1], 8192);
+        assert_eq!(synth.member_bend[1], 1.0);
+        assert_eq!(synth.member_timbre[1], 0.0);
+        assert_eq!(synth.member_pressure[1], 0);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .all(|voice| voice.note == 0 && voice.member_pressure == 0)
+        );
     }
 
     #[test]

@@ -586,6 +586,60 @@ def check_midi_capacity(executable, bundle, directory):
     )
 
 
+def check_member_expression(executable, bundle, directory):
+    directory.mkdir()
+    with start_worker(
+        executable, bundle, directory / "member-expression", True, observe=True
+    ) as worker:
+        events = [
+            (0, 60, 100, 1, 1),
+            (0, 60, 100, 2, 1),
+            (10, 0, 96, 1, 4),
+            (10, 0, 32, 2, 4),
+            (20, 60, 90, 1, 8),
+            (20, 60, 40, 2, 8),
+            (30, 74, 100, 1, 6),
+            (30, 74, 50, 2, 6),
+            (40, 0, 65, 1, 7),
+            (40, 0, 20, 2, 7),
+        ]
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=events)
+        assert set(pcm) == {0.125}, set(pcm)
+        pcm, _, _, _ = worker.exchange(
+            0.0,
+            midi_events=[(0, 60, 0, 1, 0), (0, 60, 0, 2, 0)],
+        )
+        assert set(pcm) == {0.0}, set(pcm)
+        gain, seen_events, params = decode_observation(worker.snapshot())
+        assert abs(gain - 1.0) < 1e-9, gain
+        assert seen_events == [
+            (0, 0, 0, 1, 60, 100),
+            (0, 0, 0, 2, 60, 100),
+            (0, 20, 2, 1, 60, 90),
+            (0, 20, 2, 2, 60, 40),
+            (1, 0, 1, 1, 60, 0),
+            (1, 0, 1, 2, 60, 0),
+        ], seen_events
+        expected_params = [
+            (0, 101, 10, 12288 / 16383),
+            (0, 102, 10, 4096 / 16383),
+            (0, 301, 30, 100 / 127),
+            (0, 302, 30, 50 / 127),
+            (0, 201, 40, 65 / 127),
+            (0, 202, 40, 20 / 127),
+        ]
+        assert len(params) == len(expected_params), params
+        for actual, wanted in zip(params, expected_params):
+            assert actual[:3] == wanted[:3], (actual, wanted)
+            assert abs(actual[3] - wanted[3]) < 1e-6, (actual, wanted)
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: member-channel pitch, pressure and CC74 "
+        "targeted VST3 parameter isolation passed",
+        flush=True,
+    )
+
+
 def check_cross_packet_same_pitch(executable, bundle, directory):
     directory.mkdir()
     with start_worker(executable, bundle, directory, True, observe=True) as worker:
@@ -1148,6 +1202,9 @@ def main():
                 check_case(options.worker.resolve(), bundle, root / f"{name}-{instrument}", instrument)
             check_midi_capacity(
                 options.worker.resolve(), bundle, root / f"{name}-midi-capacity"
+            )
+            check_member_expression(
+                options.worker.resolve(), bundle, root / f"{name}-member-expression"
             )
             check_cross_packet_same_pitch(
                 options.worker.resolve(), bundle, root / f"{name}-cross-packet"

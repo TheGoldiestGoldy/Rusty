@@ -334,6 +334,9 @@ pub fn quantize_on_grid(
         };
         note.start = MusicalTime::from_ticks(new_start);
         note.duration = MusicalTime::from_ticks(length);
+        if let Some(expression) = &note.expression {
+            note.expression = Some(expression.cropped(0, length));
+        }
     }
 }
 
@@ -350,7 +353,11 @@ pub fn legato(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>) {
             onset = Some(start);
         }
         if let Some(end) = next {
-            notes[index].duration = MusicalTime::from_ticks(end.saturating_sub(start));
+            let length = end.saturating_sub(start).max(1);
+            notes[index].duration = MusicalTime::from_ticks(length);
+            if let Some(expression) = &notes[index].expression {
+                notes[index].expression = Some(expression.cropped(0, length));
+            }
         }
     }
 }
@@ -360,6 +367,9 @@ pub fn set_length(notes: &mut [MidiNote], selection: Option<&BTreeSet<usize>>, t
     for (index, note) in notes.iter_mut().enumerate() {
         if is_selected(selection, index) {
             note.duration = MusicalTime::from_ticks(length);
+            if let Some(expression) = &note.expression {
+                note.expression = Some(expression.cropped(0, length));
+            }
         }
     }
 }
@@ -375,14 +385,16 @@ pub fn scale_length(
     }
     for (index, note) in notes.iter_mut().enumerate() {
         if is_selected(selection, index) {
-            let ticks = note
-                .duration
-                .ticks()
+            let old = note.duration.ticks().max(1);
+            let ticks = old
                 .saturating_mul(numerator)
                 .checked_div(denominator)
                 .unwrap_or(1)
                 .max(1);
             note.duration = MusicalTime::from_ticks(ticks);
+            if let Some(expression) = &note.expression {
+                note.expression = Some(expression.scaled_to(old, ticks));
+            }
         }
     }
 }
@@ -458,10 +470,16 @@ pub fn flam(
                 * (1.0 - f32::from(velocity_decay_percent.clamp(0, 100)) / 100.0).powi(step as i32))
             .round()
             .clamp(1.0, 127.0) as u8;
+            let duration = note.duration.ticks().min(spacing_ticks).max(1);
+            let expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(0, duration));
             additions.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
-                duration: MusicalTime::from_ticks(note.duration.ticks().min(spacing_ticks).max(1)),
+                duration: MusicalTime::from_ticks(duration),
                 velocity,
+                expression,
                 ..note.clone()
             });
         }
@@ -512,9 +530,15 @@ pub fn arpeggiate(
             ArpeggioPattern::Random => (next_random(&mut rng) % pitches.len() as u64) as usize,
         };
         let start = first_start.saturating_add(rate * position as i64);
+        let duration = gate.min(end.saturating_sub(start).max(1));
+        let expression = pitches[pitch_index]
+            .expression
+            .as_ref()
+            .map(|expression| expression.cropped(0, duration));
         result.push(MidiNote {
             start: MusicalTime::from_ticks(start),
-            duration: MusicalTime::from_ticks(gate.min(end.saturating_sub(start).max(1))),
+            duration: MusicalTime::from_ticks(duration),
+            expression,
             ..pitches[pitch_index].clone()
         });
     }
@@ -537,9 +561,15 @@ pub fn chop(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>, piec
         let mut start = note.start.ticks();
         for piece in 0..pieces {
             let length = base + i64::from(piece < extra);
+            let offset = start.saturating_sub(note.start.ticks());
+            let expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(offset, offset.saturating_add(length)));
             notes.push(MidiNote {
                 start: MusicalTime::from_ticks(start),
                 duration: MusicalTime::from_ticks(length),
+                expression,
                 ..note.clone()
             });
             start = start.saturating_add(length);
@@ -650,9 +680,12 @@ pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usiz
             && note_end(&notes[first]) >= notes[index].start.ticks()
         {
             let end = note_end(&notes[first]).max(note_end(&notes[index]));
-            notes[first].duration =
-                MusicalTime::from_ticks(end.saturating_sub(notes[first].start.ticks()));
+            let length = end.saturating_sub(notes[first].start.ticks()).max(1);
+            notes[first].duration = MusicalTime::from_ticks(length);
             notes[first].velocity = notes[first].velocity.max(notes[index].velocity);
+            if let Some(expression) = &notes[first].expression {
+                notes[first].expression = Some(expression.cropped(0, length));
+            }
             remove[index] = true;
         } else {
             previous = Some(index);
@@ -1159,6 +1192,133 @@ mod tests {
         );
         assert_eq!(velocities_random(&[0], 150, 200, 0), [(0, 127)]);
         assert_eq!(ticks_for_ms(60.0, 120.0), 115);
+    }
+
+    #[test]
+    fn expression_curves_crop_and_scale_with_note_edits() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut original = note(60, 0, 960);
+        original.expression = Some(NoteExpression {
+            channel: Some(2),
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 960,
+                },
+            ],
+            pressure: vec![
+                NoteExpressionPoint { tick: 0, value: 10 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 20,
+                },
+            ],
+            timbre: vec![
+                NoteExpressionPoint { tick: 0, value: 30 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 40,
+                },
+            ],
+        });
+
+        let mut chopped = vec![original.clone()];
+        chop(&mut chopped, None, 4);
+        assert_eq!(chopped.len(), 4);
+        assert_eq!(
+            chopped[1].expression.as_ref().unwrap().pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 240,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 480,
+                },
+            ]
+        );
+        assert_eq!(
+            chopped[3]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pressure
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 240,
+                value: 20,
+            }
+        );
+
+        let mut scaled = vec![original.clone()];
+        scale_length(&mut scaled, None, 2, 1);
+        assert_eq!(scaled[0].duration.ticks(), 1920);
+        assert_eq!(
+            scaled[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .timbre
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 1920,
+                value: 40,
+            }
+        );
+
+        let mut flammed = vec![original.clone()];
+        flam(&mut flammed, None, 1, 120, 0, FlamDirection::After);
+        assert_eq!(flammed.len(), 2);
+        assert_eq!(flammed[1].duration.ticks(), 120);
+        assert_eq!(
+            flammed[1]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pitch
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 120,
+                value: 120,
+            }
+        );
+
+        let arpeggiated = arpeggiate(&[original.clone()], 240, 50, ArpeggioPattern::Up, 1).unwrap();
+        assert_eq!(arpeggiated[0].duration.ticks(), 120);
+        assert_eq!(
+            arpeggiated[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .pressure
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 120,
+                value: 11,
+            }
+        );
+
+        let mut shortened = vec![original];
+        set_length(&mut shortened, None, 480);
+        assert_eq!(
+            shortened[0]
+                .expression
+                .as_ref()
+                .unwrap()
+                .timbre
+                .last()
+                .unwrap(),
+            &NoteExpressionPoint {
+                tick: 480,
+                value: 35,
+            }
+        );
     }
 
     #[test]

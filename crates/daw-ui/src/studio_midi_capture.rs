@@ -116,14 +116,20 @@ impl MidiTake {
                 self.controller(ControllerTarget::Cc(64), u16::from(value), frame)
             }
             LiveMidiMessage::PitchBend(value) => {
-                self.controller(ControllerTarget::PitchBend, value, frame)
+                if self.mpe_enabled && event.channel > 0 { self.member_expression(event.channel, 0, value, frame); }
+                else { self.controller(ControllerTarget::PitchBend, value, frame); }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
-                self.controller(ControllerTarget::Cc(cc), u16::from(value), frame)
+                if self.mpe_enabled && event.channel > 0 && cc == 74 {
+                    self.member_expression(event.channel, 2, u16::from(value), frame);
+                } else { self.controller(ControllerTarget::Cc(cc), u16::from(value), frame); }
             }
-            LiveMidiMessage::PolyPressure(..) => return false,
+            LiveMidiMessage::PolyPressure(note, value) => {
+                return self.poly_pressure(event.channel, note, value, frame);
+            }
             LiveMidiMessage::ChannelPressure(value) => {
-                self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame)
+                if self.mpe_enabled && event.channel > 0 { self.member_expression(event.channel, 1, u16::from(value), frame); }
+                else { self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame); }
             }
         }
         true
@@ -236,6 +242,10 @@ impl Studio {
             CapturePosition::Playing { frame, .. } => frame,
         };
         let mut take = MidiTake::new(track_id, start_frame, rate, tempo_map.clone());
+        take.mpe_enabled = self.midi_mpe_recording;
+        take.mpe_pitch = self.midi_mpe_pitch;
+        take.mpe_pressure = self.midi_mpe_pressure;
+        take.mpe_timbre = self.midi_mpe_timbre;
         if stopped {
             take.start_tick = cursor_tick;
         }
@@ -390,6 +400,80 @@ mod midi_capture_tests {
         );
         studio.history_step(true);
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
+    }
+
+    #[test]
+    fn recent_capture_records_member_expression_and_requires_mpe_opt_in() {
+        let mut studio = keys();
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        router.route(MidiInputEvent::PitchBend { channel: 1, value: 10_000 }, 0);
+        router.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            0,
+        );
+        router.route(
+            MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 91 },
+            0,
+        );
+        router.route(
+            MidiInputEvent::ControlChange { channel: 1, controller: 74, value: 100 },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::ChannelPressure { channel: 2, value: 70 },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 55 },
+            100_000_000,
+        );
+        router.route(MidiInputEvent::PitchBend { channel: 2, value: 4096 }, 100_000_000);
+        router.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            200_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff { channel: 2, note: 60 },
+            200_000_000,
+        );
+        studio.capture_recent_midi(500_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert_eq!(midi.notes.len(), 2);
+        let first = midi.notes.iter().find(|note| note.velocity == 90).unwrap();
+        let second = midi.notes.iter().find(|note| note.velocity == 91).unwrap();
+        let a = first.expression.as_ref().unwrap();
+        let b = second.expression.as_ref().unwrap();
+        assert_eq!(a.channel, Some(1));
+        assert_eq!(a.pitch[0].value, 10_000);
+        assert_eq!(a.timbre.last().unwrap().value, 100);
+        assert_eq!(a.pressure.last().unwrap().value, 55);
+        assert_eq!(b.channel, Some(2));
+        assert_eq!(b.pitch[0].value, 8192);
+        assert_eq!(b.pitch.last().unwrap().value, 4096);
+        assert_eq!(b.pressure.last().unwrap().value, 70);
+        assert_eq!(b.timbre[0].value, 64);
+
+        let mut plain = keys();
+        plain.sync_live_midi();
+        let mut router = LiveMidiRouter::new(plain.midi_live.clone());
+        router.route(
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            0,
+        );
+        router.route(MidiInputEvent::PitchBend { channel: 1, value: 10_000 }, 100_000_000);
+        router.route(
+            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            200_000_000,
+        );
+        plain.capture_recent_midi(500_000_000);
+        let ClipKind::Midi(midi) = &plain.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        assert!(midi.notes[0].expression.is_none());
     }
 
     #[test]

@@ -176,6 +176,14 @@ pub enum EngineCommand {
         velocity: u8,
         scale: daw_core::ScaleDefinition,
     },
+    /// Clip-scale processing for a note on a recorded member channel.
+    MidiFxMemberNoteOn {
+        node: u32,
+        channel: u8,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
+    },
     NoteOff {
         node: u32,
         note: u8,
@@ -1892,7 +1900,18 @@ impl RenderEngine {
             } => {
                 let frame = self.midi_fx_frame();
                 self.graph
-                    .note_on_with_scale_at(frame, node, note, velocity, scale);
+                    .note_on_with_scale_at(frame, node, 0, note, velocity, scale);
+            }
+            EngineCommand::MidiFxMemberNoteOn {
+                node,
+                channel,
+                note,
+                velocity,
+                scale,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph
+                    .note_on_with_scale_at(frame, node, channel, note, velocity, scale);
             }
             EngineCommand::NoteOff { node, note } => {
                 let frame = self.midi_fx_frame();
@@ -2365,7 +2384,13 @@ impl RenderEngine {
                     let held = match command.engine_command() {
                         Some(
                             EngineCommand::NoteOn { node, .. }
-                            | EngineCommand::MidiFxNoteOn { node, .. },
+                            | EngineCommand::MidiFxNoteOn { node, .. }
+                            | EngineCommand::MidiFxMemberNoteOn { node, .. }
+                            | EngineCommand::LiveMidi {
+                                node,
+                                message: LiveMidiMessage::NoteOn(..),
+                                ..
+                            },
                         ) => shared && self.graph.source_inherited(node),
                         _ => false,
                     };

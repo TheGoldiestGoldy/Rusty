@@ -520,11 +520,17 @@ impl Studio {
                 && let Ok(node) = Self::track_midi_node(track_id)
             {
                 for channel in 0..16u8 {
-                    if track
-                        .midi_input
-                        .as_ref()
-                        .is_none_or(|input| input.accepts(port, channel))
-                    {
+                    let accepts = track.midi_input.as_ref().is_none_or(|input| {
+                        input.accepts(port, channel)
+                            || (self.midi_mpe_recording
+                                && channel > 0
+                                && input.channel == Some(0)
+                                && input.port.as_deref().is_none_or(|mapped| {
+                                    daw_core::midi_map::stable_midi_port_name(mapped)
+                                        == daw_core::midi_map::stable_midi_port_name(port)
+                                }))
+                    });
+                    if accepts {
                         table[usize::from(channel)] = (node, track_id);
                     }
                 }
@@ -1631,21 +1637,31 @@ impl Studio {
                     take.controller(ControllerTarget::Cc(64), u16::from(value), frame);
                 }
             }
-            MidiInputEvent::PitchBend { value, .. } => {
+            MidiInputEvent::PitchBend { channel, value } => {
+                self.midi_mpe_pitch[usize::from(channel & 15)] = value.min(16_383);
                 if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                    take.controller(ControllerTarget::PitchBend, value, frame);
+                    if take.mpe_enabled && channel > 0 { take.member_expression(channel, 0, value, frame); }
+                    else { take.controller(ControllerTarget::PitchBend, value, frame); }
                 }
             }
-            // The clip model has no approved note-owned curve field yet.
-            MidiInputEvent::PolyPressure { .. } => {}
-            MidiInputEvent::ChannelPressure { value, .. } => {
-                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                    take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
+            MidiInputEvent::PolyPressure { channel, note, value } => {
+                if routed.delivered && let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
+                    take.poly_pressure(channel, note, value, frame);
                 }
             }
-            MidiInputEvent::ControlChange { controller, value, .. } => {
+            MidiInputEvent::ChannelPressure { channel, value } => {
+                self.midi_mpe_pressure[usize::from(channel & 15)] = value.min(127);
                 if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
-                    take.controller(ControllerTarget::Cc(controller), u16::from(value), frame);
+                    if take.mpe_enabled && channel > 0 { take.member_expression(channel, 1, u16::from(value), frame); }
+                    else { take.controller(ControllerTarget::ChannelPressure, u16::from(value), frame); }
+                }
+            }
+            MidiInputEvent::ControlChange { channel, controller, value } => {
+                if controller == 74 { self.midi_mpe_timbre[usize::from(channel & 15)] = value.min(127); }
+                if let Some(take) = self.midi_take.as_mut() && let Some(frame) = frame {
+                    if take.mpe_enabled && channel > 0 && controller == 74 {
+                        take.member_expression(channel, 2, u16::from(value), frame);
+                    } else { take.controller(ControllerTarget::Cc(controller), u16::from(value), frame); }
                 }
             }
             MidiInputEvent::ProgramChange { channel, program } => {
@@ -1664,6 +1680,12 @@ impl Studio {
         ui.separator();
         eg_group_row(ui, "hardware midi", None);
         ui.weak("track sends notes to the selected or armed midi track; remote feeds midi learn; clock follows tempo. ports reconnect when plugged back in.");
+        let mut mpe_changed = false;
+        ui.add_enabled_ui(self.midi_take.is_none(), |ui| {
+            mpe_changed = ui.checkbox(&mut self.midi_mpe_recording, eg_legend("MPE LOWER ZONE"))
+                .help("MPE LOWER ZONE", "record pitch, pressure and timbre on member channels 2–16 with each note. channel 1 remains the master. match the track pitch-bend range to your controller and leave its input channel any or channel 1. this setting lasts for this app session.").changed();
+        });
+        if mpe_changed { self.restart_for_edit(); }
         let ports = Self::midi_input_ports();
         let mut change: Option<(String, bool, bool, bool)> = None;
         let selected = self.midi_selected_track_id()
@@ -1976,6 +1998,96 @@ mod midi_input_tests {
         assert_eq!(decode_midi_message(&[0xe5, 1, 65]), Some(
             MidiInputEvent::PitchBend { channel: 5, value: 8321 }));
         assert_eq!(decode_midi_message(&[0xe5, 128, 65]), None);
+    }
+
+    #[test]
+    fn mpe_lower_zone_accepts_member_channels_through_a_master_channel_filter() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track_id = studio.selected_track.unwrap();
+        let track = studio.project.track_mut(track_id).unwrap();
+        track.midi_input = Some(daw_core::midi_map::TrackMidiInput {
+            port: Some("Port".into()),
+            channel: Some(0),
+        });
+        studio
+            .midi_ports
+            .insert("Port".into(), MidiPortSetting { track: true, ..Default::default() });
+        let targets = Arc::new(std::sync::Mutex::new([(NO_MIDI_NODE, 0u64); 16]));
+        studio
+            .midi_port_targets
+            .insert("Port".into(), Arc::clone(&targets));
+        let node = Studio::track_midi_node(track_id).unwrap();
+        studio.midi_mpe_recording = false;
+        studio.sync_live_midi();
+        assert_eq!(targets.lock().unwrap()[1].0, NO_MIDI_NODE);
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let table = targets.lock().unwrap();
+        assert_eq!(table[0].0, node);
+        for channel in 1..16 {
+            assert_eq!(table[channel].0, node, "member channel {channel}");
+        }
+    }
+
+    #[test]
+    fn active_midi_take_records_member_expression_through_routed_input() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Take", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.next_id = 10;
+        studio.midi_mpe_recording = true;
+        studio.midi_mpe_pitch[1] = 9000;
+        studio.midi_mpe_pressure[1] = 20;
+        studio.midi_mpe_timbre[1] = 70;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = studio.midi_mpe_recording;
+        take.mpe_pitch = studio.midi_mpe_pitch;
+        take.mpe_pressure = studio.midi_mpe_pressure;
+        take.mpe_timbre = studio.midi_mpe_timbre;
+        studio.midi_take = Some(take);
+        let node = Studio::track_midi_node(1).unwrap();
+        let routed = |event| RoutedMidi {
+            port: Arc::from("Test"),
+            event,
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        };
+        studio.playhead_frame = 0;
+        studio.apply_routed_midi(routed(MidiInputEvent::NoteOn {
+            channel: 1,
+            note: 60,
+            velocity: 90,
+        }));
+        studio.playhead_frame = 12_000;
+        studio.apply_routed_midi(routed(MidiInputEvent::ControlChange {
+            channel: 1,
+            controller: 74,
+            value: 100,
+        }));
+        studio.apply_routed_midi(routed(MidiInputEvent::PolyPressure {
+            channel: 1,
+            note: 60,
+            value: 55,
+        }));
+        studio.playhead_frame = 24_000;
+        studio.apply_routed_midi(routed(MidiInputEvent::NoteOff {
+            channel: 1,
+            note: 60,
+        }));
+        studio.finish_midi_take();
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let expression = midi.notes[0].expression.as_ref().unwrap();
+        assert_eq!(expression.channel, Some(1));
+        assert_eq!(expression.pitch[0].value, 9000);
+        assert_eq!(expression.pressure.last().unwrap().value, 55);
+        assert_eq!(expression.timbre.last().unwrap().value, 100);
     }
 
     #[test]

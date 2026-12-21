@@ -437,6 +437,7 @@ fn session_midi_fx_matches_transposed_clip_and_clears_a_pending_gate_on_stop() {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ * 4),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::ZERO,

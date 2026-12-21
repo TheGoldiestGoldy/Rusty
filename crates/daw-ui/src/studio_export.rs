@@ -606,7 +606,7 @@ mod export_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(8 * PPQ),
             kind: ClipKind::Midi(MidiClip {
-                notes: (0..8).map(|beat| MidiNote {
+                notes: (0..8).map(|beat| MidiNote { expression: None,
                     step: Default::default(),
                     pitch: 57,
                     start: MusicalTime::from_ticks(beat * PPQ),
@@ -2007,7 +2007,7 @@ mod export_tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip {
-                notes: vec![MidiNote {
+                notes: vec![MidiNote { expression: None,
                     step: Default::default(),
                     pitch: 60,
                     start: MusicalTime::ZERO,
@@ -2624,4 +2624,117 @@ fn drum_pad_output_survives_editor_assignment_save_and_reopen() {
     studio.remove_track_confirmed(id);
     let rack = studio.project.tracks[0].instrument.as_ref().unwrap().drum_rack.as_ref().unwrap();
     assert_eq!(rack.output_track(DrumBank::A, 1), None);
+}
+
+#[test]
+fn member_channel_expression_matches_playback_and_export() {
+    use daw_core::model::{NoteExpression, NoteExpressionPoint};
+    use daw_core::{BuiltinInstrument, Clip, ClipKind, MidiClip, MidiNote, MusicalTime, PPQ, Project, Tempo, Track, TrackKind};
+    use daw_engine::native::NativeKind;
+
+    let make_studio = |channel1_bend: u16, channel2_bend: u16| {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("MPE export", Tempo::from_bpm(120.0).unwrap());
+        studio.project.metronome_enabled = false;
+        let mut track = Track::new(1, "MPE Poly", TrackKind::Midi);
+        let mut values = NativeKind::Poly.default_values();
+        values[3] = 0.0;
+        track.instrument = Some(BuiltinInstrument::native(
+            NativeKind::Poly.bank(),
+            NativeKind::Poly.presets()[0].name,
+            values,
+        ));
+        track.pitch_bend_range = 12;
+        let make_note = |channel, bend| MidiNote {
+            expression: Some(NoteExpression {
+                channel: Some(channel),
+                pitch: vec![
+                    NoteExpressionPoint { tick: 0, value: 8192 },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: bend,
+                    },
+                ],
+                pressure: vec![
+                    NoteExpressionPoint { tick: 0, value: 40 },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: 90,
+                    },
+                ],
+                timbre: vec![
+                    NoteExpressionPoint { tick: 0, value: 64 },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: 100,
+                    },
+                ],
+            }),
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ),
+            velocity: 100,
+            muted: false,
+        };
+        track.clips.push(Clip {
+            id: 2,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(2 * PPQ),
+            kind: ClipKind::Midi(MidiClip::new(vec![
+                make_note(1, channel1_bend),
+                make_note(2, channel2_bend),
+            ])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(track);
+        studio.selected_track = Some(1);
+        studio
+    };
+    let render = |studio: &mut Studio, frames: u64| -> (Vec<f32>, Vec<f32>) {
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        let latency = graph.node_output_latency(MASTER_ID).unwrap_or(0);
+        let offline = studio.compiled_plugin_export_graph().unwrap();
+        assert_eq!(offline.latency_frames, latency);
+        let mut exported = Vec::new();
+        stream_export(offline, &schedule, 0, frames, false, |samples| {
+            exported.extend_from_slice(samples);
+            Ok(())
+        })
+        .unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 })
+            .unwrap();
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let skip = latency as usize * 2;
+        let mut played = Vec::new();
+        let mut buffer = [0.0_f32; 314];
+        while played.len() < exported.len() + skip {
+            engine.process_interleaved(&mut buffer, 2);
+            played.extend_from_slice(&buffer);
+        }
+        played.truncate(skip + exported.len());
+        (exported, played[skip..].to_vec())
+    };
+    let frames = 48_000;
+    let mut baseline = make_studio(8192, 8192);
+    let (baseline_exported, baseline_played) = render(&mut baseline, frames);
+    assert_eq!(baseline_exported, baseline_played);
+    assert!(baseline_exported.iter().any(|sample| sample.abs() > 0.001));
+    for (first, second) in [(12_000, 8192), (8192, 12_000), (4000, 14_000)] {
+        let mut studio = make_studio(first, second);
+        let (exported, played) = render(&mut studio, frames);
+        assert_eq!(exported, played, "replay and export agree for {first}/{second}");
+        assert_ne!(exported, baseline_exported, "member channels are audible and isolated");
+    }
 }

@@ -35,7 +35,9 @@ impl RackPluginBuild<'_> {
         let mut node = if instrument {
             let mut midi = NodeSpec::midi(id);
             if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
-                midi.apply_pitch_bend_range(track.pitch_bend_range);
+                for channel in 0..16 {
+                    midi.apply_pitch_bend_range_on_channel(channel, track.pitch_bend_range);
+                }
             }
             midi
         } else {
@@ -270,7 +272,7 @@ mod rack_plugin_studio_tests {
             ..Default::default()
         });
         let spacing = PPQ / 8;
-        let note = |pitch, velocity, index| daw_core::MidiNote {
+        let note = |pitch, velocity, index| daw_core::MidiNote { expression: None,
             step: Default::default(),
             pitch,
             velocity,

@@ -102,7 +102,11 @@ impl InstrumentSources<'_> {
             RackInstrument::Rack(_) => unreachable!("nested racks expand before source preparation"),
         }
         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
-            node.apply_pitch_bend_range(track.pitch_bend_range);
+            // Rack branches receive member channels too; initialize each
+            // channel before the graph is handed to the audio thread.
+            for channel in 0..16 {
+                node.apply_pitch_bend_range_on_channel(channel, track.pitch_bend_range);
+            }
         }
         Ok(node)
     }
@@ -481,7 +485,7 @@ mod instrument_source_isolation_tests {
             track.muted = false;
             track.clips = vec![Clip {
                 id: 713, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ),
-                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                     step: Default::default(),
                     pitch, start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
                 }])), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,

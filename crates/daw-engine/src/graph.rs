@@ -1046,6 +1046,16 @@ const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
     LiveMidiMessage::Sustain(0),
 ];
 
+/// Member-channel rest values. CC74 returns to its neutral 64 rather than
+/// channel 0's synth filter cutoff; channel 0 keeps its historical reset.
+const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
+    LiveMidiMessage::PitchBend(8192),
+    LiveMidiMessage::ControlChange(1, 0),
+    LiveMidiMessage::ControlChange(74, 64),
+    LiveMidiMessage::ChannelPressure(0),
+    LiveMidiMessage::Sustain(0),
+];
+
 #[derive(Debug)]
 pub struct NodeSpec {
     pub id: u32,
@@ -1345,11 +1355,19 @@ impl NodeSpec {
     /// Send the pitch-bend range as RPN 0 to this node's instrument and live
     /// plug-ins. Runs on the control thread before the graph is handed over.
     pub fn apply_pitch_bend_range(&mut self, semitones: u8) {
-        if self.kind != NodeKind::MidiTrack {
+        self.apply_pitch_bend_range_on_channel(0, semitones);
+    }
+
+    pub fn apply_pitch_bend_range_on_channel(&mut self, channel: u8, semitones: u8) {
+        if self.kind != NodeKind::MidiTrack || channel >= 16 {
             return;
         }
         for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
-            self.live_midi(0, LiveMidiMessage::ControlChange(controller, value), 48_000);
+            self.live_midi(
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+                48_000,
+            );
         }
     }
 
@@ -2533,6 +2551,7 @@ impl AudioGraph {
         &mut self,
         frame: u64,
         id: u32,
+        channel: u8,
         note: u8,
         velocity: u8,
         scale: daw_core::ScaleDefinition,
@@ -2545,7 +2564,7 @@ impl AudioGraph {
         {
             node.live_midi_with_scale_at(
                 frame,
-                0,
+                channel,
                 LiveMidiMessage::NoteOn(note, velocity),
                 rate,
                 Some(scale),
@@ -2745,6 +2764,11 @@ impl AudioGraph {
         {
             for message in REST_CONTROLLERS {
                 node.live_midi(0, message, rate);
+            }
+            for channel in 1..16u8 {
+                for message in MEMBER_REST_CONTROLLERS {
+                    node.live_midi(channel, message, rate);
+                }
             }
         }
     }
@@ -6164,6 +6188,54 @@ mod soundfont_graph_routing_tests {
         // Stop / Seek reset: the wheel is centred, the range stays.
         graph.reset();
         assert_eq!(bend_of(&graph), 1.0);
+    }
+
+    #[test]
+    fn reset_controllers_rests_member_channels_without_changing_channel_zero_cutoff() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Debug, Default)]
+        struct MidiRecorder {
+            messages: Arc<Mutex<Vec<(u8, u8, u8, u8)>>>,
+        }
+        impl Instrument for MidiRecorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.messages
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(7);
+        node.source = Source::SoundFont {
+            instrument: Box::new(MidiRecorder {
+                messages: Arc::clone(&messages),
+            }),
+        };
+        builder.add_node(node).add_node(NodeSpec::master(99));
+        builder.route(7, 99, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.reset();
+        let sent = messages.lock().unwrap().clone();
+        assert!(sent.contains(&(0, 0xE0, 0, 64)));
+        assert!(
+            !sent.contains(&(0, 0xB0, 74, 64)),
+            "channel 0 CC74 is filter cutoff"
+        );
+        for channel in 1..16u8 {
+            assert!(sent.contains(&(channel, 0xE0, 0, 64)));
+            assert!(sent.contains(&(channel, 0xB0, 74, 64)));
+            assert!(sent.contains(&(channel, 0xD0, 0, 0)));
+        }
     }
 
     #[test]

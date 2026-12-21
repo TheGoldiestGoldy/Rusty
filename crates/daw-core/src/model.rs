@@ -3020,7 +3020,9 @@ impl NoteExpression {
             }
         }
         let mut out = Vec::new();
-        append(&mut out, &self.pitch, length, NoteExpressionKind::Pitch);
+        append(&mut out, &self.pitch, length, |value| {
+            NoteExpressionKind::Pitch(value.min(16_383))
+        });
         append(&mut out, &self.timbre, length, |value| {
             NoteExpressionKind::Timbre(value.min(127) as u8)
         });
@@ -3095,6 +3097,46 @@ impl NoteExpression {
             timbre: crop(&self.timbre, start, end),
         }
     }
+
+    /// Rescale curve ticks from one note length to another. Used by explicit
+    /// MIDI time-stretch and length scaling so expression follows the note.
+    pub fn scaled_to(&self, old_length: i64, new_length: i64) -> Self {
+        fn scale(points: &[NoteExpressionPoint], old: i64, new: i64) -> Vec<NoteExpressionPoint> {
+            if old <= 0 || new <= 0 {
+                return Vec::new();
+            }
+            let mut out: Vec<NoteExpressionPoint> = Vec::with_capacity(points.len());
+            for point in points {
+                let tick = if point.tick == old {
+                    new
+                } else {
+                    ((i128::from(point.tick) * i128::from(new) + i128::from(old) / 2)
+                        / i128::from(old)) as i64
+                }
+                .max(0);
+                if let Some(last) = out.last_mut() {
+                    if tick < last.tick {
+                        continue;
+                    }
+                    if tick == last.tick {
+                        last.value = point.value;
+                        continue;
+                    }
+                }
+                out.push(NoteExpressionPoint {
+                    tick,
+                    value: point.value,
+                });
+            }
+            out
+        }
+        Self {
+            channel: self.channel,
+            pitch: scale(&self.pitch, old_length, new_length),
+            pressure: scale(&self.pressure, old_length, new_length),
+            timbre: scale(&self.timbre, old_length, new_length),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3140,6 +3182,48 @@ mod tests {
             ..Default::default()
         };
         assert!(long.events(i64::MAX).len() <= 131_074);
+    }
+
+    #[test]
+    fn note_expression_scaled_to_keeps_order_and_endpoint() {
+        use super::{NoteExpression, NoteExpressionPoint};
+        let expression = NoteExpression {
+            channel: Some(4),
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 4096,
+                },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 16_383,
+                },
+            ],
+            ..Default::default()
+        };
+        let scaled = expression.scaled_to(960, 1920);
+        assert_eq!(
+            scaled.pitch,
+            vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 4096,
+                },
+                NoteExpressionPoint {
+                    tick: 1920,
+                    value: 16_383,
+                },
+            ]
+        );
+        let tiny = expression.scaled_to(960, 1);
+        assert!(
+            tiny.pitch
+                .windows(2)
+                .all(|pair| pair[0].tick < pair[1].tick)
+        );
+        assert_eq!(tiny.pitch.last().unwrap().tick, 1);
     }
 
     #[test]

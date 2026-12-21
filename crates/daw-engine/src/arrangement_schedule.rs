@@ -318,28 +318,38 @@ pub struct ArrangementSchedule {
     controllers: Vec<((u32, u16), EngineCommand)>,
 }
 
-/// Identity of a controller a command moves: `(node, key)` where key is the
-/// CC number, 200 for pitch bend or 201 for channel pressure.
-fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
-    match *command {
-        EngineCommand::LiveMidi { node, message, .. } => match message {
-            LiveMidiMessage::PitchBend(_) => Some((node, 200)),
-            LiveMidiMessage::ChannelPressure(_) => Some((node, 201)),
-            LiveMidiMessage::Sustain(_) => Some((node, 64)),
-            LiveMidiMessage::ControlChange(cc, _) => Some((node, u16::from(cc))),
-            _ => None,
-        },
+/// Identity of a controller, with the MIDI channel in the high byte.
+pub(crate) fn controller_key(command: &EngineCommand) -> Option<(u32, u16)> {
+    let (node, channel, control) = match *command {
+        EngineCommand::LiveMidi {
+            node,
+            channel,
+            message,
+        } => {
+            let control = match message {
+                LiveMidiMessage::PitchBend(_) => 200,
+                LiveMidiMessage::ChannelPressure(_) => 201,
+                LiveMidiMessage::Sustain(_) => 64,
+                LiveMidiMessage::ControlChange(cc, _) => u16::from(cc),
+                _ => return None,
+            };
+            (node, channel, control)
+        }
         EngineCommand::ControlChange {
-            node, controller, ..
-        } => Some((node, u16::from(controller))),
-        _ => None,
-    }
+            node,
+            channel,
+            controller,
+            ..
+        } => (node, channel, u16::from(controller)),
+        _ => return None,
+    };
+    Some((node, (u16::from(channel) << 8) | control))
 }
 
-/// The resting value of a controller, used when playback starts before the
-/// first message that moves it.
+/// The resting value of a moved controller, retaining its MIDI channel.
 fn rest_command(node: u32, key: u16) -> EngineCommand {
-    let target = match key {
+    let channel = (key >> 8) as u8;
+    let target = match key & 0xff {
         200 => daw_core::ControllerTarget::PitchBend,
         201 => daw_core::ControllerTarget::ChannelPressure,
         cc => daw_core::ControllerTarget::Cc(cc.min(127) as u8),
@@ -347,15 +357,29 @@ fn rest_command(node: u32, key: u16) -> EngineCommand {
     let raw = target.to_raw(target.default_value());
     EngineCommand::LiveMidi {
         node,
-        channel: 0,
+        channel,
         message: crate::session::controller_message(target, raw),
     }
 }
 
 fn order_key(command: &EngineCommand) -> u8 {
     match command {
-        EngineCommand::NoteOff { .. } => 0,
-        EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
+        EngineCommand::NoteOff { .. }
+        | EngineCommand::LiveMidi {
+            message: LiveMidiMessage::NoteOff(_),
+            ..
+        } => 0,
+        EngineCommand::NoteOn { .. }
+        | EngineCommand::MidiFxNoteOn { .. }
+        | EngineCommand::LiveMidi {
+            message: LiveMidiMessage::NoteOn(..),
+            ..
+        }
+        | EngineCommand::MidiFxMemberNoteOn { .. } => 2,
+        EngineCommand::LiveMidi {
+            message: LiveMidiMessage::PolyPressure(..),
+            ..
+        } => 3,
         _ => 1,
     }
 }
@@ -483,6 +507,17 @@ impl ArrangementSchedule {
                     velocity,
                     ..
                 } => Some((node, note, velocity)),
+                EngineCommand::LiveMidi {
+                    node,
+                    message: LiveMidiMessage::NoteOn(note, velocity),
+                    ..
+                }
+                | EngineCommand::MidiFxMemberNoteOn {
+                    node,
+                    note,
+                    velocity,
+                    ..
+                } => Some((node, note, velocity)),
                 _ => None,
             })
             .collect()
@@ -498,15 +533,87 @@ impl ArrangementSchedule {
             match command {
                 EngineCommand::NoteOn { node, note, .. }
                 | EngineCommand::MidiFxNoteOn { node, note, .. } => {
-                    active.insert((node, note), command);
+                    active.insert((node, note, 0), command);
                 }
                 EngineCommand::NoteOff { node, note } => {
-                    active.remove(&(node, note));
+                    active.remove(&(node, note, 0));
+                }
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOn(note, _),
+                }
+                | EngineCommand::MidiFxMemberNoteOn {
+                    node,
+                    channel,
+                    note,
+                    ..
+                } => {
+                    active.insert((node, note, channel), command);
+                }
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOff(note),
+                } => {
+                    active.remove(&(node, note, channel));
                 }
                 _ => {}
             }
         }
         active.into_values().collect()
+    }
+
+    /// Last pressure for each sounding note, cleared on every new note.
+    fn active_pressure_commands_at(&self, frame: u64) -> Vec<EngineCommand> {
+        let mut active = std::collections::BTreeSet::new();
+        let mut pressure = std::collections::BTreeMap::new();
+        let end = self.events.partition_point(|(at, _)| *at < frame);
+        for &(_, action) in &self.events[..end] {
+            let Some(command) = action.engine_command() else {
+                continue;
+            };
+            let (key, is_on) = match command {
+                EngineCommand::NoteOn { node, note, .. }
+                | EngineCommand::MidiFxNoteOn { node, note, .. } => ((node, note, 0), true),
+                EngineCommand::NoteOff { node, note } => ((node, note, 0), false),
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOn(note, _),
+                }
+                | EngineCommand::MidiFxMemberNoteOn {
+                    node,
+                    channel,
+                    note,
+                    ..
+                } => ((node, note, channel), true),
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOff(note),
+                } => ((node, note, channel), false),
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::PolyPressure(note, _),
+                } => {
+                    let key = (node, note, channel);
+                    if active.contains(&key) {
+                        pressure.insert(key, command);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            pressure.remove(&key);
+            if is_on {
+                active.insert(key);
+            } else {
+                active.remove(&key);
+            }
+        }
+        pressure.into_values().collect()
     }
 
     /// Commands that put the mix into the state it has at `frame`: each
@@ -529,6 +636,11 @@ impl ArrangementSchedule {
         }
         out.extend(
             self.active_note_commands_at(frame)
+                .into_iter()
+                .map(ArrangementAction::from),
+        );
+        out.extend(
+            self.active_pressure_commands_at(frame)
                 .into_iter()
                 .map(ArrangementAction::from),
         );
@@ -614,9 +726,30 @@ impl ScheduleCursor {
         // Lap boundary: release what is still held at the end, then restore
         // the state at the loop start for the next pass.
         let boundary = self.unwrapped(end);
-        for (node, note, _) in schedule.active_notes_at(end) {
-            self.staged
-                .push_back((boundary, EngineCommand::NoteOff { node, note }.into()));
+        for command in schedule.active_note_commands_at(end) {
+            let release = match command {
+                EngineCommand::NoteOn { node, note, .. }
+                | EngineCommand::MidiFxNoteOn { node, note, .. } => {
+                    EngineCommand::NoteOff { node, note }
+                }
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOn(note, _),
+                }
+                | EngineCommand::MidiFxMemberNoteOn {
+                    node,
+                    channel,
+                    note,
+                    ..
+                } => EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOff(note),
+                },
+                _ => continue,
+            };
+            self.staged.push_back((boundary, release.into()));
         }
         let chase = schedule.chase_at(start);
         let repeats = chase.len() > schedule.setup.len() || schedule.has_events_in(start, end);

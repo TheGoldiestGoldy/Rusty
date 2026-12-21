@@ -243,9 +243,13 @@ fn stretch_ticks(ticks: i64, num: u32, den: u32) -> i64 {
 fn stretch_midi_clip(duration: &mut MusicalTime, midi: &mut MidiClip, num: u32, den: u32) {
     *duration = MusicalTime::from_ticks(stretch_ticks(duration.ticks(), num, den).max(1));
     for note in &mut midi.notes {
+        let old_duration = note.duration.ticks().max(1);
         note.start = MusicalTime::from_ticks(stretch_ticks(note.start.ticks(), num, den));
-        note.duration = MusicalTime::from_ticks(
-            stretch_ticks(note.duration.ticks(), num, den).max(1));
+        let new_duration = stretch_ticks(old_duration, num, den).max(1);
+        note.duration = MusicalTime::from_ticks(new_duration);
+        if let Some(expression) = &note.expression {
+            note.expression = Some(expression.scaled_to(old_duration, new_duration));
+        }
     }
     for lane in &mut midi.controllers {
         for point in &mut lane.points {
@@ -291,18 +295,22 @@ fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<Mid
         let start = note.start.ticks();
         let end = start.saturating_add(note.duration.ticks());
         if start < 0 {
-            left.push(*note);
+            left.push(note.clone());
             continue;
         }
         if start < at_tick {
-            let mut first = *note;
-            first.duration = MusicalTime::from_ticks(end.min(at_tick).saturating_sub(start).max(1));
+            let mut first = note.clone();
+            let length = end.min(at_tick).saturating_sub(start).max(1);
+            first.duration = MusicalTime::from_ticks(length);
+            first.expression = note.expression.as_ref().map(|expression| expression.cropped(0, length));
             left.push(first);
         }
         if end > at_tick {
-            let mut later = *note;
+            let mut later = note.clone();
             later.start = MusicalTime::from_ticks(start.max(at_tick).saturating_sub(at_tick));
             later.duration = MusicalTime::from_ticks(end.saturating_sub(start.max(at_tick)));
+            let cut = start.max(at_tick).saturating_sub(start);
+            later.expression = note.expression.as_ref().map(|expression| expression.cropped(cut, note.duration.ticks()));
             right.push(later);
         }
     }
@@ -1175,11 +1183,17 @@ impl Studio {
                 if !(0..window).contains(&note_start) {
                     continue;
                 }
-                let mut note = *note;
+                let mut note = note.clone();
                 note.start = MusicalTime::from_ticks(note_start + offset);
-                note.duration = MusicalTime::from_ticks(
-                    note_start.saturating_add(note.duration.ticks()).min(window)
-                        .saturating_sub(note_start).max(1));
+                let length = note_start
+                    .saturating_add(note.duration.ticks())
+                    .min(window)
+                    .saturating_sub(note_start)
+                    .max(1);
+                note.duration = MusicalTime::from_ticks(length);
+                if let Some(expression) = &note.expression {
+                    note.expression = Some(expression.cropped(0, length));
+                }
                 merged.notes.push(note);
             }
             for lane in &midi.controllers {
@@ -1371,7 +1385,7 @@ mod clip_edit_tests {
     use super::*;
 
     fn note(start: i64, duration: i64) -> MidiNote {
-        MidiNote {
+        MidiNote { expression: None,
             step: Default::default(),
             pitch: 60, velocity: 100, muted: false,
             start: MusicalTime::from_ticks(start),
@@ -1592,6 +1606,67 @@ mod clip_edit_tests {
         assert_eq!(left[0].duration.ticks(),160);
         assert_eq!(right[0].start.ticks(),0);
         assert_eq!(right[0].duration.ticks(),340);
+    }
+
+    #[test]
+    fn splitting_a_note_rebases_expression_and_preserves_a_ramp() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let mut original = note(800, 500);
+        original.expression = Some(NoteExpression {
+            channel: Some(3),
+            pitch: vec![NoteExpressionPoint { tick: 0, value: 8000 }, NoteExpressionPoint { tick: 320, value: 12000 }],
+            ..Default::default()
+        });
+        let (left, right) = split_midi_notes(&[original], 960);
+        let left_expression = left[0].expression.as_ref().unwrap();
+        let right_expression = right[0].expression.as_ref().unwrap();
+        assert_eq!(left_expression.channel, Some(3));
+        assert_eq!(left_expression.pitch.last().unwrap().value, 10000);
+        assert_eq!(left_expression.pitch.last().unwrap().tick, 160);
+        assert_eq!(right_expression.pitch[0], NoteExpressionPoint { tick: 0, value: 10000 });
+        assert_eq!(right_expression.pitch[1], NoteExpressionPoint { tick: 160, value: 12000 });
+    }
+
+    #[test]
+    fn stretching_a_clip_scales_note_expression_ticks() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let mut duration = MusicalTime::from_ticks(4 * PPQ);
+        let mut midi = MidiClip::new(vec![{
+            let mut note = note(0, 960);
+            note.expression = Some(NoteExpression {
+                channel: Some(2),
+                pitch: vec![
+                    NoteExpressionPoint { tick: 0, value: 8192 },
+                    NoteExpressionPoint {
+                        tick: 480,
+                        value: 9000,
+                    },
+                    NoteExpressionPoint {
+                        tick: 960,
+                        value: 16_383,
+                    },
+                ],
+                ..Default::default()
+            });
+            note
+        }]);
+        stretch_midi_clip(&mut duration, &mut midi, 2, 1);
+        assert_eq!(duration.ticks(), 8 * PPQ);
+        assert_eq!(midi.notes[0].duration.ticks(), 1920);
+        assert_eq!(
+            midi.notes[0].expression.as_ref().unwrap().pitch,
+            vec![
+                NoteExpressionPoint { tick: 0, value: 8192 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 9000,
+                },
+                NoteExpressionPoint {
+                    tick: 1920,
+                    value: 16_383,
+                },
+            ]
+        );
     }
 
     #[test]
@@ -2033,7 +2108,7 @@ mod consolidate_tests {
         second.start = MusicalTime::from_ticks(8 * PPQ);
         second.duration = MusicalTime::from_ticks(2 * PPQ);
         let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
-        midi.notes = vec![MidiNote {
+        midi.notes = vec![MidiNote { expression: None,
             step: Default::default(),
             pitch: 72,
             velocity: 90,
@@ -2072,10 +2147,10 @@ mod consolidate_window_tests {
         second.duration = MusicalTime::from_ticks(2 * PPQ);
         let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
         midi.notes = vec![
-            MidiNote { step: Default::default(), pitch: 72, velocity: 90, muted: false,
+            MidiNote { expression: None, step: Default::default(), pitch: 72, velocity: 90, muted: false,
                 start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
             // A trim hid this note past the clip's end; it must not reappear.
-            MidiNote { step: Default::default(), pitch: 74, velocity: 90, muted: false,
+            MidiNote { expression: None, step: Default::default(), pitch: 74, velocity: 90, muted: false,
                 start: MusicalTime::from_ticks(3 * PPQ),
                 duration: MusicalTime::from_ticks(PPQ) },
         ];

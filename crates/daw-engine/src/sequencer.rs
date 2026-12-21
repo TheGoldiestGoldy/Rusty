@@ -38,20 +38,23 @@ pub struct ArrangementSequencer {
     event_controller: Box<[u32]>,
     /// Per event: index into `pairs` of the note it starts or ends, or `NONE`.
     event_pair: Box<[u32]>,
-    /// Every distinct `(node, note)` the schedule plays.
-    pairs: Box<[(u32, u8)]>,
+    /// Per event: note receiving polyphonic pressure, or NONE.
+    event_pressure_pair: Box<[u32]>,
+    /// Every distinct node, note and MIDI channel the schedule plays.
+    pairs: Box<[(u32, u8, u8)]>,
     /// Per checkpoint, per controller: index of the last event before the
     /// checkpoint that set it, or `NONE`.
     checkpoint_controllers: Box<[u32]>,
     /// Per checkpoint: range into `checkpoint_notes`.
     checkpoint_note_ranges: Box<[(u32, u32)]>,
     /// `(pair, velocity)` of notes sounding at each checkpoint.
-    checkpoint_notes: Box<[(u32, u8, u32)]>,
+    checkpoint_notes: Box<[(u32, u8, u32, u32)]>,
     // Render-thread state.
     controller_state: Box<[u32]>,
     /// Velocity of each sounding pair, 0 when silent.
     sounding: Box<[u8]>,
     sounding_event: Box<[u32]>,
+    pressure_event: Box<[u32]>,
     /// Orders replacements: the engine never trades a sequencer for an
     /// older one (see [`crate::Controller::replace_sequencer`]).
     revision: u64,
@@ -59,22 +62,10 @@ pub struct ArrangementSequencer {
 }
 
 fn controller_key(action: &ArrangementAction) -> Option<(u32, u16)> {
-    match action.engine_command()? {
-        EngineCommand::LiveMidi { node, message, .. } => match message {
-            LiveMidiMessage::PitchBend(_) => Some((node, 200)),
-            LiveMidiMessage::ChannelPressure(_) => Some((node, 201)),
-            LiveMidiMessage::Sustain(_) => Some((node, 64)),
-            LiveMidiMessage::ControlChange(cc, _) => Some((node, u16::from(cc))),
-            _ => None,
-        },
-        EngineCommand::ControlChange {
-            node, controller, ..
-        } => Some((node, u16::from(controller))),
-        _ => None,
-    }
+    crate::arrangement_schedule::controller_key(&action.engine_command()?)
 }
 
-fn note_of(action: &ArrangementAction) -> Option<((u32, u8), u8)> {
+fn note_of(action: &ArrangementAction) -> Option<((u32, u8, u8), u8)> {
     match action.engine_command()? {
         EngineCommand::NoteOn {
             node,
@@ -86,9 +77,38 @@ fn note_of(action: &ArrangementAction) -> Option<((u32, u8), u8)> {
             note,
             velocity,
             ..
-        } => Some(((node, note), velocity.max(1))),
-        EngineCommand::NoteOff { node, note } => Some(((node, note), 0)),
+        } => Some(((node, note, 0), velocity.max(1))),
+        EngineCommand::NoteOff { node, note } => Some(((node, note, 0), 0)),
+        EngineCommand::MidiFxMemberNoteOn {
+            node,
+            channel,
+            note,
+            velocity,
+            ..
+        } => Some(((node, note, channel), velocity.max(1))),
+        EngineCommand::LiveMidi {
+            node,
+            channel,
+            message: LiveMidiMessage::NoteOn(note, velocity),
+        } => Some(((node, note, channel), velocity.max(1))),
+        EngineCommand::LiveMidi {
+            node,
+            channel,
+            message: LiveMidiMessage::NoteOff(note),
+        } => Some(((node, note, channel), 0)),
         _ => None,
+    }
+}
+
+fn note_off(node: u32, note: u8, channel: u8) -> EngineCommand {
+    if channel == 0 {
+        EngineCommand::NoteOff { node, note }
+    } else {
+        EngineCommand::LiveMidi {
+            node,
+            channel,
+            message: LiveMidiMessage::NoteOff(note),
+        }
     }
 }
 
@@ -113,7 +133,7 @@ impl ArrangementSequencer {
                     .unwrap_or(EngineCommand::AllNotesOff { node: key.0 })
             })
             .collect();
-        let mut pairs: Vec<(u32, u8)> = events
+        let mut pairs: Vec<(u32, u8, u8)> = events
             .iter()
             .filter_map(|(_, command)| note_of(command).map(|(pair, _)| pair))
             .collect();
@@ -135,6 +155,19 @@ impl ArrangementSequencer {
                     .map_or(NONE, |i| i as u32)
             })
             .collect();
+        let event_pressure_pair: Box<[u32]> = events
+            .iter()
+            .map(|(_, action)| match action.engine_command() {
+                Some(EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::PolyPressure(note, _),
+                }) => pairs
+                    .binary_search(&(node, note, channel))
+                    .map_or(NONE, |index| index as u32),
+                _ => NONE,
+            })
+            .collect();
         // Checkpoints: state before event `c * CHECKPOINT`.
         let checkpoints = events.len() / CHECKPOINT + 1;
         let mut checkpoint_controllers = Vec::with_capacity(checkpoints * keys.len());
@@ -143,17 +176,14 @@ impl ArrangementSequencer {
         let mut controllers = vec![NONE; keys.len()];
         let mut sounding = vec![0_u8; pairs.len()];
         let mut sounding_event = vec![NONE; pairs.len()];
+        let mut pressure_event = vec![NONE; pairs.len()];
         for index in 0..=events.len() {
             if index % CHECKPOINT == 0 {
                 checkpoint_controllers.extend_from_slice(&controllers);
                 let start = checkpoint_notes.len() as u32;
-                checkpoint_notes.extend(
-                    sounding
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| **v > 0)
-                        .map(|(pair, v)| (pair as u32, *v, sounding_event[pair])),
-                );
+                checkpoint_notes.extend(sounding.iter().enumerate().filter(|(_, v)| **v > 0).map(
+                    |(pair, v)| (pair as u32, *v, sounding_event[pair], pressure_event[pair]),
+                ));
                 checkpoint_note_ranges.push((start, checkpoint_notes.len() as u32));
             }
             if index == events.len() {
@@ -168,6 +198,11 @@ impl ArrangementSequencer {
                 let pair = event_pair[index] as usize;
                 sounding[pair] = velocity;
                 sounding_event[pair] = if velocity > 0 { index as u32 } else { NONE };
+                pressure_event[pair] = NONE;
+            }
+            let pair = event_pressure_pair[index];
+            if pair != NONE && sounding[pair as usize] > 0 {
+                pressure_event[pair as usize] = index as u32;
             }
         }
         let mut plugin_lanes: Vec<_> = schedule
@@ -188,9 +223,11 @@ impl ArrangementSequencer {
             rest,
             event_controller,
             event_pair,
+            event_pressure_pair,
             controller_state: vec![NONE; keys.len()].into(),
             sounding: vec![0; pairs.len()].into(),
             sounding_event: vec![NONE; pairs.len()].into(),
+            pressure_event: vec![NONE; pairs.len()].into(),
             pairs: pairs.into(),
             checkpoint_controllers: checkpoint_controllers.into(),
             checkpoint_note_ranges: checkpoint_note_ranges.into(),
@@ -243,6 +280,11 @@ impl ArrangementSequencer {
                 self.sounding[pair as usize] = velocity;
                 self.sounding_event[pair as usize] =
                     if velocity > 0 { self.next as u32 } else { NONE };
+                self.pressure_event[pair as usize] = NONE;
+            }
+            let pair = self.event_pressure_pair[self.next];
+            if pair != NONE && self.sounding[pair as usize] > 0 {
+                self.pressure_event[pair as usize] = self.next as u32;
             }
             apply(command);
             self.next += 1;
@@ -253,8 +295,8 @@ impl ArrangementSequencer {
     pub fn release_all(&mut self, mut apply: impl FnMut(EngineCommand)) {
         for (pair, velocity) in self.sounding.iter_mut().enumerate() {
             if *velocity > 0 {
-                let (node, note) = self.pairs[pair];
-                apply(EngineCommand::NoteOff { node, note });
+                let (node, note, channel) = self.pairs[pair];
+                apply(note_off(node, note, channel));
                 *velocity = 0;
             }
         }
@@ -269,10 +311,11 @@ impl ArrangementSequencer {
         self.apply_state(frame, &mut apply);
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             if velocity > 0 {
-                let (node, note) = self.pairs[pair];
+                let (node, note, _) = self.pairs[pair];
                 apply(self.held_command(pair, node, note, velocity).into());
             }
         }
+        self.apply_pressure(&mut apply);
         self.next = end;
     }
 
@@ -289,18 +332,19 @@ impl ArrangementSequencer {
         let end = self.restore_state(frame);
         self.apply_state(frame, &mut apply);
         for (pair, &velocity) in self.sounding.iter().enumerate() {
-            let (node, note) = self.pairs[pair];
-            if velocity > 0 && !previous.is_sounding(node, note) {
+            let (node, note, channel) = self.pairs[pair];
+            if velocity > 0 && !previous.is_sounding(node, note, channel) {
                 apply(self.held_command(pair, node, note, velocity).into());
             }
         }
         for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
-            let (node, note) = previous.pairs[pair];
-            if *velocity > 0 && !self.is_sounding(node, note) {
-                apply(EngineCommand::NoteOff { node, note }.into());
+            let (node, note, channel) = previous.pairs[pair];
+            if *velocity > 0 && !self.is_sounding(node, note, channel) {
+                apply(note_off(node, note, channel).into());
             }
             *velocity = 0;
         }
+        self.apply_pressure(&mut apply);
         self.next = end;
     }
 
@@ -319,20 +363,21 @@ impl ArrangementSequencer {
         self.apply_state(frame, &mut |command| apply(command, false));
         for (pair, &velocity) in self.sounding.iter().enumerate() {
             if velocity > 0 {
-                let (node, note) = self.pairs[pair];
+                let (node, note, channel) = self.pairs[pair];
                 apply(
                     self.held_command(pair, node, note, velocity).into(),
-                    previous.is_sounding(node, note),
+                    previous.is_sounding(node, note, channel),
                 );
             }
         }
         for (pair, velocity) in previous.sounding.iter_mut().enumerate() {
-            let (node, note) = previous.pairs[pair];
-            if *velocity > 0 && !self.is_sounding(node, note) {
-                apply(EngineCommand::NoteOff { node, note }.into(), false);
+            let (node, note, channel) = previous.pairs[pair];
+            if *velocity > 0 && !self.is_sounding(node, note, channel) {
+                apply(note_off(node, note, channel).into(), false);
             }
             *velocity = 0;
         }
+        self.apply_pressure(&mut |action| apply(action, false));
         self.next = end;
     }
 
@@ -353,9 +398,9 @@ impl ArrangementSequencer {
         )
     }
 
-    fn is_sounding(&self, node: u32, note: u8) -> bool {
+    fn is_sounding(&self, node: u32, note: u8, channel: u8) -> bool {
         self.pairs
-            .binary_search(&(node, note))
+            .binary_search(&(node, note, channel))
             .is_ok_and(|pair| self.sounding[pair] > 0)
     }
 
@@ -370,10 +415,14 @@ impl ArrangementSequencer {
         );
         self.sounding.fill(0);
         self.sounding_event.fill(NONE);
+        self.pressure_event.fill(NONE);
         let (start, stop) = self.checkpoint_note_ranges[checkpoint];
-        for &(pair, velocity, event) in &self.checkpoint_notes[start as usize..stop as usize] {
+        for &(pair, velocity, event, pressure) in
+            &self.checkpoint_notes[start as usize..stop as usize]
+        {
             self.sounding[pair as usize] = velocity;
             self.sounding_event[pair as usize] = event;
+            self.pressure_event[pair as usize] = pressure;
         }
         for index in checkpoint * CHECKPOINT..end {
             let controller = self.event_controller[index];
@@ -386,9 +435,22 @@ impl ArrangementSequencer {
             {
                 self.sounding[pair as usize] = velocity;
                 self.sounding_event[pair as usize] = if velocity > 0 { index as u32 } else { NONE };
+                self.pressure_event[pair as usize] = NONE;
+            }
+            let pair = self.event_pressure_pair[index];
+            if pair != NONE && self.sounding[pair as usize] > 0 {
+                self.pressure_event[pair as usize] = index as u32;
             }
         }
         end
+    }
+
+    fn apply_pressure(&self, apply: &mut impl FnMut(ArrangementAction)) {
+        for (pair, &event) in self.pressure_event.iter().enumerate() {
+            if self.sounding[pair] > 0 && event != NONE {
+                apply(self.events[event as usize].1);
+            }
+        }
     }
 
     /// Setup commands, controller values and automation at `frame`.
@@ -455,6 +517,109 @@ mod tests {
         let mut out = Vec::new();
         f(&mut |command| out.push(command));
         out
+    }
+
+    #[test]
+    fn member_controller_chase_keeps_channels_separate() {
+        let bend = |channel, value| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message: LiveMidiMessage::PitchBend(value),
+        };
+        let schedule =
+            ArrangementSchedule::new(vec![(10, bend(1, 9000)), (20, bend(2, 7000))], vec![]);
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        let mut before = Vec::new();
+        sequencer.chase(5, |action| before.push(action.engine_command().unwrap()));
+        assert!(before.contains(&bend(1, 8192)));
+        assert!(before.contains(&bend(2, 8192)));
+        let mut after = Vec::new();
+        sequencer.chase(30, |action| after.push(action.engine_command().unwrap()));
+        assert!(after.contains(&bend(1, 9000)));
+        assert!(after.contains(&bend(2, 7000)));
+    }
+
+    #[test]
+    fn member_pressure_chase_follows_note_on_and_does_not_leak_after_retrigger() {
+        let on = EngineCommand::LiveMidi {
+            node: 1,
+            channel: 2,
+            message: LiveMidiMessage::NoteOn(60, 100),
+        };
+        let off = EngineCommand::LiveMidi {
+            node: 1,
+            channel: 2,
+            message: LiveMidiMessage::NoteOff(60),
+        };
+        let pressure = EngineCommand::LiveMidi {
+            node: 1,
+            channel: 2,
+            message: LiveMidiMessage::PolyPressure(60, 77),
+        };
+        let schedule = ArrangementSchedule::new(
+            vec![(0, on), (10, pressure), (100, off), (110, on), (200, off)],
+            vec![],
+        );
+        let mut seq = ArrangementSequencer::new(&schedule);
+        let mut output = Vec::new();
+        seq.chase(50, |action| output.push(action.engine_command().unwrap()));
+        assert_eq!(output, vec![on, pressure]);
+        assert_eq!(
+            schedule
+                .chase_at(50)
+                .iter()
+                .map(|action| action.engine_command().unwrap())
+                .collect::<Vec<_>>(),
+            output
+        );
+        output.clear();
+        seq.chase(150, |action| output.push(action.engine_command().unwrap()));
+        assert_eq!(output, vec![on]);
+        assert_eq!(
+            schedule
+                .chase_at(150)
+                .iter()
+                .map(|action| action.engine_command().unwrap())
+                .collect::<Vec<_>>(),
+            output
+        );
+    }
+
+    #[test]
+    fn member_channels_chase_and_release_independently() {
+        let on_member = |channel| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message: LiveMidiMessage::NoteOn(60, 100),
+        };
+        let off_member = |channel| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message: LiveMidiMessage::NoteOff(60),
+        };
+        let schedule = ArrangementSchedule::new(
+            vec![
+                (0, on_member(1)),
+                (0, on_member(2)),
+                (100, off_member(1)),
+                (200, off_member(2)),
+            ],
+            vec![],
+        );
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        let mut chased = Vec::new();
+        sequencer.chase(50, |action| chased.push(action.engine_command().unwrap()));
+        assert!(chased.contains(&on_member(1)));
+        assert!(chased.contains(&on_member(2)));
+        let released = collect(|emit| sequencer.release_all(emit));
+        assert!(released.contains(&off_member(1)));
+        assert!(released.contains(&off_member(2)));
+        let mut after_first = Vec::new();
+        sequencer.chase(150, |action| {
+            after_first.push(action.engine_command().unwrap())
+        });
+        assert!(!after_first.contains(&on_member(1)));
+        assert!(after_first.contains(&on_member(2)));
     }
 
     #[test]

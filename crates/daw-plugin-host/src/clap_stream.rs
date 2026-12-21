@@ -348,14 +348,16 @@ fn deliver_midi(
             f64::from(value) / 127.0,
         )),
         LiveMidiMessage::PitchBend(value) if member_channel => {
-            state.bend = value.min(16_383);
-            state.bend_seen = true;
-            events.push(&NoteExpressionEvent::new(
-                time,
-                channel_target,
-                NoteExpressionType::Tuning,
-                state.tuning(),
-            ));
+            if state.bend_seen || value != 8192 {
+                state.bend = value.min(16_383);
+                state.bend_seen = true;
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Tuning,
+                    state.tuning(),
+                ));
+            }
         }
         LiveMidiMessage::PitchBend(_) => {}
         LiveMidiMessage::ControlChange(controller, value) if member_channel => match controller {
@@ -373,14 +375,16 @@ fn deliver_midi(
                 }
             }
             74 => {
-                state.timbre = value;
-                state.timbre_seen = true;
-                events.push(&NoteExpressionEvent::new(
-                    time,
-                    channel_target,
-                    NoteExpressionType::Brightness,
-                    f64::from(value) / 127.0,
-                ));
+                if state.timbre_seen || value != 64 {
+                    state.timbre = value;
+                    state.timbre_seen = true;
+                    events.push(&NoteExpressionEvent::new(
+                        time,
+                        channel_target,
+                        NoteExpressionType::Brightness,
+                        f64::from(value) / 127.0,
+                    ));
+                }
             }
             121 => {
                 let had_bend = state.bend_seen;
@@ -416,14 +420,16 @@ fn deliver_midi(
         },
         LiveMidiMessage::ControlChange(..) => {}
         LiveMidiMessage::ChannelPressure(value) if member_channel => {
-            state.pressure = value;
-            state.pressure_seen = true;
-            events.push(&NoteExpressionEvent::new(
-                time,
-                channel_target,
-                NoteExpressionType::Pressure,
-                f64::from(value) / 127.0,
-            ));
+            if state.pressure_seen || value != 0 {
+                state.pressure = value;
+                state.pressure_seen = true;
+                events.push(&NoteExpressionEvent::new(
+                    time,
+                    channel_target,
+                    NoteExpressionType::Pressure,
+                    f64::from(value) / 127.0,
+                ));
+            }
         }
         LiveMidiMessage::ChannelPressure(_) => {}
         LiveMidiMessage::NoteOff(_) => events.push(&NoteOffEvent::new(time, target, 0.0)),
@@ -2162,6 +2168,43 @@ mod midi_tests {
         );
         assert_eq!(expression.as_raw().channel, 0);
         assert!((expression.value() - 70.0 / 127.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn neutral_member_controllers_do_not_mark_state_seen() {
+        use clack_host::events::event_types::NoteOnEvent;
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (time, kind, data1, data2) in [
+            (0, 4, 0, 64),
+            (1, 6, 74, 64),
+            (2, 7, 0, 0),
+            (3, 6, 1, 0),
+            (4, 6, 121, 0),
+        ] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, 1, kind, data1, data2),
+                false,
+                &mut states,
+            );
+        }
+        assert_eq!(buffer.iter().count(), 0);
+        deliver_midi(
+            &mut buffer,
+            live_event(5, 1, 1, 60, 100),
+            false,
+            &mut states,
+        );
+        assert_eq!(buffer.iter().count(), 1);
+        assert!(
+            buffer
+                .iter()
+                .next()
+                .unwrap()
+                .as_event::<NoteOnEvent>()
+                .is_some()
+        );
     }
 
     #[test]

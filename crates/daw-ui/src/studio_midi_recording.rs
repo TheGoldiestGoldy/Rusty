@@ -13,6 +13,11 @@ struct MidiTake {
     session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
     held: HashMap<(u8, u8), (u64, u8)>,
     session_held_ports: HashMap<(u8, u8), Arc<str>>,
+    expression: HashMap<(u8, u8), daw_core::model::NoteExpression>,
+    mpe_enabled: bool,
+    mpe_pitch: [u16; 16],
+    mpe_pressure: [u8; 16],
+    mpe_timbre: [u8; 16],
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
@@ -25,7 +30,8 @@ impl MidiTake {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             session_loop_offset: 0,
             session_overdub: None,
-            held: HashMap::new(), session_held_ports: HashMap::new(), notes: Vec::new(),
+            held: HashMap::new(), session_held_ports: HashMap::new(), expression: HashMap::new(),
+            mpe_enabled: false, mpe_pitch: [8192; 16], mpe_pressure: [0; 16], mpe_timbre: [64; 16], notes: Vec::new(),
             controllers: Default::default(),
         }
     }
@@ -65,6 +71,85 @@ impl MidiTake {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         self.note_off(channel, pitch, frame);
         self.held.insert((channel, pitch), (frame, velocity));
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            use daw_core::model::{NoteExpression, NoteExpressionPoint};
+            let index = usize::from(channel);
+            self.expression.insert((channel, pitch), NoteExpression {
+                channel: Some(channel),
+                pitch: vec![NoteExpressionPoint { tick: 0, value: self.mpe_pitch[index] }],
+                pressure: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_pressure[index]) }],
+                timbre: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_timbre[index]) }],
+            });
+        }
+    }
+
+    fn poly_pressure(&mut self, channel: u8, pitch: u8, value: u8, frame: u64) -> bool {
+        let member = channel > 0;
+        if member && !self.mpe_enabled {
+            return false;
+        }
+        let Some((start, _)) = self.held.get(&(channel, pitch)).copied() else {
+            return false;
+        };
+        if frame < start || self.timing.is_some_and(|plan| !plan.includes(frame)) {
+            return false;
+        }
+        let tick = self.ticks_at(frame).saturating_sub(self.ticks_at(start));
+        let points = &mut self
+            .expression
+            .entry((channel, pitch))
+            .or_insert_with(|| daw_core::model::NoteExpression {
+                channel: member.then_some(channel),
+                ..Default::default()
+            })
+            .pressure;
+        if let Some(last) = points.last_mut() {
+            if tick < last.tick {
+                return false;
+            }
+            if tick == last.tick {
+                last.value = u16::from(value.min(127));
+                return true;
+            }
+            if last.value == u16::from(value.min(127)) {
+                return true;
+            }
+        }
+        points.push(daw_core::model::NoteExpressionPoint {
+            tick,
+            value: u16::from(value.min(127)),
+        });
+        true
+    }
+
+    /// Record a member-channel gesture for every note currently held there.
+    fn member_expression(&mut self, channel: u8, kind: u8, value: u16, frame: u64) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            return;
+        }
+        let value = if kind == 0 { value.min(16_383) } else { value.min(127) };
+        let index = usize::from(channel);
+        match kind {
+            0 => self.mpe_pitch[index] = value.min(16_383),
+            1 => self.mpe_pressure[index] = value.min(127) as u8,
+            2 => self.mpe_timbre[index] = value.min(127) as u8,
+            _ => return,
+        }
+        if self.timing.is_some_and(|plan| !plan.includes(frame)) { return; }
+        let tick = self.ticks_at(frame);
+        let held: Vec<_> = self.held.iter().filter(|((ch, _), (start, _))| *ch == channel && frame >= *start)
+            .map(|(key, (start, _))| (*key, self.ticks_at(*start))).collect();
+        for (key, start_tick) in held {
+            let Some(expression) = self.expression.get_mut(&key) else { continue };
+            let points = match kind { 0 => &mut expression.pitch, 1 => &mut expression.pressure, _ => &mut expression.timbre };
+            let point_tick = tick.saturating_sub(start_tick);
+            if let Some(last) = points.last_mut() {
+                if point_tick < last.tick { continue; }
+                if point_tick == last.tick { last.value = value; continue; }
+                if last.value == value { continue; }
+            }
+            points.push(daw_core::model::NoteExpressionPoint { tick: point_tick, value });
+        }
     }
 
     fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
@@ -74,7 +159,8 @@ impl MidiTake {
         };
         let start_tick = self.ticks_at(start);
         let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
-        self.notes.push(MidiNote {
+        let expression = self.expression.remove(&(channel, pitch));
+        self.notes.push(MidiNote { expression,
             step: Default::default(),
             pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start_tick),
@@ -167,6 +253,10 @@ impl Studio {
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
         let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
         take.timing = timing;
+        take.mpe_enabled = self.midi_mpe_recording;
+        take.mpe_pitch = self.midi_mpe_pitch;
+        take.mpe_pressure = self.midi_mpe_pressure;
+        take.mpe_timbre = self.midi_mpe_timbre;
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;
@@ -307,7 +397,7 @@ mod midi_take_tests {
         let mut track = Track::new(1, "Keys", TrackKind::Midi);
         let mut original = MidiClip::new(Vec::new());
         original.controller_mut(ControllerTarget::Cc(1)).set_point(12, 0.1, false);
-        original.notes.push(MidiNote {
+        original.notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch: 48, velocity: 127, muted: false, start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(90),
@@ -345,6 +435,80 @@ mod midi_take_tests {
         let lane = midi.controller(ControllerTarget::Cc(1)).unwrap();
         assert_eq!(lane.points[0].time.ticks(), 12);
         assert_eq!(lane.points[1].time.ticks(), PPQ + PPQ / 2);
+    }
+
+    #[test]
+    fn lower_zone_capture_keeps_member_gestures_independent() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        take.member_expression(1, 0, 9000, 0);
+        take.note_on(1, 60, 90, 0);
+        take.note_on(2, 60, 91, 0);
+        take.member_expression(1, 0, 10_000, 12_000);
+        take.member_expression(1, 1, 65, 12_000);
+        take.member_expression(1, 2, 85, 12_000);
+        take.member_expression(2, 0, 7000, 12_000);
+        take.note_off(1, 60, 24_000);
+        take.note_off(2, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let a = clip.notes.iter().find(|note| note.velocity == 90).unwrap().expression.as_ref().unwrap();
+        let b = clip.notes.iter().find(|note| note.velocity == 91).unwrap().expression.as_ref().unwrap();
+        assert_eq!(a.channel, Some(1));
+        assert_eq!(a.pitch.iter().map(|point| point.value).collect::<Vec<_>>(), [9000, 10_000]);
+        assert_eq!(a.pressure.last().unwrap().value, 65);
+        assert_eq!(a.timbre.last().unwrap().value, 85);
+        assert_eq!(b.channel, Some(2));
+        assert_eq!(b.pitch.iter().map(|point| point.value).collect::<Vec<_>>(), [8192, 7000]);
+        assert_eq!(b.pressure[0].value, 0);
+        assert_eq!(b.timbre[0].value, 64);
+    }
+
+    #[test]
+    fn poly_pressure_is_recorded_only_on_its_channel_and_pitch() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 90, 0);
+        take.note_on(2, 60, 91, 0);
+        take.poly_pressure(1, 60, 70, 12_000);
+        take.poly_pressure(2, 60, 40, 12_000);
+        take.poly_pressure(1, 61, 99, 12_000);
+        take.note_off(1, 60, 24_000);
+        take.note_off(2, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let first = clip.notes.iter().find(|note| note.velocity == 90).unwrap().expression.as_ref().unwrap();
+        let second = clip.notes.iter().find(|note| note.velocity == 91).unwrap().expression.as_ref().unwrap();
+        assert_eq!(first.channel, Some(1));
+        assert_eq!(second.channel, Some(2));
+        assert_eq!(
+            first.pressure.iter().map(|point| point.value).collect::<Vec<_>>(),
+            [0, 70]
+        );
+        assert_eq!(
+            second.pressure.iter().map(|point| point.value).collect::<Vec<_>>(),
+            [0, 40]
+        );
+        assert_eq!(first.pressure.last().unwrap().tick, PPQ / 2);
+        assert_eq!(second.pressure.last().unwrap().tick, PPQ / 2);
+    }
+
+    #[test]
+    fn poly_pressure_requires_mpe_for_member_channels_but_keeps_channel_zero_expression() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.note_on(1, 60, 90, 0);
+        take.note_on(0, 60, 91, 0);
+        assert!(!take.poly_pressure(1, 60, 70, 12_000));
+        assert!(take.poly_pressure(0, 60, 55, 12_000));
+        assert!(!take.poly_pressure(2, 60, 40, 12_000));
+        take.note_off(1, 60, 24_000);
+        take.note_off(0, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let member = clip.notes.iter().find(|note| note.velocity == 90).unwrap();
+        let master = clip.notes.iter().find(|note| note.velocity == 91).unwrap();
+        assert!(member.expression.is_none(), "member capture needs the MPE opt-in");
+        let expression = master.expression.as_ref().unwrap();
+        assert_eq!(expression.channel, None);
+        assert_eq!(expression.pressure[0].value, 55);
+        assert_eq!(expression.pressure[0].tick, PPQ / 2);
     }
 
     #[test]

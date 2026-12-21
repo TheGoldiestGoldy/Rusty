@@ -16,6 +16,24 @@ const LOOP_ZONE_H: f32 = 11.0;
 const GRAB_PX: f32 = 6.0;
 const REVEAL_AUTOMATION_LANE: &str = "reveal_automation_lane";
 
+fn note_expression_channels(track: &Track) -> [bool; 16] {
+    let mut channels = [false; 16];
+    for clip in track
+        .all_clips()
+        .chain(track.take_lanes.iter().map(|lane| &lane.take))
+    {
+        if let ClipKind::Midi(midi) = &clip.kind {
+            for note in &midi.notes {
+                if let Some(expression) = &note.expression {
+                    let channel = expression.channel.unwrap_or(0);
+                    if channel < 16 { channels[usize::from(channel)] = true; }
+                }
+            }
+        }
+    }
+    channels
+}
+
 fn automation_lanes_height(track: &Track) -> f32 {
     track.automation.len() as f32 * AUTOMATION_LANE_H
 }
@@ -913,18 +931,17 @@ impl Studio {
     fn pitch_bend_range_setup(&self) -> Vec<EngineCommand> {
         let mut out = Vec::new();
         for track in &self.project.tracks {
-            if track.kind != TrackKind::Midi || track.frozen.is_some()
-                || track.pitch_bend_range == daw_core::DEFAULT_PITCH_BEND_RANGE
-            {
-                continue;
-            }
+            if track.kind != TrackKind::Midi || track.frozen.is_some() { continue; }
             let Ok(node) = Self::track_midi_node(track.id) else { continue };
-            for (controller, value) in daw_core::pitch_bend_range_rpn(track.pitch_bend_range) {
-                out.push(EngineCommand::LiveMidi {
-                    node,
-                    channel: 0,
-                    message: LiveMidiMessage::ControlChange(controller, value),
-                });
+            let mut channels = note_expression_channels(track);
+            if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE { channels[0] = true; }
+            if self.midi_mpe_recording { channels[1..].fill(true); }
+            for (channel, enabled) in channels.into_iter().enumerate() {
+                if !enabled { continue; }
+                for (controller, value) in daw_core::pitch_bend_range_rpn(track.pitch_bend_range) {
+                    out.push(EngineCommand::LiveMidi { node, channel: channel as u8,
+                        message: LiveMidiMessage::ControlChange(controller, value) });
+                }
             }
         }
         out
@@ -1528,6 +1545,27 @@ impl Studio {
 #[cfg(test)]
 mod automation_and_loop_tests {
     use super::*;
+
+    #[test]
+    fn expression_channels_receive_the_track_pitch_bend_range() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        let track = studio.project.tracks.iter_mut().find(|track| track.kind == TrackKind::Midi).unwrap();
+        track.pitch_bend_range = 12;
+        let clip = track.clips.iter_mut().find(|clip| matches!(clip.kind, ClipKind::Midi(_))).unwrap();
+        let ClipKind::Midi(midi) = &mut clip.kind else { unreachable!() };
+        midi.notes = vec![MidiNote {
+            expression: Some(daw_core::model::NoteExpression { channel: Some(3), ..Default::default() }),
+            step: Default::default(), pitch: 60, start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
+        }];
+        let commands = studio.pitch_bend_range_setup();
+        for channel in [0, 3] {
+            assert!(commands.iter().any(|command| matches!(command,
+                EngineCommand::LiveMidi { channel: ch, message: LiveMidiMessage::ControlChange(6, 12), .. } if *ch == channel)));
+        }
+        assert!(!commands.iter().any(|command| matches!(command,
+            EngineCommand::LiveMidi { channel: 2, message: LiveMidiMessage::ControlChange(6, 12), .. })));
+    }
 
     #[test]
     fn mixer_updates_restore_disabled_lanes_and_leave_active_lanes_in_control() {

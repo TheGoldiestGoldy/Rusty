@@ -61,32 +61,88 @@ fn is_setup_controller(cc: u8) -> bool {
 /// What one (track, channel) yields: name, program, bend range, clip, length.
 type Finished = (Option<String>, Option<u8>, Option<u8>, MidiClip, i64);
 
+struct HeldNote {
+    start: i64,
+    velocity: u8,
+    expression: Option<crate::model::NoteExpression>,
+}
+
 #[derive(Default)]
 struct Builder {
     name: Option<String>,
     program: Option<u8>,
     notes: Vec<MidiNote>,
-    held: BTreeMap<u8, Vec<(i64, u8)>>,
+    channel: u8,
+    held: BTreeMap<u8, Vec<HeldNote>>,
     lanes: BTreeMap<ControllerTarget, ControllerLane>,
     rpn: (u8, u8),
     bend_range: Option<u8>,
+    channel_bend: u16,
+    channel_timbre: u8,
+    channel_pressure: u8,
+    bend_seen: bool,
+    timbre_seen: bool,
+    pressure_seen: bool,
     last_tick: i64,
 }
 
 impl Builder {
+    fn expression_channel(&self) -> Option<u8> {
+        (self.channel > 0).then_some(self.channel)
+    }
+
+    fn append_held_curve(&mut self, key: Option<u8>, curve: u8, tick: i64, value: u16) {
+        let channel = self.expression_channel();
+        for (&pitch, notes) in &mut self.held {
+            if key.is_some_and(|wanted| wanted != pitch) {
+                continue;
+            }
+            for held in notes {
+                let point_tick = tick.saturating_sub(held.start);
+                let expression =
+                    held.expression
+                        .get_or_insert_with(|| crate::model::NoteExpression {
+                            channel,
+                            ..Default::default()
+                        });
+                let points = match curve {
+                    0 => &mut expression.pitch,
+                    1 => &mut expression.pressure,
+                    _ => &mut expression.timbre,
+                };
+                if let Some(last) = points.last_mut() {
+                    if point_tick < last.tick {
+                        continue;
+                    }
+                    if point_tick == last.tick {
+                        last.value = value;
+                        continue;
+                    }
+                    if last.value == value {
+                        continue;
+                    }
+                }
+                points.push(crate::model::NoteExpressionPoint {
+                    tick: point_tick,
+                    value,
+                });
+            }
+        }
+    }
+
     fn close(&mut self, key: u8, tick: i64) {
         if let Some(stack) = self.held.get_mut(&key)
             && !stack.is_empty()
         {
             // First in, first out: overlapping same-pitch notes end in order.
-            let (start, velocity) = stack.remove(0);
+            let held = stack.remove(0);
             self.notes.push(MidiNote {
-                expression: None,
+                expression: held.expression,
                 step: Default::default(),
                 pitch: key,
-                start: MusicalTime::from_ticks(start),
-                duration: MusicalTime::from_ticks((tick - start).max(1)),
-                velocity: velocity.clamp(1, 127),
+                start: MusicalTime::from_ticks(held.start),
+                duration: MusicalTime::from_ticks((tick - held.start).max(1)),
+                velocity: held.velocity.clamp(1, 127),
                 muted: false,
             });
         }
@@ -182,13 +238,50 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                 }
                 TrackEventKind::Midi { channel, message } => {
                     let b = channels.entry(channel.as_int()).or_default();
+                    b.channel = channel.as_int();
                     b.last_tick = b.last_tick.max(tick);
                     match message {
                         MidiMessage::NoteOn { key, vel } if vel.as_int() > 0 => {
-                            b.held
-                                .entry(key.as_int())
-                                .or_default()
-                                .push((tick, vel.as_int()));
+                            let expression = (b.channel > 0
+                                && (b.bend_seen || b.timbre_seen || b.pressure_seen))
+                                .then(|| {
+                                    use crate::model::{NoteExpression, NoteExpressionPoint};
+                                    NoteExpression {
+                                        channel: b.expression_channel(),
+                                        pitch: b
+                                            .bend_seen
+                                            .then(|| {
+                                                vec![NoteExpressionPoint {
+                                                    tick: 0,
+                                                    value: b.channel_bend,
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                        pressure: b
+                                            .pressure_seen
+                                            .then(|| {
+                                                vec![NoteExpressionPoint {
+                                                    tick: 0,
+                                                    value: u16::from(b.channel_pressure),
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                        timbre: b
+                                            .timbre_seen
+                                            .then(|| {
+                                                vec![NoteExpressionPoint {
+                                                    tick: 0,
+                                                    value: u16::from(b.channel_timbre),
+                                                }]
+                                            })
+                                            .unwrap_or_default(),
+                                    }
+                                });
+                            b.held.entry(key.as_int()).or_default().push(HeldNote {
+                                start: tick,
+                                velocity: vel.as_int(),
+                                expression,
+                            });
                         }
                         MidiMessage::NoteOn { key, .. } | MidiMessage::NoteOff { key, .. } => {
                             b.close(key.as_int(), tick);
@@ -200,23 +293,49 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                                 100 => b.rpn.1 = value,
                                 6 if b.rpn == (0, 0) => b.bend_range = Some(value.clamp(1, 48)),
                                 _ if is_setup_controller(cc) => {}
+                                74 if b.channel > 0 => {
+                                    b.channel_timbre = value;
+                                    b.timbre_seen = true;
+                                    b.append_held_curve(None, 2, tick, u16::from(value));
+                                }
                                 _ => b.controller(ControllerTarget::Cc(cc), tick, u16::from(value)),
                             }
                         }
                         MidiMessage::PitchBend { bend } => {
-                            b.controller(ControllerTarget::PitchBend, tick, bend.0.as_int());
+                            let value = bend.0.as_int();
+                            if b.channel > 0 {
+                                b.channel_bend = value;
+                                b.bend_seen = true;
+                                b.append_held_curve(None, 0, tick, value);
+                            } else {
+                                b.controller(ControllerTarget::PitchBend, tick, value);
+                            }
                         }
                         MidiMessage::ChannelAftertouch { vel } => {
-                            b.controller(
-                                ControllerTarget::ChannelPressure,
-                                tick,
-                                u16::from(vel.as_int()),
-                            );
+                            let value = vel.as_int();
+                            if b.channel > 0 {
+                                b.channel_pressure = value;
+                                b.pressure_seen = true;
+                                b.append_held_curve(None, 1, tick, u16::from(value));
+                            } else {
+                                b.controller(
+                                    ControllerTarget::ChannelPressure,
+                                    tick,
+                                    u16::from(value),
+                                );
+                            }
                         }
                         MidiMessage::ProgramChange { program } => {
                             b.program.get_or_insert(program.as_int());
                         }
-                        MidiMessage::Aftertouch { .. } => {}
+                        MidiMessage::Aftertouch { key, vel } => {
+                            b.append_held_curve(
+                                Some(key.as_int()),
+                                1,
+                                tick,
+                                u16::from(vel.as_int()),
+                            );
+                        }
                     }
                 }
                 _ => {}
@@ -269,11 +388,12 @@ pub struct ExportMidiTrack<'a> {
     pub clips: Vec<(i64, i64, &'a MidiClip)>,
 }
 
-/// Messages at one tick sort note-off, controller, note-on.
+/// Note-on precedes key pressure so a receiver can address the new note.
 fn order(message: &MidiMessage) -> u8 {
     match message {
         MidiMessage::NoteOff { .. } => 0,
         MidiMessage::NoteOn { .. } => 2,
+        MidiMessage::Aftertouch { .. } => 3,
         _ => 1,
     }
 }
@@ -316,11 +436,27 @@ pub fn export_midi(
     ]);
     for track in tracks {
         let channel = u4::new(track.channel.min(15));
-        let mut timed: Vec<(i64, MidiMessage)> = Vec::new();
+        let mut timed: Vec<(i64, u4, MidiMessage)> = Vec::new();
+        let mut range_channels = [false; 16];
         if track.pitch_bend_range != DEFAULT_PITCH_BEND_RANGE {
+            range_channels[usize::from(channel.as_int())] = true;
+        }
+        for &(_, _, clip) in &track.clips {
+            for note in &clip.notes {
+                if let Some(expression) = &note.expression {
+                    let channel = expression.channel.unwrap_or(track.channel).min(15);
+                    range_channels[usize::from(channel)] = true;
+                }
+            }
+        }
+        for (index, enabled) in range_channels.into_iter().enumerate() {
+            if !enabled {
+                continue;
+            }
             for (cc, value) in pitch_bend_range_rpn(track.pitch_bend_range) {
                 timed.push((
                     0,
+                    u4::new(index as u8),
                     MidiMessage::Controller {
                         controller: u7::new(cc),
                         value: u7::new(value),
@@ -335,9 +471,15 @@ pub fn export_midi(
                 if on < 0 || on >= len {
                     continue;
                 }
-                let off = (on + note.duration.ticks().max(1)).min(len);
+                let off = on.saturating_add(note.duration.ticks().max(1)).min(len);
+                let expression = note.expression.as_ref();
+                let note_channel = expression
+                    .and_then(|expression| expression.channel)
+                    .filter(|channel| *channel < 16)
+                    .map_or(channel, u4::new);
                 timed.push((
                     start + on,
+                    note_channel,
                     MidiMessage::NoteOn {
                         key: u7c(u16::from(note.pitch)),
                         vel: u7c(u16::from(note.velocity.max(1))),
@@ -345,11 +487,31 @@ pub fn export_midi(
                 ));
                 timed.push((
                     start + off,
+                    note_channel,
                     MidiMessage::NoteOff {
                         key: u7c(u16::from(note.pitch)),
                         vel: u7::new(0),
                     },
                 ));
+                if let Some(expression) = expression {
+                    for (offset, value) in expression.events(off.saturating_sub(on)) {
+                        use crate::model::NoteExpressionKind;
+                        let message = match value {
+                            NoteExpressionKind::Pitch(value) => MidiMessage::PitchBend {
+                                bend: PitchBend(u14::new(value.min(16_383))),
+                            },
+                            NoteExpressionKind::Pressure(value) => MidiMessage::Aftertouch {
+                                key: u7c(u16::from(note.pitch)),
+                                vel: u7::new(value),
+                            },
+                            NoteExpressionKind::Timbre(value) => MidiMessage::Controller {
+                                controller: u7::new(74),
+                                value: u7::new(value),
+                            },
+                        };
+                        timed.push((start + on + offset, note_channel, message));
+                    }
+                }
             }
             for event in clip_controller_events(&clip.controllers, len, true) {
                 let message = match event.target {
@@ -364,16 +526,16 @@ pub fn export_midi(
                         vel: u7c(event.raw),
                     },
                 };
-                timed.push((start + event.tick, message));
+                timed.push((start + event.tick, channel, message));
             }
         }
-        timed.sort_by_key(|(tick, message)| (*tick, order(message)));
+        timed.sort_by_key(|(tick, _, message)| (*tick, order(message)));
         let mut events = vec![TrackEvent {
             delta: u28::new(0),
             kind: TrackEventKind::Meta(MetaMessage::TrackName(track.name.as_bytes())),
         }];
         let mut previous = 0_i64;
-        for (tick, message) in timed {
+        for (tick, channel, message) in timed {
             let tick = tick.max(0);
             let delta = u32::try_from(tick - previous)
                 .ok()
@@ -410,6 +572,243 @@ mod tests {
             duration: MusicalTime::from_ticks(duration),
             velocity,
             muted: false,
+        }
+    }
+
+    #[test]
+    fn export_preserves_member_channels_and_poly_pressure() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let make_note = |channel, pressure| {
+            let mut note = note(60, 0, PPQ, 100);
+            note.expression = Some(NoteExpression {
+                channel: Some(channel),
+                pressure: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: pressure,
+                    },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: pressure + 1,
+                    },
+                ],
+                ..Default::default()
+            });
+            note
+        };
+        let clip = MidiClip::new(vec![make_note(1, 50), make_note(2, 70)]);
+        let tracks = [ExportMidiTrack {
+            name: "Keys",
+            channel: 0,
+            pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+            clips: vec![(0, PPQ * 2, &clip)],
+        }];
+        let bytes = export_midi(120.0, (4, 4), &tracks).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let messages: Vec<_> = smf.tracks[1]
+            .iter()
+            .filter_map(|event| match event.kind {
+                TrackEventKind::Midi {
+                    message: MidiMessage::Controller { controller, .. },
+                    ..
+                } if is_setup_controller(controller.as_int()) => None,
+                TrackEventKind::Midi { channel, message } => Some((channel.as_int(), message)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            vec![
+                (
+                    1,
+                    MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(100)
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(100)
+                    }
+                ),
+                (
+                    1,
+                    MidiMessage::Aftertouch {
+                        key: u7::new(60),
+                        vel: u7::new(50)
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::Aftertouch {
+                        key: u7::new(60),
+                        vel: u7::new(70)
+                    }
+                ),
+                (
+                    1,
+                    MidiMessage::Aftertouch {
+                        key: u7::new(60),
+                        vel: u7::new(51)
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::Aftertouch {
+                        key: u7::new(60),
+                        vel: u7::new(71)
+                    }
+                ),
+                (
+                    1,
+                    MidiMessage::NoteOff {
+                        key: u7::new(60),
+                        vel: u7::new(0)
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::NoteOff {
+                        key: u7::new(60),
+                        vel: u7::new(0)
+                    }
+                ),
+            ]
+        );
+        let imported = import_midi(&bytes).unwrap();
+        assert_eq!(imported.tracks.len(), 2);
+        for (channel, values) in [(1, [50, 51]), (2, [70, 71])] {
+            let track = imported
+                .tracks
+                .iter()
+                .find(|track| track.channel == channel)
+                .unwrap();
+            let expression = track.clip.notes[0].expression.as_ref().unwrap();
+            assert_eq!(expression.channel, Some(channel));
+            assert_eq!(
+                expression
+                    .pressure
+                    .iter()
+                    .map(|point| point.value)
+                    .collect::<Vec<_>>(),
+                values
+            );
+            assert_eq!(
+                expression
+                    .pressure
+                    .iter()
+                    .map(|point| point.tick)
+                    .collect::<Vec<_>>(),
+                [0, PPQ / 2]
+            );
+        }
+    }
+
+    #[test]
+    fn export_preserves_member_pitch_pressure_and_timbre_round_trip() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let make_note = |channel, bend, pressure, timbre| {
+            let mut note = note(60, 0, PPQ, 100);
+            note.expression = Some(NoteExpression {
+                channel: Some(channel),
+                pitch: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: bend,
+                    },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: bend.saturating_add(100),
+                    },
+                ],
+                pressure: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: pressure,
+                    },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: pressure + 1,
+                    },
+                ],
+                timbre: vec![
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: timbre,
+                    },
+                    NoteExpressionPoint {
+                        tick: PPQ / 2,
+                        value: timbre + 1,
+                    },
+                ],
+            });
+            note
+        };
+        let clip = MidiClip::new(vec![make_note(1, 8000, 50, 40), make_note(2, 9000, 70, 90)]);
+        let tracks = [ExportMidiTrack {
+            name: "Keys",
+            channel: 0,
+            pitch_bend_range: 12,
+            clips: vec![(0, 2 * PPQ, &clip)],
+        }];
+        let bytes = export_midi(120.0, (4, 4), &tracks).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        assert_eq!(imported.tracks.len(), 2);
+        for (channel, bend, pressure, timbre) in [(1, 8000, 50, 40), (2, 9000, 70, 90)] {
+            let track = imported
+                .tracks
+                .iter()
+                .find(|track| track.channel == channel)
+                .unwrap();
+            assert_eq!(track.pitch_bend_range, Some(12));
+            let expression = track.clip.notes[0].expression.as_ref().unwrap();
+            assert_eq!(expression.channel, Some(channel));
+            let pitch = &expression.pitch;
+            assert_eq!(pitch.first().unwrap().value, bend);
+            assert_eq!(pitch.last().unwrap().value, bend + 100);
+            assert_eq!(pitch.last().unwrap().tick, PPQ / 2);
+            assert!(
+                pitch.windows(2).all(|pair| {
+                    pair[0].tick < pair[1].tick
+                        && pair[0].value <= pair[1].value
+                        && pair[1].value <= bend + 100
+                }),
+                "pitch ramp stays ordered and bounded"
+            );
+            assert_eq!(
+                expression
+                    .pressure
+                    .iter()
+                    .map(|point| point.value)
+                    .collect::<Vec<_>>(),
+                [pressure, pressure + 1]
+            );
+            assert_eq!(
+                expression
+                    .timbre
+                    .iter()
+                    .map(|point| point.value)
+                    .collect::<Vec<_>>(),
+                [timbre, timbre + 1]
+            );
+            assert_eq!(
+                expression
+                    .pressure
+                    .iter()
+                    .map(|point| point.tick)
+                    .collect::<Vec<_>>(),
+                [0, PPQ / 2]
+            );
+            assert_eq!(
+                expression
+                    .timbre
+                    .iter()
+                    .map(|point| point.tick)
+                    .collect::<Vec<_>>(),
+                [0, PPQ / 2]
+            );
         }
     }
 

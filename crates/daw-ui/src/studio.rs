@@ -425,6 +425,11 @@ pub struct Studio {
     midi_pending_panics: std::collections::BTreeSet<u32>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
+    /// Opt-in lower-zone MPE capture for this app session.
+    midi_mpe_recording: bool,
+    midi_mpe_pitch: [u16; 16],
+    midi_mpe_pressure: [u8; 16],
+    midi_mpe_timbre: [u8; 16],
     midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_banks: Vec<PathBuf>,
@@ -1106,6 +1111,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
@@ -1136,6 +1142,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
@@ -1169,6 +1176,7 @@ impl Studio {
         .into_iter()
         .flat_map(|(beat, pitches)| {
             pitches.into_iter().map(move |pitch| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(beat * PPQ),
@@ -1347,6 +1355,10 @@ impl Studio {
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_overflow: Arc::default(),
             midi_take: None,
+            midi_mpe_recording: false,
+            midi_mpe_pitch: [8192; 16],
+            midi_mpe_pressure: [0; 16],
+            midi_mpe_timbre: [64; 16],
             midi_overdub: false,
             soundfont_banks: Vec::new(),
             soundfonts: HashMap::new(),
@@ -2904,8 +2916,20 @@ impl Studio {
                                     .map(|(&pad, &destination)| (id, pad, track.id, destination)),
                             );
                         }
+                        let mut channels = note_expression_channels(track);
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
-                            spec.apply_pitch_bend_range(track.pitch_bend_range);
+                            channels[0] = true;
+                        }
+                        if self.midi_mpe_recording {
+                            channels[1..].fill(true);
+                        }
+                        for (channel, enabled) in channels.into_iter().enumerate() {
+                            if enabled {
+                                spec.apply_pitch_bend_range_on_channel(
+                                    channel as u8,
+                                    track.pitch_bend_range,
+                                );
+                            }
                         }
                         // A Session lane adds its clips to this key (graph build).
                         spec.state_key = if uses_live_instrument {
@@ -3733,6 +3757,72 @@ impl Studio {
                             .ok()
                     };
                     if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
+                        let expression = midi.notes[note.index].expression.as_ref();
+                        let channel = expression
+                            .map(|e| e.channel.filter(|channel| *channel < 16).unwrap_or(0));
+                        if let Some(channel) = channel {
+                            let on_command = match clip
+                                .scale_override
+                                .filter(|_| !track.midi_effects.is_empty())
+                            {
+                                Some(scale) => EngineCommand::MidiFxMemberNoteOn {
+                                    node,
+                                    channel,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                    scale,
+                                },
+                                None => EngineCommand::LiveMidi {
+                                    node,
+                                    channel,
+                                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(
+                                        note.pitch,
+                                        note.velocity,
+                                    ),
+                                },
+                            };
+                            events.push((on, on_command));
+                            events.push((
+                                off,
+                                EngineCommand::LiveMidi {
+                                    node,
+                                    channel,
+                                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOff(
+                                        note.pitch,
+                                    ),
+                                },
+                            ));
+                            if let Some(expression) = expression {
+                                for (offset, value) in
+                                    expression.events(note.end.saturating_sub(note.start))
+                                {
+                                    use daw_core::model::NoteExpressionKind;
+                                    use daw_engine::live_plugin::LiveMidiMessage;
+                                    let message = match value {
+                                        NoteExpressionKind::Pitch(value) => {
+                                            LiveMidiMessage::PitchBend(value)
+                                        }
+                                        NoteExpressionKind::Pressure(value) => {
+                                            LiveMidiMessage::PolyPressure(note.pitch, value)
+                                        }
+                                        NoteExpressionKind::Timbre(value) => {
+                                            LiveMidiMessage::ControlChange(74, value)
+                                        }
+                                    };
+                                    if let Some(at) = frame(note.start.saturating_add(offset)) {
+                                        events.push((
+                                            at,
+                                            EngineCommand::LiveMidi {
+                                                node,
+                                                channel,
+                                                message,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         events.push((
                             on,
                             match clip
@@ -3769,8 +3859,22 @@ impl Studio {
             (
                 *frame,
                 match command {
-                    EngineCommand::NoteOff { .. } => 0,
-                    EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
+                    EngineCommand::NoteOff { .. }
+                    | EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::NoteOff(_),
+                        ..
+                    } => 0,
+                    EngineCommand::NoteOn { .. }
+                    | EngineCommand::MidiFxNoteOn { .. }
+                    | EngineCommand::MidiFxMemberNoteOn { .. }
+                    | EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(..),
+                        ..
+                    } => 2,
+                    EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::PolyPressure(..),
+                        ..
+                    } => 3,
                     _ => 1,
                 },
             )
@@ -4646,6 +4750,11 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        // Controller values belong to the replaced performance; the session
+        // MPE opt-in itself remains as the Devices help text says.
+        self.midi_mpe_pitch = [8192; 16];
+        self.midi_mpe_pressure = [0; 16];
+        self.midi_mpe_timbre = [64; 16];
         self.new_project_prompt = None;
         self.pending_after_save = None;
         self.arrange_gesture = None;

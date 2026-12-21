@@ -893,7 +893,7 @@ mod midi_lane_tests {
     use super::*;
 
     fn note(start: i64, pitch: u8, velocity: u8) -> MidiNote {
-        MidiNote { step: Default::default(), pitch, velocity, muted: false,
+        MidiNote { expression: None, step: Default::default(), pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start), duration: MusicalTime::from_ticks(PPQ) }
     }
 
@@ -1062,6 +1062,38 @@ mod midi_lane_tests {
         assert_eq!(cc_point_at(&lane, Pos2::new(99.0, 2.0), 6.0, x_of, y_of), Some(1));
         assert_eq!(cc_point_at(&lane, Pos2::new(50.0, 50.0), 6.0, x_of, y_of), None);
         assert_eq!(cc_point_at(&lane, Pos2::new(1.0, 40.0), 6.0, x_of, y_of), None);
+    }
+
+    #[test]
+    fn arrangement_schedules_note_pressure_on_its_recorded_channel() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let (track_id, clip_id) = studio.project.tracks.iter()
+            .find_map(|track| track.clips.iter().find(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+                .map(|clip| (track.id, clip.id))).unwrap();
+        let clip = studio.project.track_mut(track_id).unwrap().clips.iter_mut()
+            .find(|clip| clip.id == clip_id).unwrap();
+        let ClipKind::Midi(midi) = &mut clip.kind else { panic!("expected MIDI clip") };
+        midi.notes = vec![MidiNote {
+            expression: Some(NoteExpression { channel: Some(3), pressure: vec![
+                NoteExpressionPoint { tick: 0, value: 55 },
+                NoteExpressionPoint { tick: PPQ / 2, value: 80 },
+            ], ..Default::default() }),
+            step: Default::default(), pitch: 60, start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ), velocity: 100, muted: false,
+        }];
+        let node = Studio::track_midi_node(track_id).unwrap();
+        let events = studio.compiled_midi_events();
+        let relevant: Vec<_> = events.iter().filter_map(|(_, command)| match command {
+            EngineCommand::LiveMidi { node: event_node, channel: 3, message } if *event_node == node => Some(*message),
+            _ => None,
+        }).collect();
+        assert_eq!(relevant.first(), Some(&LiveMidiMessage::NoteOn(60, 100)));
+        assert_eq!(relevant.get(1), Some(&LiveMidiMessage::PolyPressure(60, 55)));
+        assert!(relevant.contains(&LiveMidiMessage::PolyPressure(60, 80)));
+        assert!(relevant.len() > 4, "continuous pressure is sampled between breakpoints");
+        assert_eq!(relevant.last(), Some(&LiveMidiMessage::NoteOff(60)));
     }
 
     #[test]
