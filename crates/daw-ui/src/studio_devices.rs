@@ -913,8 +913,10 @@ impl Studio {
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
         }
-        for (owner, target) in touched_controls {
-            self.history.gesture_faders.insert((owner, target));
+        if ui.ctx().input(|input| input.pointer.any_down()) {
+            for (owner, target) in touched_controls {
+                self.history.gesture_faders.insert((owner, target));
+            }
         }
         for (uid, param, normalized) in gesture_reports {
             let target = if master {
@@ -933,6 +935,20 @@ impl Studio {
                 "device settings are saved with the project. knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
                 .color(STUDIO_DIM).size(10.0));
         }
+    }
+
+    /// Effect knobs own same-target MIDI only while the pointer is held. A TAP
+    /// burst, keyboard capture or LATCH hold can keep the History transaction
+    /// pending after release; release effect-pointer ownership then, while
+    /// automation ownership remains covered by `automation_gesture`.
+    fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
+        if ctx.input(|input| input.pointer.any_down()) {
+            return;
+        }
+        self.history.gesture_faders.retain(|(_, target)| !matches!(
+            target,
+            AutomationTarget::MasterDevice { .. } | AutomationTarget::DeviceParam { .. }
+        ));
     }
 }
 

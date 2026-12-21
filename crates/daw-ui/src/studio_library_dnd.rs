@@ -2412,6 +2412,7 @@ impl Studio {
     /// load, discard stale results after project replacement, and prune old
     /// buffers. Decoding never runs on the UI or audio thread.
     fn poll_pad_swap(&mut self, ctx: &egui::Context) {
+        self.release_effect_pointer_ownership(ctx);
         self.sync_pad_selection_navigation();
         self.retire_invalid_os_pad_gestures();
         let had_pending = self.library.pad_load.pending.is_some();
@@ -13118,96 +13119,213 @@ mod library_dnd_tests {
     }
 
     #[test]
-    fn escape_cancels_a_dragged_clip_preview_and_commits_one_undo() {
+    fn escape_cancels_a_real_clip_drag_and_a_later_drag_commits_one_undo() {
         let ctx = eg_test_context();
         let dir = std::env::temp_dir().join(format!(
-            "rusty-460-cancel-drag-{}",
+            "rusty-460-cancel-real-drag-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let _scratch = ScratchDir(dir.clone());
-        let midi = dir.join("cancel-drag.mid");
+        let midi = dir.join("cancel-real-drag.mid");
         let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
         fs::write(&midi, bytes).unwrap();
-        let mut studio = midi_drop_studio("cancel-drag");
+        let mut studio = midi_drop_studio("cancel-real-drag");
         studio.import_midi_file(&midi, None);
         let (track, clip) = studio.selected_clip_pair().unwrap();
-        let (track_id, clip_id, start) = (track.id, clip.id, clip.start);
-        studio.select_arrangement_clip(track_id, clip_id, false, false);
+        let (clip_id, start) = (clip.id, clip.start);
+        studio.select_arrangement_clip(track.id, clip_id, false, false);
         let before = studio.project.clone();
         studio.history = ProjectHistory::new(&studio.project);
         let mut frame = eframe::Frame::_new_kittest();
-        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
-        let lane = ctx
-            .read_response(egui::Id::new(("arrangement_track_lane", track_id)))
-            .expect("arrangement lane")
-            .rect;
-        let pos = Pos2::new(700.0, lane.center().y);
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-            Vec::new(),
-            None,
-        );
-        studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 0.0));
-        studio.clip_drag_origin_x = Some(pos.x);
-        studio.clip_drag_preview = Some((clip_id, 48.0));
-        let escape = egui::Event::Key {
+        let time = std::cell::Cell::new(0.0_f64);
+        let mut step = |studio: &mut Studio, events: Vec<egui::Event>| {
+            time.set(time.get() + 0.25);
+            let _ = full_frame_step(&ctx, studio, &mut frame, events, Vec::new(), Some(time.get()));
+        };
+        let button = |pos: Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let escape = || egui::Event::Key {
             key: egui::Key::Escape,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         };
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerMoved(Pos2::new(pos.x + 48.0, pos.y)), escape],
-            Vec::new(),
-            None,
-        );
-        assert!(studio.clip_drag_preview.is_none(), "drag preview released on Escape");
+        step(&mut studio, Vec::new());
+        step(&mut studio, Vec::new());
+        let center = ctx
+            .read_response(egui::Id::new(("slate-clip", clip_id)))
+            .expect("rendered clip response")
+            .rect
+            .center();
+        let drag_to = Pos2::new(center.x + 48.0, center.y);
+        step(&mut studio, vec![egui::Event::PointerMoved(center)]);
+        step(&mut studio, vec![button(center, true)]);
+        for fraction in [0.25_f32, 0.5, 0.75, 1.0] {
+            step(
+                &mut studio,
+                vec![egui::Event::PointerMoved(center + (drag_to - center) * fraction)],
+            );
+        }
+        assert!(studio.clip_drag_origin_x.is_some(), "real clip drag captured its origin");
+        assert!(studio.clip_drag_preview.is_some(), "real clip drag has one preview");
+        assert!(studio.clip_gesture_snap.is_some());
+        assert_eq!(studio.project, before, "live drag preview does not mutate the project");
+        step(&mut studio, vec![escape()]);
+        assert!(studio.clip_drag_preview.is_none(), "Escape releases the drag preview");
         assert!(studio.clip_drag_origin_x.is_none());
         assert!(studio.clip_gesture_snap.is_none());
-        assert_eq!(studio.project, before, "Escape leaves the project untouched");
-        assert_eq!(studio.history.undo_len(), 0, "cancelled drag adds no undo step");
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.history.undo_len(), 0, "cancelled drag adds no History step");
         assert_eq!(studio.arrangement_selection, vec![clip_id], "one clip selection stays");
         assert_eq!(studio.selected_clip, Some(clip_id));
-        let _ = full_frame_step(
-            &ctx,
-            &mut studio,
-            &mut frame,
-            vec![egui::Event::PointerButton {
-                pos: Pos2::new(pos.x + 48.0, pos.y),
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            Vec::new(),
-            None,
-        );
+        // Continued pointer movement while still held must not revive the cancelled drag.
+        let continued = Pos2::new(drag_to.x + 48.0, drag_to.y);
+        step(&mut studio, vec![egui::Event::PointerMoved(continued)]);
+        assert!(studio.clip_drag_preview.is_none(), "cancelled drag stays cancelled");
+        assert_eq!(studio.project, before);
+        step(&mut studio, vec![button(continued, false)]);
         assert_eq!(studio.project, before, "release after Escape moves nothing");
         assert_eq!(studio.history.undo_len(), 0);
-        studio.move_arrangement_selection(PPQ);
-        observe_swap(&mut studio);
-        assert_ne!(studio.project, before);
+        // A second real drag commits one move and one Undo restores origin and selection.
+        step(&mut studio, vec![egui::Event::PointerMoved(center)]);
+        step(&mut studio, vec![button(center, true)]);
+        let target = Pos2::new(center.x + studio.zoom, center.y);
+        for fraction in [0.25_f32, 0.5, 0.75, 1.0] {
+            step(
+                &mut studio,
+                vec![egui::Event::PointerMoved(center + (target - center) * fraction)],
+            );
+        }
+        assert!(studio.clip_drag_preview.is_some(), "second real drag previews");
+        step(&mut studio, vec![button(target, false)]);
+        assert_ne!(studio.project, before, "second real drag commits");
         assert_eq!(studio.history.undo_len(), 1, "committed move is one undo step");
+        let moved_start = studio.project.tracks[0].clips[0].start;
+        assert_ne!(moved_start, start);
         studio.history_step(false);
-        assert_eq!(studio.project, before, "one Undo restores the cancelled drag origin");
+        assert_eq!(studio.project, before, "one Undo restores the pre-drag origin");
         assert_eq!(studio.arrangement_selection, vec![clip_id], "selection survives Undo");
         assert_eq!(studio.project.tracks[0].clips[0].start, start);
+        studio.history_step(true);
+        assert_eq!(studio.project.tracks[0].clips[0].start, moved_start);
+        assert!(studio.midi_connections.is_empty());
+    }
+
+    #[test]
+    fn released_gate_knob_during_tap_burst_keeps_later_midi_writes_independent() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("tap-released-gate-knob");
+        let _scratch = ScratchDir(dir);
+        suppress_history_test_midi(&mut studio);
+        studio.view = View::Arrangement;
+        studio.select_master();
+        studio.detail_height = 500.0;
+        assert!(!studio.automation_write_active());
+
+        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        let threshold = daw_core::EffectParam::Threshold as u16;
+        let lookahead = daw_core::EffectParam::GateLookahead as u16;
+        let initial_threshold = daw_core::params::effect_param_info(gate.kind, threshold)
+            .unwrap().denormalize(0.0);
+        gate.set_param_value(threshold, initial_threshold);
+        for (controller, param) in [(7, threshold), (8, lookahead)] {
+            studio.project.midi_mappings.push(MidiMapping {
+                port: "Virtual".into(),
+                channel: None,
+                control: MidiControl::Cc(controller),
+                mode: MidiLearnMode::Absolute,
+                min: 0.0,
+                max: 1.0,
+                takeover: MidiTakeover::Jump,
+                target: MidiTarget::Param(AutomationTarget::MasterDevice { device_uid: gate.uid, param }),
+            });
+        }
+        studio.project.master.effects.push(gate);
+        studio.midi_ports.insert("Virtual".into(), MidiPortSetting { remote: true, ..Default::default() });
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel::<RoutedMidi>();
+        studio.midi_receivers.push(("Virtual".into(), midi_rx));
+        let original = studio.project.clone();
+        studio.history = ProjectHistory::new(&original);
+        let mut frame = eframe::Frame::_new_kittest();
+        let step = |studio: &mut Studio, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
+            ctx.run(full_frame_raw(events), |ctx| eframe::App::update(studio, ctx, frame))
+        };
+        // Start a tempo-changing TAP burst; its pending History transaction stays
+        // open after the knob pointer is released until the burst expires.
+        let now = Instant::now();
+        studio.tap_tempo(now - Duration::from_millis(600));
+        assert!(studio.tap_tempo(now), "second tap changes the project tempo");
+        let mut output = step(&mut studio, &mut frame, Vec::new());
+        for _ in 0..2 {
+            output = step(&mut studio, &mut frame, Vec::new());
+        }
+        let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == "thresh" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        }).expect("GATE threshold label");
+        let center = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Circle(circle)
+                if (circle.center.x - label.x).abs() < 3.0 && circle.center.y < label.y => Some(circle.center),
+            _ => None,
+        }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("GATE threshold knob");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let threshold_now = |studio: &Studio| studio.project.master.effects[0].param_values()[usize::from(threshold)];
+        let lookahead_now = |studio: &Studio| studio.project.master.effects[0].param_values()[usize::from(lookahead)];
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center), button(center, true)]);
+        let up = center - Vec2::new(0.0, 40.0);
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(up)]);
+        assert!(threshold_now(&studio) > initial_threshold);
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(threshold_now(&studio), initial_threshold, "held knob returns to origin");
+        // Release while the TAP burst is still open, then send both mapped params.
+        let _ = step(&mut studio, &mut frame, vec![button(center, false)]);
+        assert_eq!(studio.history.undo_len(), 0, "TAP burst keeps one pending History step");
+        for (controller, value) in [(7, 64), (8, 127)] {
+            midi_tx.send(RoutedMidi {
+                port: std::sync::Arc::from("Virtual"),
+                event: MidiInputEvent::ControlChange { channel: 0, controller, value },
+                time_ns: 0, node: None, delivered: false,
+            }).unwrap();
+        }
+        let _ = step(&mut studio, &mut frame, Vec::new());
+        let release_threshold = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, threshold)
+            .unwrap().denormalize(64.0 / 127.0);
+        let release_lookahead = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, lookahead)
+            .unwrap().denormalize(1.0);
+        assert_eq!(threshold_now(&studio), release_threshold, "post-release CC7 applies live");
+        assert_eq!(lookahead_now(&studio), release_lookahead, "post-release CC8 applies live");
+        let after_midi = studio.project.clone();
+        // End the TAP burst and let the frame commit the pending transaction.
+        studio.tap.taps.clear();
+        let _ = step(&mut studio, &mut frame, Vec::new());
+        let final_project = studio.project.clone();
+        assert_eq!(studio.history.undo_len(), 2, "TAP gesture and post-release MIDI are separate");
+        // Expected chronological order: Undo restores TAP only, keeping both MIDI writes.
+        let mut midi_only = after_midi.clone();
+        midi_only.tempo_map = original.tempo_map.clone();
+        studio.history_step(false);
+        assert_eq!(threshold_now(&studio), release_threshold, "Undo TAP keeps post-release CC7");
+        assert_eq!(lookahead_now(&studio), release_lookahead, "Undo TAP keeps post-release CC8");
+        assert_eq!(studio.project, midi_only, "Undo TAP restores only its own tempo change");
+        studio.history_step(false);
+        assert_eq!(studio.project, original, "second Undo restores both MIDI writes");
+        assert_eq!(threshold_now(&studio), initial_threshold);
+        studio.history_step(true);
+        assert_eq!(studio.project, midi_only, "redo restores both MIDI writes first");
+        studio.history_step(true);
+        assert_eq!(studio.project, final_project, "second redo restores the TAP tempo");
+        assert!(studio.project.tracks.iter().any(|t| t.id == track));
         assert!(studio.midi_connections.is_empty());
     }
 
