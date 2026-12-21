@@ -1,10 +1,10 @@
 # Rusty Agent Report: 2026-12-21 / Queue 10 PR #232 repair
 
-> **Status:** Repaired candidate committed and pushed to draft PR #232 branch; no merge, install, or new review started.
+> **Status:** Second independent-review repair committed and pushed to draft PR #232 branch; no merge, install, or new review started.
 > **Worktree:** `/home/johnny/.codex/worktrees/rusty75-420-validation/Rustie`
 > **Branch:** `codex/420-expression-complete`
-> **Tested source:** `c50138198311166347d4c1e8c203f20634394fd2`, tree `73402f709ed1ba176de005eeb952452ef160af79`
-> **Parent chain preserved:** `fb981fc` merge (main `eb27342` into PR branch) → `cb47905` repair findings → base main `f701c55055164832e9f74d65a53e01ee02f56b18`
+> **Tested source:** `1a07073d28ed330223d8889ee66692d24357204a`, tree `6caeaaaad2295c3f3ab88a71699d5813bfa1d5f1`
+> **Parent chain preserved:** `cb47905` repair findings → `fb981fc` merge (main `eb27342` into PR branch) → `c501381` first repair → `4ba6821` first repair report → `1a07073` second repair (base main `f701c55055164832e9f74d65a53e01ee02f56b18`)
 
 ## 1. What I implemented
 
@@ -51,3 +51,27 @@ Logs: `/home/johnny/Desktop/Rustie-launch-plan/final-optimized-manual-launch-202
 - `crates/daw-core/src/model.rs`, `crates/daw-engine/src/live_plugin.rs`, `crates/daw-ui/src/studio_beat_fx.rs`
 - This report.
 - Queue 10 handoff files updated outside this repo under `/home/johnny/Desktop/Rustie-launch-plan/`.
+
+## 6. Second independent review — seven findings on 4ba6821 (tested source 1a07073)
+
+Tested source: `1a07073d28ed330223d8889ee66692d24357204a`, tree `6caeaaaad2295c3f3ab88a71699d5813bfa1d5f1`. Red-first regressions were added and run failing before fixes (`repair-red-focused.log`), then passed on the candidate (`repair-7fix-*.log`).
+
+| Finding | Disposition | Regression/evidence |
+| --- | --- | --- |
+| R1 HIGH full-zone seek overflow at note boundary | Fixed | `ArrangementSequencer::restore_state` and `ArrangementSchedule` active note/pressure chase now exclude note-offs ending at the seek frame; `full_zone_boundary_seek_bounds_chase_and_does_not_resurrect_ending_notes` passes with **251 events**, 0 missed blocks, 0 old note-ons, 15 new note-ons; `chase_does_not_restrike_notes_ending_at_the_target_frame` passes. |
+| R2 HIGH Session startup loses RPN bend range | Fixed | `LivePluginEffect` tracks RPN selection/configured range per channel and re-queues it after graph-reset Panic and before reset rests; `session_graph_reset_preserves_configured_bend_range_before_first_member_bend` passes; real CLAP fixture `session_start_reset_and_clip_switch_keep_both_half_scale_bends_on_both_transports` passes on both pipe and shared-memory transports with both half-scale bends at +6 semitones. |
+| R3 HIGH ordinary MIDI import loses controller data | Fixed | `Builder` keeps candidate lanes for nonzero-channel bend/pressure/CC74 and treats curves as note-owned only when a gesture attaches to a held member note; otherwise notes drop snapshots and lanes remain. `import_keeps_ordinary_nonzero_channel_controller_data` and `import_keeps_ordinary_pre_note_controller_lanes_without_expression` pass; existing expression round-trips pass. |
+| R4 HIGH live recording inherits stale expression across routes | Fixed | Studio snapshots carry route owner `(node, port)` and reset on route change, disconnect/release, playback routing reset, and selected-node changes; take seeding only uses snapshots owned by the take track. `live_expression_snapshots_reset_on_disconnect_and_route_change` passes. |
+| R5 MEDIUM Glue leaks/ramps missing or delayed member curves | Fixed | Glue rejects merges when a non-empty first curve cannot safely merge with a missing or delayed second curve (explicit boundary semantics; safe neutral-first + delayed-second case still merges). `glue_rejects_missing_and_delayed_member_curves_that_would_leak_expression` passes; existing explicit-curve Glue test passes. |
+| R6 MEDIUM controller dedup crosses reset barriers | Fixed | Dedup scan stops at global Panic, same-channel ChannelPanic and same-channel CC121 reset; `duplicate_controller_dedup_stops_at_reset_barriers` covers no-barrier dedup plus all three barriers and passes. |
+| R7 MEDIUM recovered Session MIDI writes wrong bend range | Fixed | `save_unplaced_midi_take` uses the recorded project track's `pitch_bend_range` (default fallback only if track is gone); `session_recovered_midi_take_keeps_recorded_track_bend_range` passes with range 12 and member expression preserved. |
+
+**Latest verification (`1a07073`, tree `6caeaaaad…`):**
+- `rusty-cargo +1.97.0` under shared lock with fresh crate invalidation/private XDG+audio env under `xvfb-run -a`:
+  - workspace: **2,447 passed / 0 failed / 53 ignored** across 43 test summaries; Xvfb error file 0 bytes (`repair-7fix-workspace.log`).
+  - release `rt_no_alloc`: **86 passed / 0 failed / 1 ignored** (`repair-7fix-clippy-release-build.log`).
+  - strict workspace Clippy `--workspace --all-targets -- -D warnings`: exit 0; fmt `--all -- --check`: exit 0.
+  - focused: core lib **299/0**; UI `expression` **9/0**; plugin-host bin **30/0**; CLAP fixture `stream_params` **14/0/1 ignored**; clock engine **4/0** and UI **2 pass/1 ignored**.
+- Real VST3 fixture against fresh debug worker `f636c0a97044635729dc7f451e3eec5857509ae1d83240af18b9bf482b973177`: pipe exit 0 and `--shared` exit 0; Dual+Single checks including member-channel isolation, 0 late/0 substituted; Xvfb error files 0 bytes (`repair-7fix-vst3-*.log`).
+- `scripts/check-license-compliance.py` pass, notices check empty, 28 script unit tests pass, `git diff --check` clean (`repair-7fix-license.log`, `-notices.log`, `-scripts.log`).
+- Preserved original checkout untouched (`a25ab65…`, 54 dirty entries); Queue06-owned `studio_devices.rs`, `studio_factory.rs`, `studio_library_dnd.rs` untouched; no merge/install/new review.
