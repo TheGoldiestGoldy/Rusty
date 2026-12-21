@@ -1213,18 +1213,48 @@ impl Studio {
             }
             for lane in &midi.controllers {
                 // Crop keeps the value at both window edges, including the
-                // hidden points a left trim left before tick 0.
+                // hidden points a left trim left before tick 0. Compute the
+                // clip's own rendered events too, so its synthetic clip-end
+                // reset (and held end value across a gap) survives merging.
                 let cropped = lane.crop(0, Some(window));
+                let events = daw_core::clip_controller_events(
+                    std::slice::from_ref(lane),
+                    window,
+                    true,
+                );
+                if cropped.points.is_empty() && events.is_empty() {
+                    continue;
+                }
                 let destination = merged.controller_mut(lane.target);
                 if destination.points.is_empty() {
-                    destination.start_at_first = cropped.start_at_first;
+                    // If the first movement belongs to a later clip, begin at
+                    // its own window rather than emitting an authored lane
+                    // value from the merged clip's earlier start.
+                    destination.start_at_first = cropped.start_at_first || offset > 0;
                 } else if destination.start_at_first != cropped.start_at_first {
                     return Err("consolidate clips with incompatible controller timing".into());
                 }
+                if !cropped.start_at_first
+                    && let Some(value) = cropped.value_at(0)
+                {
+                    // Authored lanes restart at their first value on their own
+                    // clip start; anchor that step rather than interpolating
+                    // from the preceding clip's last value.
+                    destination.set_point(offset, value, false);
+                }
                 for point in &cropped.points {
-                    let mut point = *point;
-                    point.time = MusicalTime::from_ticks(point.time.ticks() + offset);
-                    destination.points.push(point);
+                    destination.set_point(
+                        point.time.ticks().saturating_add(offset),
+                        point.value,
+                        point.step,
+                    );
+                }
+                if let Some(end) = events.last() {
+                    destination.set_point(
+                        window.saturating_add(offset),
+                        destination.target.from_raw(end.raw),
+                        true,
+                    );
                 }
             }
         }
@@ -2293,6 +2323,85 @@ mod consolidate_window_tests {
             point.time.ticks() == 0
                 && ControllerTarget::PitchBend.to_raw(point.value) == 10_000
         }));
+    }
+
+    #[test]
+    fn midi_consolidate_preserves_internal_clip_controller_resets() {
+        let mut studio = merge_studio();
+        let first_duration = 4 * daw_core::PPQ;
+        let second_duration = 2 * daw_core::PPQ;
+        for (index, clip) in studio.project.tracks[0].clips.iter_mut().enumerate() {
+            clip.start = MusicalTime::from_ticks(index as i64 * first_duration);
+            clip.duration = MusicalTime::from_ticks(if index == 0 { first_duration } else { second_duration });
+            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            midi.notes.clear();
+            midi.midi_channel = Some(2);
+            midi.controllers.clear();
+        }
+        let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else { panic!() };
+        let first_bend = first.controller_mut(ControllerTarget::PitchBend);
+        first_bend.start_at_first = true;
+        first_bend.set_point(0, ControllerTarget::PitchBend.from_raw(12_288), true);
+        let first_sustain = first.controller_mut(ControllerTarget::Cc(64));
+        first_sustain.start_at_first = true;
+        first_sustain.set_point(0, ControllerTarget::Cc(64).from_raw(127), true);
+        let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else { panic!() };
+        let second_bend = second.controller_mut(ControllerTarget::PitchBend);
+        second_bend.start_at_first = true;
+        second_bend.set_point(290, ControllerTarget::PitchBend.from_raw(7_000), true);
+        second.notes.push(daw_core::MidiNote {
+            expression: None,
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(240),
+            velocity: 100,
+            muted: false,
+        });
+        let trajectory = |studio: &Studio| {
+            let mut clips: Vec<_> = studio.project.tracks[0].clips.iter().collect();
+            clips.sort_by_key(|clip| clip.start.ticks());
+            let mut pitch = Vec::new();
+            let mut sustain = Vec::new();
+            for clip in clips {
+                let ClipKind::Midi(midi) = &clip.kind else { continue };
+                for event in daw_core::clip_controller_events(
+                    &midi.controllers,
+                    clip.duration.ticks(),
+                    true,
+                ) {
+                    let at = clip.start.ticks().saturating_add(event.tick);
+                    let target = match event.target {
+                        ControllerTarget::PitchBend => &mut pitch,
+                        ControllerTarget::Cc(64) => &mut sustain,
+                        _ => continue,
+                    };
+                    if target.last().is_none_or(|&(_, raw)| raw != event.raw) {
+                        target.push((at, event.raw));
+                    }
+                }
+            }
+            (pitch, sustain)
+        };
+        let before = trajectory(&studio);
+        assert_eq!(
+            before.0,
+            vec![(0, 12_288), (first_duration, 8192), (first_duration + 290, 7_000), (6 * daw_core::PPQ, 8192)],
+            "fixture begins with an internal clip-end reset"
+        );
+        assert_eq!(
+            before.1,
+            vec![(0, 127), (first_duration, 0)],
+            "fixture begins with an internal sustain reset"
+        );
+        studio.arrangement_selection = vec![2, 8];
+        studio.selected_clip = Some(8);
+        studio.consolidate_midi_selection(1).unwrap();
+        let after = trajectory(&studio);
+        assert_eq!(
+            after, before,
+            "consolidation must preserve internal clip-end controller resets and holds"
+        );
     }
 
     #[test]

@@ -257,6 +257,7 @@ impl Studio {
         take.mpe_pressure = pressure;
         take.mpe_timbre = timbre;
         take.mpe_port.fill(port);
+        take.seed_initial_mpe_states();
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
                 let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {

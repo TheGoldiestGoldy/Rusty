@@ -731,12 +731,21 @@ fn glued_curve_mergeable(
     expression_value_at(first, offset) == Some(second_onset.value)
 }
 
+fn expression_is_neutral(expression: &crate::model::NoteExpression) -> bool {
+    expression.pitch.iter().all(|point| point.value == 8192)
+        && expression.pressure.iter().all(|point| point.value == 0)
+        && expression.timbre.iter().all(|point| point.value == 64)
+}
+
 fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote, offset: i64) -> bool {
-    let Some(a) = first.expression.as_ref() else {
-        return true;
-    };
-    let Some(b) = second.expression.as_ref() else {
-        return true;
+    let (a, b) = match (first.expression.as_ref(), second.expression.as_ref()) {
+        (None, None) => return true,
+        // A missing expression starts its half neutral. Keeping an explicit
+        // curve across that boundary would let its last value leak into the
+        // second note, so non-neutral presence mismatches stay unmerged.
+        (Some(a), None) => return expression_is_neutral(a),
+        (None, Some(b)) => return expression_is_neutral(b),
+        (Some(a), Some(b)) => (a, b),
     };
     glued_curve_mergeable(&a.pitch, &b.pitch, offset)
         && glued_curve_mergeable(&a.pressure, &b.pressure, offset)
@@ -1763,6 +1772,75 @@ mod tests {
                 tick: 480,
                 value: 35,
             }
+        );
+    }
+
+    #[test]
+    fn glue_preserves_master_pressure_trajectory_across_absent_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        fn pressure_trajectory(notes: &[MidiNote]) -> Vec<u8> {
+            let end = notes
+                .iter()
+                .map(|note| note.start.ticks().max(0) + note.duration.ticks().max(0))
+                .max()
+                .unwrap_or(0) as usize;
+            let mut out = vec![0_u8; end];
+            for note in notes {
+                let start = note.start.ticks().max(0) as usize;
+                let duration = note.duration.ticks().max(0);
+                let events = note
+                    .expression
+                    .as_ref()
+                    .map_or_else(Vec::new, |expression| expression.events(duration));
+                let mut pressure = 0_u8;
+                let mut index = 0;
+                for offset in 0..duration {
+                    while index < events.len() && events[index].0 <= offset {
+                        if let crate::model::NoteExpressionKind::Pressure(value) = events[index].1 {
+                            pressure = value;
+                        }
+                        index += 1;
+                    }
+                    if let Some(slot) = out.get_mut(start + offset as usize) {
+                        *slot = pressure;
+                    }
+                }
+            }
+            out
+        }
+        let pressure = |value| {
+            Some(NoteExpression {
+                channel: None,
+                pressure: vec![NoteExpressionPoint { tick: 0, value }],
+                ..Default::default()
+            })
+        };
+        let first = MidiNote {
+            expression: pressure(90),
+            ..note(60, 0, 240)
+        };
+        let second = note(60, 240, 240);
+        let before = pressure_trajectory(&[first.clone(), second.clone()]);
+        let mut notes = vec![first, second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            pressure_trajectory(&notes),
+            before,
+            "explicit pressure must not continue into an unexpressed second note"
+        );
+
+        let first = note(60, 0, 240);
+        let second = MidiNote {
+            expression: pressure(90),
+            ..note(60, 240, 240)
+        };
+        let before = pressure_trajectory(&[first.clone(), second.clone()]);
+        let mut notes = vec![first, second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            pressure_trajectory(&notes),
+            before,
+            "an unexpressed first note must stay neutral before an explicit second note"
         );
     }
 

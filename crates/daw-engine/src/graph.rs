@@ -1076,6 +1076,11 @@ pub struct NodeSpec {
     /// Fixed-capacity MIDI processors before this node's instrument.
     /// Prepared by the control thread for tracks with MIDI effects.
     pub midi_fx: Option<Box<MidiFxChain>>,
+    /// Native SYN-1 keeps its legacy MPE-disabled CC74 behaviour: ordinary
+    /// member-channel CC74 drives the master filter rather than member
+    /// timbre. Other native and raw-MIDI plug-in destinations preserve the
+    /// incoming channel.
+    legacy_syn1_cc74: bool,
     /// Session playback: every slot clip of one track (see `session.rs`).
     pub session: Option<crate::session::SessionLane>,
     /// Structural identity of this node's sound source for state-preserving
@@ -1245,9 +1250,16 @@ impl NodeSpec {
             source,
             effects: EffectRack::default(),
             midi_fx: None,
+            legacy_syn1_cc74: false,
             session: None,
             state_key: 0,
         }
+    }
+
+    /// Restrict the legacy MPE-disabled CC74 channel-0 compatibility rule
+    /// to native SYN-1 destinations.
+    pub fn set_legacy_syn1_cc74(&mut self, enabled: bool) {
+        self.legacy_syn1_cc74 = enabled;
     }
 
     fn fader_at(&self, frame: u64, gain: f32, pan: f32) -> (f32, f32) {
@@ -1309,6 +1321,14 @@ impl NodeSpec {
         sample_rate: u32,
         scale: Option<daw_core::ScaleDefinition>,
     ) {
+        let channel = if self.legacy_syn1_cc74
+            && channel > 0
+            && matches!(message, LiveMidiMessage::ControlChange(74, _))
+        {
+            0
+        } else {
+            channel
+        };
         let Some(chain) = &mut self.midi_fx else {
             deliver_live_midi(
                 &mut self.source,
@@ -6802,6 +6822,205 @@ mod soundfont_graph_routing_tests {
                 assert!(has(1, 67, 100, new_offset, channel));
             }
         }
+    }
+
+    #[test]
+    fn reused_worker_full_zone_backward_seek_stays_bounded_after_controller_activity() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        for channel in 0..16u8 {
+            node.apply_pitch_bend_range_on_channel(channel, 12);
+        }
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let live = |channel, message| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message,
+        };
+        let mut events = Vec::new();
+        for channel in 1..16u8 {
+            events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+            events.push((
+                0,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+            events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+            events.push((
+                240,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+            events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+            events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+        }
+        for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+            events.push((
+                480,
+                live(0, LiveMidiMessage::ControlChange(controller, value)),
+            ));
+        }
+        let mut setup = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                setup.push(live(
+                    channel,
+                    LiveMidiMessage::ControlChange(controller, value),
+                ));
+            }
+        }
+        let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let opening = worker
+            .recv()
+            .expect("initial arrangement block reached worker");
+        assert!(opening.midi_count > 0);
+        // Play prior non-default controller activity while the worker is
+        // already running; no later chase cleans it until the backward seek.
+        for channel in 1..16u8 {
+            controller
+                .immediate(live(channel, LiveMidiMessage::ChannelPressure(90)))
+                .unwrap();
+        }
+        for message in [
+            LiveMidiMessage::PitchBend(12_000),
+            LiveMidiMessage::ControlChange(1, 80),
+            LiveMidiMessage::ChannelPressure(90),
+            LiveMidiMessage::Sustain(127),
+            LiveMidiMessage::ControlChange(7, 80),
+            LiveMidiMessage::ControlChange(10, 30),
+            LiveMidiMessage::ControlChange(11, 90),
+            LiveMidiMessage::ControlChange(71, 100),
+            LiveMidiMessage::ControlChange(74, 50),
+        ] {
+            controller.immediate(live(0, message)).unwrap();
+        }
+        engine.process_interleaved(&mut block, 2);
+        let first = worker.recv().expect("prior activity block reached worker");
+        let first_master: Vec<_> = first.midi[..usize::from(first.midi_count)]
+            .iter()
+            .filter(|event| event.channel == 0)
+            .map(|event| (event.kind, event.note, event.velocity))
+            .collect();
+        assert!(
+            first.midi[..usize::from(first.midi_count)]
+                .iter()
+                .any(|event| {
+                    event.kind == 6 && event.channel == 0 && event.note == 7 && event.velocity == 80
+                }),
+            "prior controller activity must reach the worker; master {first_master:?}"
+        );
+        controller.seek_arrangement(239, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker
+            .recv()
+            .expect("reused worker received backward seek block");
+        assert_eq!(
+            worker.missed_blocks(),
+            0,
+            "reused worker overflows after prior controller activity"
+        );
+        let count = usize::from(sent.midi_count);
+        assert!(
+            count <= LIVE_MIDI_CAPACITY,
+            "backward seek after activity exceeded capacity: {count}"
+        );
+        let events = &sent.midi[..count];
+        assert_eq!(
+            events.iter().filter(|event| event.kind == 2).count(),
+            1,
+            "overflow substituted a second panic"
+        );
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                assert!(
+                    events.iter().any(|event| {
+                        event.kind == 6
+                            && event.channel == channel
+                            && event.note == controller
+                            && event.velocity == value
+                            && event.offset == 0
+                    }),
+                    "missing RPN {controller}={value} on channel {channel}"
+                );
+            }
+        }
+        for channel in 1..16u8 {
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == 7 && event.channel == channel && event.velocity == 0
+                }),
+                "missing member channel-pressure rest for channel {channel}"
+            );
+            assert!(events.iter().any(|event| {
+                event.kind == 1 && event.channel == channel && event.note == 60 && event.offset == 0
+            }));
+            assert!(events.iter().any(|event| {
+                event.kind == 1 && event.channel == channel && event.note == 67 && event.offset == 1
+            }));
+        }
+        let master_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.channel == 0)
+            .map(|event| (event.offset, event.kind, event.note, event.velocity))
+            .collect();
+        for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == 6
+                        && event.channel == 0
+                        && event.note == controller
+                        && event.velocity == value
+                        && event.offset == 0
+                }),
+                "missing ordinary controller chase rest CC{controller}={value}; count {count}; master events {master_events:?}"
+            );
+        }
+        let master_cc121 = events.iter().any(|event| {
+            event.kind == 6
+                && event.channel == 0
+                && event.note == 121
+                && event.velocity == 0
+                && event.offset == 0
+        });
+        let explicit_master_rests = [(4, 0, 64), (6, 1, 0), (7, 0, 0), (3, 64, 0)]
+            .into_iter()
+            .all(|(kind, note, velocity)| {
+                events.iter().any(|event| {
+                    event.kind == kind
+                        && event.channel == 0
+                        && event.note == note
+                        && event.velocity == velocity
+                        && event.offset == 0
+                })
+            });
+        assert!(
+            master_cc121 || explicit_master_rests,
+            "master controller reset was lost under capacity compaction"
+        );
     }
 
     #[test]

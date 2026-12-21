@@ -282,8 +282,9 @@ pub struct SessionVoice {
     meter: Arc<SlotMeter>,
     events: Vec<NoteEvent>,
     scale_override: Option<daw_core::ScaleDefinition>,
-    /// Rest values for the controllers this clip moves, sent when it stops.
-    resets: Vec<LiveMidiMessage>,
+    /// Rest values for the controllers this clip moves, with the MIDI
+    /// channel that owns them, sent on wrap and when it stops.
+    resets: Vec<(u8, LiveMidiMessage)>,
     duration: i64,
     audio: Option<SessionAudio>,
     audio_cycle: Option<SessionAudioCycle>,
@@ -364,6 +365,19 @@ impl SessionVoice {
                 .as_ref()
                 .map_or(clip.id, |capture| capture.source_clip);
             let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
+            // Controller lanes are not swung. Emit them before note-owned
+            // expression so same-tick unowned values apply first on every
+            // playback path.
+            for event in clip_controller_events(&midi.controllers, duration, false) {
+                let message = controller_message(event.target, event.raw);
+                events.push(NoteEvent {
+                    tick: event.tick,
+                    message: match clip_channel {
+                        Some(channel) if channel > 0 => VoiceMessage::Member(channel, message),
+                        _ => VoiceMessage::Midi(message),
+                    },
+                });
+            }
             for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed))
             {
                 let expression = midi.notes[note.index].expression.as_ref();
@@ -413,22 +427,11 @@ impl SessionVoice {
                     }
                 }
             }
-            // Controller lanes are not swung. Each pass restarts from the
-            // lane's value at tick 0, so a loop wrap restores the start.
-            for event in clip_controller_events(&midi.controllers, duration, false) {
-                let message = controller_message(event.target, event.raw);
-                events.push(NoteEvent {
-                    tick: event.tick,
-                    message: match clip_channel {
-                        Some(channel) if channel > 0 => VoiceMessage::Member(channel, message),
-                        _ => VoiceMessage::Midi(message),
-                    },
-                });
-            }
             for lane in &midi.controllers {
                 if lane.target.resets_after_clip() && !lane.points.is_empty() {
                     let rest = lane.target.to_raw(lane.target.default_value());
-                    resets.push(controller_message(lane.target, rest));
+                    let channel = clip_channel.filter(|channel| *channel > 0).unwrap_or(0);
+                    resets.push((channel, controller_message(lane.target, rest)));
                 }
             }
             events.sort_by_key(|e| (e.tick, e.order()));
@@ -1331,6 +1334,33 @@ impl SessionLane {
         }
     }
 
+    /// Return the controllers this clip moved to rest on their owning
+    /// channel. Raw-MIDI workers do not derive controller resets from Panic.
+    fn release_controllers(
+        &self,
+        index: usize,
+        frame: u64,
+        rate: u32,
+        source: &mut Source,
+        effects: &mut crate::effects::EffectRack,
+        midi_fx: &mut Option<Box<MidiFxChain>>,
+    ) {
+        for &(channel, message) in &self.voices[index].resets {
+            emit_midi_scaled(
+                midi_fx,
+                frame,
+                message,
+                source,
+                effects,
+                rate,
+                MidiDelivery {
+                    scale: None,
+                    channel,
+                },
+            );
+        }
+    }
+
     /// Silence the instrument and return the controllers the clip moved.
     fn release(
         &self,
@@ -1351,9 +1381,7 @@ impl SessionLane {
             effects,
             rate,
         );
-        for &message in &self.voices[index].resets {
-            emit_midi(midi_fx, frame, message, source, effects, rate);
-        }
+        self.release_controllers(index, frame, rate, source, effects, midi_fx);
     }
 
     pub(crate) fn prepare_events(
@@ -1415,6 +1443,10 @@ impl SessionLane {
                 if repeated {
                     self.voices[index].meter.begin_activation_change(frame);
                     self.release(index, frame, rate, source, effects, midi_fx);
+                } else {
+                    // Ordinary wraps never enter `release`, so reset moved
+                    // controllers before restarting the event cursor.
+                    self.release_controllers(index, frame, rate, source, effects, midi_fx);
                 }
                 self.cycle_tick = anchor;
                 self.begin_cycle(index, frame);
@@ -2055,6 +2087,168 @@ mod tests {
         }
     }
 
+    fn same_tick_imported_clip() -> Clip {
+        let track = vec![
+            0x00, 0xE2, 0x00, 0x40, // unowned bend 8192
+            0x00, 0x92, 0x3C, 0x64, // NoteOn 60 on channel 2
+            0x00, 0xE2, 0x00, 0x60, // held-note bend 12288 at the same tick
+            0x78, 0x82, 0x3C, 0x00, // NoteOff at tick 120
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let mut bytes = vec![
+            b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x03, 0xC0, b'M', b'T', b'r', b'k',
+        ];
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        let imported = daw_core::import_midi(&bytes).unwrap();
+        let track = imported.tracks.into_iter().next().unwrap();
+        Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(track.length_ticks.max(1)),
+            kind: ClipKind::Midi(track.clip),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        }
+    }
+
+    #[test]
+    fn session_orders_same_tick_imported_lane_before_note_expression() {
+        let clip = same_tick_imported_clip();
+        let voice = SessionVoice::new(&clip);
+        let bends: Vec<_> = voice
+            .events
+            .iter()
+            .filter_map(|event| match (event.tick, event.message) {
+                (0, VoiceMessage::Member(2, LiveMidiMessage::PitchBend(value))) => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            bends.contains(&8192) && bends.contains(&12_288),
+            "bends {bends:?}"
+        );
+        assert_eq!(
+            bends.last().copied(),
+            Some(12_288),
+            "same-tick lane bend must precede the note expression: {bends:?}"
+        );
+    }
+
+    #[test]
+    fn session_loop_and_release_reset_imported_member_controllers_on_retained_channel() {
+        use crate::instruments::Instrument;
+        use std::sync::{Arc, Mutex};
+        type RecorderLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug, Default)]
+        struct MidiRecorder {
+            log: RecorderLog,
+        }
+        impl Instrument for MidiRecorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut midi = daw_core::MidiClip::new(vec![daw_core::MidiNote {
+            expression: None,
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(120),
+            velocity: 100,
+            muted: false,
+        }]);
+        midi.midi_channel = Some(2);
+        let lane = midi.controller_mut(ControllerTarget::PitchBend);
+        lane.start_at_first = true;
+        lane.set_point(240, ControllerTarget::PitchBend.from_raw(12_288), true);
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(480),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let voices = vec![SessionVoice::new(&clip).with_launch(ClipLaunch::default(), 0, 1)];
+        let mut lane = SessionLane::new(clock, 0, voices, None);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(1);
+        lane.queue(&launch, 0);
+        let mut source = Source::SoundFont {
+            instrument: Box::new(MidiRecorder {
+                log: Arc::clone(&log),
+            }),
+        };
+        let mut effects = crate::effects::EffectRack::default();
+        let mut midi_fx = None;
+        for frame in 0..=30_000 {
+            lane.advance(frame, 48_000, &mut source, &mut effects, &mut midi_fx);
+        }
+        let mut stop = SessionLaunch::new(0);
+        stop.tracks[0] = TrackLaunch::Stop;
+        lane.queue(&stop, 30_001);
+        lane.advance(30_001, 48_000, &mut source, &mut effects, &mut midi_fx);
+        let messages = log.lock().unwrap().clone();
+        let bends: Vec<_> = messages
+            .iter()
+            .copied()
+            .filter(|(channel, command, _, _)| *channel == 2 && *command == 0xE0)
+            .collect();
+        assert!(
+            bends.contains(&(2, 0xE0, 0x00, 0x60)),
+            "late imported member bend must play: {messages:?}"
+        );
+        let resets = bends
+            .iter()
+            .filter(|bend| **bend == (2, 0xE0, 0, 0x40))
+            .count();
+        assert!(
+            resets >= 3,
+            "each ordinary wrap and the clip release must reset channel 2: bends {bends:?}"
+        );
+        assert!(
+            !messages.contains(&(0, 0xE0, 0, 0x40)),
+            "member clip reset leaked onto master channel 0: {messages:?}"
+        );
+        let first_bend = messages
+            .iter()
+            .position(|message| *message == (2, 0xE0, 0, 0x60))
+            .unwrap();
+        let first_wrap_reset = messages[first_bend + 1..]
+            .iter()
+            .position(|message| *message == (2, 0xE0, 0, 0x40))
+            .expect("wrap reset on channel 2");
+        let second_pass_note = messages[first_bend + 1 + first_wrap_reset..]
+            .iter()
+            .position(|message| matches!(message, (2, 0x90, 60, 100)));
+        assert!(
+            second_pass_note.is_some(),
+            "second cycle starts after the wrap reset: {messages:?}"
+        );
+    }
+
     #[test]
     fn session_controllers_are_not_swung_and_reset_when_the_clip_stops() {
         use daw_core::{GrooveGrid, MidiClip, MidiNote};
@@ -2102,11 +2296,15 @@ mod tests {
             .find(|e| e.message == VoiceMessage::Midi(LiveMidiMessage::ControlChange(64, 127)))
             .unwrap();
         assert_eq!(pedal.tick, PPQ / 4, "controller data is not swung");
-        assert!(voice.resets.contains(&LiveMidiMessage::PitchBend(8192)));
         assert!(
             voice
                 .resets
-                .contains(&LiveMidiMessage::ControlChange(64, 0))
+                .contains(&(0, LiveMidiMessage::PitchBend(8192)))
+        );
+        assert!(
+            voice
+                .resets
+                .contains(&(0, LiveMidiMessage::ControlChange(64, 0)))
         );
     }
 

@@ -284,6 +284,19 @@ impl MdaJx10 {
         }
     }
 
+    fn reset_master_expression(&mut self) {
+        self.reset_member_expression(0);
+        self.pitch_bend = 1.0;
+        self.inverse_pitch_bend = 1.0;
+        self.pressure = 0.0;
+        self.mod_wheel = 0.0;
+        if self.sustain {
+            self.sustain = false;
+            self.release_note(SUSTAIN, None);
+        }
+        self.update_lfo_targets();
+    }
+
     fn start_note(&mut self, note: i32, velocity: i32, channel: u8) {
         let velocity = if self.ignore_velocity { 80 } else { velocity };
         let mut held = 0;
@@ -625,6 +638,7 @@ impl Instrument for MdaJx10 {
                     self.release_note(SUSTAIN, None);
                 }
             }
+            0x79 => self.reset_master_expression(),
             c if c > 0x7A => self.all_notes_off(),
             _ => {}
         }
@@ -1055,6 +1069,45 @@ mod tests {
         assert!((synth.member_bend[1] - expected(7000)).abs() < 1e-5);
         assert!((synth.member_bend[2] - expected(13_000)).abs() < 1e-5);
         assert_ne!(synth.member_bend[1], synth.member_bend[2]);
+    }
+
+    #[test]
+    fn master_cc121_resets_master_poly_pressure_and_keeps_member_state() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        synth.midi_message(0, 0x90, 60, 100);
+        synth.midi_message(0, 0xA0, 60, 90);
+        synth.midi_message(0, 0xB0, 1, 100);
+        synth.midi_message(0, 0xD0, 80, 0);
+        synth.midi_message(0, 0xE0, 0, 96);
+        synth.midi_message(1, 0x90, 60, 100);
+        synth.midi_message(1, 0xA0, 60, 70);
+        assert!(synth.mod_wheel > 0.0);
+        assert!(synth.pressure > 0.0);
+        assert_ne!(synth.pitch_bend, 1.0);
+        assert!(synth.voices.iter().any(|voice| {
+            voice.channel == 0 && voice.note == 60 && voice.member_pressure == 90
+        }));
+        synth.midi_message(0, 0xB0, 121, 0);
+        assert_eq!(synth.mod_wheel, 0.0, "master CC121 clears mod wheel");
+        assert_eq!(synth.pressure, 0.0, "master CC121 clears channel pressure");
+        assert_eq!(synth.pitch_bend, 1.0, "master CC121 centers pitch bend");
+        assert!(
+            synth
+                .voices
+                .iter()
+                .filter(|voice| voice.channel == 0)
+                .all(|voice| voice.member_pressure == 0),
+            "master CC121 clears master-channel poly pressure"
+        );
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.channel == 1 && voice.note == 60 && voice.member_pressure == 70),
+            "master CC121 must not clear a member channel"
+        );
     }
 
     #[test]

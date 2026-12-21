@@ -145,7 +145,7 @@ impl MidiTake {
                 }
             }
             LiveMidiMessage::ControlChange(121, value) => {
-                if self.mpe_enabled && event.channel > 0 {
+                if event.channel == 0 || (self.mpe_enabled && event.channel > 0) {
                     self.reset_member_expression_from_port(event.channel, frame, &event.port);
                 } else {
                     self.controller(ControllerTarget::Cc(121), u16::from(value), frame);
@@ -450,6 +450,58 @@ mod midi_capture_tests {
         let reset = timbre.iter().position(|value| *value == 64).expect("neutral timbre after reset");
         assert!(timbre[..reset].iter().all(|value| *value == 110), "timbre ramped before CC121: {timbre:?}");
         assert!(timbre[reset..].iter().all(|value| *value == 64));
+    }
+
+    #[test]
+    fn retrospective_capture_master_cc121_resets_poly_pressure() {
+        use daw_core::model::NoteExpressionKind;
+        let mut studio = keys();
+        studio.midi_mpe_recording = true;
+        studio.sync_live_midi();
+        let mut router = LiveMidiRouter::new(studio.midi_live.clone());
+        router.route(
+            MidiInputEvent::NoteOn { channel: 0, note: 60, velocity: 90 },
+            0,
+        );
+        router.route(
+            MidiInputEvent::PolyPressure { channel: 0, note: 60, value: 90 },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::ControlChange { channel: 0, controller: 121, value: 0 },
+            150_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff { channel: 0, note: 60 },
+            300_000_000,
+        );
+        studio.capture_recent_midi(500_000_000);
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let note = midi.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let expression = note.expression.as_ref().expect("master poly pressure expression");
+        assert_eq!(
+            expression.pressure.last().map(|point| point.value),
+            Some(0),
+            "retrospective capture CC121 must reset master-channel poly pressure"
+        );
+        let events = expression.events(note.duration.ticks());
+        let pressures: Vec<_> = events
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                NoteExpressionKind::Pressure(value) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        let reset = pressures
+            .iter()
+            .position(|value| *value == 0)
+            .expect("neutral master pressure after CC121");
+        assert!(
+            pressures[..reset].iter().all(|value| *value == 90),
+            "pressure ramped before master CC121: {pressures:?}"
+        );
     }
 
     #[test]

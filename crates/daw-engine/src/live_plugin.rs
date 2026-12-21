@@ -1236,6 +1236,9 @@ impl LivePluginEffect {
         }
         let droppable = matches!(event.kind, 3 | 4 | 6 | 7) && self.track_controller_state(&event);
         let mut index = usize::from(self.pending_midi_count);
+        if index >= LIVE_MIDI_CAPACITY && self.coalesce_master_reset_rests() {
+            index = usize::from(self.pending_midi_count);
+        }
         if index >= LIVE_MIDI_CAPACITY {
             // Reclaim only superseded graph-reset rests and verified clean
             // rest messages (in-place, bounded, no allocation).
@@ -1277,6 +1280,81 @@ impl LivePluginEffect {
         // `index < LIVE_MIDI_CAPACITY <= u8::MAX`, so the count neither
         // wraps nor overflows in debug builds when the packet is saturated.
         self.pending_midi_count = index as u8 + 1;
+    }
+
+    /// Reset All Controllers (CC121) returns pitch bend, modulation,
+    /// channel pressure and sustain of master channel 0 to the same rest
+    /// values as the four explicit graph-reset messages. Under capacity
+    /// pressure on a reused worker, fold that exact set into one CC121;
+    /// other channels and partial sets stay untouched so unrelated controller
+    /// state cannot be cleared implicitly.
+    fn coalesce_master_reset_rests(&mut self) -> bool {
+        let len = usize::from(self.pending_midi_count);
+        let missing = usize::MAX;
+        let mut slots = [missing; 4];
+        for index in 0..len {
+            if !self.pending_midi_reset[index] {
+                continue;
+            }
+            let event = self.pending_midi[index];
+            if event.offset != 0 || event.channel != 0 {
+                continue;
+            }
+            let slot = match (event.kind, event.note, event.velocity) {
+                (4, 0, 64) => 0, // pitch bend centre
+                (6, 1, 0) => 1,  // modulation wheel
+                (7, 0, 0) => 2,  // channel pressure
+                (3, 64, 0) => 3, // sustain off
+                _ => continue,
+            };
+            if slots[slot] == missing {
+                slots[slot] = index;
+            }
+        }
+        if slots.contains(&missing) {
+            return false;
+        }
+        let mut first = slots[0];
+        for &slot in &slots[1..] {
+            first = first.min(slot);
+        }
+        let reset = LiveMidiEvent {
+            offset: 0,
+            note: 121,
+            velocity: 0,
+            channel: 0,
+            kind: 6,
+        };
+        let mut write = 0;
+        let mut replaced = false;
+        for read in 0..len {
+            if !replaced && read == first {
+                self.pending_midi[write] = reset;
+                self.pending_midi_reset[write] = false;
+                self.pending_midi_superseded[write] = false;
+                self.pending_midi_droppable[write] = false;
+                write += 1;
+                replaced = true;
+                continue;
+            }
+            if slots.contains(&read) {
+                continue;
+            }
+            if write != read {
+                self.pending_midi[write] = self.pending_midi[read];
+                self.pending_midi_reset[write] = self.pending_midi_reset[read];
+                self.pending_midi_superseded[write] = self.pending_midi_superseded[read];
+                self.pending_midi_droppable[write] = self.pending_midi_droppable[read];
+            }
+            write += 1;
+        }
+        for slot in write..len {
+            self.pending_midi_reset[slot] = false;
+            self.pending_midi_superseded[slot] = false;
+            self.pending_midi_droppable[slot] = false;
+        }
+        self.pending_midi_count = write as u8;
+        true
     }
 
     /// Track whether a controller event changes known non-default state.

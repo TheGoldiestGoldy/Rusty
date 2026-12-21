@@ -188,6 +188,38 @@ impl Builder {
         lane.set_point(tick, value, true);
     }
 
+    fn reset_held_expression(&mut self, tick: i64) {
+        for notes in self.held.values_mut() {
+            for held in notes {
+                let Some(expression) = &mut held.expression else {
+                    continue;
+                };
+                let local = tick.saturating_sub(held.start);
+                let reset = |points: &mut Vec<crate::model::NoteExpressionPoint>, neutral| {
+                    if !points.is_empty() {
+                        push_discrete_note_point(points, local, neutral);
+                    }
+                };
+                reset(&mut expression.pitch, 8192);
+                reset(&mut expression.pressure, 0);
+                reset(&mut expression.timbre, 64);
+            }
+        }
+    }
+
+    fn reset_lane(&mut self, target: ControllerTarget, raw: u16, tick: i64) {
+        let Some(lane) = self.lanes.get_mut(&target) else {
+            return;
+        };
+        if lane
+            .points
+            .last()
+            .is_some_and(|point| target.to_raw(point.value) != raw)
+        {
+            lane.set_point(tick, target.from_raw(raw), true);
+        }
+    }
+
     fn finish(mut self, end: i64) -> Option<Finished> {
         let keys: Vec<u8> = self.held.keys().copied().collect();
         for key in keys {
@@ -332,6 +364,28 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                                 101 => b.rpn.0 = value,
                                 100 => b.rpn.1 = value,
                                 6 if b.rpn == (0, 0) => b.bend_range = Some(value.clamp(1, 48)),
+                                121 => {
+                                    // Reset All Controllers: held curves and
+                                    // future snapshots return to neutral while
+                                    // configured bend sensitivity survives.
+                                    b.reset_held_expression(tick);
+                                    b.channel_bend = 8192;
+                                    b.channel_pressure = 0;
+                                    b.channel_timbre = 64;
+                                    b.rpn = (127, 127);
+                                    for (target, raw) in [
+                                        (ControllerTarget::PitchBend, 8192),
+                                        (ControllerTarget::ChannelPressure, 0),
+                                        (ControllerTarget::Cc(1), 0),
+                                        (ControllerTarget::Cc(11), 127),
+                                        (ControllerTarget::Cc(64), 0),
+                                    ] {
+                                        b.reset_lane(target, raw, tick);
+                                    }
+                                    if b.channel > 0 {
+                                        b.reset_lane(ControllerTarget::Cc(74), 64, tick);
+                                    }
+                                }
                                 _ if is_setup_controller(cc) => {}
                                 74 if b.channel > 0 => {
                                     b.channel_timbre = value;
@@ -537,6 +591,24 @@ pub fn export_midi(
             let clip_channel = clip
                 .midi_channel
                 .map(|midi_channel| u4::new(midi_channel.min(15)));
+            // Unowned lane controllers precede note-owned expression on a
+            // shared tick so Arrangement, Session and SMF export converge on
+            // the same effective controller state.
+            for event in clip_controller_events(&clip.controllers, len, true) {
+                let message = match event.target {
+                    ControllerTarget::Cc(cc) => MidiMessage::Controller {
+                        controller: u7c(u16::from(cc)),
+                        value: u7c(event.raw),
+                    },
+                    ControllerTarget::PitchBend => MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(event.raw.min(16_383))),
+                    },
+                    ControllerTarget::ChannelPressure => MidiMessage::ChannelAftertouch {
+                        vel: u7c(event.raw),
+                    },
+                };
+                timed.push((start + event.tick, clip_channel.unwrap_or(channel), message));
+            }
             for note in clip.notes.iter().filter(|n| !n.muted) {
                 let on = note.start.ticks();
                 if on < 0 || on >= len {
@@ -583,21 +655,6 @@ pub fn export_midi(
                         timed.push((start + on + offset, note_channel, message));
                     }
                 }
-            }
-            for event in clip_controller_events(&clip.controllers, len, true) {
-                let message = match event.target {
-                    ControllerTarget::Cc(cc) => MidiMessage::Controller {
-                        controller: u7c(u16::from(cc)),
-                        value: u7c(event.raw),
-                    },
-                    ControllerTarget::PitchBend => MidiMessage::PitchBend {
-                        bend: PitchBend(u14::new(event.raw.min(16_383))),
-                    },
-                    ControllerTarget::ChannelPressure => MidiMessage::ChannelAftertouch {
-                        vel: u7c(event.raw),
-                    },
-                };
-                timed.push((start + event.tick, clip_channel.unwrap_or(channel), message));
             }
         }
         timed.sort_by_key(|(tick, _, message)| (*tick, order(message)));
@@ -1857,6 +1914,307 @@ mod tests {
             ),
             1,
             "second note's owned poly pressure must not be duplicated"
+        );
+    }
+
+    fn smf_with_events(events: Vec<(u32, u4, MidiMessage)>) -> Vec<u8> {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let mut track: Vec<TrackEvent> = events
+            .into_iter()
+            .map(|(delta, channel, message)| TrackEvent {
+                delta: u28::new(delta),
+                kind: TrackEventKind::Midi { channel, message },
+            })
+            .collect();
+        track.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        smf.tracks.push(track);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn import_cc121_resets_held_and_subsequent_member_expression() {
+        use crate::model::NoteExpressionKind;
+        let channel = u4::new(2);
+        let bytes = smf_with_events(vec![
+            (
+                0,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(101),
+                    value: u7::new(0),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(100),
+                    value: u7::new(0),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(6),
+                    value: u7::new(12),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(101),
+                    value: u7::new(127),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(100),
+                    value: u7::new(127),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            (
+                60,
+                channel,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(12_288)),
+                },
+            ),
+            (
+                30,
+                channel,
+                MidiMessage::Aftertouch {
+                    key: u7::new(60),
+                    vel: u7::new(90),
+                },
+            ),
+            (
+                30,
+                channel,
+                MidiMessage::Controller {
+                    controller: u7::new(121),
+                    value: u7::new(0),
+                },
+            ),
+            (
+                120,
+                channel,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            (
+                60,
+                channel,
+                MidiMessage::NoteOn {
+                    key: u7::new(64),
+                    vel: u7::new(100),
+                },
+            ),
+            (
+                120,
+                channel,
+                MidiMessage::NoteOff {
+                    key: u7::new(64),
+                    vel: u7::new(0),
+                },
+            ),
+        ]);
+        let imported = import_midi(&bytes).unwrap();
+        let track = imported
+            .tracks
+            .iter()
+            .find(|track| track.channel == 2)
+            .unwrap();
+        assert_eq!(
+            track.pitch_bend_range,
+            Some(12),
+            "CC121 keeps configured bend sensitivity"
+        );
+        let held_note = track
+            .clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 60)
+            .unwrap();
+        let next = track
+            .clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .unwrap();
+        let held = held_note
+            .expression
+            .as_ref()
+            .expect("held gesture expression");
+        let pitch_values: Vec<u16> = held.pitch.iter().map(|point| point.value).collect();
+        let pressure_values: Vec<u16> = held.pressure.iter().map(|point| point.value).collect();
+        assert!(
+            pitch_values.contains(&12_288),
+            "bend before reset survives: {pitch_values:?}"
+        );
+        assert_eq!(
+            pitch_values.last().copied(),
+            Some(8192),
+            "CC121 resets held bend"
+        );
+        assert!(
+            pressure_values.contains(&90),
+            "pressure before reset survives: {pressure_values:?}"
+        );
+        assert_eq!(
+            pressure_values.last().copied(),
+            Some(0),
+            "CC121 resets held pressure"
+        );
+        for (_, kind) in held
+            .events(held_note.duration.ticks())
+            .into_iter()
+            .filter(|(tick, _)| *tick >= 120)
+        {
+            match kind {
+                NoteExpressionKind::Pitch(value) => {
+                    assert_eq!(value, 8192, "neutral pitch after CC121")
+                }
+                NoteExpressionKind::Pressure(value) => {
+                    assert_eq!(value, 0, "neutral pressure after CC121")
+                }
+                NoteExpressionKind::Timbre(value) => {
+                    assert_eq!(value, 64, "neutral timbre after CC121")
+                }
+            }
+        }
+        let next = next
+            .expression
+            .as_ref()
+            .expect("subsequent note keeps neutral snapshots");
+        assert_eq!(
+            next.pitch.first().map(|point| (point.tick, point.value)),
+            Some((0, 8192)),
+            "note after CC121 must not inherit the pre-reset bend"
+        );
+        assert!(
+            next.pressure
+                .first()
+                .is_none_or(|point| point.tick == 0 && point.value == 0),
+            "note after CC121 must not inherit the pre-reset pressure"
+        );
+        assert!(!next.pitch.iter().any(|point| point.value == 12_288));
+        assert!(!next.pressure.iter().any(|point| point.value == 90));
+    }
+
+    #[test]
+    fn export_orders_same_tick_imported_lane_before_note_expression() {
+        let channel = u4::new(2);
+        let bytes = smf_with_events(vec![
+            (
+                0,
+                channel,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(8192)),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            (
+                0,
+                channel,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(12_288)),
+                },
+            ),
+            (
+                100,
+                channel,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+        ]);
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        let lane = track
+            .clip
+            .controller(ControllerTarget::PitchBend)
+            .expect("unowned lane");
+        assert_eq!(
+            lane.points
+                .iter()
+                .map(|point| ControllerTarget::PitchBend.to_raw(point.value))
+                .collect::<Vec<_>>(),
+            vec![8192],
+            "pre-note bend stays on the lane"
+        );
+        let note = &track.clip.notes[0];
+        assert!(
+            note.expression
+                .as_ref()
+                .unwrap()
+                .pitch
+                .iter()
+                .any(|point| point.value == 12_288)
+        );
+        let exported = export_midi(
+            120.0,
+            (4, 4),
+            &[ExportMidiTrack {
+                name: "Same tick",
+                channel: 2,
+                pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+                clips: vec![(0, track.length_ticks.max(1), &track.clip)],
+            }],
+        )
+        .unwrap();
+        let smf = Smf::parse(&exported).unwrap();
+        let mut tick = 0_i64;
+        let mut bends_at_zero = Vec::new();
+        for event in &smf.tracks[1] {
+            tick += i64::from(event.delta.as_int());
+            if let TrackEventKind::Midi { channel, message } = event.kind
+                && channel.as_int() == 2
+                && tick == 0
+                && let MidiMessage::PitchBend { bend } = message
+            {
+                bends_at_zero.push(bend.0.as_int());
+            }
+        }
+        assert_eq!(
+            bends_at_zero.last().copied(),
+            Some(12_288),
+            "held-note expression must override the earlier lane value at the same tick: {bends_at_zero:?}"
+        );
+        let first = bends_at_zero.iter().position(|value| *value == 8192);
+        let last = bends_at_zero.iter().rposition(|value| *value == 12_288);
+        assert!(
+            first.is_some_and(|first| last.is_some_and(|last| first < last)),
+            "lane bend must be exported before note expression: {bends_at_zero:?}"
         );
     }
 

@@ -81,6 +81,20 @@ impl MidiTake {
             return;
         }
         let index = usize::from(channel);
+        if let Some(owner) = self.mpe_port[index].clone()
+            && owner.as_ref() != port.as_ref()
+        {
+            // Preserve the outgoing owner's latest live snapshot before the
+            // shared arrays are repurposed for another port.
+            self.port_states.insert(
+                (channel, owner),
+                (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+            );
+        }
         let key = (channel, Arc::clone(port));
         let state = if let Some(state) = self.port_states.get(&key).copied() {
             state
@@ -107,6 +121,24 @@ impl MidiTake {
         self.mpe_timbre[index] = state.2;
     }
 
+    fn seed_initial_mpe_states(&mut self) {
+        if !self.mpe_enabled {
+            return;
+        }
+        for index in 0..16usize {
+            if let Some(port) = self.mpe_port[index].clone() {
+                self.port_states.insert(
+                    (index as u8, port),
+                    (
+                        self.mpe_pitch[index],
+                        self.mpe_pressure[index],
+                        self.mpe_timbre[index],
+                    ),
+                );
+            }
+        }
+    }
+
     fn store_port_snapshot(&mut self, channel: u8, port: &Arc<str>) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
             return;
@@ -127,6 +159,9 @@ impl MidiTake {
         tick: i64,
         neutral: u16,
     ) {
+        if points.is_empty() {
+            return;
+        }
         if tick > 0
             && let Some(before) = points
                 .iter()
@@ -159,7 +194,7 @@ impl MidiTake {
         frame: u64,
         port: Option<&Arc<str>>,
     ) {
-        if !(1..16).contains(&channel) {
+        if channel >= 16 {
             return;
         }
         let index = usize::from(channel);
@@ -234,26 +269,25 @@ impl MidiTake {
             .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
     }
 
-    fn allocate_channel(&mut self, channel: u8, port: &Option<Arc<str>>) -> u8 {
+    fn allocate_channel(&mut self, channel: u8, port: &Option<Arc<str>>) -> Option<u8> {
         if !(1..16).contains(&channel) {
-            return channel;
+            return Some(channel);
         }
         let group = (channel, port.clone());
         if let Some(&effective) = self.group_channels.get(&group) {
-            return effective;
+            return Some(effective);
         }
         let used: Vec<u8> = self.group_channels.values().copied().collect();
         let effective = if !used.contains(&channel) {
             channel
         } else {
-            (1..16)
-                .find(|candidate| !used.contains(candidate))
-                .unwrap_or(channel)
+            (1..16).find(|candidate| !used.contains(candidate))?
         };
         self.group_channels.insert(group, effective);
-        effective
+        Some(effective)
     }
 
+    #[cfg(test)]
     fn note_on_with_port(
         &mut self,
         channel: u8,
@@ -261,12 +295,36 @@ impl MidiTake {
         velocity: u8,
         frame: u64,
         port: Option<Arc<str>>,
-    ) {
-        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
+    ) -> bool {
+        self.note_on_with_port_channel(channel, pitch, velocity, frame, port, None)
+    }
+
+    fn note_on_with_port_channel(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+        routed_channel: Option<u8>,
+    ) -> bool {
+        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return true; }
         let key: NoteKey = (channel, pitch, port.clone());
         self.note_off_key(&key, frame);
         let effective = if self.mpe_enabled && (1..16).contains(&channel) {
-            self.allocate_channel(channel, &port)
+            match routed_channel {
+                Some(effective) if (1..16).contains(&effective) => {
+                    if let Some(port) = &port {
+                        self.group_channels.insert((channel, Some(Arc::clone(port))), effective);
+                    }
+                    effective
+                }
+                Some(_) => return false,
+                None => match self.allocate_channel(channel, &port) {
+                    Some(effective) => effective,
+                    None => return false,
+                },
+            }
         } else {
             channel
         };
@@ -281,6 +339,7 @@ impl MidiTake {
                 timbre: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_timbre[index]) }],
             });
         }
+        true
     }
 
     #[cfg(test)]
@@ -445,9 +504,28 @@ impl MidiTake {
         self.note_off_key(&key, frame);
     }
 
-    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
+    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) -> bool {
+        self.note_on_from_port_with_channel(channel, pitch, velocity, frame, port, None)
+    }
+
+    fn note_on_from_port_with_channel(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Arc<str>,
+        routed_channel: Option<u8>,
+    ) -> bool {
         self.prepare_expression_port(channel, &port);
-        self.note_on_with_port(channel, pitch, velocity, frame, Some(port));
+        self.note_on_with_port_channel(
+            channel,
+            pitch,
+            velocity,
+            frame,
+            Some(port),
+            routed_channel,
+        )
     }
 
     fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
@@ -558,6 +636,7 @@ impl Studio {
         take.mpe_pressure = pressure;
         take.mpe_timbre = timbre;
         take.mpe_port.fill(port);
+        take.seed_initial_mpe_states();
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;

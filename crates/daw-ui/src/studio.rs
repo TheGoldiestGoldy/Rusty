@@ -2611,8 +2611,10 @@ impl Studio {
                         spec.session = session_lane;
                         spec.pan = track.pan;
                         spec.session_fader_audible = self.project.track_audible(track);
+                        let legacy_syn1_cc74 = !self.midi_mpe_recording;
                         let mut sources = InstrumentSources {
                             sample_rate: self.sample_rate,
+                            legacy_syn1_cc74,
                             soundfonts: &self.soundfonts,
                             instrument_tones: &self.instrument_tones,
                             lnf1_handles: if enable_live {
@@ -2914,6 +2916,15 @@ impl Studio {
                                 }
                                 source => source,
                             };
+                        }
+                        if !uses_live_instrument
+                            && legacy_syn1_cc74
+                            && track
+                                .instrument
+                                .as_ref()
+                                .is_some_and(|device| device.bank == daw_core::SYN1_BANK)
+                        {
+                            spec.set_legacy_syn1_cc74(true);
                         }
                         if let Some(rack) = track
                             .instrument

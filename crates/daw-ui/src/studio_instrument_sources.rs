@@ -55,6 +55,7 @@ impl Studio {
 
 struct InstrumentSources<'a> {
     sample_rate: u32,
+    legacy_syn1_cc74: bool,
     soundfonts: &'a HashMap<String, SoundFontBank>,
     instrument_tones: &'a HashMap<u64, SoundFontTone>,
     lnf1_handles: &'a mut HashMap<InstrumentKey, Lnf1ParamHandle>,
@@ -78,6 +79,11 @@ impl InstrumentSources<'_> {
         enable_live: bool,
     ) -> Result<NodeSpec, String> {
         let mut node = NodeSpec::midi(id);
+        if self.legacy_syn1_cc74
+            && matches!(instrument, RackInstrument::Native(device) if device.bank == daw_core::SYN1_BANK)
+        {
+            node.set_legacy_syn1_cc74(true);
+        }
         match instrument {
             RackInstrument::Sine => {}
             RackInstrument::Native(device) => {

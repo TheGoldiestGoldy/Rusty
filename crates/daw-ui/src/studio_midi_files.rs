@@ -405,6 +405,211 @@ mod midi_file_ui_tests {
     }
 
     #[test]
+    fn imported_and_recorded_cc121_member_trajectories_agree() {
+        use daw_core::model::NoteExpressionKind;
+        let mut track = Vec::new();
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            test_delta(&mut track, 0);
+            track.extend_from_slice(&[0xB2, controller, value]);
+        }
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        test_delta(&mut track, 60);
+        track.extend_from_slice(&[0xE2, 0x00, 0x60]); // bend 12288
+        test_delta(&mut track, 30);
+        track.extend_from_slice(&[0xA2, 60, 90]); // poly pressure 90
+        test_delta(&mut track, 30);
+        track.extend_from_slice(&[0xB2, 121, 0]); // Reset All Controllers
+        test_delta(&mut track, 120);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        test_delta(&mut track, 60);
+        track.extend_from_slice(&[0x92, 64, 100]);
+        test_delta(&mut track, 120);
+        track.extend_from_slice(&[0x82, 64, 0]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let path = std::env::temp_dir().join(format!("rusty-cc121-import-{}.mid", std::process::id()));
+        fs::write(&path, test_smf(track)).unwrap();
+        let mut imported_studio = Studio::with_sample_rate(48_000);
+        imported_studio.project = Project::new("CC121 import", Tempo::default());
+        imported_studio.view = View::Arrangement;
+        imported_studio.import_midi_file(&path, None);
+        assert!(imported_studio.error.is_none(), "{:?}", imported_studio.error);
+        let _ = fs::remove_file(path);
+        let imported_track = &imported_studio.project.tracks[0];
+        assert_eq!(imported_track.pitch_bend_range, 12);
+        let imported_clip = match &imported_track.clips[0].kind {
+            ClipKind::Midi(midi) => midi,
+            _ => panic!("imported MIDI clip"),
+        };
+
+        let mut recorded_studio = Studio::with_sample_rate(48_000);
+        recorded_studio.project = Project::new("CC121 recorded", Tempo::default());
+        recorded_studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        recorded_studio.selected_track = Some(1);
+        recorded_studio.midi_mpe_recording = true;
+        recorded_studio.next_id = 10;
+        let mut take = MidiTake::new(1, 0, 48_000, recorded_studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        recorded_studio.midi_take = Some(take);
+        let node = Studio::track_midi_node(1).unwrap();
+        let routed = |event| RoutedMidi {
+            port: Arc::from("Port A"),
+            event,
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        };
+        for (tick, event) in [
+            (0, MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 100 }),
+            (60, MidiInputEvent::PitchBend { channel: 2, value: 12_288 }),
+            (90, MidiInputEvent::PolyPressure { channel: 2, note: 60, value: 90 }),
+            (120, MidiInputEvent::ControlChange { channel: 2, controller: 121, value: 0 }),
+            (240, MidiInputEvent::NoteOff { channel: 2, note: 60 }),
+            (300, MidiInputEvent::NoteOn { channel: 2, note: 64, velocity: 100 }),
+            (420, MidiInputEvent::NoteOff { channel: 2, note: 64 }),
+        ] {
+            recorded_studio.playhead_frame = recorded_studio.tick_to_frame(tick);
+            recorded_studio.apply_routed_midi(routed(event));
+        }
+        let (_, recorded_clip, _) = recorded_studio.midi_take.take().unwrap().finish(recorded_studio.tick_to_frame(420));
+        let value_at = |expression: &daw_core::model::NoteExpression,
+                        duration: i64,
+                        wanted: i64,
+                        pick: fn(&NoteExpressionKind) -> Option<u16>|
+         -> Option<u16> {
+            let mut value = None;
+            for (tick, kind) in expression.events(duration) {
+                if tick > wanted {
+                    break;
+                }
+                if let Some(picked) = pick(&kind) {
+                    value = Some(picked);
+                }
+            }
+            value
+        };
+        let pitch_pick = |kind: &NoteExpressionKind| match kind {
+            NoteExpressionKind::Pitch(value) => Some(*value),
+            _ => None,
+        };
+        let pressure_pick = |kind: &NoteExpressionKind| match kind {
+            NoteExpressionKind::Pressure(value) => Some(u16::from(*value)),
+            _ => None,
+        };
+        let timbre_pick = |kind: &NoteExpressionKind| match kind {
+            NoteExpressionKind::Timbre(value) => Some(u16::from(*value)),
+            _ => None,
+        };
+        let imported_first = imported_clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let recorded_first = recorded_clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let imported_expr = imported_first.expression.as_ref().unwrap();
+        let recorded_expr = recorded_first.expression.as_ref().unwrap();
+        for tick in [0, 60, 119, 120, 121, 239] {
+            assert_eq!(
+                value_at(imported_expr, imported_first.duration.ticks(), tick, pitch_pick),
+                value_at(recorded_expr, recorded_first.duration.ticks(), tick, pitch_pick),
+                "pitch trajectory differs at tick {tick}"
+            );
+        }
+        for tick in [0, 90, 119, 120, 121, 239] {
+            assert_eq!(
+                value_at(imported_expr, imported_first.duration.ticks(), tick, pressure_pick),
+                value_at(recorded_expr, recorded_first.duration.ticks(), tick, pressure_pick),
+                "pressure trajectory differs at tick {tick}"
+            );
+        }
+        for tick in [0, 120, 121, 239] {
+            assert_eq!(
+                value_at(imported_expr, imported_first.duration.ticks(), tick, timbre_pick),
+                value_at(recorded_expr, recorded_first.duration.ticks(), tick, timbre_pick),
+                "timbre trajectory differs at tick {tick}"
+            );
+        }
+        assert_eq!(
+            value_at(imported_expr, imported_first.duration.ticks(), 119, pitch_pick),
+            Some(12_288)
+        );
+        assert_eq!(
+            value_at(recorded_expr, recorded_first.duration.ticks(), 119, pitch_pick),
+            Some(12_288)
+        );
+        assert_eq!(
+            value_at(imported_expr, imported_first.duration.ticks(), 120, pitch_pick),
+            Some(8192)
+        );
+        assert_eq!(
+            value_at(recorded_expr, recorded_first.duration.ticks(), 120, pitch_pick),
+            Some(8192)
+        );
+        let imported_next = imported_clip.notes.iter().find(|note| note.pitch == 64).unwrap();
+        let recorded_next = recorded_clip.notes.iter().find(|note| note.pitch == 64).unwrap();
+        let imported_next_expr = imported_next.expression.as_ref().unwrap();
+        let recorded_next_expr = recorded_next.expression.as_ref().unwrap();
+        assert_eq!(
+            value_at(imported_next_expr, imported_next.duration.ticks(), 0, pitch_pick),
+            Some(8192),
+            "imported note after CC121 starts at neutral pitch"
+        );
+        assert_eq!(
+            value_at(recorded_next_expr, recorded_next.duration.ticks(), 0, pitch_pick),
+            Some(8192),
+            "recorded note after CC121 starts at neutral pitch"
+        );
+        assert_eq!(
+            value_at(imported_next_expr, imported_next.duration.ticks(), 0, pressure_pick),
+            Some(0)
+        );
+        assert_eq!(
+            value_at(recorded_next_expr, recorded_next.duration.ticks(), 0, pressure_pick),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn imported_same_tick_lane_before_expression_plays_effective_bend_in_arrangement() {
+        let mut track = Vec::new();
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xE2, 0x00, 0x40]); // unowned bend 8192
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xE2, 0x00, 0x60]); // held-note bend 12288
+        test_delta(&mut track, 100);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        test_delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let path = std::env::temp_dir().join(format!("rusty-same-tick-import-{}.mid", std::process::id()));
+        fs::write(&path, test_smf(track)).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Same tick", Tempo::default());
+        studio.view = View::Arrangement;
+        studio.import_midi_file(&path, None);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let _ = fs::remove_file(path);
+        let frame = studio.tick_to_frame(0);
+        let bends: Vec<u16> = studio
+            .compiled_midi_events()
+            .into_iter()
+            .filter_map(|(at, command)| match command {
+                daw_engine::EngineCommand::LiveMidi {
+                    channel: 2,
+                    message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(value),
+                    ..
+                } if at == frame => Some(value),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bends.last().copied(), Some(12_288), "effective arrangement bend: {bends:?}");
+        let lane_index = bends.iter().position(|value| *value == 8192);
+        let expression_index = bends.iter().rposition(|value| *value == 12_288);
+        assert!(
+            lane_index.is_some_and(|first| expression_index.is_some_and(|last| first < last)),
+            "same-tick lane event must precede note expression: {bends:?}"
+        );
+    }
+
+    #[test]
     fn session_midi_import_never_replaces_an_occupied_slot() {
         let mut studio = Studio::with_sample_rate(48_000);
         let (bytes, _) = studio.midi_export_bytes(true).unwrap();
