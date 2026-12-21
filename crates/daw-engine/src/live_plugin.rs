@@ -1142,11 +1142,14 @@ impl LivePluginEffect {
                 .iter()
                 .rev()
             {
-                if prior.channel == event.channel
+                let same_controller = prior.channel == event.channel
                     && prior.kind == event.kind
-                    && prior.note == event.note
-                {
-                    if prior.offset == event.offset && prior.velocity == event.velocity {
+                    && (event.kind == 4 || prior.note == event.note);
+                if same_controller {
+                    if prior.offset == event.offset
+                        && prior.note == event.note
+                        && prior.velocity == event.velocity
+                    {
                         return;
                     }
                     break;
@@ -2130,6 +2133,23 @@ mod live_instrument_event_tests {
             }
         );
     }
+    #[test]
+    fn duplicate_controller_dedup_preserves_a_returning_pitch_bend() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        for value in [8192, 8192, 8193, 8192] {
+            effect.midi(1, LiveMidiMessage::PitchBend(value));
+        }
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        let bends: Vec<_> = block.midi[..usize::from(block.midi_count)]
+            .iter()
+            .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
+            .collect();
+        assert_eq!(bends, vec![8192, 8193, 8192]);
+    }
+
     #[test]
     fn full_mpe_setup_burst_and_note_survive_one_block() {
         let (mut effect, mut worker) = live_plugin_pair();

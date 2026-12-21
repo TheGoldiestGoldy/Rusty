@@ -3054,17 +3054,24 @@ impl NoteExpression {
         }
         let mut out = Vec::new();
         // A member-channel note expression owns its full note state: an
-        // omitted curve means neutral, not stale pitch/timbre/pressure from
-        // the previous note on that channel. Master channel 0 keeps legacy
-        // channel-wide controller behaviour.
+        // omitted curve or a curve that starts after note-on means neutral,
+        // not stale pitch/timbre/pressure from the previous note on that
+        // channel. Master channel 0 keeps legacy channel-wide controller
+        // behaviour.
         if length > 0 && matches!(self.channel, Some(channel) if (1..16).contains(&channel)) {
-            if self.pitch.is_empty() {
+            let starts_at_onset = |points: &[NoteExpressionPoint]| {
+                points
+                    .iter()
+                    .find(|point| point.tick >= 0)
+                    .is_some_and(|point| point.tick == 0)
+            };
+            if !starts_at_onset(&self.pitch) {
                 out.push((0, NoteExpressionKind::Pitch(8192)));
             }
-            if self.timbre.is_empty() {
+            if !starts_at_onset(&self.timbre) {
                 out.push((0, NoteExpressionKind::Timbre(64)));
             }
-            if self.pressure.is_empty() {
+            if !starts_at_onset(&self.pressure) {
                 out.push((0, NoteExpressionKind::Pressure(0)));
             }
         }
@@ -3272,6 +3279,59 @@ mod tests {
                 .all(|pair| pair[0].tick < pair[1].tick)
         );
         assert_eq!(tiny.pitch.last().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn member_expression_emits_neutral_missing_curves_and_push_bounds_points() {
+        use super::{
+            MAX_NOTE_EXPRESSION_POINTS, NoteExpression, NoteExpressionKind, NoteExpressionPoint,
+            push_note_expression_point,
+        };
+        let partial = NoteExpression {
+            channel: Some(3),
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 70 }],
+            ..Default::default()
+        };
+        let events = partial.events(960);
+        assert!(events.contains(&(0, NoteExpressionKind::Pitch(8192))));
+        assert!(events.contains(&(0, NoteExpressionKind::Timbre(64))));
+        assert!(events.contains(&(0, NoteExpressionKind::Pressure(70))));
+        let master = NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 70 }],
+            ..Default::default()
+        };
+        assert!(!master.events(960).iter().any(|event| matches!(
+            event.1,
+            NoteExpressionKind::Pitch(_) | NoteExpressionKind::Timbre(_)
+        )));
+        let delayed = NoteExpression {
+            channel: Some(4),
+            pitch: vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            ..Default::default()
+        };
+        let events = delayed.events(960);
+        assert!(events.contains(&(0, NoteExpressionKind::Pitch(8192))));
+        assert!(events.contains(&(120, NoteExpressionKind::Pitch(10_000))));
+        assert!(events.contains(&(0, NoteExpressionKind::Timbre(64))));
+        assert!(events.contains(&(0, NoteExpressionKind::Pressure(0))));
+        let mut points = Vec::new();
+        for tick in 0..=(MAX_NOTE_EXPRESSION_POINTS as i64 + 3) {
+            assert!(push_note_expression_point(
+                &mut points,
+                tick,
+                (tick % 2) as u16 * 16_383
+            ));
+        }
+        assert_eq!(points.len(), MAX_NOTE_EXPRESSION_POINTS);
+        assert!(points.windows(2).all(|pair| pair[0].tick < pair[1].tick));
+        assert_eq!(
+            points.last().unwrap().tick,
+            MAX_NOTE_EXPRESSION_POINTS as i64 + 3
+        );
     }
 
     #[test]
