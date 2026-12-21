@@ -4068,6 +4068,20 @@ impl Studio {
 
     /// UI-side playback upkeep each frame. Arrangement events play from the
     /// engine's sequencer, so only Session launches need the UI thread.
+    fn flush_pending_edits(&mut self, pointer_down: bool) {
+        if self.fx_rebuild_pending || self.schedule_refresh_pending {
+            self.observe_clock_adoption();
+        }
+        if self.fx_rebuild_pending && self.external_clock.pending.is_none() && !pointer_down {
+            self.fx_rebuild_pending = false;
+            self.restart_for_edit();
+        }
+        if self.schedule_refresh_pending && self.external_clock.pending.is_none() {
+            self.schedule_refresh_pending = false;
+            self.refresh_arrangement_schedule();
+        }
+    }
+
     fn playback_upkeep(&mut self) {
         self.flush_live_meter();
         self.automation_write_frame();
@@ -5486,20 +5500,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
-        if self.fx_rebuild_pending || self.schedule_refresh_pending {
-            self.observe_clock_adoption();
-        }
-        if self.fx_rebuild_pending
-            && self.external_clock.pending.is_none()
-            && !ctx.input(|i| i.pointer.any_down())
-        {
-            self.fx_rebuild_pending = false;
-            self.restart_for_edit();
-        }
-        if self.schedule_refresh_pending && self.external_clock.pending.is_none() {
-            self.schedule_refresh_pending = false;
-            self.refresh_arrangement_schedule();
-        }
+        self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
             && self.midi_take.is_none()

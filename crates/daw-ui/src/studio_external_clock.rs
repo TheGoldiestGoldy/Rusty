@@ -6,7 +6,14 @@ struct ExternalClock {
     applied: Option<daw_core::TempoMap>,
     evaluated_pulse: Option<u64>,
     last_queued: Option<Instant>,
-    pending: Option<(u32, daw_core::TempoMap)>,
+    pending: Option<PendingExternalClock>,
+}
+
+struct PendingExternalClock {
+    ticket: u32,
+    map: daw_core::TempoMap,
+    schedule: Option<ArrangementSchedule>,
+    frame: u64,
 }
 
 impl Studio {
@@ -69,18 +76,52 @@ impl Studio {
     }
 
     fn observe_clock_adoption(&mut self) {
-        let Some((ticket, _)) = &self.external_clock.pending else {
-            return;
-        };
         let Some(driver) = self.driver.as_ref() else {
             return;
         };
-        let telemetry = driver.telemetry();
-        if telemetry.external_clock_applied.load(Ordering::Acquire) == *ticket {
-            let (_, map) = self.external_clock.pending.take().unwrap();
-            self.adopt_followed_map(map);
-        } else if telemetry.external_clock_rejected.load(Ordering::Acquire) == *ticket {
+        let telemetry = Arc::clone(driver.telemetry());
+        let applied = telemetry.external_clock_applied.load(Ordering::Acquire);
+        let rejected = telemetry.external_clock_rejected.load(Ordering::Acquire);
+        let now = telemetry.project_frame.load(Ordering::Acquire);
+        if self.settle_external_clock(applied, rejected, now)
+            && let Some(driver) = self.driver.as_mut()
+        {
+            driver.controller().cancel_external_clock();
+        }
+    }
+
+    /// Reconcile a pending external clock update with renderer telemetry.
+    /// Returns true when the update can never be reached and must be
+    /// cancelled; the engine then rejects its ticket and the next call clears
+    /// it, releasing any deferred live edits or schedule refreshes.
+    fn settle_external_clock(&mut self, applied: u32, rejected: u32, now: u64) -> bool {
+        let Some(pending) = &self.external_clock.pending else {
+            return false;
+        };
+        if applied == pending.ticket {
+            let pending = self.external_clock.pending.take().unwrap();
+            self.adopt_followed_map(pending.map);
+            if let Some(schedule) = pending.schedule {
+                self.schedule = schedule;
+            }
+            return false;
+        }
+        if rejected == pending.ticket {
             self.external_clock.pending = None;
+            return false;
+        }
+        let loop_range = self.display_loop.or_else(|| self.playback_loop_frames());
+        pending.frame <= now
+            || loop_range.is_some_and(|(_, end)| pending.frame >= end)
+    }
+
+    fn external_update_reachable(&self, frame: u64, now: u64) -> bool {
+        if frame <= now {
+            return false;
+        }
+        match self.display_loop.or_else(|| self.playback_loop_frames()) {
+            Some((_, end)) => frame < end,
+            None => true,
         }
     }
 
@@ -155,6 +196,9 @@ impl Studio {
         let lead = snapshot.latency.saturating_mul(4).max(u64::from(rate) / 20);
         let boundary = timeline.next_grid(now.saturating_add(lead), PPQ / 24);
         let frame = timeline.frame_at_tick(boundary);
+        if !self.external_update_reachable(frame, now) {
+            return;
+        }
         let Ok(projected) =
             daw_engine::midi_clock::followed_map(map, MusicalTime::from_ticks(boundary), tempo)
         else {
@@ -167,15 +211,16 @@ impl Studio {
         // All schedule compilation is synchronous. Only the detached map is
         // edited; project history, dirty state and serializers are untouched.
         let mut projected = projected;
-        let seq = if self.playback_view == View::Arrangement {
+        let (seq, pending_schedule) = if self.playback_view == View::Arrangement {
             std::mem::swap(&mut self.project.tempo_map, &mut projected);
             let visible = std::mem::replace(&mut self.view, self.playback_view);
             let schedule = self.compiled_arrangement_schedule();
             self.view = visible;
             std::mem::swap(&mut self.project.tempo_map, &mut projected);
-            Some(self.arrangement_sequencer(&schedule))
+            let seq = Some(self.arrangement_sequencer(&schedule));
+            (seq, Some(schedule))
         } else {
-            None
+            (None, None)
         };
         let ticket = telemetry
             .external_clock_applied
@@ -206,7 +251,12 @@ impl Studio {
                 .schedule_session_scene(packet)
                 .is_ok()
         {
-            self.external_clock.pending = Some((ticket, projected));
+            self.external_clock.pending = Some(PendingExternalClock {
+                ticket,
+                map: projected,
+                schedule: pending_schedule,
+                frame,
+            });
             self.external_clock.last_queued = Some(Instant::now());
         }
     }
