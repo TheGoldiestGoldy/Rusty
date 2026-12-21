@@ -16,6 +16,7 @@ use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
 };
+use std::io::ErrorKind;
 use std::sync::{
     Condvar as PreviewCondvar, Mutex as PreviewMutex,
     atomic::{AtomicBool as PreviewAtomicBool, AtomicU64 as PreviewAtomicU64},
@@ -369,6 +370,460 @@ fn execute_preview_job_with(
     }
 }
 
+/// What a fallback lookup needs to resolve off the UI thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawFallbackTarget {
+    Instrument { pack: usize, index: usize },
+    Kit { pack: usize, index: usize },
+}
+
+/// Outcome of resolving a raw fallback source. Missing assets and mapping
+/// errors stay distinct so a broken mapping is never offered to the decoder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawFallbackResult {
+    Audio(PathBuf),
+    MissingSource(PathBuf),
+    Error(String),
+}
+
+struct RawFallbackJob {
+    library: Arc<ContentLibrary>,
+    target: RawFallbackTarget,
+    cancel: Arc<PreviewAtomicBool>,
+    result: mpsc::Sender<RawFallbackResult>,
+}
+
+#[derive(Default)]
+struct RawFallbackQueueState {
+    pending: Option<RawFallbackJob>,
+    current: Option<Arc<PreviewAtomicBool>>,
+    shutdown: bool,
+}
+
+/// Single-worker, latest-only queue for raw fallback mapping. Mirrors the
+/// audition queue: a newer click cancels the running and queued lookup.
+struct RawFallbackQueue {
+    state: PreviewMutex<RawFallbackQueueState>,
+    ready: PreviewCondvar,
+}
+
+impl RawFallbackQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: PreviewMutex::new(RawFallbackQueueState::default()),
+            ready: PreviewCondvar::new(),
+        })
+    }
+
+    fn submit(&self, job: RawFallbackJob) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+        state.pending = Some(job);
+        self.ready.notify_one();
+    }
+
+    fn cancel_current(&self) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+    }
+
+    fn shutdown(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.shutdown = true;
+        if let Some(pending) = state.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(current) = state.current.take() {
+            current.store(true, Ordering::Release);
+        }
+        self.ready.notify_all();
+    }
+
+    fn next_job(&self) -> Option<RawFallbackJob> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if state.shutdown {
+                return None;
+            }
+            if let Some(job) = state.pending.take() {
+                if job.cancel.load(Ordering::Acquire) {
+                    continue;
+                }
+                state.current = Some(Arc::clone(&job.cancel));
+                return Some(job);
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn finish_current(&self, cancel: &Arc<PreviewAtomicBool>) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .current
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+        {
+            state.current = None;
+        }
+    }
+}
+
+struct RawFallbackWorker {
+    queue: Arc<RawFallbackQueue>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RawFallbackWorker {
+    fn spawn() -> std::io::Result<Self> {
+        let queue = RawFallbackQueue::new();
+        let thread_queue = Arc::clone(&queue);
+        let handle = std::thread::Builder::new()
+            .name("rusty-preview-source".into())
+            .spawn(move || raw_fallback_worker_loop(&thread_queue))?;
+        Ok(Self {
+            queue,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for RawFallbackWorker {
+    fn drop(&mut self) {
+        self.queue.shutdown();
+        if let Some(handle) = self.handle.take() {
+            drop(handle);
+        }
+    }
+}
+
+fn raw_fallback_worker_loop(queue: &RawFallbackQueue) {
+    while let Some(job) = queue.next_job() {
+        if preview_cancelled(&job.cancel) {
+            queue.finish_current(&job.cancel);
+            continue;
+        }
+        let result = resolve_raw_fallback(&job.library, job.target, &job.cancel);
+        if let Some(result) = result
+            && !preview_cancelled(&job.cancel)
+        {
+            let _ = job.result.send(result);
+        }
+        queue.finish_current(&job.cancel);
+    }
+}
+
+/// Resolve one raw fallback off the UI thread. Returns None when cancelled.
+fn resolve_raw_fallback(
+    library: &ContentLibrary,
+    target: RawFallbackTarget,
+    cancel: &PreviewAtomicBool,
+) -> Option<RawFallbackResult> {
+    if preview_cancelled(cancel) {
+        return None;
+    }
+    let result = match target {
+        RawFallbackTarget::Instrument { pack, index } => {
+            let Some(installed) = library.packs.get(pack) else {
+                return Some(RawFallbackResult::Error(
+                    "the content pack is no longer installed".into(),
+                ));
+            };
+            let Some(inst) = installed.manifest.instruments.get(index) else {
+                return Some(RawFallbackResult::Error(
+                    "the instrument is no longer in the pack".into(),
+                ));
+            };
+            resolve_instrument_raw_fallback(installed, inst, cancel)
+        }
+        RawFallbackTarget::Kit { pack, index } => {
+            let Some(installed) = library.packs.get(pack) else {
+                return Some(RawFallbackResult::Error(
+                    "the content pack is no longer installed".into(),
+                ));
+            };
+            let Some(kit) = installed.manifest.kits.get(index) else {
+                return Some(RawFallbackResult::Error(
+                    "the kit is no longer in the pack".into(),
+                ));
+            };
+            resolve_kit_raw_fallback(installed, kit, cancel)
+        }
+    };
+    (!preview_cancelled(cancel)).then_some(result)
+}
+
+fn canonical_pack_root(pack: &InstalledPack) -> Result<PathBuf, RawFallbackResult> {
+    let root = pack.dir.canonicalize().map_err(|error| {
+        RawFallbackResult::Error(format!(
+            "pack folder is unavailable: {}: {error}",
+            pack.dir.display()
+        ))
+    })?;
+    if !root.is_dir() {
+        return Err(RawFallbackResult::Error(format!(
+            "pack folder is not a directory: {}",
+            pack.dir.display()
+        )));
+    }
+    Ok(root)
+}
+
+/// Resolve one accepted recorded instrument's raw mapping to one real zone
+/// sample nearest middle C. All paths are checked against the canonical pack
+/// boundary; includes must exist and stay inside the pack.
+fn resolve_instrument_raw_fallback(
+    pack: &InstalledPack,
+    inst: &daw_core::content::InstrumentDef,
+    cancel: &PreviewAtomicBool,
+) -> RawFallbackResult {
+    if preview_cancelled(cancel) {
+        return RawFallbackResult::Error("preview source lookup cancelled".into());
+    }
+    let pack_root = match canonical_pack_root(pack) {
+        Ok(root) => root,
+        Err(result) => return result,
+    };
+    let gate = instrument_preview_gate(&pack.manifest.id, &inst.sfz);
+    if let Err(reason) = gate {
+        return RawFallbackResult::Error(format!(
+            "instrument is not an accepted recorded patch: {reason}"
+        ));
+    }
+    let Some(sfz_path) = pack.file(&inst.sfz) else {
+        return RawFallbackResult::Error(format!(
+            "instrument mapping path is unsafe: {}",
+            inst.sfz
+        ));
+    };
+    let sfz_canonical = match sfz_path.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return RawFallbackResult::MissingSource(sfz_path);
+        }
+        Err(error) => {
+            return RawFallbackResult::Error(format!(
+                "cannot inspect instrument mapping {}: {error}",
+                sfz_path.display()
+            ));
+        }
+    };
+    if !sfz_canonical.starts_with(&pack_root) {
+        return RawFallbackResult::Error(format!(
+            "instrument mapping escapes the content pack: {}",
+            sfz_path.display()
+        ));
+    }
+    let text = match std::fs::read_to_string(&sfz_path) {
+        Ok(text) => text,
+        Err(error) => {
+            return RawFallbackResult::Error(format!(
+                "cannot read instrument mapping {}: {error}",
+                sfz_path.display()
+            ));
+        }
+    };
+    if preview_cancelled(cancel) {
+        return RawFallbackResult::Error("preview source lookup cancelled".into());
+    }
+    let Some(dir) = sfz_path.parent() else {
+        return RawFallbackResult::Error(format!(
+            "instrument mapping has no folder: {}",
+            sfz_path.display()
+        ));
+    };
+    let mut include_error: Option<String> = None;
+    let mut include = |name: &str| {
+        if preview_cancelled(cancel) {
+            include_error = Some("preview source lookup cancelled".into());
+            return None;
+        }
+        if !daw_core::content::is_contained(name) {
+            include_error = Some(format!("include path is unsafe: {name}"));
+            return None;
+        }
+        let candidate = dir.join(name);
+        let canonical = match candidate.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                include_error = Some(format!("missing include: {name}"));
+                return None;
+            }
+            Err(error) => {
+                include_error = Some(format!("cannot inspect include {name}: {error}"));
+                return None;
+            }
+        };
+        if !canonical.starts_with(&pack_root) {
+            include_error = Some(format!("include escapes the content pack: {name}"));
+            return None;
+        }
+        match std::fs::read_to_string(&canonical) {
+            Ok(body) => Some(body),
+            Err(error) => {
+                include_error = Some(format!("cannot read include {name}: {error}"));
+                None
+            }
+        }
+    };
+    let parsed = match daw_core::sfz::parse_sfz(&text, &mut include) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return RawFallbackResult::Error(format!(
+                "cannot parse instrument mapping {}: {error}",
+                sfz_path.display()
+            ));
+        }
+    };
+    if preview_cancelled(cancel) {
+        return RawFallbackResult::Error("preview source lookup cancelled".into());
+    }
+    if let Some(error) = include_error {
+        return RawFallbackResult::Error(format!(
+            "instrument mapping include is unavailable: {error}"
+        ));
+    }
+    let mut best_existing: Option<(u16, PathBuf)> = None;
+    let mut first_missing: Option<PathBuf> = None;
+    for region in parsed.regions {
+        if preview_cancelled(cancel) {
+            return RawFallbackResult::Error("preview source lookup cancelled".into());
+        }
+        if region.sample.is_empty() || !daw_core::content::is_contained(&region.sample) {
+            return RawFallbackResult::Error(format!(
+                "sample path is unsafe in {}",
+                sfz_path.display()
+            ));
+        }
+        let path = dir.join(&region.sample);
+        let distance = if region.lokey <= 60 && 60 <= region.hikey {
+            0
+        } else {
+            (60_i16 - i16::from(region.lokey))
+                .unsigned_abs()
+                .min((60_i16 - i16::from(region.hikey)).unsigned_abs())
+        };
+        match path.canonicalize() {
+            Ok(canonical) => {
+                if !canonical.starts_with(&pack_root) {
+                    return RawFallbackResult::Error(format!(
+                        "sample path escapes the content pack: {}",
+                        path.display()
+                    ));
+                }
+                if canonical.is_file() {
+                    if best_existing
+                        .as_ref()
+                        .is_none_or(|(best, _)| distance < *best)
+                    {
+                        best_existing = Some((distance, path));
+                    }
+                } else if first_missing.is_none() {
+                    first_missing = Some(path);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if first_missing.is_none() {
+                    first_missing = Some(path);
+                }
+            }
+            Err(error) => {
+                return RawFallbackResult::Error(format!(
+                    "cannot inspect sample {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    if let Some((_, path)) = best_existing {
+        RawFallbackResult::Audio(path)
+    } else if let Some(path) = first_missing {
+        RawFallbackResult::MissingSource(path)
+    } else {
+        RawFallbackResult::Error(format!(
+            "instrument mapping {} has no playable sample regions",
+            sfz_path.display()
+        ))
+    }
+}
+
+/// Resolve one kit pad raw fallback against the canonical pack boundary.
+fn resolve_kit_raw_fallback(
+    pack: &InstalledPack,
+    kit: &daw_core::content::KitDef,
+    cancel: &PreviewAtomicBool,
+) -> RawFallbackResult {
+    if preview_cancelled(cancel) {
+        return RawFallbackResult::Error("preview source lookup cancelled".into());
+    }
+    let pack_root = match canonical_pack_root(pack) {
+        Ok(root) => root,
+        Err(result) => return result,
+    };
+    if kit.pads.is_empty() {
+        return RawFallbackResult::Error(format!("drum kit {} has no pads", kit.name));
+    }
+    let mut first_missing: Option<PathBuf> = None;
+    for pad in &kit.pads {
+        if preview_cancelled(cancel) {
+            return RawFallbackResult::Error("preview source lookup cancelled".into());
+        }
+        let Some(path) = pack.file(&pad.path) else {
+            return RawFallbackResult::Error(format!(
+                "kit pad path is unsafe: {}",
+                pad.path
+            ));
+        };
+        match path.canonicalize() {
+            Ok(canonical) => {
+                if !canonical.starts_with(&pack_root) {
+                    return RawFallbackResult::Error(format!(
+                        "kit pad escapes the content pack: {}",
+                        path.display()
+                    ));
+                }
+                if canonical.is_file() {
+                    return RawFallbackResult::Audio(path);
+                }
+                if first_missing.is_none() {
+                    first_missing = Some(path);
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                if first_missing.is_none() {
+                    first_missing = Some(path);
+                }
+            }
+            Err(error) => {
+                return RawFallbackResult::Error(format!(
+                    "cannot inspect kit pad {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    first_missing
+        .map(RawFallbackResult::MissingSource)
+        .unwrap_or_else(|| RawFallbackResult::Error(format!("drum kit {} has no pad samples", kit.name)))
+}
+
+struct RawFallbackPending {
+    id: String,
+    name: String,
+    hint: PreviewSoundHint,
+    receiver: mpsc::Receiver<RawFallbackResult>,
+    cancel: Arc<PreviewAtomicBool>,
+}
+
 /// Fill one output callback from the audition buffer. Pure apart from the
 /// caller's position, so the end-of-buffer and loop rules are testable
 /// without an audio device. Returns whether the voice is still playing.
@@ -428,6 +883,10 @@ struct SamplePreviewer {
     worker: Option<PreviewWorker>,
     /// Cancellation token of the newest loading request.
     current_cancel: Option<Arc<PreviewAtomicBool>>,
+    /// Pending raw fallback mapping request, resolved off the UI thread.
+    raw_fallback: Option<RawFallbackPending>,
+    /// One persistent worker for raw fallback mapping.
+    raw_worker: Option<RawFallbackWorker>,
     /// Bumped by `clear()`, which project installation also calls. Pending
     /// pad-load requests remember this generation so a stale decode cannot
     /// land in a replacement project with reused track or pad IDs.
@@ -452,6 +911,8 @@ impl Default for SamplePreviewer {
             tempo_match: None,
             worker: None,
             current_cancel: None,
+            raw_fallback: None,
+            raw_worker: None,
             clear_generation: 0,
         }
     }
@@ -463,13 +924,20 @@ impl Drop for SamplePreviewer {
         if let Some(token) = self.current_cancel.take() {
             token.store(true, Ordering::Release);
         }
+        if let Some(pending) = self.raw_fallback.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
         if let Some(worker) = &self.worker {
             worker.queue.shutdown();
         }
-        // Dropping the worker cancels queued work and detaches its one thread
+        if let Some(worker) = &self.raw_worker {
+            worker.queue.shutdown();
+        }
+        // Dropping the workers cancels queued work and detaches their threads
         // without joining: closing Rusty must not wait on a blocking file
-        // open/read in the audition thread.
+        // open/read in the audition or source threads.
         self.worker = None;
+        self.raw_worker = None;
     }
 }
 
@@ -576,7 +1044,79 @@ impl SamplePreviewer {
         if let Some(worker) = &self.worker {
             worker.queue.cancel_current();
         }
+        if let Some(pending) = self.raw_fallback.take() {
+            pending.cancel.store(true, Ordering::Release);
+        }
+        if let Some(worker) = &self.raw_worker {
+            worker.queue.cancel_current();
+        }
         self.shared.stop();
+    }
+
+    /// Stop the previous audition and resolve a raw fallback mapping on the
+    /// dedicated source worker. A newer request cancels the old one.
+    fn start_raw_fallback(
+        &mut self,
+        library: Arc<ContentLibrary>,
+        target: RawFallbackTarget,
+        id: String,
+        name: String,
+        hint: PreviewSoundHint,
+    ) {
+        self.forget_item();
+        if self.raw_worker.is_none() {
+            match RawFallbackWorker::spawn() {
+                Ok(worker) => self.raw_worker = Some(worker),
+                Err(error) => {
+                    self.error = Some(format!("preview worker failed: {error}"));
+                    return;
+                }
+            }
+        }
+        let cancel = Arc::new(PreviewAtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let job = RawFallbackJob {
+            library,
+            target,
+            cancel: Arc::clone(&cancel),
+            result: sender,
+        };
+        self.raw_fallback = Some(RawFallbackPending {
+            id,
+            name,
+            hint,
+            receiver,
+            cancel,
+        });
+        if let Some(worker) = &self.raw_worker {
+            worker.queue.submit(job);
+        }
+        self.error = None;
+    }
+
+    fn is_resolving_raw(&self) -> bool {
+        self.raw_fallback.is_some()
+    }
+
+    fn is_resolving_raw_id(&self, id: &str) -> bool {
+        self.raw_fallback
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+    }
+
+    fn poll_raw_fallback(
+        &mut self,
+    ) -> Option<(String, String, PreviewSoundHint, RawFallbackResult)> {
+        let pending = self.raw_fallback.as_ref()?;
+        let result = match pending.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => {
+                RawFallbackResult::Error("preview source lookup stopped unexpectedly".into())
+            }
+        };
+        let pending = self.raw_fallback.take().expect("checked above");
+        Some((pending.id, pending.name, pending.hint, result))
     }
 
     /// Stop and forget the named item (project switch or a missing preview).
@@ -633,7 +1173,7 @@ impl SamplePreviewer {
     }
 
     fn is_active(&self) -> bool {
-        self.is_playing() || self.is_loading()
+        self.is_playing() || self.is_loading() || self.is_resolving_raw()
     }
 
     /// Start playback once a decode finishes. Returns true while busy.
@@ -1377,15 +1917,17 @@ fn load_factory_prefs() -> (BTreeSet<String>, Vec<String>) {
 /// same empty state as a missing manifest. No manifest yet is normal before
 /// previews are generated; an unreadable manifest is a broken install path.
 fn load_preview_manifest(root: &Path) -> (PreviewManifest, Option<String>) {
+    let path = daw_core::preview::manifest_path(root);
     match PreviewManifest::load(root) {
         Ok(manifest) => (manifest, None),
-        Err(error) => {
-            if daw_core::preview::manifest_path(root).exists() {
-                (PreviewManifest::default(), Some(error))
-            } else {
-                (PreviewManifest::default(), None)
-            }
-        }
+        Err(error) => match std::fs::symlink_metadata(&path) {
+            Ok(_) => (PreviewManifest::default(), Some(error)),
+            Err(err) if err.kind() == ErrorKind::NotFound => (PreviewManifest::default(), None),
+            Err(err) => (
+                PreviewManifest::default(),
+                Some(format!("{error}; manifest metadata: {err}")),
+            ),
+        },
     }
 }
 
@@ -1460,6 +2002,26 @@ impl FactoryUi {
     fn preview_file(&self, item: &PreviewItem) -> Option<PathBuf> {
         let root = &self.library.as_ref()?.root;
         self.previews.as_ref()?.item_path(root, item)
+    }
+
+    /// Classify the generated preview record for one id so callers can play a
+    /// ready file without touching raw fallback mapping.
+    fn generated_preview_state(&self, id: &str) -> GeneratedPreviewState {
+        let Some(item) = self.preview_item(id) else {
+            return GeneratedPreviewState::Absent;
+        };
+        if item.silent {
+            return GeneratedPreviewState::Problem(
+                "preview is marked silent; regenerate previews".into(),
+            );
+        }
+        match self.preview_file(item) {
+            Some(path) if path.is_file() => GeneratedPreviewState::Ready(path),
+            Some(path) => GeneratedPreviewState::MissingFile(path),
+            None => GeneratedPreviewState::Problem(
+                "preview manifest path is invalid; regenerate previews".into(),
+            ),
+        }
     }
 
     /// Recompute the visible rows when the query or a filter changed.
@@ -1562,75 +2124,34 @@ fn row_pack(library: &ContentLibrary, row: FactoryRow) -> &InstalledPack {
     &library.packs[p as usize]
 }
 
-/// Raw sample fallback for an accepted recorded instrument: one existing
-/// mapped zone sample nearest middle C. Rejected or uncatalogued instruments
-/// have no fallback, and a missing SFZ/sample path is returned so the caller
-/// can distinguish a missing asset from a missing generated preview.
-fn instrument_raw_fallback(
-    pack: &InstalledPack,
-    inst: &daw_core::content::InstrumentDef,
-) -> Option<PathBuf> {
-    let patch = RecordedCatalogue::embedded().get(&pack.manifest.id, &inst.sfz)?;
-    if !patch.accepted {
-        return None;
-    }
-    let sfz_path = pack.file(&inst.sfz)?;
-    let dir = sfz_path.parent()?;
-    let Ok(text) = std::fs::read_to_string(&sfz_path) else {
-        return Some(sfz_path);
-    };
-    let mut include = |name: &str| {
-        if daw_core::content::is_contained(name) {
-            std::fs::read_to_string(dir.join(name)).ok()
-        } else {
-            None
-        }
-    };
-    let Ok(parsed) = daw_core::sfz::parse_sfz(&text, &mut include) else {
-        return None;
-    };
-    let mut best_existing: Option<(u16, PathBuf)> = None;
-    let mut first_missing: Option<PathBuf> = None;
-    for region in parsed.regions {
-        if !daw_core::content::is_contained(&region.sample) {
-            continue;
-        }
-        let path = dir.join(&region.sample);
-        let distance = if region.lokey <= 60 && 60 <= region.hikey {
-            0
-        } else {
-            (60_i16 - i16::from(region.lokey))
-                .unsigned_abs()
-                .min((60_i16 - i16::from(region.hikey)).unsigned_abs())
-        };
-        if path.is_file() {
-            if best_existing
-                .as_ref()
-                .is_none_or(|(best, _)| distance < *best)
-            {
-                best_existing = Some((distance, path));
+/// Acceptance gate for instrument rows, used before either the generated
+/// preview or the raw fallback is considered.
+fn instrument_preview_gate(pack_id: &str, sfz: &str) -> Result<(), String> {
+    match RecordedCatalogue::embedded().get(pack_id, sfz) {
+        Some(patch) if patch.accepted => Ok(()),
+        Some(patch) => {
+            if patch.reasons.is_empty() {
+                Err("not accepted by the recorded catalogue".into())
+            } else {
+                Err(format!(
+                    "not accepted by the recorded catalogue: {}",
+                    patch.reasons.join("; ")
+                ))
             }
-        } else if first_missing.is_none() {
-            first_missing = Some(path);
         }
+        None => Err("not in the recorded catalogue".into()),
     }
-    best_existing.map(|(_, path)| path).or(first_missing)
 }
 
-/// Raw pad fallback for an installed drum kit: a real pad sample if any is
-/// installed, otherwise the first pad path so a missing asset is reported.
-fn kit_raw_fallback(pack: &InstalledPack, kit: &daw_core::content::KitDef) -> Option<PathBuf> {
-    let mut first = None;
-    for pad in &kit.pads {
-        let Some(path) = pack.file(&pad.path) else { continue };
-        if path.is_file() {
-            return Some(path);
-        }
-        if first.is_none() {
-            first = Some(path);
-        }
-    }
-    first
+/// The state of a generated preview record for one row. Kept separate from
+/// playback so callers can resolve generated previews before doing any raw
+/// mapping work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GeneratedPreviewState {
+    Ready(PathBuf),
+    MissingFile(PathBuf),
+    Problem(String),
+    Absent,
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1764,7 +2285,8 @@ impl Studio {
         }
         let library_sample = self.factory.previewer.loading.as_ref().is_some_and(|(path, _)|
             self.library_selected.as_deref() == Some(format!("sample:{}", path.display()).as_str()));
-        if self.factory.previewer.poll() {
+        let resolved_fallback = self.poll_preview_fallback();
+        if resolved_fallback || self.factory.previewer.poll() || self.factory.previewer.is_resolving_raw() {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
         self.poll_pad_swap(ctx);
@@ -1919,12 +2441,66 @@ impl Studio {
         self.preview_tempo_request_for(hint)
     }
 
+    /// Play a generated preview immediately when it is ready. Kept separate
+    /// from raw fallback resolution so accepted rows with a generated Ogg
+    /// never synchronously read/parse SFZ mappings.
+    fn play_generated_preview_if_ready(
+        &mut self,
+        id: &str,
+        name: &str,
+        hint: PreviewSoundHint,
+    ) -> bool {
+        let tempo_match = self.preview_tempo_request_for(hint);
+        match self.factory.generated_preview_state(id) {
+            GeneratedPreviewState::Ready(path) => {
+                self.factory.previewer.set_volume(self.factory.volume);
+                self.factory.previewer.play_track(
+                    path,
+                    id.to_string(),
+                    name.to_string(),
+                    tempo_match,
+                    hint,
+                );
+                self.status = format!("previewing {name}");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Apply a completed off-UI-thread raw fallback lookup.
+    fn poll_preview_fallback(&mut self) -> bool {
+        let Some((id, name, hint, result)) = self.factory.previewer.poll_raw_fallback() else {
+            return false;
+        };
+        match result {
+            RawFallbackResult::Audio(path) | RawFallbackResult::MissingSource(path) => {
+                self.start_factory_preview_with(&id, &name, Some(path), hint);
+            }
+            RawFallbackResult::Error(message) => {
+                self.factory.previewer.forget_item();
+                let manifest_error = self.factory.preview_error.clone();
+                let combined = match &manifest_error {
+                    Some(error) => format!("preview manifest is unreadable: {error}; {message}"),
+                    None => message.clone(),
+                };
+                self.factory.previewer.error = Some(combined);
+                self.status = if manifest_error.is_some() {
+                    format!("preview manifest unreadable and source unavailable for {name}")
+                } else {
+                    format!("preview source error for {name}: {message}")
+                };
+            }
+        }
+        true
+    }
+
     /// Start the generated preview for a factory item, or fall back to a raw
     /// source sample when no preview is available. Instrument/kit callers pass
-    /// their raw mapped sample or pad; one-shots/loops pass the file itself.
-    /// Missing preview files (broken install paths), missing source assets and
-    /// not-yet-generated previews get distinct messages. This never touches
-    /// the project, history or audio graph.
+    /// their resolved raw source; one-shots/loops pass the file itself.
+    /// Missing preview files (broken install paths), unreadable manifests,
+    /// missing source assets and not-yet-generated previews get distinct
+    /// messages. This never touches the project, history or audio graph.
     fn start_factory_preview_with(
         &mut self,
         id: &str,
@@ -1933,29 +2509,25 @@ impl Studio {
         hint: PreviewSoundHint,
     ) {
         let tempo_match = self.preview_tempo_request_for(hint);
+        let manifest_error = self.factory.preview_error.clone();
         let mut generated_problem = None;
         let mut missing_generated = None;
-        if let Some(item) = self.factory.preview_item(id) {
-            if item.silent {
-                generated_problem = Some(format!("preview is marked silent for {name}; regenerate previews"));
-            } else {
-                match self.factory.preview_file(item) {
-                    Some(path) if path.is_file() => {
-                        self.factory.previewer.set_volume(self.factory.volume);
-                        self.factory.previewer.play_track(
-                            path,
-                            id.to_string(),
-                            name.to_string(),
-                            tempo_match,
-                            hint,
-                        );
-                        self.status = format!("previewing {name}");
-                        return;
-                    }
-                    Some(path) => missing_generated = Some(path),
-                    None => generated_problem = Some(format!("preview manifest path is invalid for {name}")),
-                }
+        match self.factory.generated_preview_state(id) {
+            GeneratedPreviewState::Ready(path) => {
+                self.factory.previewer.set_volume(self.factory.volume);
+                self.factory.previewer.play_track(
+                    path,
+                    id.to_string(),
+                    name.to_string(),
+                    tempo_match,
+                    hint,
+                );
+                self.status = format!("previewing {name}");
+                return;
             }
+            GeneratedPreviewState::MissingFile(path) => missing_generated = Some(path),
+            GeneratedPreviewState::Problem(reason) => generated_problem = Some(reason),
+            GeneratedPreviewState::Absent => {}
         }
         if let Some(path) = fallback {
             if path.is_file() {
@@ -1967,15 +2539,49 @@ impl Studio {
                     tempo_match,
                     hint,
                 );
-                self.status = match (&missing_generated, &generated_problem) {
-                    (Some(_), _) => format!("auditioning {name} · preview file missing, playing raw source"),
-                    (_, Some(_)) => format!("auditioning {name} · preview unavailable, playing raw source"),
+                let mut status = match (&missing_generated, &generated_problem) {
+                    (Some(_), _) => {
+                        format!("auditioning {name} · preview file missing, playing raw source")
+                    }
+                    (_, Some(_)) => {
+                        format!("auditioning {name} · preview unavailable, playing raw source")
+                    }
                     _ => format!("auditioning {name} · no generated preview"),
                 };
+                if let Some(error) = &manifest_error {
+                    status.push_str(" · preview manifest unreadable");
+                    let manifest_message = format!("preview manifest is unreadable: {error}");
+                    self.factory.previewer.error = Some(
+                        match self.factory.previewer.error.take() {
+                            Some(existing) if !existing.is_empty() => {
+                                format!("{manifest_message}; {existing}")
+                            }
+                            _ => manifest_message,
+                        },
+                    );
+                }
+                self.status = status;
             } else {
                 self.factory.previewer.forget_item();
-                self.factory.previewer.error = Some(format!("source file is missing: {}", path.display()));
-                self.status = format!("{name}: source file is missing");
+                let mut errors = Vec::new();
+                if let Some(error) = &manifest_error {
+                    errors.push(format!("preview manifest is unreadable: {error}"));
+                }
+                if let Some(path) = &missing_generated {
+                    errors.push(format!(
+                        "preview file is missing: {} (the manifest points to a file that is not installed; regenerate or reinstall previews)",
+                        path.display()
+                    ));
+                }
+                errors.push(format!("source file is missing: {}", path.display()));
+                self.factory.previewer.error = Some(errors.join("; "));
+                self.status = if manifest_error.is_some() {
+                    format!("{name}: preview manifest unreadable and source file is missing")
+                } else if missing_generated.is_some() {
+                    format!("{name}: preview file and source file are missing")
+                } else {
+                    format!("{name}: source file is missing")
+                };
             }
             return;
         }
@@ -1989,7 +2595,7 @@ impl Studio {
         } else if let Some(problem) = generated_problem {
             self.factory.previewer.error = Some(problem);
             self.status = format!("preview unavailable for {name}");
-        } else if let Some(error) = &self.factory.preview_error {
+        } else if let Some(error) = &manifest_error {
             self.factory.previewer.error = Some(format!("preview manifest is unreadable: {error}"));
             self.status = format!("preview manifest unreadable for {name}");
         } else {
@@ -2391,8 +2997,13 @@ impl Studio {
             Some(library) => library,
             None => return,
         };
-        let pack = row_pack(&library, row);
-        let pack_id = &pack.manifest.id;
+        let pack_index = match row {
+            FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) => {
+                p as usize
+            }
+        };
+        let Some(pack) = library.packs.get(pack_index) else { return };
+        let pack_id = pack.manifest.id.clone();
         match row {
             FactoryRow::Sound(_, a) => {
                 let Some(asset) = pack.assets.get(a as usize) else { return };
@@ -2410,26 +3021,57 @@ impl Studio {
             FactoryRow::Instrument(_, i) => {
                 let Some(inst) = pack.manifest.instruments.get(i as usize) else { return };
                 let name = format!("{} {}", pack.manifest.name, inst.name);
-                let id = instrument_id(pack_id, &inst.sfz);
-                let fallback = instrument_raw_fallback(pack, inst);
-                self.start_factory_preview_with(
-                    &id,
-                    name.trim(),
-                    fallback,
-                    PreviewSoundHint { loop_kind: Some(true), bpm: None },
+                let id = instrument_id(&pack_id, &inst.sfz);
+                if let Err(reason) = instrument_preview_gate(&pack_id, &inst.sfz) {
+                    self.factory.previewer.forget_item();
+                    self.factory.previewer.error =
+                        Some(format!("{name} is not an accepted recorded patch: {reason}"));
+                    self.status = format!("no preview for {name}: {reason}");
+                    return;
+                }
+                let hint = PreviewSoundHint {
+                    loop_kind: Some(true),
+                    bpm: None,
+                };
+                if self.play_generated_preview_if_ready(&id, name.trim(), hint) {
+                    return;
+                }
+                self.factory.previewer.forget_item();
+                self.factory.previewer.start_raw_fallback(
+                    library,
+                    RawFallbackTarget::Instrument {
+                        pack: pack_index,
+                        index: i as usize,
+                    },
+                    id,
+                    name.trim().to_string(),
+                    hint,
                 );
+                self.status = format!("resolving raw source for {}", name.trim());
             }
             FactoryRow::Kit(_, k) => {
                 let Some(kit) = pack.manifest.kits.get(k as usize) else { return };
                 let name = format!("{} · {}", pack.manifest.name, kit.name);
-                let id = kit_id(pack_id, &kit.name);
-                let fallback = kit_raw_fallback(pack, kit);
-                self.start_factory_preview_with(
-                    &id,
-                    &name,
-                    fallback,
-                    PreviewSoundHint { loop_kind: Some(true), bpm: None },
+                let id = kit_id(&pack_id, &kit.name);
+                let hint = PreviewSoundHint {
+                    loop_kind: Some(true),
+                    bpm: None,
+                };
+                if self.play_generated_preview_if_ready(&id, &name, hint) {
+                    return;
+                }
+                self.factory.previewer.forget_item();
+                self.factory.previewer.start_raw_fallback(
+                    library,
+                    RawFallbackTarget::Kit {
+                        pack: pack_index,
+                        index: k as usize,
+                    },
+                    id,
+                    name.clone(),
+                    hint,
                 );
+                self.status = format!("resolving raw source for {name}");
             }
         }
     }
@@ -2455,8 +3097,9 @@ impl Studio {
                 .map(|kit| kit_id(&pack.manifest.id, &kit.name)),
         };
         let Some(id) = id else { return false };
-        if self.factory.previewer.is_active()
-            && self.factory.previewer.track().is_some_and(|track| track.id == id)
+        if (self.factory.previewer.is_active()
+            && self.factory.previewer.track().is_some_and(|track| track.id == id))
+            || self.factory.previewer.is_resolving_raw_id(&id)
         {
             self.factory.previewer.stop();
             self.status = "preview stopped".into();
@@ -3134,12 +3777,30 @@ mod factory_tests {
         (library, ganjo_dir, kit_dir)
     }
 
+    fn settle_raw_preview(studio: &mut Studio) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while studio.factory.previewer.is_resolving_raw() {
+            studio.poll_preview_fallback();
+            if !studio.factory.previewer.is_resolving_raw() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "raw fallback resolution timed out"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn load_preview_manifest_distinguishes_missing_and_corrupt_manifest() {
         let root = q18_temp_dir("manifest");
         let (missing, error) = load_preview_manifest(&root);
         assert!(missing.items.is_empty());
-        assert!(error.is_none(), "an absent previews folder is not a broken manifest");
+        assert!(
+            error.is_none(),
+            "an absent previews folder is not a broken manifest"
+        );
         fs::create_dir_all(root.join("previews")).unwrap();
         fs::write(root.join("previews/manifest.json"), "{not json").unwrap();
         let (corrupt, error) = load_preview_manifest(&root);
@@ -3148,7 +3809,21 @@ mod factory_tests {
             error.as_deref().unwrap_or_default().contains("Parse"),
             "{error:?}"
         );
+        let link_root = q18_temp_dir("manifest-link");
+        fs::create_dir_all(link_root.join("previews")).unwrap();
+        std::os::unix::fs::symlink(
+            link_root.join("defaults-to-missing-target"),
+            link_root.join("previews/manifest.json"),
+        )
+        .unwrap();
+        let (broken_link, error) = load_preview_manifest(&link_root);
+        assert!(broken_link.items.is_empty());
+        assert!(
+            error.as_deref().unwrap_or_default().contains("Read"),
+            "an existing broken manifest link must not look absent: {error:?}"
+        );
         let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&link_root);
     }
 
     #[test]
@@ -3159,21 +3834,43 @@ mod factory_tests {
         studio.factory.library = Some(Arc::new(library));
         studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
         studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        let track = studio.factory.previewer.track().expect("accepted instrument fallback");
+        assert!(
+            studio.factory.previewer.is_resolving_raw(),
+            "raw lookup must run off the UI thread first"
+        );
+        settle_raw_preview(&mut studio);
+        let track = studio
+            .factory
+            .previewer
+            .track()
+            .expect("accepted instrument fallback");
         assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
         assert_eq!(track.path, ganjo_dir.join("tone.wav"));
-        assert!(studio.status.contains("no generated preview"), "{}", studio.status);
+        assert!(
+            studio.status.contains("no generated preview"),
+            "{}",
+            studio.status
+        );
         studio.preview_factory_row(FactoryRow::Kit(1, 0));
-        let track = studio.factory.previewer.track().expect("kit raw pad fallback");
+        settle_raw_preview(&mut studio);
+        let track = studio
+            .factory
+            .previewer
+            .track()
+            .expect("kit raw pad fallback");
         assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
         assert_eq!(track.path, kit_dir.join("kick.wav"));
-        assert!(studio.status.contains("no generated preview"), "{}", studio.status);
+        assert!(
+            studio.status.contains("no generated preview"),
+            "{}",
+            studio.status
+        );
         drop(studio);
         let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn rejected_instrument_row_gets_no_raw_fallback_audio() {
+    fn rejected_instrument_row_gets_no_generated_or_raw_audio_and_stops_prior_preview() {
         let rejected = RecordedCatalogue::embedded()
             .patches()
             .iter()
@@ -3183,6 +3880,10 @@ mod factory_tests {
         let root = q18_temp_dir("rejected-row");
         let dir = root.join(&rejected.pack_id);
         fs::create_dir_all(&dir).unwrap();
+        let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+        let stale_rel = "previews/rejected-stale.ogg";
+        fs::create_dir_all(root.join("previews")).unwrap();
+        fs::write(root.join(stale_rel), b"legacy preview audio").unwrap();
         let library = ContentLibrary {
             root: root.clone(),
             packs: vec![InstalledPack {
@@ -3204,10 +3905,40 @@ mod factory_tests {
         };
         let mut studio = Studio::with_sample_rate(48_000);
         studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: rejected_id.clone(),
+                path: stale_rel.into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        studio.factory.previewer.track = Some(PreviewTrack {
+            id: "previous".into(),
+            name: "Previous".into(),
+            path: root.join("previous.ogg"),
+            hint: PreviewSoundHint::default(),
+        });
+        studio.factory.previewer.shared.playback.lock().unwrap().playing = true;
         studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        assert!(studio.factory.previewer.track().is_none());
-        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
+        assert!(
+            studio.factory.previewer.track().is_none(),
+            "rejected row must clear the previous audition"
+        );
+        assert!(!studio.factory.previewer.is_playing());
+        assert!(!studio.factory.previewer.is_resolving_raw());
+        assert!(
+            studio
+                .factory
+                .previewer
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("not an accepted recorded patch"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
         assert!(studio.status.contains("no preview for"), "{}", studio.status);
         drop(studio);
         let _ = fs::remove_dir_all(&root);
@@ -3216,10 +3947,13 @@ mod factory_tests {
     #[test]
     fn generated_preview_is_used_before_the_instrument_raw_fallback() {
         let root = q18_temp_dir("precedence");
-        let (library, _ganjo_dir, _kit_dir) = q18_library(&root);
+        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
         let generated = root.join("previews/ganjo-custom.wav");
         fs::create_dir_all(generated.parent().unwrap()).unwrap();
         q18_test_wav(&generated);
+        // An unavailable raw mapping must not be consulted when the generated
+        // preview is already ready.
+        fs::remove_file(ganjo_dir.join("ganjo.sfz")).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.factory.library = Some(Arc::new(library));
         studio.factory.previews = Some(Arc::new(PreviewManifest {
@@ -3236,7 +3970,123 @@ mod factory_tests {
         assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
         assert_eq!(track.path, generated);
         assert!(studio.status.contains("previewing"), "{}", studio.status);
+        assert!(!studio.factory.previewer.is_resolving_raw());
+        assert!(studio.factory.previewer.raw_worker.is_none());
         drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_fallback_resolution_cancels_and_keeps_the_newest_request() {
+        let root = q18_temp_dir("raw-async");
+        let (library, _ganjo_dir, kit_dir) = q18_library(&root);
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        assert!(studio.factory.previewer.is_resolving_raw());
+        studio.preview_factory_row(FactoryRow::Kit(1, 0));
+        settle_raw_preview(&mut studio);
+        let track = studio
+            .factory
+            .previewer
+            .track()
+            .expect("newest raw resolution");
+        assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
+        assert_eq!(track.path, kit_dir.join("kick.wav"));
+        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
+        studio.factory.previewer.stop();
+        assert!(!studio.factory.previewer.is_resolving_raw());
+        assert!(!studio.poll_preview_fallback());
+        assert!(
+            studio.factory.previewer.track().is_none(),
+            "cancelled raw resolution never lands"
+        );
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_fallback_rejects_escapes_unreadable_mappings_and_missing_includes() {
+        let root = q18_temp_dir("source-errors");
+        let pack_dir = root.join("ganjo");
+        fs::create_dir_all(&pack_dir).unwrap();
+        let outside = root.join("outside.wav");
+        q18_test_wav(&outside);
+        std::os::unix::fs::symlink(&outside, pack_dir.join("escape.wav")).unwrap();
+        fs::write(
+            pack_dir.join("ganjo.sfz"),
+            "<region> sample=escape.wav key=60\n",
+        )
+        .unwrap();
+        let inst = InstrumentDef {
+            name: "ganjo".into(),
+            sfz: "ganjo.sfz".into(),
+            family: "Guitar".into(),
+            preview_role: String::new(),
+        };
+        let installed = InstalledPack {
+            dir: pack_dir.clone(),
+            manifest: daw_core::content::PackManifest {
+                id: "ganjo".into(),
+                name: "Ganjo".into(),
+                instruments: vec![inst.clone()],
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        };
+        let never = PreviewAtomicBool::new(false);
+        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
+        assert!(
+            matches!(&result, RawFallbackResult::Error(message) if message.contains("escapes the content pack")),
+            "{result:?}"
+        );
+        fs::write(pack_dir.join("ganjo.sfz"), [0xff_u8, 0xfe, 0xfd]).unwrap();
+        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
+        assert!(
+            matches!(&result, RawFallbackResult::Error(message) if message.contains("cannot read instrument mapping")),
+            "{result:?}"
+        );
+        q18_test_wav(&pack_dir.join("tone.wav"));
+        fs::write(
+            pack_dir.join("ganjo.sfz"),
+            "#include \"missing.inc\"\n<region> sample=tone.wav key=60\n",
+        )
+        .unwrap();
+        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
+        assert!(
+            matches!(&result, RawFallbackResult::Error(message) if message.contains("include is unavailable") && message.contains("missing include")),
+            "{result:?}"
+        );
+        let kit_dir = root.join("octal-house-core");
+        fs::create_dir_all(&kit_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, kit_dir.join("escape.wav")).unwrap();
+        let kit = KitDef {
+            name: "Kit".into(),
+            pads: vec![KitPadDef {
+                note: 36,
+                path: "escape.wav".into(),
+                role: "kick".into(),
+                choke: None,
+            }],
+            mapping: String::new(),
+            preview_role: String::new(),
+        };
+        let kit_pack = InstalledPack {
+            dir: kit_dir,
+            manifest: daw_core::content::PackManifest {
+                id: "octal-house-core".into(),
+                name: "Octal".into(),
+                kits: vec![kit.clone()],
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        };
+        let result = resolve_kit_raw_fallback(&kit_pack, &kit, &never);
+        assert!(
+            matches!(&result, RawFallbackResult::Error(message) if message.contains("kit pad escapes the content pack")),
+            "{result:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -3244,8 +4094,11 @@ mod factory_tests {
     fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
         let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut studio = Studio::new(&creation, None);
+        let root = q18_temp_dir("failure-paths");
+        let raw = root.join("raw.wav");
+        q18_test_wav(&raw);
         studio.factory.library = Some(Arc::new(ContentLibrary {
-            root: PathBuf::from("/nonexistent/rusty-q18-preview-root"),
+            root: root.clone(),
             packs: Vec::new(),
             errors: Vec::new(),
         }));
@@ -3297,6 +4150,41 @@ mod factory_tests {
             "{:?}",
             studio.factory.previewer.error
         );
+        studio.start_factory_preview_with(
+            "fixture:manifest-and-missing-source",
+            "Broken Source",
+            Some(root.join("missing.wav")),
+            PreviewSoundHint::default(),
+        );
+        assert!(studio.factory.previewer.track().is_none());
+        assert!(
+            studio.status.contains("preview manifest unreadable")
+                && studio.status.contains("source file is missing"),
+            "{}",
+            studio.status
+        );
+        let error = studio.factory.previewer.error.clone().unwrap_or_default();
+        assert!(
+            error.contains("preview manifest is unreadable")
+                && error.contains("source file is missing"),
+            "{error}"
+        );
+        studio.start_factory_preview_with(
+            "fixture:manifest-raw-play",
+            "Raw Still Plays",
+            Some(raw.clone()),
+            PreviewSoundHint::default(),
+        );
+        let track = studio.factory.previewer.track().expect("raw fallback plays");
+        assert_eq!(track.path, raw);
+        assert!(studio.status.contains("preview manifest unreadable"), "{}", studio.status);
+        assert!(
+            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("preview manifest is unreadable"),
+            "{:?}",
+            studio.factory.previewer.error
+        );
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

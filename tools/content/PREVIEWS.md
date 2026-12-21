@@ -11,6 +11,17 @@ Installed instruments that are not accepted recorded-catalogue patches
 with an `EXCLUDED <id> (<reason>)` line: the renderer never attempts them,
 never writes silent or invented audio for them, and removes any stale manifest
 entry/Ogg left by an older run. Excluded instruments are not a render failure.
+Exclusion-only packs are still checked and pruned; a corrupt existing manifest
+fails instead of being overwritten. Stale cleanup only removes regular `.ogg`
+files that resolve inside the real `previews/` directory, protects retained
+manifest references and reserved files, and exits nonzero if cleanup fails.
+
+`--set accepted` is an exact package contract over all accepted instruments
+plus installed kits, independent of `--pack`/`--limit` navigation. Rendering
+into a destination whose existing manifest contains unrelated native,
+one-shot, loop or uncatalogued items is refused; `--check` reports them as
+`UNEXPECTED` and fails. Ordinary selections stay incremental and tolerate
+unrelated manifest entries.
 
 ## Generate
 
@@ -42,9 +53,10 @@ cargo run -p daw-engine --bin render-previews -- --set fixtures --check
 cargo run -p daw-engine --bin render-previews -- --root /tmp/rusty-content --set fixtures
 ```
 
-A full `--set factory` or `--set all` without `--pack` or `--limit` is refused
-unless `--yes` is supplied. That is deliberate: the installed library is about
-15 GB, while all previews together are roughly 100 MB.
+A full `--set factory`, `--set accepted` or `--set all` without `--pack` or
+`--limit` is refused unless `--yes` is supplied. That is deliberate: the
+installed library is about 15 GB, while all previews together are roughly
+100 MB. `--check` and `--dry-run` write nothing and do not require `--yes`.
 
 ## What is rendered
 
@@ -119,8 +131,15 @@ Measured fixture batch: 9 files, 503 KB total, 0.5 MB folder. Measured
 individual durations: eight 4.8 s musical previews, one 2.8 s one-shot and one
 4.0 s loop.
 
-The installed catalog (15 packs) has 284 multisampled instruments, 16 kits,
-925 unique one-shots and 54 loops. An isolated full-catalog run produced 1,381 previews in 50.0 MB; output varies with installed content. This is generated data, not committed to Git.
+The historical 2 December 2026 full-catalog run used the older 15-pack
+installed set (284 multisampled instruments, 16 kits, 925 unique one-shots and
+54 loops; 1,381 previews in 50.0 MB). It is not the current 37-pack catalogue.
+The current accepted instrument/kit scope (290 candidate recorded instruments
++ 16 installed kits) was rendered as 306 previews in 19,159,666 bytes
+(19.4 MB folder) in an isolated accepted-scope package run; the full current
+`--set all`/factory content build (including one-shots, loops and native
+presets) has not been run for this catalogue revision. Output varies with
+installed content and is generated data, not committed to Git.
 
 ## Roles and unknown content
 
@@ -149,11 +168,18 @@ start their preview on a single click; dragging still loads the device.
 When a generated preview is absent, one-shots and loops play their raw file,
 accepted recorded instruments play one mapped raw zone sample nearest middle C,
 and drum kits play one real pad sample. Rejected or uncatalogued instruments
-never get audio. A manifest entry whose Ogg file is missing reports a broken
+never get generated or raw audio: instrument acceptance is checked before both
+sources, the prior audition is stopped/forgotten, and the status explains that
+the patch is not accepted. A ready generated preview is played immediately
+without reading or parsing the SFZ; raw mapping resolution runs on a single
+cancellable worker with latest-request-wins stale protection. Raw mapping and
+kit pad paths are resolved against the canonical content-pack boundary,
+including includes; unreadable or missing mappings report source errors rather
+than becoming decoder input. A manifest whose Ogg is missing reports a broken
 preview install (`preview file missing`), a missing raw fallback reports the
-missing source file, and an unreadable existing manifest reports that it is
-unreadable instead of looking like an absent one. A missing manifest with no
-fallback keeps the honest "no preview yet" state.
+missing source file, and an unreadable existing manifest stays reported (also
+when a raw fallback still plays) instead of looking like an absent one. A
+missing manifest with no fallback keeps the honest "no preview yet" state.
 
 The player has its own small output stream. It does not mutate the project,
 push undo, recompile the project graph or feed the master/export path.
@@ -163,9 +189,10 @@ push undo, recompile the project graph or feed the master/export path.
 - Previews are generated locally; packaging them with the core content set is
   a separate packaging task. The accepted instrument/kit scope can be rendered
   with `--set accepted --yes` into a private test root for handoff to 500.
-- Broad catalog rendering has not been run. Only the 9-item fixture batch,
-  two native drum-kit previews, and an isolated accepted-scope package run
-  were rendered and measured on this PC.
+- Broad current-catalogue rendering has not been run. Only the 9-item fixture
+  batch, two native drum-kit previews, and the isolated accepted-scope
+  instrument/kit package run (306 previews) were rendered and measured on this
+  PC; the older 1,381-item historical run is described under Storage.
 - No human listening test was performed under Xvfb; the owner must judge the
   musical result.
 - The 89 non-accepted instrument rows (58 needs_review, 31 rejected at this
