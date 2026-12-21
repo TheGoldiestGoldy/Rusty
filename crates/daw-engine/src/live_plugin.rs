@@ -1033,7 +1033,12 @@ pub struct LivePluginEffect {
     /// Key slot in `KeyInputs`; `usize::MAX` when this insert is unkeyed.
     sidechain_slot: usize,
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
+    pending_midi_reset: [bool; LIVE_MIDI_CAPACITY],
+    pending_midi_superseded: [bool; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
+    /// Graph-reset controller rests at offset zero are superseded by the
+    /// Arrangement chase state emitted immediately afterwards.
+    reset_rest_window: bool,
     /// RPN selection and configured bend range remembered across a Seek
     /// reset so Session graphs can restore their pitch-bend sensitivity.
     rpn_msb: [u8; 16],
@@ -1163,13 +1168,29 @@ impl LivePluginEffect {
         };
         // Repeated identical controller events at the same frame (for
         // example graph-reset rests followed by chase rests) add no state.
-        // Keep the latest value when a controller changes again later in the
-        // same block; only an immediately repeated identical value is skipped.
+        // When a chase state changes a graph-reset rest at the same offset,
+        // replace the stale rest; ordinary same-offset controller sequences
+        // (RPN selection, returning bends) remain untouched.
+        let is_reset_rest = self.reset_rest_window
+            && matches!(event.kind, 3 | 4 | 6 | 7)
+            && match event.kind {
+                3 => event.velocity == 0,
+                4 => event.note == 0 && event.velocity == 64,
+                6 => {
+                    (event.channel == 0 && event.note == 1 && event.velocity == 0)
+                        || (event.channel > 0 && event.note == 74 && event.velocity == 64)
+                }
+                7 => event.velocity == 0,
+                _ => false,
+            };
+        if self.reset_rest_window && !is_reset_rest {
+            self.reset_rest_window = false;
+        }
         if matches!(event.kind, 3 | 4 | 6 | 7 | 8) {
-            for prior in self.pending_midi[..usize::from(self.pending_midi_count)]
-                .iter()
-                .rev()
-            {
+            let len = usize::from(self.pending_midi_count);
+            let mut note_between = false;
+            for index in (0..len).rev() {
+                let prior = self.pending_midi[index];
                 // State-invalidating messages end the comparison window:
                 // a bend after panic/channel panic/reset is a new state even
                 // when its value matches a pre-barrier event.
@@ -1178,6 +1199,10 @@ impl LivePluginEffect {
                     || (prior.kind == 6 && prior.note == 121 && prior.channel == event.channel)
                 {
                     break;
+                }
+                if prior.kind <= 1 {
+                    note_between = true;
+                    continue;
                 }
                 let same_controller = prior.channel == event.channel
                     && prior.kind == event.kind
@@ -1189,21 +1214,57 @@ impl LivePluginEffect {
                     {
                         return;
                     }
+                    if prior.offset == event.offset
+                        && self.pending_midi_reset[index]
+                        && !note_between
+                    {
+                        // A chase value replaces this graph-reset rest. Keep
+                        // both until capacity needs the slot so ordinary
+                        // seek packets retain their historical event counts.
+                        self.pending_midi_superseded[index] = true;
+                    }
                     break;
                 }
             }
         }
-        let index = usize::from(self.pending_midi_count);
+        let mut index = usize::from(self.pending_midi_count);
+        if index >= LIVE_MIDI_CAPACITY {
+            // Reclaim only graph-reset rests already superseded at the same
+            // offset by a later chase value (in-place, bounded, no alloc).
+            let len = usize::from(self.pending_midi_count);
+            let mut write = 0;
+            for read in 0..len {
+                if self.pending_midi_superseded[read] {
+                    continue;
+                }
+                if write != read {
+                    self.pending_midi[write] = self.pending_midi[read];
+                    self.pending_midi_reset[write] = self.pending_midi_reset[read];
+                    self.pending_midi_superseded[write] = self.pending_midi_superseded[read];
+                }
+                write += 1;
+            }
+            for slot in write..len {
+                self.pending_midi_reset[slot] = false;
+                self.pending_midi_superseded[slot] = false;
+            }
+            self.pending_midi_count = write as u8;
+            index = write;
+        }
         if index >= LIVE_MIDI_CAPACITY {
             // Drop later events and silence all channels after the retained prefix.
             self.pending_midi[LIVE_MIDI_CAPACITY - 1] = LiveMidiEvent { kind: 2, ..event };
+            self.pending_midi_reset[LIVE_MIDI_CAPACITY - 1] = false;
+            self.pending_midi_superseded[LIVE_MIDI_CAPACITY - 1] = false;
             self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.pending_midi[index] = event;
+        self.pending_midi_reset[index] = is_reset_rest;
+        self.pending_midi_superseded[index] = false;
         // `index < LIVE_MIDI_CAPACITY <= u8::MAX`, so the count neither
         // wraps nor overflows in debug builds when the packet is saturated.
-        self.pending_midi_count += 1;
+        self.pending_midi_count = index as u8 + 1;
     }
 
     /// Set parameter `id` to a normalized value at the current frame. The
@@ -1659,6 +1720,8 @@ impl LivePluginEffect {
                         kind: 2,
                         ..LiveMidiEvent::default()
                     };
+                    self.pending_midi_reset[0] = false;
+                    self.pending_midi_superseded[0] = false;
                     self.pending_midi_count = 1;
                 }
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
@@ -1743,6 +1806,9 @@ impl LivePluginEffect {
         self.selected_output = None;
         self.next_output = None;
         self.offline_failed = false;
+        // reset_controllers() runs immediately after the reset and its rests
+        // may be superseded at offset zero by the following Arrangement chase.
+        self.reset_rest_window = true;
         // Avoid playing old effect tails after transport seek. The worker's
         // queued blocks carry old sequence numbers and will be discarded.
     }
@@ -1817,7 +1883,10 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_sidechain: [StereoFrame::ZERO; LIVE_BLOCK],
         sidechain_slot: usize::MAX,
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
+        pending_midi_reset: [false; LIVE_MIDI_CAPACITY],
+        pending_midi_superseded: [false; LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
+        reset_rest_window: false,
         rpn_msb: [127; 16],
         rpn_lsb: [127; 16],
         bend_range_setup: [None; 16],

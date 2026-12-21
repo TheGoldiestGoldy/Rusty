@@ -147,13 +147,18 @@ pub struct ControllerPoint {
     pub step: bool,
 }
 
-/// A breakpoint curve for one controller. Before the first point the first
-/// value holds; after the last point the last value holds.
+/// A controller lane for one breakpoint curve. Authored lanes hold the first
+/// value before the first point; imported lanes (`start_at_first`) begin at
+/// their first recorded event instead.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ControllerLane {
     pub target: ControllerTarget,
     #[serde(default)]
     pub points: Vec<ControllerPoint>,
+    /// Imported MIDI starts emitting at its first recorded point instead of
+    /// holding that value from tick zero; authored lanes keep the legacy hold.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub start_at_first: bool,
 }
 
 /// One densified controller message, relative to the clip start.
@@ -169,6 +174,7 @@ impl ControllerLane {
         Self {
             target,
             points: Vec::new(),
+            start_at_first: false,
         }
     }
 
@@ -261,6 +267,7 @@ impl ControllerLane {
                     ..*p
                 })
                 .collect(),
+            start_at_first: self.start_at_first,
         }
     }
 
@@ -273,6 +280,7 @@ impl ControllerLane {
         let mut lane = Self {
             target: self.target,
             points: Vec::new(),
+            start_at_first: self.start_at_first,
         };
         if self.points.is_empty() {
             return lane;
@@ -357,13 +365,15 @@ impl ControllerLane {
                 });
             }
         };
-        emit(0, self.value_at(0).unwrap_or(0.0), &mut out);
+        if !self.start_at_first {
+            emit(0, self.value_at(0).unwrap_or(0.0), &mut out);
+        }
         for (i, point) in self.points.iter().enumerate() {
             let at = point.time.ticks();
             if at >= len {
                 break;
             }
-            if at > 0 {
+            if at > 0 || self.start_at_first {
                 emit(at, point.value, &mut out);
             }
             let Some(next) = self.points.get(i + 1) else {
@@ -452,6 +462,7 @@ mod crop_tests {
                     step: false,
                 })
                 .collect(),
+            start_at_first: false,
         }
     }
 
@@ -512,6 +523,7 @@ mod crop_tests {
                     step: false,
                 },
             ],
+            start_at_first: false,
         };
         let at_zero = lane.value_at(0).unwrap();
         assert!((at_zero - 0.5).abs() < 1.0e-6, "interpolated across tick 0");

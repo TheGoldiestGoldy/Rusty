@@ -269,6 +269,21 @@ impl MdaJx10 {
         self.member_bend[index] = 2.0_f32.powf(-semitones / 12.0);
     }
 
+    fn reset_member_expression(&mut self, channel: usize) {
+        // Bend sensitivity is instrument configuration, not performance
+        // state: keep it across CC121 and channel/global panic resets.
+        self.member_bend_raw[channel] = 8192;
+        self.member_bend[channel] = 1.0;
+        self.member_timbre[channel] = 0.0;
+        self.member_pressure[channel] = 0;
+        self.member_rpn[channel] = (127, 127);
+        for voice in &mut self.voices {
+            if usize::from(voice.channel) == channel {
+                voice.member_pressure = 0;
+            }
+        }
+    }
+
     fn start_note(&mut self, note: i32, velocity: i32, channel: u8) {
         let velocity = if self.ignore_velocity { 80 } else { velocity };
         let mut held = 0;
@@ -671,28 +686,18 @@ impl Instrument for MdaJx10 {
                     self.update_member_bend(index);
                 }
                 74 => self.member_timbre[index] = (f32::from(data2 & 0x7F) - 64.0) * 0.02,
-                121 => {
-                    self.member_bend_raw[index] = 8192;
-                    self.member_bend[index] = 1.0;
-                    self.member_bend_range[index] = 2.0;
-                    self.member_rpn[index] = (127, 127);
-                    self.member_timbre[index] = 0.0;
-                    self.member_pressure[index] = 0;
-                    for voice in &mut self.voices {
-                        if voice.channel == channel {
-                            voice.member_pressure = 0;
-                        }
-                    }
-                }
+                121 => self.reset_member_expression(index),
                 120 | 123 => {
+                    self.reset_member_expression(index);
                     for voice in &mut self.voices {
                         if voice.channel == channel {
                             Self::release_voice(voice, self.env_release, self.filter_release);
                         }
                     }
                 }
-                _ => {}
+                _ => self.control_change(data1, data2),
             },
+            0xC0 => self.program_change(data1),
             0xE0 => {
                 self.member_bend_raw[index] =
                     u16::from(data1 & 0x7F) | (u16::from(data2 & 0x7F) << 7);
@@ -716,6 +721,7 @@ impl Instrument for MdaJx10 {
         // bend range is configuration and stays until re-authored.
         self.member_bend = [1.0; 16];
         self.member_bend_raw = [8192; 16];
+        self.member_rpn = [(127, 127); 16];
         self.member_timbre = [0.0; 16];
         self.member_pressure = [0; 16];
     }
@@ -896,6 +902,96 @@ mod tests {
                 .iter()
                 .all(|voice| voice.note == 0 && voice.member_pressure == 0)
         );
+    }
+
+    #[test]
+    fn member_resets_preserve_configured_bend_range_and_clear_snapshots() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            synth.midi_message(1, 0xB0, controller, value);
+        }
+        let half_up = 2.0_f32.powf(-4096.0 / 8191.0);
+        let check_range = |synth: &super::MdaJx10, context: &str| {
+            assert_eq!(synth.member_bend_range[1], 12.0, "{context}");
+            assert!(
+                (synth.member_bend[1] - half_up).abs() < 1e-5,
+                "{context}: {}",
+                synth.member_bend[1]
+            );
+        };
+        synth.midi_message(1, 0xE0, 0, 96);
+        check_range(&synth, "configured half-up bend");
+        synth.midi_message(1, 0xB0, 74, 100);
+        synth.midi_message(1, 0xD0, 90, 0);
+        synth.midi_message(1, 0xB0, 121, 0);
+        assert_eq!(synth.member_bend_raw[1], 8192, "CC121 neutral bend");
+        assert_eq!(synth.member_bend[1], 1.0, "CC121 neutral bend ratio");
+        assert_eq!(synth.member_timbre[1], 0.0, "CC121 neutral timbre");
+        assert_eq!(synth.member_pressure[1], 0, "CC121 neutral pressure");
+        assert_eq!(synth.member_bend_range[1], 12.0, "CC121 keeps range");
+        synth.midi_message(1, 0xE0, 0, 96);
+        check_range(&synth, "half-up after CC121");
+
+        synth.midi_message(1, 0xB0, 74, 110);
+        synth.midi_message(1, 0xD0, 80, 0);
+        synth.midi_message(1, 0xB0, 120, 0);
+        assert_eq!(synth.member_bend_raw[1], 8192, "ChannelPanic neutral bend");
+        assert_eq!(synth.member_bend[1], 1.0, "ChannelPanic neutral bend ratio");
+        assert_eq!(synth.member_timbre[1], 0.0, "ChannelPanic neutral timbre");
+        assert_eq!(synth.member_pressure[1], 0, "ChannelPanic neutral pressure");
+        assert_eq!(synth.member_bend_range[1], 12.0, "ChannelPanic keeps range");
+        synth.midi_message(1, 0xE0, 0, 96);
+        check_range(&synth, "half-up after ChannelPanic");
+
+        synth.midi_message(1, 0xB0, 74, 100);
+        synth.midi_message(1, 0xD0, 75, 0);
+        synth.midi_message(1, 0xB0, 101, 0);
+        synth.midi_message(1, 0xB0, 100, 0);
+        synth.midi_message(1, 0xB0, 6, 12);
+        synth.all_notes_off();
+        assert_eq!(synth.member_bend_raw[1], 8192, "global Panic neutral bend");
+        assert_eq!(synth.member_bend[1], 1.0, "global Panic neutral bend ratio");
+        assert_eq!(synth.member_timbre[1], 0.0, "global Panic neutral timbre");
+        assert_eq!(synth.member_pressure[1], 0, "global Panic neutral pressure");
+        assert_eq!(synth.member_bend_range[1], 12.0, "global Panic keeps range");
+        synth.midi_message(1, 0xE0, 0, 96);
+        check_range(&synth, "half-up after global Panic");
+    }
+
+    #[test]
+    fn ordinary_nonzero_channel_keeps_sustain_modulation_volume_and_program() {
+        let mut values = NativeKind::Poly.presets()[0].values.to_vec();
+        values[3] = 0.0;
+        let mut synth = super::MdaJx10::new(44_100.0, NativeParamStore::new(&values));
+        synth.midi_message(2, 0xB0, 1, 100);
+        assert!(synth.mod_wheel > 0.0, "mod wheel dropped on channel 2");
+        synth.midi_message(2, 0xB0, 7, 127);
+        let volume = 0.000_000_05_f32 * 127.0 * 127.0;
+        assert!((synth.volume - volume).abs() < 1e-12, "volume dropped");
+        synth.midi_message(2, 0xB0, 64, 127);
+        assert!(synth.sustain, "sustain dropped on channel 2");
+        synth.midi_message(2, 0x90, 60, 100);
+        synth.midi_message(2, 0x80, 60, 0);
+        assert!(
+            synth
+                .voices
+                .iter()
+                .any(|voice| voice.note == super::SUSTAIN),
+            "sustained note released immediately"
+        );
+        let before = synth.feed.values;
+        synth.midi_message(2, 0xC0, 3, 0);
+        assert_ne!(synth.feed.values, before, "program change dropped");
+        let filter = synth.filter_ctl;
+        synth.midi_message(2, 0xB0, 74, 100);
+        assert_eq!(
+            synth.filter_ctl, filter,
+            "member CC74 changed global filter"
+        );
+        assert!(synth.member_timbre[2] > 0.0);
+        assert_eq!(synth.member_timbre[1], 0.0);
     }
 
     #[test]

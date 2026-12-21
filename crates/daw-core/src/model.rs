@@ -1831,6 +1831,9 @@ impl Track {
             .chain(self.take_lanes.iter().map(|lane| &lane.take))
         {
             if let ClipKind::Midi(midi) = &clip.kind {
+                if midi.midi_channel.is_some_and(|channel| channel >= 16) {
+                    return Err("MIDI clip channel exceeds MIDI range");
+                }
                 for note in &midi.notes {
                     let Some(expression) = &note.expression else {
                         continue;
@@ -2847,6 +2850,11 @@ pub struct MidiClip {
     /// CC, pitch-bend and aftertouch lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<crate::controllers::ControllerLane>,
+    /// Original MIDI channel of an imported clip; authored clips omit it and
+    /// use the enclosing track/channel-zero routing. Expressed notes retain
+    /// their own recorded member channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_channel: Option<u8>,
     /// Editor view this clip reopens in on a DRUM RACK track: `Some(true)`
     /// step sequencer, `Some(false)` piano roll, `None` the default (steps).
     /// A UI preference only; playback ignores it.
@@ -2859,6 +2867,7 @@ impl MidiClip {
         Self {
             notes,
             controllers: Vec::new(),
+            midi_channel: None,
             step_view: None,
         }
     }
@@ -2961,9 +2970,11 @@ pub struct NoteExpression {
 }
 
 /// Append or update one expression point while keeping strictly increasing
-/// non-negative ticks and the schema point bound. Once a curve reaches the
-/// bound, the final point is advanced so later gestures still update the
-/// endpoint without producing an unsaveable project.
+/// non-negative ticks and the schema point bound. Equal values at different
+/// ticks are retained because they anchor holds and discrete resets on
+/// linearly interpolated curves. Once a curve reaches the bound, the final
+/// point is advanced so later gestures still update the endpoint without
+/// producing an unsaveable project.
 pub fn push_note_expression_point(
     points: &mut Vec<NoteExpressionPoint>,
     tick: i64,
@@ -2978,9 +2989,6 @@ pub fn push_note_expression_point(
         }
         if tick == last.tick {
             last.value = value;
-            return true;
-        }
-        if last.value == value {
             return true;
         }
     }

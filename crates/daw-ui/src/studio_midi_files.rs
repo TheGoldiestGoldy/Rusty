@@ -317,6 +317,102 @@ mod midi_file_ui_tests {
     }
 
     #[test]
+    fn imported_midi_events_keep_actual_time_and_member_channel_in_schedule() {
+        fn delta(out: &mut Vec<u8>, mut value: u32) {
+            let mut bytes = [0u8; 4];
+            let mut index = 3;
+            bytes[index] = (value & 0x7f) as u8;
+            while {
+                value >>= 7;
+                value > 0
+            } {
+                index -= 1;
+                bytes[index] = ((value & 0x7f) as u8) | 0x80;
+            }
+            out.extend_from_slice(&bytes[index..]);
+        }
+        let mut track = Vec::new();
+        delta(&mut track, 0);
+        track.extend_from_slice(&[0x92, 60, 100]);
+        delta(&mut track, 240);
+        track.extend_from_slice(&[0x82, 60, 0]);
+        delta(&mut track, 50);
+        track.extend_from_slice(&[0xE2, 0x10, 0x4E]); // pitch bend 10000 at tick 290
+        delta(&mut track, 20);
+        track.extend_from_slice(&[0xB2, 74, 20]); // CC74 at tick 310
+        delta(&mut track, 160);
+        track.extend_from_slice(&[0xD2, 30]); // channel pressure at tick 470
+        delta(&mut track, 0);
+        track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
+        let mut bytes = vec![
+            b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x03, 0xC0, b'M', b'T', b'r', b'k',
+        ];
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        let path = std::env::temp_dir().join(format!("rusty-mixed-import-{}.mid", std::process::id()));
+        fs::write(&path, bytes).unwrap();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.import_midi_file(&path, None);
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let events = studio.compiled_midi_events();
+        let live = |tick: i64, wanted: daw_engine::live_plugin::LiveMidiMessage| {
+            let frame = studio.tick_to_frame(tick);
+            events.iter().any(|(at, command)| {
+                *at == frame
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message,
+                            ..
+                        } if *message == wanted
+                    )
+            })
+        };
+        assert!(live(
+            290,
+            daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000)
+        ));
+        assert!(live(
+            310,
+            daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 20)
+        ));
+        assert!(live(
+            470,
+            daw_engine::live_plugin::LiveMidiMessage::ChannelPressure(30)
+        ));
+        assert!(
+            !events.iter().any(|(at, command)| {
+                studio.tick_to_frame(0) == *at
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000),
+                            ..
+                        }
+                    )
+            }),
+            "tick-290 bend was scheduled at the start of the clip"
+        );
+        assert!(
+            events.iter().any(|(at, command)| {
+                *at == studio.tick_to_frame(0)
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100),
+                            ..
+                        }
+                    )
+            }),
+            "imported note must play on its original channel"
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn midi_paths_and_gm_programs_map_sensibly() {
         assert!(is_midi_path(Path::new("a/Beat.MID")));
         assert!(is_midi_path(Path::new("song.midi")));

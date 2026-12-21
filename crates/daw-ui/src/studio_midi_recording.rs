@@ -12,6 +12,7 @@ struct MidiTake {
     session_loop_offset: i64,
     session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
     held: HashMap<(u8, u8), (u64, u8)>,
+    /// Input port that owns each currently held note (also used by Session).
     session_held_ports: HashMap<(u8, u8), Arc<str>>,
     expression: HashMap<(u8, u8), daw_core::model::NoteExpression>,
     mpe_enabled: bool,
@@ -20,6 +21,8 @@ struct MidiTake {
     mpe_timbre: [u8; 16],
     /// Input port that currently owns each member channel's live snapshot.
     mpe_port: [Option<Arc<str>>; 16],
+    /// Independent member-channel expression snapshots per input port.
+    port_states: HashMap<(u8, Arc<str>), (u16, u8, u8)>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
@@ -34,7 +37,7 @@ impl MidiTake {
             session_overdub: None,
             held: HashMap::new(), session_held_ports: HashMap::new(), expression: HashMap::new(),
             mpe_enabled: false, mpe_pitch: [8192; 16], mpe_pressure: [0; 16], mpe_timbre: [64; 16],
-            mpe_port: std::array::from_fn(|_| None), notes: Vec::new(),
+            mpe_port: std::array::from_fn(|_| None), port_states: HashMap::new(), notes: Vec::new(),
             controllers: Default::default(),
         }
     }
@@ -65,30 +68,92 @@ impl MidiTake {
             .saturating_sub(self.start_tick).max(0)
     }
 
-    /// Associate a member channel's live snapshot with an input port. An
-    /// owner change starts that channel neutral so another controller cannot
-    /// inherit the previous port's bend, pressure or timbre. A snapshot with
-    /// no prior owner (a fresh or manually seeded take) adopts the first port.
+    /// Associate a member channel's live snapshot with an input port. Each
+    /// port keeps its own channel state; a port that has never owned this
+    /// channel starts neutral instead of inheriting another controller.
     fn prepare_expression_port(&mut self, channel: u8, port: &Arc<str>) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
             return;
         }
         let index = usize::from(channel);
-        match &self.mpe_port[index] {
-            None => self.mpe_port[index] = Some(Arc::clone(port)),
-            Some(owner) if owner.as_ref() == port.as_ref() => {}
-            Some(_) => {
-                self.mpe_pitch[index] = 8192;
-                self.mpe_pressure[index] = 0;
-                self.mpe_timbre[index] = 64;
-                self.mpe_port[index] = Some(Arc::clone(port));
-            }
-        }
+        let key = (channel, Arc::clone(port));
+        let state = if let Some(state) = self.port_states.get(&key).copied() {
+            state
+        } else {
+            let state = match &self.mpe_port[index] {
+                None => (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+                Some(owner) if owner.as_ref() == port.as_ref() => (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+                Some(_) => (8192, 0, 64),
+            };
+            self.port_states.insert(key, state);
+            state
+        };
+        self.mpe_port[index] = Some(Arc::clone(port));
+        self.mpe_pitch[index] = state.0;
+        self.mpe_pressure[index] = state.1;
+        self.mpe_timbre[index] = state.2;
     }
 
-    /// CC121 resets member expression in the worker; record neutral points on
-    /// held member notes and neutralize the live snapshot for future notes.
-    fn reset_member_expression(&mut self, channel: u8, frame: u64) {
+    fn store_port_snapshot(&mut self, channel: u8, port: &Arc<str>) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            return;
+        }
+        let index = usize::from(channel);
+        self.port_states.insert(
+            (channel, Arc::clone(port)),
+            (
+                self.mpe_pitch[index],
+                self.mpe_pressure[index],
+                self.mpe_timbre[index],
+            ),
+        );
+    }
+
+    fn append_curve_reset(
+        points: &mut Vec<daw_core::model::NoteExpressionPoint>,
+        tick: i64,
+        neutral: u16,
+    ) {
+        if tick > 0
+            && let Some(before) = points
+                .iter()
+                .rfind(|point| point.tick < tick)
+                .map(|point| point.value)
+        {
+            // Anchor the old value one tick before reset so linear
+            // interpolation cannot slide toward neutral beforehand.
+            daw_core::model::push_note_expression_point(
+                points,
+                tick - 1,
+                before,
+            );
+        }
+        daw_core::model::push_note_expression_point(points, tick, neutral);
+    }
+
+    fn reset_curve(
+        expression: &mut daw_core::model::NoteExpression,
+        tick: i64,
+    ) {
+        Self::append_curve_reset(&mut expression.pitch, tick, 8192);
+        Self::append_curve_reset(&mut expression.pressure, tick, 0);
+        Self::append_curve_reset(&mut expression.timbre, tick, 64);
+    }
+
+    fn reset_member_expression_for(
+        &mut self,
+        channel: u8,
+        frame: u64,
+        port: Option<&Arc<str>>,
+    ) {
         if !(1..16).contains(&channel) {
             return;
         }
@@ -96,6 +161,23 @@ impl MidiTake {
         self.mpe_pitch[index] = 8192;
         self.mpe_pressure[index] = 0;
         self.mpe_timbre[index] = 64;
+        match port {
+            Some(port) => {
+                if self.mpe_enabled {
+                    self.port_states
+                        .insert((channel, Arc::clone(port)), (8192, 0, 64));
+                    self.mpe_port[index] = Some(Arc::clone(port));
+                }
+            }
+            None => {
+                for ((stored_channel, _), state) in &mut self.port_states {
+                    if *stored_channel == channel {
+                        *state = (8192, 0, 64);
+                    }
+                }
+                self.mpe_port[index] = None;
+            }
+        }
         if self
             .timing
             .is_some_and(|plan| !plan.includes(frame))
@@ -106,30 +188,40 @@ impl MidiTake {
         let held: Vec<_> = self
             .held
             .iter()
-            .filter(|((holder, _), (start, _))| *holder == channel && frame >= *start)
+            .filter(|((holder, pitch), (start, _))| {
+                *holder == channel
+                    && frame >= *start
+                    && port.is_none_or(|owner| {
+                        self.session_held_ports
+                            .get(&(*holder, *pitch))
+                            .is_some_and(|saved| saved.as_ref() == owner.as_ref())
+                    })
+            })
             .map(|(key, (start, _))| (*key, self.ticks_at(*start)))
             .collect();
         for (key, start_tick) in held {
-            let Some(expression) = self.expression.get_mut(&key) else {
-                continue;
-            };
-            let point_tick = tick.saturating_sub(start_tick);
-            daw_core::model::push_note_expression_point(
-                &mut expression.pitch,
-                point_tick,
-                8192,
-            );
-            daw_core::model::push_note_expression_point(
-                &mut expression.pressure,
-                point_tick,
-                0,
-            );
-            daw_core::model::push_note_expression_point(
-                &mut expression.timbre,
-                point_tick,
-                64,
-            );
+            if let Some(expression) = self.expression.get_mut(&key) {
+                Self::reset_curve(expression, tick.saturating_sub(start_tick));
+            }
         }
+    }
+
+    /// CC121/panic resets member expression in the worker; record neutral
+    /// points on held member notes and neutralize future snapshots.
+    fn reset_member_expression(&mut self, channel: u8, frame: u64) {
+        self.reset_member_expression_for(channel, frame, None);
+    }
+
+    fn reset_member_expression_from_port(
+        &mut self,
+        channel: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            self.prepare_expression_port(channel, port);
+        }
+        self.reset_member_expression_for(channel, frame, Some(port));
     }
 
     fn session_overdub_valid(&self) -> bool {
@@ -181,7 +273,33 @@ impl MidiTake {
     }
 
     /// Record a member-channel gesture for every note currently held there.
+    #[cfg(test)]
     fn member_expression(&mut self, channel: u8, kind: u8, value: u16, frame: u64) {
+        self.apply_member_expression(channel, kind, value, frame, None);
+    }
+
+    fn member_expression_from_port(
+        &mut self,
+        channel: u8,
+        kind: u8,
+        value: u16,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            self.prepare_expression_port(channel, port);
+        }
+        self.apply_member_expression(channel, kind, value, frame, Some(port));
+    }
+
+    fn apply_member_expression(
+        &mut self,
+        channel: u8,
+        kind: u8,
+        value: u16,
+        frame: u64,
+        port: Option<&Arc<str>>,
+    ) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
             return;
         }
@@ -193,10 +311,25 @@ impl MidiTake {
             2 => self.mpe_timbre[index] = value.min(127) as u8,
             _ => return,
         }
+        if let Some(port) = port {
+            self.store_port_snapshot(channel, port);
+        }
         if self.timing.is_some_and(|plan| !plan.includes(frame)) { return; }
         let tick = self.ticks_at(frame);
-        let held: Vec<_> = self.held.iter().filter(|((ch, _), (start, _))| *ch == channel && frame >= *start)
-            .map(|(key, (start, _))| (*key, self.ticks_at(*start))).collect();
+        let held: Vec<_> = self
+            .held
+            .iter()
+            .filter(|((ch, pitch), (start, _))| {
+                *ch == channel
+                    && frame >= *start
+                    && port.is_none_or(|owner| {
+                        self.session_held_ports
+                            .get(&(*ch, *pitch))
+                            .is_some_and(|saved| saved.as_ref() == owner.as_ref())
+                    })
+            })
+            .map(|(key, (start, _))| (*key, self.ticks_at(*start)))
+            .collect();
         for (key, start_tick) in held {
             let Some(expression) = self.expression.get_mut(&key) else { continue };
             let points = match kind { 0 => &mut expression.pitch, 1 => &mut expression.pressure, _ => &mut expression.timbre };
@@ -252,7 +385,12 @@ impl MidiTake {
                 note.start.ticks().saturating_add(note.duration.ticks()))
                 .max().unwrap_or(0)
         ).max(1);
-        let clip = MidiClip { notes: self.notes, controllers: self.controllers.into_values().collect(), step_view: None };
+        let clip = MidiClip {
+            notes: self.notes,
+            controllers: self.controllers.into_values().collect(),
+            midi_channel: None,
+            step_view: None,
+        };
         (self.track_id, clip, duration)
     }
 }

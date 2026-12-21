@@ -88,6 +88,9 @@ struct Builder {
     /// with no held note stay ordinary channel automation lanes.
     note_expression_used: [bool; 3],
     last_tick: i64,
+    /// Last instantaneous controller/pressure event tick, so a final event
+    /// at the MIDI file's end remains inside the half-open clip window.
+    last_instant_tick: Option<i64>,
 }
 
 impl Builder {
@@ -153,10 +156,11 @@ impl Builder {
     }
 
     fn controller(&mut self, target: ControllerTarget, tick: i64, raw: u16) {
-        let lane = self
-            .lanes
-            .entry(target)
-            .or_insert_with(|| ControllerLane::new(target));
+        let lane = self.lanes.entry(target).or_insert_with(|| {
+            let mut lane = ControllerLane::new(target);
+            lane.start_at_first = true;
+            lane
+        });
         let value = target.from_raw(raw);
         if lane.points.last().is_some_and(|p| p.value == value) {
             return;
@@ -183,16 +187,21 @@ impl Builder {
             return None;
         }
         self.notes.sort_by_key(|n| (n.start.ticks(), n.pitch));
+        let instant_end = self
+            .last_instant_tick
+            .map_or(0, |tick| tick.saturating_add(1));
         let length = self
             .notes
             .iter()
             .map(|n| n.start.ticks() + n.duration.ticks())
             .max()
             .unwrap_or(0)
-            .max(self.last_tick);
+            .max(self.last_tick)
+            .max(instant_end);
         let clip = MidiClip {
             notes: self.notes,
             controllers: self.lanes.into_values().collect(),
+            midi_channel: Some(self.channel),
             step_view: None,
         };
         Some((self.name, self.program, self.bend_range, clip, length))
@@ -297,6 +306,8 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                         }
                         MidiMessage::Controller { controller, value } => {
                             let (cc, value) = (controller.as_int(), value.as_int());
+                            b.last_instant_tick =
+                                Some(b.last_instant_tick.map_or(tick, |last| last.max(tick)));
                             match cc {
                                 101 => b.rpn.0 = value,
                                 100 => b.rpn.1 = value,
@@ -317,6 +328,8 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             }
                         }
                         MidiMessage::PitchBend { bend } => {
+                            b.last_instant_tick =
+                                Some(b.last_instant_tick.map_or(tick, |last| last.max(tick)));
                             let value = bend.0.as_int();
                             if b.channel > 0 {
                                 b.channel_bend = value;
@@ -329,6 +342,8 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             }
                         }
                         MidiMessage::ChannelAftertouch { vel } => {
+                            b.last_instant_tick =
+                                Some(b.last_instant_tick.map_or(tick, |last| last.max(tick)));
                             let value = vel.as_int();
                             if b.channel > 0 {
                                 b.channel_pressure = value;
@@ -352,6 +367,8 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             b.program.get_or_insert(program.as_int());
                         }
                         MidiMessage::Aftertouch { key, vel } => {
+                            b.last_instant_tick =
+                                Some(b.last_instant_tick.map_or(tick, |last| last.max(tick)));
                             let _ = b.append_held_curve(
                                 Some(key.as_int()),
                                 1,
@@ -465,6 +482,11 @@ pub fn export_midi(
             range_channels[usize::from(channel.as_int())] = true;
         }
         for &(_, _, clip) in &track.clips {
+            if track.pitch_bend_range != DEFAULT_PITCH_BEND_RANGE
+                && let Some(midi_channel) = clip.midi_channel
+            {
+                range_channels[usize::from(midi_channel.min(15))] = true;
+            }
             for note in &clip.notes {
                 if let Some(expression) = &note.expression {
                     // Playback treats an expression without a member channel
@@ -492,6 +514,9 @@ pub fn export_midi(
         }
         for &(start, len, clip) in &track.clips {
             let len = len.max(1);
+            let clip_channel = clip
+                .midi_channel
+                .map(|midi_channel| u4::new(midi_channel.min(15)));
             for note in clip.notes.iter().filter(|n| !n.muted) {
                 let on = note.start.ticks();
                 if on < 0 || on >= len {
@@ -501,7 +526,7 @@ pub fn export_midi(
                 let expression = note.expression.as_ref();
                 let note_channel = match expression {
                     Some(expression) => u4::new(expression.channel.unwrap_or(0).min(15)),
-                    None => channel,
+                    None => clip_channel.unwrap_or(channel),
                 };
                 timed.push((
                     start + on,
@@ -552,7 +577,7 @@ pub fn export_midi(
                         vel: u7c(event.raw),
                     },
                 };
-                timed.push((start + event.tick, channel, message));
+                timed.push((start + event.tick, clip_channel.unwrap_or(channel), message));
             }
         }
         timed.sort_by_key(|(tick, _, message)| (*tick, order(message)));
@@ -1372,14 +1397,6 @@ mod tests {
                 },
             ),
             midi(10, MidiMessage::ChannelAftertouch { vel: u7::new(40) }),
-            // Keep the post-note pressure point inside the exported clip
-            // instead of exactly at its end boundary.
-            midi(
-                20,
-                MidiMessage::ProgramChange {
-                    program: u7::new(1),
-                },
-            ),
             TrackEvent {
                 delta: u28::new(0),
                 kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
@@ -1390,6 +1407,10 @@ mod tests {
         let imported = import_midi(&bytes).unwrap();
         let track = &imported.tracks[0];
         assert_eq!(track.channel, 2);
+        assert_eq!(
+            track.length_ticks, 471,
+            "final controller at tick 470 must remain inside the clip"
+        );
         assert_eq!(track.clip.notes.len(), 2);
         let lane_pairs = |target: ControllerTarget| {
             track
@@ -1445,20 +1466,20 @@ mod tests {
         let mut messages = Vec::new();
         for event in &smf.tracks[1] {
             tick += i64::from(event.delta.as_int());
-            if let TrackEventKind::Midi { message, .. } = event.kind {
-                messages.push((tick, message));
+            if let TrackEventKind::Midi { channel, message } = event.kind {
+                messages.push((tick, channel.as_int(), message));
             }
         }
-        // Lane export emits each lane's initial value at tick 0; owned
-        // gestures stay note-relative and must not be duplicated into lanes.
-        let has = |wanted_tick: i64, wanted: MidiMessage| {
-            messages
-                .iter()
-                .any(|(at, message)| *at == wanted_tick && *message == wanted)
+        // Imported event times and the member channel survive re-export;
+        // owned gestures stay note-relative and are not duplicated into lanes.
+        let has = |wanted_tick: i64, wanted_channel: u8, wanted: MidiMessage| {
+            messages.iter().any(|(at, channel, message)| {
+                *at == wanted_tick && *channel == wanted_channel && *message == wanted
+            })
         };
         for (tick, message) in [
             (
-                0,
+                290,
                 MidiMessage::PitchBend {
                     bend: PitchBend(u14::new(10_000)),
                 },
@@ -1470,7 +1491,6 @@ mod tests {
                     value: u7::new(40),
                 },
             ),
-            (0, MidiMessage::ChannelAftertouch { vel: u7::new(30) }),
             (
                 270,
                 MidiMessage::Controller {
@@ -1491,15 +1511,39 @@ mod tests {
                     value: u7::new(30),
                 },
             ),
+            (280, MidiMessage::ChannelAftertouch { vel: u7::new(30) }),
             (470, MidiMessage::ChannelAftertouch { vel: u7::new(40) }),
         ] {
-            assert!(has(tick, message), "missing exported event at tick {tick}");
+            assert!(
+                has(tick, 2, message),
+                "missing exported event at tick {tick}"
+            );
         }
+        assert!(
+            !messages.iter().any(|(at, _, message)| {
+                *at == 0
+                    && matches!(
+                        message,
+                        MidiMessage::PitchBend { bend } if bend.0.as_int() == 10_000
+                    )
+            }),
+            "unowned tick-290 bend was moved to tick 0"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|(_, _, message)| matches!(message, MidiMessage::ProgramChange { .. })),
+            "unsigned export must not contain a padding ProgramChange"
+        );
+        assert!(
+            messages.iter().all(|(_, channel, _)| *channel == 2),
+            "all member events must remain on channel 2"
+        );
         let owned = |wanted_tick: i64, wanted: MidiMessage| {
-            assert!(has(wanted_tick, wanted), "missing owned event");
+            assert!(has(wanted_tick, 2, wanted), "missing owned event");
             messages
                 .iter()
-                .filter(|(_, message)| *message == wanted)
+                .filter(|(_, _, message)| *message == wanted)
                 .count()
         };
         assert_eq!(

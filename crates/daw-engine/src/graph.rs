@@ -6654,6 +6654,137 @@ mod soundfont_graph_routing_tests {
     }
 
     #[test]
+    fn production_arrangement_pre_boundary_seeks_stay_within_worker_capacity() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        for seek_frame in 113_u64..=239 {
+            let (effect, mut worker) = live_plugin_pair();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(1);
+            node.source = Source::Silence;
+            node.effects.set_input_instrument(effect, 0);
+            for channel in 0..16u8 {
+                node.apply_pitch_bend_range_on_channel(channel, 12);
+            }
+            builder.add_node(node).add_node(NodeSpec::master(2));
+            builder.route(1, 2, 1.0);
+            let live = |channel, message| EngineCommand::LiveMidi {
+                node: 1,
+                channel,
+                message,
+            };
+            let mut events = Vec::new();
+            for channel in 1..16u8 {
+                events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+                events.push((
+                    0,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+                events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+                events.push((
+                    240,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+                events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+                events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+            }
+            let mut setup = Vec::new();
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    setup.push(live(
+                        channel,
+                        LiveMidiMessage::ControlChange(controller, value),
+                    ));
+                }
+            }
+            let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = create_engine(graph);
+            controller.seek_arrangement(seek_frame, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            engine.process_interleaved(&mut block, 2);
+            let sent = worker
+                .recv()
+                .expect("worker received pre-boundary seek block");
+            assert_eq!(
+                worker.missed_blocks(),
+                0,
+                "pre-boundary seek at {seek_frame} overflowed the worker"
+            );
+            let count = usize::from(sent.midi_count);
+            assert!(
+                count <= LIVE_MIDI_CAPACITY,
+                "packet at {seek_frame} exceeded capacity: {count}"
+            );
+            let events = &sent.midi[..count];
+            let panics = events.iter().filter(|event| event.kind == 2).count();
+            assert_eq!(
+                panics, 1,
+                "overflow panic at pre-boundary seek {seek_frame}"
+            );
+            let new_offset = (240 - seek_frame) as u8;
+            let old_onsets = events
+                .iter()
+                .filter(|event| event.kind == 1 && event.note == 60)
+                .count();
+            let new_onsets = events
+                .iter()
+                .filter(|event| event.kind == 1 && event.note == 67 && event.offset == new_offset)
+                .count();
+            assert_eq!(old_onsets, 15, "old onsets at seek {seek_frame}");
+            assert_eq!(new_onsets, 15, "new onsets at seek {seek_frame}");
+            for channel in 1..16u8 {
+                let has = |kind: u8, note: u8, velocity: u8, offset: u8, wanted_channel: u8| {
+                    events.iter().any(|event| {
+                        event.kind == kind
+                            && event.channel == wanted_channel
+                            && event.note == note
+                            && event.velocity == velocity
+                            && event.offset == offset
+                    })
+                };
+                let old_pitch = 9_000 + u16::from(channel);
+                let new_pitch = 8_000 + u16::from(channel);
+                assert!(has(
+                    4,
+                    (old_pitch & 0x7F) as u8,
+                    (old_pitch >> 7) as u8,
+                    0,
+                    channel
+                ));
+                assert!(has(
+                    4,
+                    (new_pitch & 0x7F) as u8,
+                    (new_pitch >> 7) as u8,
+                    new_offset,
+                    channel
+                ));
+                assert!(has(6, 74, 100, 0, channel));
+                assert!(has(6, 74, 90, new_offset, channel));
+                assert!(has(8, 60, 70, 0, channel));
+                assert!(has(8, 67, 60, new_offset, channel));
+                assert!(has(1, 60, 100, 0, channel));
+                assert!(has(0, 60, 0, new_offset, channel));
+                assert!(has(1, 67, 100, new_offset, channel));
+            }
+        }
+    }
+
+    #[test]
     fn sound_font_node_receives_midi_and_routes_audio_to_master() {
         let mut builder = GraphBuilder::new(48_000);
         let mut node = NodeSpec::midi(7);

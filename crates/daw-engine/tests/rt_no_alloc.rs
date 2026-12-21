@@ -3665,6 +3665,7 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
                     seek_revision: 0,
                     clock_origin: 0,
                 },
+                port: Arc::from("Test"),
             },
             Arc::clone(&targets),
         );

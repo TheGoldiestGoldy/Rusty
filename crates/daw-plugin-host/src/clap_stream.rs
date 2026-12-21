@@ -2261,6 +2261,17 @@ mod midi_tests {
             false,
             &mut states,
         );
+        let reset: Vec<_> = buffer.iter().collect();
+        assert_eq!(reset.len(), 1, "CC121 emits one neutral tuning update");
+        let expression = reset[0].as_event::<NoteExpressionEvent>().unwrap();
+        assert_eq!(
+            expression.expression_type(),
+            Some(NoteExpressionType::Tuning)
+        );
+        assert!(
+            expression.value().abs() < 1e-6,
+            "CC121 reset must be neutral"
+        );
         buffer.clear();
         bend(&mut buffer, &mut states, 40);
     }

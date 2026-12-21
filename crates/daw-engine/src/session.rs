@@ -363,11 +363,19 @@ impl SessionVoice {
                 .session_capture
                 .as_ref()
                 .map_or(clip.id, |capture| capture.source_clip);
+            let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
             for note in groove_clip_notes(&midi.notes, duration, 0, groove, pads, tempo, Some(seed))
             {
                 let expression = midi.notes[note.index].expression.as_ref();
-                let channel =
-                    expression.map(|e| e.channel.filter(|channel| *channel < 16).unwrap_or(0));
+                let channel = match expression {
+                    Some(expression) => Some(
+                        expression
+                            .channel
+                            .filter(|channel| *channel < 16)
+                            .unwrap_or(0),
+                    ),
+                    None => clip_channel.filter(|channel| *channel > 0),
+                };
                 let on =
                     channel.map_or(VoiceMessage::NoteOn(note.pitch, note.velocity), |channel| {
                         VoiceMessage::Member(
@@ -408,9 +416,13 @@ impl SessionVoice {
             // Controller lanes are not swung. Each pass restarts from the
             // lane's value at tick 0, so a loop wrap restores the start.
             for event in clip_controller_events(&midi.controllers, duration, false) {
+                let message = controller_message(event.target, event.raw);
                 events.push(NoteEvent {
                     tick: event.tick,
-                    message: VoiceMessage::Midi(controller_message(event.target, event.raw)),
+                    message: match clip_channel {
+                        Some(channel) if channel > 0 => VoiceMessage::Member(channel, message),
+                        _ => VoiceMessage::Midi(message),
+                    },
                 });
             }
             for lane in &midi.controllers {

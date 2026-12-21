@@ -88,10 +88,17 @@ impl MidiTake {
     fn capture_message(&mut self, event: CapturedMidi, frame: u64) -> bool {
         match event.message {
             LiveMidiMessage::NoteOn(note, velocity) => {
-                self.note_on(event.channel, note, velocity, frame)
+                self.note_on_from_port(event.channel, note, velocity, frame, Arc::clone(&event.port));
             }
             LiveMidiMessage::NoteOff(note) => {
                 if !self.held.contains_key(&(event.channel, note)) {
+                    return false;
+                }
+                if self
+                    .session_held_ports
+                    .get(&(event.channel, note))
+                    .is_some_and(|owner| owner.as_ref() != event.port.as_ref())
+                {
                     return false;
                 }
                 self.note_off(event.channel, note, frame);
@@ -103,14 +110,26 @@ impl MidiTake {
                         self.reset_member_expression(channel, frame);
                     }
                 } else if event.channel > 0 {
-                    self.reset_member_expression(event.channel, frame);
+                    self.reset_member_expression_from_port(
+                        event.channel,
+                        frame,
+                        &event.port,
+                    );
                 }
                 let notes = self
                     .held
-                    .keys()
-                    .copied()
-                    .filter(|&(channel, _)| {
-                        channel == event.channel || global
+                    .iter()
+                    .filter(|((channel, _), _)| {
+                        *channel == event.channel
+                            || global
+                    })
+                    .map(|(key, _)| *key)
+                    .filter(|key| {
+                        global
+                            || self
+                                .session_held_ports
+                                .get(key)
+                                .is_none_or(|owner| owner.as_ref() == event.port.as_ref())
                     })
                     .collect::<Vec<_>>();
                 if notes.is_empty() {
@@ -124,27 +143,53 @@ impl MidiTake {
                 self.controller(ControllerTarget::Cc(64), u16::from(value), frame)
             }
             LiveMidiMessage::PitchBend(value) => {
-                if self.mpe_enabled && event.channel > 0 { self.member_expression(event.channel, 0, value, frame); }
-                else { self.controller(ControllerTarget::PitchBend, value, frame); }
+                if self.mpe_enabled && event.channel > 0 {
+                    self.member_expression_from_port(
+                        event.channel,
+                        0,
+                        value,
+                        frame,
+                        &event.port,
+                    );
+                } else {
+                    self.controller(ControllerTarget::PitchBend, value, frame);
+                }
             }
             LiveMidiMessage::ControlChange(121, value) => {
                 if self.mpe_enabled && event.channel > 0 {
-                    self.reset_member_expression(event.channel, frame);
+                    self.reset_member_expression_from_port(event.channel, frame, &event.port);
                 } else {
                     self.controller(ControllerTarget::Cc(121), u16::from(value), frame);
                 }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
                 if self.mpe_enabled && event.channel > 0 && cc == 74 {
-                    self.member_expression(event.channel, 2, u16::from(value), frame);
-                } else { self.controller(ControllerTarget::Cc(cc), u16::from(value), frame); }
+                    self.member_expression_from_port(
+                        event.channel,
+                        2,
+                        u16::from(value),
+                        frame,
+                        &event.port,
+                    );
+                } else {
+                    self.controller(ControllerTarget::Cc(cc), u16::from(value), frame);
+                }
             }
             LiveMidiMessage::PolyPressure(note, value) => {
                 return self.poly_pressure(event.channel, note, value, frame);
             }
             LiveMidiMessage::ChannelPressure(value) => {
-                if self.mpe_enabled && event.channel > 0 { self.member_expression(event.channel, 1, u16::from(value), frame); }
-                else { self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame); }
+                if self.mpe_enabled && event.channel > 0 {
+                    self.member_expression_from_port(
+                        event.channel,
+                        1,
+                        u16::from(value),
+                        frame,
+                        &event.port,
+                    );
+                } else {
+                    self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
+                }
             }
         }
         true
@@ -249,7 +294,7 @@ impl Studio {
                 frame, sample_rate, ..
             } => (frame, sample_rate),
         };
-        let frame_at = |event: CapturedMidi| match event.position {
+        let frame_at = |event: &CapturedMidi| match event.position {
             CapturePosition::Stopped => start_frame.saturating_add(ns_to_frames(
                 event.time_ns.saturating_sub(first.time_ns),
                 rate,
@@ -267,10 +312,10 @@ impl Studio {
         let start = take.start_tick;
         let mut end_frame = start_frame;
         let mut prior_frame = start_frame;
-        for &event in events {
+        for event in events {
             let frame = frame_at(event).max(prior_frame);
             prior_frame = frame;
-            if take.capture_message(event, frame) {
+            if take.capture_message(event.clone(), frame) {
                 end_frame = frame;
             }
         }
@@ -387,6 +432,29 @@ mod midi_capture_tests {
         assert_eq!(b.pitch[0].value, 8192);
         assert_eq!(b.pressure[0].value, 0);
         assert_eq!(b.timbre[0].value, 64);
+        use daw_core::model::NoteExpressionKind;
+        let events = a.events(first.duration.ticks());
+        let pitch: Vec<u16> = events.iter().filter_map(|(_, kind)| match kind {
+            NoteExpressionKind::Pitch(value) => Some(*value),
+            _ => None,
+        }).collect();
+        let reset = pitch.iter().position(|value| *value == 8192).expect("neutral pitch after reset");
+        assert!(pitch[..reset].iter().all(|value| *value == 12_288), "pitch ramped before CC121: {pitch:?}");
+        assert!(pitch[reset..].iter().all(|value| *value == 8192));
+        let pressure: Vec<u8> = events.iter().filter_map(|(_, kind)| match kind {
+            NoteExpressionKind::Pressure(value) => Some(*value),
+            _ => None,
+        }).collect();
+        let reset = pressure.iter().position(|value| *value == 0).expect("neutral pressure after reset");
+        assert!(pressure[..reset].iter().all(|value| *value == 80), "pressure ramped before CC121: {pressure:?}");
+        assert!(pressure[reset..].iter().all(|value| *value == 0));
+        let timbre: Vec<u8> = events.iter().filter_map(|(_, kind)| match kind {
+            NoteExpressionKind::Timbre(value) => Some(*value),
+            _ => None,
+        }).collect();
+        let reset = timbre.iter().position(|value| *value == 64).expect("neutral timbre after reset");
+        assert!(timbre[..reset].iter().all(|value| *value == 110), "timbre ramped before CC121: {timbre:?}");
+        assert!(timbre[reset..].iter().all(|value| *value == 64));
     }
 
     #[test]
@@ -695,6 +763,7 @@ mod midi_capture_tests {
                 seek_revision: 10,
                 clock_origin,
             },
+            port: Arc::from("Test"),
         };
         let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
         let passage = recent_midi_passage(&events);

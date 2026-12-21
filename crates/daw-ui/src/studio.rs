@@ -3738,7 +3738,10 @@ impl Studio {
                             frame,
                             EngineCommand::LiveMidi {
                                 node,
-                                channel: 0,
+                                channel: midi
+                                    .midi_channel
+                                    .filter(|channel| *channel < 16)
+                                    .unwrap_or(0),
                                 message: daw_engine::session::controller_message(
                                     event.target,
                                     event.raw,
@@ -3770,8 +3773,17 @@ impl Studio {
                     };
                     if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
                         let expression = midi.notes[note.index].expression.as_ref();
-                        let channel = expression
-                            .map(|e| e.channel.filter(|channel| *channel < 16).unwrap_or(0));
+                        let channel = match expression {
+                            Some(expression) => Some(
+                                expression
+                                    .channel
+                                    .filter(|channel| *channel < 16)
+                                    .unwrap_or(0),
+                            ),
+                            None => midi
+                                .midi_channel
+                                .filter(|channel| (1..16).contains(channel)),
+                        };
                         if let Some(channel) = channel {
                             let on_command = match clip
                                 .scale_override

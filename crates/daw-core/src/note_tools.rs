@@ -1323,6 +1323,71 @@ mod tests {
     }
 
     #[test]
+    fn glue_preserves_equal_value_boundary_anchor() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut first = note(60, 0, 240);
+        first.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![NoteExpressionPoint {
+                tick: 0,
+                value: 8192,
+            }],
+            ..Default::default()
+        });
+        let mut second = note(60, 240, 240);
+        second.expression = Some(NoteExpression {
+            channel: Some(1),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 12_288,
+                },
+            ],
+            ..Default::default()
+        });
+        let mut notes = vec![first.clone(), second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        let merged = notes[0].expression.as_ref().unwrap();
+        assert_eq!(
+            merged.pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 12_288
+                },
+            ],
+            "the equal-value join anchor must survive to preserve the earlier hold"
+        );
+        let before = first
+            .expression
+            .as_ref()
+            .unwrap()
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        let after = merged
+            .events(480)
+            .into_iter()
+            .filter(|(tick, _)| *tick < 240)
+            .collect::<Vec<_>>();
+        assert_eq!(after, before, "pre-join hold trajectory changed");
+    }
+
+    #[test]
     fn glue_preserves_member_channels_and_merges_same_channel_expression() {
         use crate::model::{NoteExpression, NoteExpressionPoint};
         let expression = |channel, from, to| NoteExpression {
