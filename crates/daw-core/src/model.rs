@@ -2960,6 +2960,39 @@ pub struct NoteExpression {
     pub timbre: Vec<NoteExpressionPoint>,
 }
 
+/// Append or update one expression point while keeping strictly increasing
+/// non-negative ticks and the schema point bound. Once a curve reaches the
+/// bound, the final point is advanced so later gestures still update the
+/// endpoint without producing an unsaveable project.
+pub fn push_note_expression_point(
+    points: &mut Vec<NoteExpressionPoint>,
+    tick: i64,
+    value: u16,
+) -> bool {
+    if tick < 0 {
+        return false;
+    }
+    if let Some(last) = points.last_mut() {
+        if tick < last.tick {
+            return false;
+        }
+        if tick == last.tick {
+            last.value = value;
+            return true;
+        }
+        if last.value == value {
+            return true;
+        }
+    }
+    if points.len() < MAX_NOTE_EXPRESSION_POINTS {
+        points.push(NoteExpressionPoint { tick, value });
+    } else if let Some(last) = points.last_mut() {
+        last.tick = tick;
+        last.value = value;
+    }
+    true
+}
+
 /// A sample of a note-owned expression curve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoteExpressionKind {
@@ -3020,6 +3053,21 @@ impl NoteExpression {
             }
         }
         let mut out = Vec::new();
+        // A member-channel note expression owns its full note state: an
+        // omitted curve means neutral, not stale pitch/timbre/pressure from
+        // the previous note on that channel. Master channel 0 keeps legacy
+        // channel-wide controller behaviour.
+        if length > 0 && matches!(self.channel, Some(channel) if (1..16).contains(&channel)) {
+            if self.pitch.is_empty() {
+                out.push((0, NoteExpressionKind::Pitch(8192)));
+            }
+            if self.timbre.is_empty() {
+                out.push((0, NoteExpressionKind::Timbre(64)));
+            }
+            if self.pressure.is_empty() {
+                out.push((0, NoteExpressionKind::Pressure(0)));
+            }
+        }
         append(&mut out, &self.pitch, length, |value| {
             NoteExpressionKind::Pitch(value.min(16_383))
         });

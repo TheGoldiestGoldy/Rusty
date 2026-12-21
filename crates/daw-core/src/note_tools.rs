@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::model::{NoteExpression, NoteExpressionPoint, push_note_expression_point};
 use crate::{MidiNote, MusicalTime, PPQ, ScaleDefinition};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -661,12 +662,64 @@ pub fn randomize(
     }
 }
 
+fn note_expression_channel(note: &MidiNote) -> u8 {
+    note.expression
+        .as_ref()
+        .and_then(|expression| expression.channel)
+        .unwrap_or(0)
+}
+
+fn merge_expression_curve(
+    first: &[NoteExpressionPoint],
+    second: &[NoteExpressionPoint],
+) -> Vec<NoteExpressionPoint> {
+    let mut points: Vec<_> = first.iter().chain(second.iter()).cloned().collect();
+    points.sort_by_key(|point| point.tick);
+    let mut merged = Vec::new();
+    for point in points {
+        push_note_expression_point(&mut merged, point.tick, point.value);
+    }
+    merged
+}
+
+fn merge_glued_expression(first: &mut MidiNote, second: &MidiNote, offset: i64, length: i64) {
+    let shifted = second.expression.as_ref().map(|expression| {
+        let shift = |points: &[NoteExpressionPoint]| {
+            points
+                .iter()
+                .map(|point| NoteExpressionPoint {
+                    tick: point.tick.saturating_add(offset),
+                    value: point.value,
+                })
+                .collect::<Vec<_>>()
+        };
+        NoteExpression {
+            channel: expression.channel,
+            pitch: shift(&expression.pitch),
+            pressure: shift(&expression.pressure),
+            timbre: shift(&expression.timbre),
+        }
+    });
+    let merged = match (first.expression.take(), shifted) {
+        (None, None) => None,
+        (Some(expression), None) | (None, Some(expression)) => Some(expression),
+        (Some(a), Some(b)) => Some(NoteExpression {
+            channel: a.channel.or(b.channel),
+            pitch: merge_expression_curve(&a.pitch, &b.pitch),
+            pressure: merge_expression_curve(&a.pressure, &b.pressure),
+            timbre: merge_expression_curve(&a.timbre, &b.timbre),
+        }),
+    };
+    first.expression = merged.map(|expression| expression.cropped(0, length));
+}
+
 pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usize>>) {
     let mut order = selected_indices(notes, selection);
     order.sort_by_key(|&index| {
         (
             notes[index].pitch,
             notes[index].muted,
+            note_expression_channel(&notes[index]),
             notes[index].start,
             index,
         )
@@ -677,15 +730,19 @@ pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usiz
         if let Some(first) = previous
             && notes[first].pitch == notes[index].pitch
             && notes[first].muted == notes[index].muted
+            && note_expression_channel(&notes[first]) == note_expression_channel(&notes[index])
             && note_end(&notes[first]) >= notes[index].start.ticks()
         {
             let end = note_end(&notes[first]).max(note_end(&notes[index]));
             let length = end.saturating_sub(notes[first].start.ticks()).max(1);
+            let offset = notes[index]
+                .start
+                .ticks()
+                .saturating_sub(notes[first].start.ticks());
+            let second = notes[index].clone();
             notes[first].duration = MusicalTime::from_ticks(length);
-            notes[first].velocity = notes[first].velocity.max(notes[index].velocity);
-            if let Some(expression) = &notes[first].expression {
-                notes[first].expression = Some(expression.cropped(0, length));
-            }
+            notes[first].velocity = notes[first].velocity.max(second.velocity);
+            merge_glued_expression(&mut notes[first], &second, offset, length);
             remove[index] = true;
         } else {
             previous = Some(index);
@@ -1044,6 +1101,90 @@ mod tests {
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0], note(60, 0, 360));
         assert!(chain[1].muted);
+    }
+
+    #[test]
+    fn glue_preserves_member_channels_and_merges_same_channel_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let expression = |channel, from, to| NoteExpression {
+            channel: Some(channel),
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: from,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: to,
+                },
+            ],
+            ..Default::default()
+        };
+        let mut first = note(60, 0, 240);
+        first.expression = Some(expression(1, 8192, 9000));
+        let mut second = note(60, 240, 240);
+        second.expression = Some(expression(1, 10_000, 11_000));
+        let mut notes = vec![first, second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].duration.ticks(), 480);
+        let merged = notes[0].expression.as_ref().unwrap();
+        assert_eq!(merged.channel, Some(1));
+        assert_eq!(
+            merged.pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 10_000,
+                },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 11_000,
+                },
+            ]
+        );
+
+        let mut channel_one = note(60, 0, 240);
+        channel_one.expression = Some(expression(1, 8192, 9000));
+        let mut channel_two = note(60, 120, 240);
+        channel_two.expression = Some(expression(2, 8000, 7000));
+        let mut separate = vec![channel_one.clone(), channel_two.clone()];
+        glue_adjacent(&mut separate, None);
+        assert_eq!(separate, vec![channel_one.clone(), channel_two]);
+
+        let mut overlapping = vec![channel_one, {
+            let mut later = note(60, 120, 240);
+            later.expression = Some(expression(1, 7000, 6000));
+            later
+        }];
+        glue_adjacent(&mut overlapping, None);
+        assert_eq!(overlapping.len(), 1);
+        assert_eq!(overlapping[0].duration.ticks(), 360);
+        assert_eq!(
+            overlapping[0].expression.as_ref().unwrap().pitch,
+            vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
+                NoteExpressionPoint {
+                    tick: 120,
+                    value: 7000,
+                },
+                NoteExpressionPoint {
+                    tick: 240,
+                    value: 9000,
+                },
+                NoteExpressionPoint {
+                    tick: 360,
+                    value: 6000,
+                },
+            ]
+        );
     }
 
     #[test]

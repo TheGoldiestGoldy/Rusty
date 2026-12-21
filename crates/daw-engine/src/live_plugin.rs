@@ -1133,6 +1133,26 @@ impl LivePluginEffect {
             channel,
             kind,
         };
+        // Repeated identical controller events at the same frame (for
+        // example graph-reset rests followed by chase rests) add no state.
+        // Keep the latest value when a controller changes again later in the
+        // same block; only an immediately repeated identical value is skipped.
+        if matches!(event.kind, 3 | 4 | 6 | 7 | 8) {
+            for prior in self.pending_midi[..usize::from(self.pending_midi_count)]
+                .iter()
+                .rev()
+            {
+                if prior.channel == event.channel
+                    && prior.kind == event.kind
+                    && prior.note == event.note
+                {
+                    if prior.offset == event.offset && prior.velocity == event.velocity {
+                        return;
+                    }
+                    break;
+                }
+            }
+        }
         let index = usize::from(self.pending_midi_count);
         if index >= LIVE_MIDI_CAPACITY {
             // Drop later events and silence all channels after the retained prefix.

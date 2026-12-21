@@ -354,7 +354,11 @@ fn rest_command(node: u32, key: u16) -> EngineCommand {
         201 => daw_core::ControllerTarget::ChannelPressure,
         cc => daw_core::ControllerTarget::Cc(cc.min(127) as u8),
     };
-    let raw = target.to_raw(target.default_value());
+    let raw = if channel > 0 && target == daw_core::ControllerTarget::Cc(74) {
+        64
+    } else {
+        target.to_raw(target.default_value())
+    };
     EngineCommand::LiveMidi {
         node,
         channel,
@@ -1054,6 +1058,20 @@ mod tests {
         let mut cursor = ScheduleCursor::new(&schedule, 250, None);
         let got = collect(&mut cursor, &schedule, 1000);
         assert_eq!(got, vec![(250, bend(1, 16_000)), (300, on(60))]);
+    }
+
+    #[test]
+    fn member_cc74_rests_at_neutral_brightness_not_zero() {
+        let cc74 = |channel, value| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message: LiveMidiMessage::ControlChange(74, value),
+        };
+        let schedule = ArrangementSchedule::new(vec![(10, cc74(2, 100))], Vec::new());
+        assert_eq!(schedule.controllers_at(0), vec![cc74(2, 64)]);
+        assert_eq!(schedule.rest_commands()[0].1, cc74(2, 64));
+        let master = ArrangementSchedule::new(vec![(10, cc74(0, 100))], Vec::new());
+        assert_eq!(master.controllers_at(0), vec![cc74(0, 0)]);
     }
 
     #[test]

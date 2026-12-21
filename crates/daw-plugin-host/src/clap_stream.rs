@@ -268,6 +268,14 @@ impl ClapMidiChannel {
         let divisor = if delta >= 0 { 8191.0 } else { 8192.0 };
         f64::from(delta) / divisor * f64::from(self.bend_range)
     }
+
+    fn reset_expression(&mut self) {
+        let bend_range = self.bend_range;
+        *self = Self {
+            bend_range,
+            ..Self::default()
+        };
+    }
 }
 
 fn deliver_midi(
@@ -390,7 +398,7 @@ fn deliver_midi(
                 let had_bend = state.bend_seen;
                 let had_timbre = state.timbre_seen;
                 let had_pressure = state.pressure_seen;
-                *state = ClapMidiChannel::default();
+                state.reset_expression();
                 if had_bend {
                     events.push(&NoteExpressionEvent::new(
                         time,
@@ -435,9 +443,11 @@ fn deliver_midi(
         LiveMidiMessage::NoteOff(_) => events.push(&NoteOffEvent::new(time, target, 0.0)),
         LiveMidiMessage::Panic | LiveMidiMessage::ChannelPanic => {
             if message == LiveMidiMessage::Panic {
-                states.fill(ClapMidiChannel::default());
+                for state in states.iter_mut() {
+                    state.reset_expression();
+                }
             } else {
-                states[usize::from(channel)] = ClapMidiChannel::default();
+                states[usize::from(channel)].reset_expression();
             }
             let mut target = Pckn::match_all();
             target.port_index = 0u16.into();
@@ -2205,6 +2215,54 @@ mod midi_tests {
                 .as_event::<NoteOnEvent>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn panic_channel_panic_and_cc121_preserve_configured_member_bend_range() {
+        use clack_host::events::event_types::{NoteExpressionEvent, NoteExpressionType};
+        let mut buffer = EventBuffer::new();
+        let mut states = [ClapMidiChannel::default(); 16];
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            deliver_midi(
+                &mut buffer,
+                live_event(0, 1, 6, controller, value),
+                false,
+                &mut states,
+            );
+        }
+        let bend = |buffer: &mut EventBuffer, states: &mut [ClapMidiChannel; 16], time: u8| {
+            deliver_midi(buffer, live_event(time, 1, 4, 0, 96), false, states);
+            let expression = buffer
+                .iter()
+                .next()
+                .unwrap()
+                .as_event::<NoteExpressionEvent>()
+                .unwrap();
+            assert_eq!(
+                expression.expression_type(),
+                Some(NoteExpressionType::Tuning)
+            );
+            assert!((expression.value() - 6.0).abs() < 0.002);
+            buffer.clear();
+        };
+        for (time, channel, panic) in [(10, 0, 2), (20, 1, 5)] {
+            deliver_midi(
+                &mut buffer,
+                live_event(time, channel, panic, 0, 0),
+                false,
+                &mut states,
+            );
+            buffer.clear();
+            bend(&mut buffer, &mut states, time + 5);
+        }
+        deliver_midi(
+            &mut buffer,
+            live_event(30, 1, 6, 121, 0),
+            false,
+            &mut states,
+        );
+        buffer.clear();
+        bend(&mut buffer, &mut states, 40);
     }
 
     #[test]

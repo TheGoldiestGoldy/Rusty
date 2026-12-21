@@ -1717,6 +1717,16 @@ mod tests {
         assert_eq!(
             messages,
             vec![
+                (0, VoiceMessage::Member(1, LiveMidiMessage::PitchBend(8192))),
+                (
+                    0,
+                    VoiceMessage::Member(1, LiveMidiMessage::ControlChange(74, 64))
+                ),
+                (0, VoiceMessage::Member(2, LiveMidiMessage::PitchBend(8192))),
+                (
+                    0,
+                    VoiceMessage::Member(2, LiveMidiMessage::ControlChange(74, 64))
+                ),
                 (0, VoiceMessage::Member(1, LiveMidiMessage::NoteOn(60, 100))),
                 (0, VoiceMessage::Member(2, LiveMidiMessage::NoteOn(60, 100))),
                 (

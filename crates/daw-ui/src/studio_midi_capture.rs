@@ -243,9 +243,9 @@ impl Studio {
         };
         let mut take = MidiTake::new(track_id, start_frame, rate, tempo_map.clone());
         take.mpe_enabled = self.midi_mpe_recording;
-        take.mpe_pitch = self.midi_mpe_pitch;
-        take.mpe_pressure = self.midi_mpe_pressure;
-        take.mpe_timbre = self.midi_mpe_timbre;
+        // Retrospective capture replays the recorded passage from its own
+        // event-time state; current live controller snapshots may be newer
+        // than the note-on being reconstructed.
         if stopped {
             take.start_tick = cursor_tick;
         }
@@ -438,6 +438,12 @@ mod midi_capture_tests {
             MidiInputEvent::NoteOff { channel: 2, note: 60 },
             200_000_000,
         );
+        // Normal UI polling leaves the current live controller snapshot at
+        // the latest gesture; retrospective capture must not seed the
+        // reconstructed note-on from it.
+        studio.midi_mpe_pitch = [12_288; 16];
+        studio.midi_mpe_pressure = [100; 16];
+        studio.midi_mpe_timbre = [100; 16];
         studio.capture_recent_midi(500_000_000);
         let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
             panic!("expected a MIDI clip")
@@ -449,13 +455,18 @@ mod midi_capture_tests {
         let b = second.expression.as_ref().unwrap();
         assert_eq!(a.channel, Some(1));
         assert_eq!(a.pitch[0].value, 10_000);
+        assert_eq!(a.pitch.last().unwrap().value, 10_000);
+        assert_eq!(a.pressure[0].value, 0);
+        assert_eq!(a.timbre[0].value, 64);
         assert_eq!(a.timbre.last().unwrap().value, 100);
         assert_eq!(a.pressure.last().unwrap().value, 55);
         assert_eq!(b.channel, Some(2));
         assert_eq!(b.pitch[0].value, 8192);
         assert_eq!(b.pitch.last().unwrap().value, 4096);
+        assert_eq!(b.pressure[0].value, 0);
         assert_eq!(b.pressure.last().unwrap().value, 70);
         assert_eq!(b.timbre[0].value, 64);
+        assert_eq!(b.timbre.last().unwrap().value, 64);
 
         let mut plain = keys();
         plain.sync_live_midi();

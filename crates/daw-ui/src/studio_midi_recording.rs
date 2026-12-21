@@ -103,23 +103,11 @@ impl MidiTake {
                 ..Default::default()
             })
             .pressure;
-        if let Some(last) = points.last_mut() {
-            if tick < last.tick {
-                return false;
-            }
-            if tick == last.tick {
-                last.value = u16::from(value.min(127));
-                return true;
-            }
-            if last.value == u16::from(value.min(127)) {
-                return true;
-            }
-        }
-        points.push(daw_core::model::NoteExpressionPoint {
+        daw_core::model::push_note_expression_point(
+            points,
             tick,
-            value: u16::from(value.min(127)),
-        });
-        true
+            u16::from(value.min(127)),
+        )
     }
 
     /// Record a member-channel gesture for every note currently held there.
@@ -142,13 +130,11 @@ impl MidiTake {
         for (key, start_tick) in held {
             let Some(expression) = self.expression.get_mut(&key) else { continue };
             let points = match kind { 0 => &mut expression.pitch, 1 => &mut expression.pressure, _ => &mut expression.timbre };
-            let point_tick = tick.saturating_sub(start_tick);
-            if let Some(last) = points.last_mut() {
-                if point_tick < last.tick { continue; }
-                if point_tick == last.tick { last.value = value; continue; }
-                if last.value == value { continue; }
-            }
-            points.push(daw_core::model::NoteExpressionPoint { tick: point_tick, value });
+            daw_core::model::push_note_expression_point(
+                points,
+                tick.saturating_sub(start_tick),
+                value,
+            );
         }
     }
 
@@ -159,12 +145,16 @@ impl MidiTake {
         };
         let start_tick = self.ticks_at(start);
         let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
-        let expression = self.expression.remove(&(channel, pitch));
+        let duration = end_tick.saturating_sub(start_tick).max(1);
+        let expression = self
+            .expression
+            .remove(&(channel, pitch))
+            .map(|expression| expression.cropped(0, duration));
         self.notes.push(MidiNote { expression,
             step: Default::default(),
             pitch, velocity, muted: false,
             start: MusicalTime::from_ticks(start_tick),
-            duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
+            duration: MusicalTime::from_ticks(duration),
         });
     }
 
@@ -509,6 +499,54 @@ mod midi_take_tests {
         assert_eq!(expression.channel, None);
         assert_eq!(expression.pressure[0].value, 55);
         assert_eq!(expression.pressure[0].tick, PPQ / 2);
+    }
+
+    #[test]
+    fn recording_bounds_expression_curve_and_project_saves() {
+        use daw_core::model::MAX_NOTE_EXPRESSION_POINTS;
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Bounded take", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.next_id = 10;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 100, 0);
+        for index in 0..=MAX_NOTE_EXPRESSION_POINTS {
+            let frame = (index as u64).saturating_mul(25);
+            let value = if index % 2 == 0 { 0 } else { 16_383 };
+            take.member_expression(1, 0, value, frame);
+        }
+        let end_frame = ((MAX_NOTE_EXPRESSION_POINTS + 1) as u64) * 25;
+        take.note_off(1, 60, end_frame);
+        studio.midi_take = Some(take);
+        studio.playhead_frame = end_frame;
+        studio.finish_midi_take();
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let note = &midi.notes[0];
+        let expression = note.expression.as_ref().unwrap();
+        assert_eq!(expression.pitch.len(), MAX_NOTE_EXPRESSION_POINTS);
+        assert!(
+            expression
+                .pitch
+                .windows(2)
+                .all(|pair| pair[0].tick < pair[1].tick)
+        );
+        assert!(
+            expression
+                .pitch
+                .iter()
+                .all(|point| point.tick <= note.duration.ticks())
+        );
+        assert!(
+            daw_core::project_to_json(&studio.project, false).is_ok(),
+            "bounded take must save"
+        );
     }
 
     #[test]

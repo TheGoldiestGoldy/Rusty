@@ -1117,7 +1117,7 @@ impl Studio {
                 ("length ×2", "double the target note lengths.", PianoTool::ScaleLength(2, 1)),
                 ("length ×½", "halve the target note lengths.", PianoTool::ScaleLength(1, 2)),
                 ("reverse", "reverse target notes within their phrase's time span.", PianoTool::Reverse),
-                ("glue", "merge touching or overlapping target notes of the same pitch.", PianoTool::Glue),
+                ("glue", "merge touching or overlapping target notes of the same pitch and channel.", PianoTool::Glue),
             ] {
                 if button(ui, title, help) {
                     edit = Some(PianoEdit::Transform(tool));

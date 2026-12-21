@@ -1089,10 +1089,12 @@ mod midi_lane_tests {
             EngineCommand::LiveMidi { node: event_node, channel: 3, message } if *event_node == node => Some(*message),
             _ => None,
         }).collect();
-        assert_eq!(relevant.first(), Some(&LiveMidiMessage::NoteOn(60, 100)));
-        assert_eq!(relevant.get(1), Some(&LiveMidiMessage::PolyPressure(60, 55)));
+        assert_eq!(relevant.first(), Some(&LiveMidiMessage::PitchBend(8192)));
+        assert_eq!(relevant.get(1), Some(&LiveMidiMessage::ControlChange(74, 64)));
+        assert_eq!(relevant.get(2), Some(&LiveMidiMessage::NoteOn(60, 100)));
+        assert_eq!(relevant.get(3), Some(&LiveMidiMessage::PolyPressure(60, 55)));
         assert!(relevant.contains(&LiveMidiMessage::PolyPressure(60, 80)));
-        assert!(relevant.len() > 4, "continuous pressure is sampled between breakpoints");
+        assert!(relevant.len() > 6, "continuous pressure is sampled between breakpoints");
         assert_eq!(relevant.last(), Some(&LiveMidiMessage::NoteOff(60)));
     }
 

@@ -1578,3 +1578,70 @@ fn note_dialect_clap_panic_channel_panic_and_cc121_isolate_member_state_on_both_
         assert_note_records(&actual, &expected);
     }
 }
+
+#[test]
+fn note_dialect_clap_panic_preserves_configured_bend_range_on_both_transports() {
+    let mut events = Vec::new();
+    for channel in [1, 2] {
+        for (controller, value) in [(101, 0), (100, 0), (6, 12), (101, 127), (100, 127)] {
+            events.push(live_event(0, channel, 6, controller, value));
+        }
+    }
+    events.push(live_event(10, 0, 2, 0, 0)); // global panic
+    events.push(live_event(20, 1, 4, 0, 96)); // half-up with range 12 = +6 semitones
+    events.push(live_event(21, 1, 1, 60, 100));
+    events.push(live_event(22, 1, 0, 60, 0));
+    events.push(live_event(30, 2, 5, 0, 0)); // channel panic channel 2
+    events.push(live_event(40, 2, 4, 0, 96));
+    events.push(live_event(41, 2, 1, 60, 90));
+    events.push(live_event(42, 2, 0, 60, 0));
+
+    let expected = vec![
+        note_record(10, NOTE_CHOKE, -1, -1, -1, -1, 0.0),
+        note_record(
+            20,
+            NOTE_EXPRESSION,
+            -1,
+            1,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(21, NOTE_ON, 0, 1, 60, -1, 100.0 / 127.0),
+        note_record(
+            21,
+            NOTE_EXPRESSION,
+            0,
+            1,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(22, NOTE_OFF, 0, 1, 60, -1, 0.0),
+        note_record(30, NOTE_CHOKE, -1, 2, -1, -1, 0.0),
+        note_record(
+            40,
+            NOTE_EXPRESSION,
+            -1,
+            2,
+            -1,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(41, NOTE_ON, 0, 2, 60, -1, 90.0 / 127.0),
+        note_record(
+            41,
+            NOTE_EXPRESSION,
+            0,
+            2,
+            60,
+            EXPR_TUNING,
+            HALF_UP_TUNING_RANGE_12,
+        ),
+        note_record(42, NOTE_OFF, 0, 2, 60, -1, 0.0),
+    ];
+    for shared in [false, true] {
+        let (_left, actual) = note_dialect_receipt(shared, &events, &[]);
+        assert_note_records(&actual, &expected);
+    }
+}

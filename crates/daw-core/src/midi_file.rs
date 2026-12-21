@@ -18,7 +18,7 @@ use crate::controllers::{
     ControllerLane, ControllerTarget, DEFAULT_PITCH_BEND_RANGE, clip_controller_events,
     pitch_bend_range_rpn,
 };
-use crate::model::{MidiClip, MidiNote};
+use crate::model::{MidiClip, MidiNote, push_note_expression_point};
 use crate::time::{MusicalTime, PPQ};
 
 /// General MIDI percussion channel (channel 10, zero based 9).
@@ -110,22 +110,7 @@ impl Builder {
                     1 => &mut expression.pressure,
                     _ => &mut expression.timbre,
                 };
-                if let Some(last) = points.last_mut() {
-                    if point_tick < last.tick {
-                        continue;
-                    }
-                    if point_tick == last.tick {
-                        last.value = value;
-                        continue;
-                    }
-                    if last.value == value {
-                        continue;
-                    }
-                }
-                points.push(crate::model::NoteExpressionPoint {
-                    tick: point_tick,
-                    value,
-                });
+                push_note_expression_point(points, point_tick, value);
             }
         }
     }
@@ -136,12 +121,16 @@ impl Builder {
         {
             // First in, first out: overlapping same-pitch notes end in order.
             let held = stack.remove(0);
+            let duration = (tick - held.start).max(1);
+            let expression = held
+                .expression
+                .map(|expression| expression.cropped(0, duration));
             self.notes.push(MidiNote {
-                expression: held.expression,
+                expression,
                 step: Default::default(),
                 pitch: key,
                 start: MusicalTime::from_ticks(held.start),
-                duration: MusicalTime::from_ticks((tick - held.start).max(1)),
+                duration: MusicalTime::from_ticks(duration),
                 velocity: held.velocity.clamp(1, 127),
                 muted: false,
             });
@@ -441,7 +430,10 @@ pub fn export_midi(
         for &(_, _, clip) in &track.clips {
             for note in &clip.notes {
                 if let Some(expression) = &note.expression {
-                    let channel = expression.channel.unwrap_or(track.channel).min(15);
+                    // Playback treats an expression without a member channel
+                    // as master channel 0; keep SMF export on that channel
+                    // even when the enclosing track is exported on another.
+                    let channel = expression.channel.unwrap_or(0).min(15);
                     range_channels[usize::from(channel)] = true;
                 }
             }
@@ -470,10 +462,10 @@ pub fn export_midi(
                 }
                 let off = on.saturating_add(note.duration.ticks().max(1)).min(len);
                 let expression = note.expression.as_ref();
-                let note_channel = expression
-                    .and_then(|expression| expression.channel)
-                    .filter(|channel| *channel < 16)
-                    .map_or(channel, u4::new);
+                let note_channel = match expression {
+                    Some(expression) => u4::new(expression.channel.unwrap_or(0).min(15)),
+                    None => channel,
+                };
                 timed.push((
                     start + on,
                     note_channel,
@@ -616,6 +608,32 @@ mod tests {
         assert_eq!(
             messages,
             vec![
+                (
+                    1,
+                    MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(8192))
+                    }
+                ),
+                (
+                    1,
+                    MidiMessage::Controller {
+                        controller: u7::new(74),
+                        value: u7::new(64)
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(8192))
+                    }
+                ),
+                (
+                    2,
+                    MidiMessage::Controller {
+                        controller: u7::new(74),
+                        value: u7::new(64)
+                    }
+                ),
                 (
                     1,
                     MidiMessage::NoteOn {
@@ -870,6 +888,128 @@ mod tests {
             ControllerTarget::Cc(1).to_raw(modw.value_at(5 * PPQ).unwrap()),
             95
         );
+    }
+
+    #[test]
+    fn import_bounds_expression_curve_to_schema_limit() {
+        use crate::model::MAX_NOTE_EXPRESSION_POINTS;
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let mut events = vec![TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(1),
+                message: MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            },
+        }];
+        for index in 0..=MAX_NOTE_EXPRESSION_POINTS {
+            let value = if index % 2 == 0 { 0 } else { 16_383 };
+            events.push(TrackEvent {
+                delta: u28::new(1),
+                kind: TrackEventKind::Midi {
+                    channel: u4::new(1),
+                    message: MidiMessage::PitchBend {
+                        bend: PitchBend(u14::new(value)),
+                    },
+                },
+            });
+        }
+        events.push(TrackEvent {
+            delta: u28::new(1),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(1),
+                message: MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            },
+        });
+        events.push(TrackEvent {
+            delta: u28::new(0),
+            kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+        });
+        smf.tracks.push(events);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        let note = &track.clip.notes[0];
+        let expression = note.expression.as_ref().unwrap();
+        assert_eq!(expression.pitch.len(), MAX_NOTE_EXPRESSION_POINTS);
+        assert!(
+            expression
+                .pitch
+                .windows(2)
+                .all(|pair| pair[0].tick < pair[1].tick)
+        );
+        assert!(
+            expression
+                .pitch
+                .iter()
+                .all(|point| point.tick <= note.duration.ticks())
+        );
+        let mut project_track = crate::Track::new(1, "SMF", crate::TrackKind::Midi);
+        project_track.clips.push(crate::Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(track.length_ticks.max(1)),
+            kind: crate::ClipKind::Midi(track.clip.clone()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        assert!(project_track.validate_note_expression().is_ok());
+    }
+
+    #[test]
+    fn export_keeps_channel_less_expression_on_master_channel() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let mut note = note(60, 0, PPQ, 100);
+        note.expression = Some(NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 50 }],
+            ..Default::default()
+        });
+        let clip = MidiClip::new(vec![note]);
+        let tracks = [ExportMidiTrack {
+            name: "Track 2",
+            channel: 1,
+            pitch_bend_range: DEFAULT_PITCH_BEND_RANGE,
+            clips: vec![(0, PPQ, &clip)],
+        }];
+        let bytes = export_midi(120.0, (4, 4), &tracks).unwrap();
+        let smf = Smf::parse(&bytes).unwrap();
+        let messages: Vec<_> = smf.tracks[1]
+            .iter()
+            .filter_map(|event| match event.kind {
+                TrackEventKind::Midi { channel, message } => Some((channel.as_int(), message)),
+                _ => None,
+            })
+            .collect();
+        assert!(messages.iter().any(|(channel, message)| {
+            *channel == 0 && matches!(message, MidiMessage::NoteOn { .. })
+        }));
+        assert!(messages.iter().any(|(channel, message)| {
+            *channel == 0 && matches!(message, MidiMessage::Aftertouch { .. })
+        }));
+        assert!(messages.iter().all(|(channel, _)| *channel == 0));
+        let imported = import_midi(&bytes).unwrap();
+        let track = imported
+            .tracks
+            .iter()
+            .find(|track| track.channel == 0)
+            .unwrap();
+        let expression = track.clip.notes[0].expression.as_ref().unwrap();
+        assert_eq!(expression.channel, None);
+        assert_eq!(expression.pressure[0].value, 50);
     }
 
     #[test]

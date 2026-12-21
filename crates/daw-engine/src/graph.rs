@@ -1046,14 +1046,15 @@ const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
     LiveMidiMessage::Sustain(0),
 ];
 
-/// Member-channel rest values. CC74 returns to its neutral 64 rather than
-/// channel 0's synth filter cutoff; channel 0 keeps its historical reset.
-const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
+/// Member-channel expression rest values. CC74 returns to its neutral 64
+/// rather than channel 0's synth filter cutoff; channel 0 keeps its historical
+/// reset. Member sustain is released by Panic, and member CC1 is not part of
+/// the note-expression state, so omitting them keeps a full-zone seek packet
+/// within the worker's 255-event block.
+const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 3] = [
     LiveMidiMessage::PitchBend(8192),
-    LiveMidiMessage::ControlChange(1, 0),
     LiveMidiMessage::ControlChange(74, 64),
     LiveMidiMessage::ChannelPressure(0),
-    LiveMidiMessage::Sustain(0),
 ];
 
 #[derive(Debug)]
@@ -6237,6 +6238,77 @@ mod soundfont_graph_routing_tests {
             assert!(sent.contains(&(channel, 0xB0, 74, 64)));
             assert!(sent.contains(&(channel, 0xD0, 0, 0)));
         }
+    }
+
+    #[test]
+    fn full_zone_member_expression_seek_fits_worker_midi_packet() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let live = |channel, message| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message,
+        };
+        let mut events = Vec::new();
+        for channel in 1..16u8 {
+            events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+            events.push((0, live(channel, LiveMidiMessage::PitchBend(9000))));
+            events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+            events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+        }
+        let mut setup = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                setup.push(live(
+                    channel,
+                    LiveMidiMessage::ControlChange(controller, value),
+                ));
+            }
+        }
+        let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker received first block");
+        assert_eq!(
+            worker.missed_blocks(),
+            0,
+            "combined seek packet overflowed the worker block"
+        );
+        assert_eq!(
+            usize::from(sent.midi_count),
+            206,
+            "combined seek packet event count"
+        );
+        assert!(
+            usize::from(sent.midi_count) < LIVE_MIDI_CAPACITY,
+            "combined seek packet should retain headroom"
+        );
+        let mut note_ons = 0;
+        let mut panics = 0;
+        for event in &sent.midi[..usize::from(sent.midi_count)] {
+            match event.kind {
+                1 => note_ons += 1,
+                2 => panics += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(note_ons, 15);
+        assert_eq!(panics, 1);
     }
 
     #[test]
