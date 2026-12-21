@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 20 DEC 2026 · LISBON.
+Snapshot: 21 DEC 2026 · LISBON.
 
-Dec 8 launch roster + GitHub evidence. #230 separates pad-load, fader and MIDI Undo. Direct drag targeting and installed listening remain open.
+Dec 8 launch roster + GitHub evidence. #228 verifies modulation timing in live playback and export. 96 kHz dropout and installed listening remain open.
 
 These are last charted estimates. 0% means no verified progress charted.
 
@@ -60,7 +60,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 330 | Build parallel racks and macro mapping | 65% |
 | 340 | Deliver multi-zone sampler editing | 88% |
 | 350 | Expand drum pads, routing and steps | 90% |
-| 360 | Ship modulation effects | 65% |
+| 360 | Ship modulation effects | 75% |
 | 370 | Ship dynamics and transient effects | 85% |
 | 380 | Ship spatial and analysis devices | 75% |
 | 390 | Qualify and integrate the flagship synth voice | 0% |
