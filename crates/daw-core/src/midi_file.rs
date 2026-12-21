@@ -248,33 +248,30 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                                     use crate::model::{NoteExpression, NoteExpressionPoint};
                                     NoteExpression {
                                         channel: b.expression_channel(),
-                                        pitch: b
-                                            .bend_seen
-                                            .then(|| {
-                                                vec![NoteExpressionPoint {
-                                                    tick: 0,
-                                                    value: b.channel_bend,
-                                                }]
-                                            })
-                                            .unwrap_or_default(),
-                                        pressure: b
-                                            .pressure_seen
-                                            .then(|| {
-                                                vec![NoteExpressionPoint {
-                                                    tick: 0,
-                                                    value: u16::from(b.channel_pressure),
-                                                }]
-                                            })
-                                            .unwrap_or_default(),
-                                        timbre: b
-                                            .timbre_seen
-                                            .then(|| {
-                                                vec![NoteExpressionPoint {
-                                                    tick: 0,
-                                                    value: u16::from(b.channel_timbre),
-                                                }]
-                                            })
-                                            .unwrap_or_default(),
+                                        pitch: if b.bend_seen {
+                                            vec![NoteExpressionPoint {
+                                                tick: 0,
+                                                value: b.channel_bend,
+                                            }]
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        pressure: if b.pressure_seen {
+                                            vec![NoteExpressionPoint {
+                                                tick: 0,
+                                                value: u16::from(b.channel_pressure),
+                                            }]
+                                        } else {
+                                            Vec::new()
+                                        },
+                                        timbre: if b.timbre_seen {
+                                            vec![NoteExpressionPoint {
+                                                tick: 0,
+                                                value: u16::from(b.channel_timbre),
+                                            }]
+                                        } else {
+                                            Vec::new()
+                                        },
                                     }
                                 });
                             b.held.entry(key.as_int()).or_default().push(HeldNote {
