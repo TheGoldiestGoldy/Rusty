@@ -939,6 +939,104 @@ mod first_song_tests {
     }
 
     #[test]
+    fn delayed_midi_lane_seek_survives_finalization_and_double_click_still_creates() {
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("delayed-seek-finalizing", TimeSignature::default());
+        let preview = Arc::new(CapturePreview::new());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        preview.begin_finalization(1, receiver, None).unwrap();
+        preview.control.lock().unwrap().queued = Some(QueuedRecordIntent {
+            generation: 1,
+            cursor_frame: 0,
+            was_playing: false,
+            transport_revision: studio.transport_context_revision,
+            project_name: studio.project.name.clone(),
+            project_path: studio.project_path.clone(),
+            targets: Vec::new(),
+        });
+        studio.recorder = Some(ActiveRecording {
+            input_stream: None,
+            #[cfg(feature = "native-pipewire")]
+            native: None,
+            tap: None,
+            timing: None,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+            dropped: Arc::new(AtomicU64::new(0)),
+            path: PathBuf::new(),
+            track_id: 1,
+            start_frame: 0,
+            arm_frame: 0,
+            armed_ns: 0,
+            clock: Arc::new(CaptureClock::default()),
+            output_delay_frames: 0,
+            calibration: None,
+            preview: Arc::clone(&preview),
+            alignment: RecordingAlignment::default(),
+            progress_frames: 0,
+            progress_at: Instant::now(),
+            passes: None,
+        });
+        assert!(studio.recorder_is_finalizing());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 180.0, lane.center().y);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), pointer_button(pos, true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![pointer_button(pos, false)], 0.15);
+        assert!(
+            studio.pending_empty_lane_seek.is_some(),
+            "a single click during finalization must remain pending"
+        );
+        assert!(
+            !studio.recorder.as_ref().unwrap().preview.has_queued(),
+            "the click intent must cancel queued automatic recording while it resolves"
+        );
+        // The finalizer finishes before the double-click deadline; it must not
+        // start a take, and the expired single click still seeks.
+        sender.send(Err("simulated finalizer end".into())).unwrap();
+        studio.poll_recording_input();
+        assert!(studio.recorder.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+        timed_frame(&ctx, &mut studio, vec![], 0.50);
+        assert!(
+            studio.playhead_frame > 0,
+            "pending single click was discarded during finalization"
+        );
+        assert!(studio.pending_empty_lane_seek.is_none());
+
+        // Double-click creation remains a non-seeking edit on a normal lane.
+        let ctx = eg_test_context();
+        let mut studio = midi_studio("delayed-seek-double-click", TimeSignature::default());
+        timed_frame(&ctx, &mut studio, vec![], 0.0);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", 1_u64)))
+            .unwrap()
+            .rect;
+        let pos = Pos2::new(lane.left() + 140.0, lane.center().y);
+        let click = |pressed| pointer_button(pos, pressed);
+        timed_frame(
+            &ctx,
+            &mut studio,
+            vec![egui::Event::PointerMoved(pos), click(true)],
+            0.10,
+        );
+        timed_frame(&ctx, &mut studio, vec![click(false)], 0.15);
+        timed_frame(&ctx, &mut studio, vec![click(true)], 0.20);
+        timed_frame(&ctx, &mut studio, vec![click(false)], 0.25);
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        assert!(studio.pending_empty_lane_seek.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+    }
+
+    #[test]
     fn competing_project_or_view_transition_cancels_pending_midi_seek() {
         let mut studio = midi_studio("cancel-pending-seek", TimeSignature::default());
         studio.pending_empty_lane_seek = Some(PendingEmptyLaneSeek { frame: 12_345, deadline: 99.0, track: 1, position: Pos2::ZERO });

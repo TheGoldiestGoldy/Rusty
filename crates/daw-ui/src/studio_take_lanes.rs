@@ -229,6 +229,10 @@ impl Studio {
             }
         }
         let start_frame = recording.timing.map_or(recording.start_frame, |plan| plan.start);
+        let written_wav_frames = written
+            .iter()
+            .map(|(_, take)| take.frames())
+            .sum::<u64>();
         let mut published = Vec::new();
         for (path, take) in written {
             let partial = partial_path(&path);
@@ -246,12 +250,15 @@ impl Studio {
         let dropped = recording.dropped.load(Ordering::Relaxed);
         let fault_metrics = recording.clock.fault_metrics();
         let capture_fault = fault_metrics.is_some();
-        let total_wav_frames = published
-            .iter()
-            .map(|(_, frames)| *frames)
-            .sum::<u64>();
         let capture_fault_message = fault_metrics.map(|metrics| {
-            CaptureFaultPosition::from_lane(metrics, total_wav_frames, start_frame as i64).message(
+            let wav_extent = written_wav_frames.max(metrics.captured_frames);
+            LoopCaptureFaultPosition::from_loop(
+                metrics,
+                passes.length,
+                wav_extent,
+                start_frame as i64,
+            )
+            .message(
                 "the loop take",
                 "the contiguous prefix was saved; review the takes before using them.",
             )
@@ -364,17 +371,10 @@ impl Studio {
             problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
         }
         let warning = (!problems.is_empty()).then(|| problems.join(" "));
-        self.error = warning.clone();
         if self.playing {
-            self.restart_for_edit();
+            self.schedule_publication_live_rebuild(warning.clone());
         }
-        if let Some(warning) = warning {
-            self.error = Some(match self.error.take() {
-                Some(existing) if existing.contains(&warning) => existing,
-                Some(existing) => format!("{existing} {warning}"),
-                None => warning,
-            });
-        }
+        self.merge_publication_warning(warning);
     }
 
     /// Drag-select gesture: put `take` into the comp over `start..end` ticks

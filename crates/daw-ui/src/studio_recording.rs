@@ -141,6 +141,7 @@ struct QueuedCaptureTarget {
     source_saved_id: String,
     source_label: String,
     channels: InputChannelMap,
+    jack_peers: Option<Vec<Vec<String>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,6 +190,7 @@ enum CaptureFaultKind {
     Overflow,
     Discontinuity,
     DeviceFailure,
+    Stalled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,6 +244,9 @@ impl CaptureFaultPosition {
             CaptureFaultKind::DeviceFailure => {
                 format!("recording input device was lost or the capture backend failed on {target}")
             }
+            CaptureFaultKind::Stalled => {
+                format!("recording input stopped delivering audio on {target} (capture watchdog)")
+            }
         }
     }
 
@@ -251,6 +256,81 @@ impl CaptureFaultPosition {
             self.cause_clause(target),
             self.detail(),
         )
+    }
+}
+
+/// A loop take writes one WAV per pass, each placed at the same loop start.
+/// Report cumulative capture/WAV extents separately from the pass number and
+/// the current pass extent, and fold the project position back into the loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LoopCaptureFaultPosition {
+    metrics: CaptureFaultMetrics,
+    wav_frames: u64,
+    leading_padding: u64,
+    pass_number: u64,
+    current_pass_frames: u64,
+    pass_length: u64,
+    project_frame: i64,
+}
+
+impl LoopCaptureFaultPosition {
+    fn from_loop(
+        metrics: CaptureFaultMetrics,
+        pass_length: u64,
+        wav_frames: u64,
+        loop_start: i64,
+    ) -> Self {
+        let pass_length = pass_length.max(1);
+        let leading_padding = wav_frames.saturating_sub(metrics.captured_frames);
+        let pass_number = if wav_frames == 0 {
+            1
+        } else {
+            (wav_frames - 1) / pass_length + 1
+        };
+        let current_pass_frames = wav_frames.saturating_sub((pass_number - 1) * pass_length);
+        let project_frame = loop_start
+            .saturating_add(i64::try_from(current_pass_frames).unwrap_or(i64::MAX));
+        Self {
+            metrics,
+            wav_frames,
+            leading_padding,
+            pass_number,
+            current_pass_frames,
+            pass_length,
+            project_frame,
+        }
+    }
+
+    fn detail(self) -> String {
+        format!(
+            "captured frames: {}; WAV extent: {} frames; leading padding: {}; loop pass: {}; current-pass extent: {} frames; loop length: {} frames; folded project position: frame {}",
+            self.metrics.captured_frames,
+            self.wav_frames,
+            self.leading_padding,
+            self.pass_number,
+            self.current_pass_frames,
+            self.pass_length,
+            self.project_frame,
+        )
+    }
+
+    fn cause_clause(self, target: &str) -> String {
+        match self.metrics.kind {
+            CaptureFaultKind::Overflow => format!("recording buffer overran on {target}"),
+            CaptureFaultKind::Discontinuity => {
+                format!("recording input stopped after an XRUN/discontinuity on {target}")
+            }
+            CaptureFaultKind::DeviceFailure => {
+                format!("recording input device was lost or the capture backend failed on {target}")
+            }
+            CaptureFaultKind::Stalled => {
+                format!("recording input stopped delivering audio on {target} (capture watchdog)")
+            }
+        }
+    }
+
+    fn message(self, target: &str, suffix: &str) -> String {
+        format!("{}; {}. {suffix}", self.cause_clause(target), self.detail())
     }
 }
 
@@ -325,6 +405,8 @@ type PublicationTestGate = Arc<(Mutex<bool>, std::sync::Condvar)>;
 #[cfg(test)]
 static TEST_PUBLICATION_GATE: Mutex<Option<(PathBuf, PublicationTestGate)>> =
     Mutex::new(None);
+#[cfg(test)]
+static TEST_PUBLICATION_GATE_SERIAL: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 fn wait_test_publication_gate(path: &Path) {
@@ -1139,12 +1221,19 @@ enum PinnedCaptureStream {
     Jack { _stream: cpal::Stream, route: Option<daw_engine::driver::JackRoute> },
     #[cfg(test)]
     Test,
+    #[cfg(test)]
+    TestJack { route: Mutex<Option<daw_engine::driver::JackRoute>> },
 }
 
 impl PinnedCaptureStream {
-    fn jack_route(&self) -> Option<&daw_engine::driver::JackRoute> {
+    fn jack_route(&self) -> Option<daw_engine::driver::JackRoute> {
         match self {
-            Self::Jack { route, .. } => route.as_ref(),
+            Self::Jack { route, .. } => route.clone(),
+            #[cfg(test)]
+            Self::TestJack { route } => route
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
             _ => None,
         }
     }
@@ -1152,9 +1241,28 @@ impl PinnedCaptureStream {
     fn restore_jack_route(&self, previous: Option<&daw_engine::driver::JackRoute>) -> Result<(), String> {
         if let Some(previous) = previous {
             #[cfg(test)]
-            if matches!(self, Self::Test) {
-                let _ = previous;
-                return Ok(());
+            match self {
+                Self::Test => {
+                    let _ = previous;
+                    return Ok(());
+                }
+                Self::TestJack { route } => {
+                    TEST_JACK_RESTORE_EVENTS.with(|events| {
+                        events.borrow_mut().push(previous.peer_channels())
+                    });
+                    if let Some(error) =
+                        TEST_JACK_RESTORE_ERROR.with(|slot| slot.borrow_mut().take())
+                    {
+                        return Err(error);
+                    }
+                    *route.lock().unwrap_or_else(|error| error.into_inner()) = Some(
+                        daw_engine::driver::JackRoute::from_channel_peers(
+                            &previous.peer_channels(),
+                        ),
+                    );
+                    return Ok(());
+                }
+                _ => {}
             }
             let current = self.jack_route().ok_or("cannot reopen the previous jack capture route")?;
             current.restore(previous, true)?;
@@ -1277,6 +1385,7 @@ const CAPTURE_FAULT_NONE: u32 = 0;
 const CAPTURE_FAULT_OVERFLOW: u32 = 1;
 const CAPTURE_FAULT_DISCONTINUITY: u32 = 2;
 const CAPTURE_FAULT_DEVICE_FAILURE: u32 = 3;
+const CAPTURE_FAULT_STALLED: u32 = 4;
 
 struct CaptureClock {
     live_origin_ns: u64,
@@ -1423,6 +1532,7 @@ impl CaptureClock {
             CAPTURE_FAULT_OVERFLOW => Some(CaptureFaultKind::Overflow),
             CAPTURE_FAULT_DISCONTINUITY => Some(CaptureFaultKind::Discontinuity),
             CAPTURE_FAULT_DEVICE_FAILURE => Some(CaptureFaultKind::DeviceFailure),
+            CAPTURE_FAULT_STALLED => Some(CaptureFaultKind::Stalled),
             _ => None,
         }
     }
@@ -1491,6 +1601,16 @@ impl CaptureClock {
         // even if Stop/finalization races this callback.
         self.latch_fault(0, CAPTURE_FAULT_DEVICE_FAILURE);
         self.failed.store(true, Ordering::Release);
+    }
+
+    /// The no-progress watchdog observed a silent stall. Latch the durable
+    /// interruption before requesting teardown so publication cannot treat the
+    /// prefix as clean or allow a queued restart after UI errors clear.
+    fn note_capture_stall(&self) {
+        if self.teardown.load(Ordering::Acquire) {
+            return;
+        }
+        self.latch_fault(0, CAPTURE_FAULT_STALLED);
     }
 
     /// The native PipeWire writer owns the reader and drains its bounded
@@ -2270,6 +2390,12 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_FANOUT_ERROR: std::cell::RefCell<Option<String>> =
         const { std::cell::RefCell::new(None) };
+    static TEST_FANOUT_PREPARE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_JACK_RESTORE_EVENTS: std::cell::RefCell<Vec<Vec<Vec<String>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TEST_JACK_RESTORE_ERROR: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
     static TEST_TRANSPORT_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_TRANSPORT_STARTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TEST_EVENTS: std::cell::RefCell<Vec<&'static str>> =
@@ -2354,8 +2480,15 @@ impl FanoutCaptureInput {
                     .expect("fanout queue")
                     .push(sink);
             });
+            let fake_stream = if source.id.host() == cpal::HostId::Jack {
+                PinnedCaptureStream::TestJack {
+                    route: Mutex::new(None),
+                }
+            } else {
+                PinnedCaptureStream::Test
+            };
             return Ok(Self {
-                stream: Some(PinnedCaptureStream::Test),
+                stream: Some(fake_stream),
                 ready: None,
                 lanes: consumers,
                 clock,
@@ -2396,6 +2529,10 @@ impl FanoutCaptureInput {
         Ok(())
     }
 
+    fn jack_route(&self) -> Option<daw_engine::driver::JackRoute> {
+        self.stream.as_ref()?.jack_route()
+    }
+
     fn prepare_takes(
         self,
         paths: &[PathBuf],
@@ -2403,6 +2540,11 @@ impl FanoutCaptureInput {
     ) -> Result<PreparedGroupCapture, String> {
         if paths.len() != self.lanes.len() {
             return Err("capture target count does not match the opened stream".into());
+        }
+        #[cfg(test)]
+        if let Some(error) = TEST_FANOUT_PREPARE_ERROR.with(|slot| slot.borrow_mut().take()) {
+            test_event("prepare_failed");
+            return Err(error);
         }
         let FanoutCaptureInput {
             stream,
@@ -2987,8 +3129,13 @@ impl Studio {
 
     fn open_track_capture(&mut self, track_id: u64, source: &CaptureSource, channels: InputChannelMap, monitor: Arc<RecordingMonitor>) -> Result<CaptureInput, String> {
         let input = CaptureInput::open(source, channels, self.sample_rate, self.buffer_frames, monitor)?;
-        input.stream.restore_jack_route(self.audio_health.jack_capture_to_restore.get(&track_id))?;
-        self.audio_health.jack_capture_to_restore.remove(&track_id);
+        let saved = self.audio_health.jack_capture_to_restore.get(&track_id).cloned();
+        input.stream.restore_jack_route(saved.as_ref())?;
+        // Keep the desired route for this track after restoration. It is
+        // needed again when this stream is retired on Stop or a later take.
+        if let Some(route) = input.stream.jack_route() {
+            self.audio_health.jack_capture_to_restore.insert(track_id, route);
+        }
         Ok(input)
     }
 
@@ -3001,16 +3148,51 @@ impl Studio {
         self.input_probes.remove(&track_id);
     }
 
-    fn recording_lane_track_ids(&self) -> Vec<u64> {
-        let Some(recording) = self.recorder.as_ref() else {
-            return Vec::new();
-        };
+    fn recording_jack_lane_ids(recording: &ActiveRecording) -> Vec<u64> {
         let mut tracks = vec![recording.track_id];
         tracks.extend(recording.preview.secondary_track_ids());
         tracks.extend(recording.preview.lane_peak_track_ids());
         tracks.sort_unstable();
         tracks.dedup();
         tracks
+    }
+
+    fn recording_lane_track_ids(&self) -> Vec<u64> {
+        self.recorder
+            .as_ref()
+            .map_or_else(Vec::new, Self::recording_jack_lane_ids)
+    }
+
+    fn remember_jack_capture_route(
+        &mut self,
+        track_ids: impl IntoIterator<Item = u64>,
+        route: &daw_engine::driver::JackRoute,
+    ) {
+        for track_id in track_ids {
+            self.audio_health
+                .jack_capture_to_restore
+                .insert(track_id, route.clone());
+        }
+    }
+
+    fn saved_jack_capture_peers(&self, track_id: u64) -> Option<Vec<Vec<String>>> {
+        if let Some(route) = self.audio_health.jack_capture_to_restore.get(&track_id) {
+            return Some(route.peer_channels());
+        }
+        if let Some(recording) = self.recorder.as_ref()
+            && Self::recording_jack_lane_ids(recording).contains(&track_id)
+            && let Some(route) = recording
+                .input_stream
+                .as_ref()
+                .and_then(PinnedCaptureStream::jack_route)
+        {
+            return Some(route.peer_channels());
+        }
+        self.input_probes
+            .get(&track_id)
+            .and_then(|probe| probe.input.as_ref().ok())
+            .and_then(|input| input.stream.jack_route())
+            .map(|route| route.peer_channels())
     }
 
     fn poll_track_input(&mut self, ctx: &egui::Context) {
@@ -3038,6 +3220,24 @@ impl Studio {
         }
         // Close inputs nobody needs any more (disarmed and deselected), and
         // retire any competing probe for a lane owned by the active take.
+        // Keep each retired JACK probe's peer mapping for the next open.
+        let retired_routes: Vec<(u64, daw_engine::driver::JackRoute)> = self
+            .input_probes
+            .iter()
+            .filter(|(id, _)| !wanted.contains(id) || recording_tracks.contains(id))
+            .filter_map(|(&track_id, probe)| {
+                let route = probe
+                    .input
+                    .as_ref()
+                    .ok()?
+                    .stream
+                    .jack_route()?;
+                Some((track_id, route))
+            })
+            .collect();
+        for (track_id, route) in retired_routes {
+            self.remember_jack_capture_route([track_id], &route);
+        }
         self.input_probes
             .retain(|id, _| wanted.contains(id) && !recording_tracks.contains(id));
         if wanted.is_empty() {
@@ -3063,7 +3263,7 @@ impl Studio {
             }) {
                 if let Ok(input) = &mut current.input {
                     if let Err(error) = input.poll_ready() {
-                        if let Some(route) = input.stream.jack_route().cloned() {
+                        if let Some(route) = input.stream.jack_route() {
                             self.audio_health.missing_jack_capture = Some(route.clone());
                             self.audio_health.jack_capture_to_restore.insert(track_id, route);
                         }
@@ -3130,6 +3330,22 @@ impl Studio {
         if changes_tapped_monitor {
             self.restart_for_edit();
         }
+        self.ensure_input_monitoring();
+    }
+
+    /// Apply the no-arm shortcut's automatic arm only after capture,
+    /// transport and the recorder have actually started. Failed starts never
+    /// touch armed/dirty state or ramp a live input monitor.
+    fn arm_track_after_recording_start(&mut self, track_id: u64) {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
+        if track.armed {
+            return;
+        }
+        track.armed = true;
+        self.dirty = true;
+        self.volume_changed(track_id);
         self.ensure_input_monitoring();
     }
 
@@ -3371,19 +3587,21 @@ impl Studio {
         let mut restore_routes: Vec<(u64, daw_engine::driver::JackRoute)> = Vec::new();
         if source.id.host() == cpal::HostId::Jack {
             for plan in &plans {
-                if let Some(route) = self
+                let route = self
                     .audio_health
                     .jack_capture_to_restore
                     .get(&plan.track_id)
                     .cloned()
-                {
-                    restore_routes.push((plan.track_id, route));
-                } else if let Some(route) = self
-                    .input_probes
-                    .get(&plan.track_id)
-                    .and_then(|probe| probe.input.as_ref().ok())
-                    .and_then(|input| input.stream.jack_route().cloned())
-                {
+                    .or_else(|| {
+                        self.input_probes
+                            .get(&plan.track_id)
+                            .and_then(|probe| probe.input.as_ref().ok())
+                            .and_then(|input| input.stream.jack_route())
+                    });
+                if let Some(route) = route {
+                    // Keep the mapping owned by the track before probes are
+                    // retired; failed startup and ordinary Stop must preserve it.
+                    self.remember_jack_capture_route([plan.track_id], &route);
                     restore_routes.push((plan.track_id, route));
                 }
             }
@@ -3436,10 +3654,10 @@ impl Studio {
             self.error = Some(error);
             return;
         }
-        for plan in &plans {
-            self.audio_health
-                .jack_capture_to_restore
-                .remove(&plan.track_id);
+        if let Some(route) = input.jack_route() {
+            // Retain the acquired/restored mapping for every lane across this
+            // take's Stop and any queued or subsequent take.
+            self.remember_jack_capture_route(plans.iter().map(|plan| plan.track_id), &route);
         }
         let prepared = match input.prepare_takes(&paths, self.sample_rate) {
             Ok(prepared) => prepared,
@@ -3675,6 +3893,12 @@ impl Studio {
             .filter(|probe| probe.matches(&source, channels, self.sample_rate));
         let probe_rate = input.as_ref().map(|probe| probe.rate);
         let input = input.and_then(|probe| probe.input.ok());
+        if let Some(route) = input
+            .as_ref()
+            .and_then(|input| input.stream.jack_route())
+        {
+            self.remember_jack_capture_route([track_id], &route);
+        }
         // The take uses the same pinned stream that feeds the track's monitor
         // ring, so an armed track keeps being heard while it records.
         let monitor = Arc::clone(
@@ -4150,6 +4374,13 @@ impl Studio {
 
     /// Empty audio-track detail action. It never offers Stop while a take
     /// finalizes: the action is disabled and names the draining state.
+    /// Empty audio-track detail action. It routes through the same
+    /// `toggle_recording` transaction as the top Record key; automatic arming
+    /// happens only after a successful capture start.
+    fn record_empty_audio_track_action(&mut self) {
+        self.toggle_recording();
+    }
+
     fn empty_audio_track_record_control(&self) -> (&'static str, &'static str, bool) {
         if self.audio_capture_active() {
             (
@@ -4214,6 +4445,14 @@ impl Studio {
             return false;
         }
         self.observe_clock_adoption();
+        let saved_route = self
+            .recorder
+            .as_ref()
+            .and_then(|recording| recording.input_stream.as_ref()?.jack_route());
+        if let Some(route) = saved_route {
+            let lanes = self.recording_lane_track_ids();
+            self.remember_jack_capture_route(lanes, &route);
+        }
         let Some(recording) = self.recorder.as_mut() else {
             return false;
         };
@@ -4329,6 +4568,16 @@ impl Studio {
         };
         let slot = self.session_record_target.take();
         self.error = None;
+        if let Some(route) = recording
+            .input_stream
+            .as_ref()
+            .and_then(PinnedCaptureStream::jack_route)
+        {
+            self.remember_jack_capture_route(
+                Self::recording_jack_lane_ids(&recording),
+                &route,
+            );
+        }
         recording.clock.request_stop();
         // Drop the capture stream before stopping the workers, guaranteeing
         // no more writes into the queue after the reader drains it.
@@ -4379,15 +4628,12 @@ impl Studio {
 
     fn restart_after_publication(&mut self, warning: Option<String>) {
         if self.playing && self.current_audio_driver().is_some() {
-            self.restart_for_edit();
+            // Media demotion and streamed-window preparation run off the UI
+            // thread; a generation-checked worker result applies the refresh
+            // and restores any capture warning after a fallback restart.
+            self.schedule_publication_live_rebuild(warning.clone());
         }
-        if let Some(warning) = warning {
-            self.error = Some(match self.error.take() {
-                Some(existing) if existing.contains(&warning) => existing,
-                Some(existing) => format!("{existing} {warning}"),
-                None => warning,
-            });
-        }
+        self.merge_publication_warning(warning);
     }
 
     fn publication_outcome(warning: Option<String>) -> PublicationOutcome {
@@ -4987,6 +5233,10 @@ impl Studio {
                 ),
                 CaptureFaultKind::DeviceFailure => format!(
                     "capture device/backend failure stopped the group; captured frames: {}",
+                    metrics.captured_frames
+                ),
+                CaptureFaultKind::Stalled => format!(
+                    "capture watchdog stopped the group after input stopped delivering audio; captured frames: {}",
                     metrics.captured_frames
                 ),
             };
@@ -5665,6 +5915,10 @@ impl Studio {
                     "capture device/backend failure stopped the group; captured frames: {}",
                     metrics.captured_frames
                 ),
+                CaptureFaultKind::Stalled => format!(
+                    "capture watchdog stopped the group after input stopped delivering audio; captured frames: {}",
+                    metrics.captured_frames
+                ),
             };
             format!(
                 "{cause}; lane WAV/project extents: {lane_extents}; common valid prefix bounds: {lane_bounds}. review the takes before using them."
@@ -6015,6 +6269,14 @@ impl Studio {
                     self.resume_queued_recording(intent);
                 }
             }
+            if let Some(job) = self.publication_rebuild_job.as_mut() {
+                if self.error.is_some() {
+                    job.preserve_error = self.error.clone();
+                }
+                if self.status.contains("queued recording canceled") {
+                    job.preserve_status = Some(self.status.clone());
+                }
+            }
             return;
         }
         let Some(recording) = self.recorder.as_ref() else {
@@ -6098,10 +6360,16 @@ impl Studio {
         let seconds = stalled_frames as f64 / self.sample_rate as f64;
         #[cfg(feature = "native-pipewire")]
         if self.recorder.as_ref().is_some_and(|recording| recording.native.is_some()) {
+            if let Some(recording) = self.recorder.as_ref() {
+                recording.clock.note_capture_stall();
+            }
             self.finish_recording();
             let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
             self.error = Some(format!("native capture stopped delivering audio. {outcome}"));
             return;
+        }
+        if let Some(recording) = self.recorder.as_ref() {
+            recording.clock.note_capture_stall();
         }
         self.stop_after_capture_failure(&format!("recording input stopped delivering frames at {seconds:.2}s"));
     }
@@ -6109,7 +6377,7 @@ impl Studio {
     fn stop_after_capture_failure(&mut self, message: &str) {
         eprintln!("Rusty capture interrupted: {message}");
         self.audio_health.missing_jack_capture = self.recorder.as_ref()
-            .and_then(|recording| recording.input_stream.as_ref()?.jack_route().cloned());
+            .and_then(|recording| recording.input_stream.as_ref()?.jack_route());
         self.audio_health.probed_at = None;
         self.stop_after_stream_failure();
         let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
@@ -6118,10 +6386,10 @@ impl Studio {
     }
 
     fn jack_capture_routes(&self) -> Vec<(Arc<CaptureClock>, daw_engine::driver::JackRoute)> {
-        let active = self.recorder.as_ref().and_then(|recording| Some((Arc::clone(&recording.clock), recording.input_stream.as_ref()?.jack_route()?.clone())));
+        let active = self.recorder.as_ref().and_then(|recording| Some((Arc::clone(&recording.clock), recording.input_stream.as_ref()?.jack_route()?)));
         active.into_iter().chain(self.input_probes.values().filter_map(|probe| {
             let input = probe.input.as_ref().ok()?;
-            Some((Arc::clone(&input.clock), input.stream.jack_route()?.clone()))
+            Some((Arc::clone(&input.clock), input.stream.jack_route()?))
         })).collect()
     }
 
@@ -6144,6 +6412,9 @@ impl Studio {
                         .iter()
                         .find(|track| track.id == plan.track_id)
                         .map_or_else(|| format!("track {}", plan.track_id), |track| track.name.clone());
+                    let jack_peers = (plan.source.id.host() == cpal::HostId::Jack)
+                        .then(|| self.saved_jack_capture_peers(plan.track_id))
+                        .flatten();
                     QueuedCaptureTarget {
                         track_id: plan.track_id,
                         track_name,
@@ -6151,6 +6422,7 @@ impl Studio {
                         source_saved_id: saved_id,
                         source_label: plan.source.label,
                         channels: plan.channels,
+                        jack_peers,
                     }
                 })
                 .collect());
@@ -6171,6 +6443,9 @@ impl Studio {
             ));
         }
         let (source, channels) = self.track_capture_settings(Some(track_id))?;
+        let jack_peers = (source.id.host() == cpal::HostId::Jack)
+            .then(|| self.saved_jack_capture_peers(track_id))
+            .flatten();
         Ok(vec![QueuedCaptureTarget {
             track_id,
             track_name: track.name.clone(),
@@ -6178,6 +6453,7 @@ impl Studio {
             source_saved_id: source.saved_id().into_owned(),
             source_label: source.label.clone(),
             channels,
+            jack_peers,
         }])
     }
 
@@ -6350,6 +6626,16 @@ impl Studio {
                 self.status = "queued recording canceled".into();
                 return;
             }
+            if source.id.host() == cpal::HostId::Jack
+                && self.saved_jack_capture_peers(target.track_id) != target.jack_peers
+            {
+                self.error = Some(format!(
+                    "queued recording canceled: the saved JACK capture route for '{}' changed.",
+                    track.name
+                ));
+                self.status = "queued recording canceled".into();
+                return;
+            }
         }
         if !intent.was_playing {
             if self.playing {
@@ -6501,72 +6787,27 @@ impl Studio {
                     if !self.arrangement_tracks_unfrozen([track_id]) {
                         return;
                     }
-                    let was_armed = self
-                        .project
-                        .tracks
-                        .iter()
-                        .any(|track| track.id == track_id && track.armed);
-                    let rollback = (arm_selected && !was_armed).then(|| {
-                        (track_id, self.dirty, self.status.clone())
-                    });
-                    if let Some((id, _, _)) = rollback {
-                        self.toggle_arm(id);
-                    }
-                    if self.selected_track != Some(track_id) {
-                        self.selected_track = Some(track_id);
-                        self.selected_clip = None;
-                    }
                     self.start_midi_take();
-                    if self.midi_take.is_none()
-                        && let Some((id, dirty, status)) = rollback
-                    {
-                        if let Some(track) = self.project.track_mut(id) {
-                            track.armed = false;
-                        }
-                        self.dirty = dirty;
-                        self.status = status;
+                    if self.midi_take.is_some() && arm_selected {
+                        self.arm_track_after_recording_start(track_id);
                     }
                 }
                 RecordDispatch::Audio {
                     targets,
-                    arm_selected,
+                    arm_selected: _,
                 } => {
                     if !self.arrangement_tracks_unfrozen(targets.iter().copied()) {
                         return;
                     }
-                    let rollback = if arm_selected && let Some(&target_id) = targets.first() {
-                        let was_armed = self
-                            .project
-                            .tracks
-                            .iter()
-                            .any(|track| track.id == target_id && track.armed);
-                        if !was_armed {
-                            let snapshot = (
-                                target_id,
-                                self.dirty,
-                                self.status.clone(),
-                            );
-                            self.toggle_arm(target_id);
-                            Some(snapshot)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
+                    // Arm only after a successful start, whether the target
+                    // was the selected no-arm shortcut or a newly created
+                    // audio track. Failed preflight leaves project/History and
+                    // the live monitor graph untouched.
                     self.start_recording();
-                    if self.recorder.is_none() {
-                        if let Some((id, dirty, status)) = rollback {
-                            if let Some(track) = self.project.track_mut(id) {
-                                track.armed = false;
-                            }
-                            self.dirty = dirty;
-                            self.status = status;
-                        }
-                    } else if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
+                    if let Some(id) = self.recorder.as_ref().map(|recording| recording.track_id)
                         && !self.project.track_mut(id).is_some_and(|track| track.armed)
                     {
-                        self.toggle_arm(id);
+                        self.arm_track_after_recording_start(id);
                     }
                 }
             }
@@ -7588,6 +7829,9 @@ mod recorder_tests {
     struct FakeFanoutGuard {
         previous_queue: Option<Vec<CaptureFanoutSink>>,
         previous_error: Option<String>,
+        previous_prepare_error: Option<String>,
+        previous_jack_events: Vec<Vec<Vec<String>>>,
+        previous_jack_error: Option<String>,
         previous_transport: bool,
         previous_starts: u64,
         previous_events: Vec<&'static str>,
@@ -7599,6 +7843,12 @@ mod recorder_tests {
                 TEST_FANOUT_QUEUE.with(|queue| queue.borrow_mut().replace(Vec::new()));
             let previous_error =
                 TEST_FANOUT_ERROR.with(|slot| slot.borrow_mut().take());
+            let previous_prepare_error =
+                TEST_FANOUT_PREPARE_ERROR.with(|slot| slot.borrow_mut().take());
+            let previous_jack_events =
+                TEST_JACK_RESTORE_EVENTS.with(|events| std::mem::take(&mut *events.borrow_mut()));
+            let previous_jack_error =
+                TEST_JACK_RESTORE_ERROR.with(|slot| slot.borrow_mut().take());
             let previous_transport =
                 TEST_TRANSPORT_ENABLED.with(|enabled| enabled.replace(false));
             let previous_starts = TEST_TRANSPORT_STARTS.with(|starts| starts.replace(0));
@@ -7607,6 +7857,9 @@ mod recorder_tests {
             Self {
                 previous_queue,
                 previous_error,
+                previous_prepare_error,
+                previous_jack_events,
+                previous_jack_error,
                 previous_transport,
                 previous_starts,
                 previous_events,
@@ -7623,6 +7876,20 @@ mod recorder_tests {
             self
         }
 
+        fn fail_next_prepare(self, message: &str) -> Self {
+            TEST_FANOUT_PREPARE_ERROR.with(|slot| *slot.borrow_mut() = Some(message.into()));
+            self
+        }
+
+        fn fail_next_jack_restore(self, message: &str) -> Self {
+            TEST_JACK_RESTORE_ERROR.with(|slot| *slot.borrow_mut() = Some(message.into()));
+            self
+        }
+
+        fn jack_restores(&self) -> Vec<Vec<Vec<String>>> {
+            TEST_JACK_RESTORE_EVENTS.with(|events| events.borrow().clone())
+        }
+
         fn transport_starts(&self) -> u64 {
             TEST_TRANSPORT_STARTS.with(|starts| starts.get())
         }
@@ -7636,6 +7903,11 @@ mod recorder_tests {
         fn drop(&mut self) {
             TEST_FANOUT_QUEUE.with(|queue| *queue.borrow_mut() = self.previous_queue.take());
             TEST_FANOUT_ERROR.with(|slot| *slot.borrow_mut() = self.previous_error.take());
+            TEST_FANOUT_PREPARE_ERROR.with(|slot| *slot.borrow_mut() = self.previous_prepare_error.take());
+            TEST_JACK_RESTORE_EVENTS.with(|events| {
+                *events.borrow_mut() = std::mem::take(&mut self.previous_jack_events)
+            });
+            TEST_JACK_RESTORE_ERROR.with(|slot| *slot.borrow_mut() = self.previous_jack_error.take());
             TEST_TRANSPORT_ENABLED.with(|enabled| enabled.set(self.previous_transport));
             TEST_TRANSPORT_STARTS.with(|starts| starts.set(self.previous_starts));
             TEST_EVENTS.with(|events| *events.borrow_mut() = std::mem::take(&mut self.previous_events));
@@ -11049,7 +11321,10 @@ mod recorder_tests {
         studio.finish_recording();
         let error = studio.error.clone().expect("loop overflow warning missing");
         assert!(error.contains("recording buffer overran on the loop take"), "{error}");
-        assert!(error.contains("captured frames: 128; WAV extent: 128 frames; leading padding: 0; project position: frame 128"), "{error}");
+        assert!(
+            error.contains("captured frames: 128; WAV extent: 128 frames; leading padding: 0; loop pass: 1; current-pass extent: 128 frames; loop length: 256 frames; folded project position: frame 128"),
+            "{error}"
+        );
         assert!(!error.contains("XRUN"), "{error}");
         assert!(
             studio.status.contains("common-prefix loop take"),
@@ -11329,10 +11604,14 @@ mod recorder_tests {
     struct PublicationGateGuard {
         previous: Option<(PathBuf, PublicationTestGate)>,
         gate: PublicationTestGate,
+        _serial: std::sync::MutexGuard<'static, ()>,
     }
 
     impl PublicationGateGuard {
         fn new(path: &Path) -> (Self, PublicationTestGate) {
+            let serial = TEST_PUBLICATION_GATE_SERIAL
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             let gate: PublicationTestGate =
                 Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             let previous = TEST_PUBLICATION_GATE
@@ -11343,6 +11622,7 @@ mod recorder_tests {
                 Self {
                     previous,
                     gate: Arc::clone(&gate),
+                    _serial: serial,
                 },
                 gate,
             )
@@ -11766,11 +12046,204 @@ mod recorder_tests {
         studio.toggle_recording();
         assert!(studio.recorder.is_some(), "{:?}", studio.error);
         assert!(studio.error.is_none());
-        assert!(
-            studio.audio_health.jack_capture_to_restore.is_empty(),
-            "compatible saved routes are consumed after shared stream restoration"
+        assert_eq!(
+            studio.audio_health.jack_capture_to_restore.len(),
+            2,
+            "compatible saved routes remain owned by both lanes after restoration"
+        );
+        assert_eq!(
+            fanout.jack_restores(),
+            vec![vec![
+                vec!["system:capture_1".to_string()],
+                vec!["system:capture_2".to_string()],
+            ]]
         );
         assert!(fanout.events().contains(&"open"));
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn shared_jack_route_survives_consecutive_takes_and_failed_preflight() {
+        let rate = 48_000_u32;
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+            label: "JACK capture (stereo)".into(),
+            channels: 2,
+        };
+        let expected = vec![
+            vec!["system:capture_1".to_string(), "manual:left".to_string()],
+            vec!["system:capture_2".to_string(), "manual:right".to_string()],
+        ];
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "jack-route-durable");
+        for track in &mut studio.project.tracks {
+            track.record_input_id = Some(source.saved_id().into_owned());
+            track.record_input = Some(source.label.clone());
+            track.armed = true;
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone()])));
+        let route = JackRoute::from_channel_peers(&expected);
+        studio.audio_health.jack_capture_to_restore.insert(1, route.clone());
+        studio.audio_health.jack_capture_to_restore.insert(2, route);
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        let finish_take = |studio: &mut Studio| {
+            let mut sink = take_fake_fanout_sink();
+            let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+            pulseaudio::RecordSink::write(&mut sink, &bytes);
+            drop(sink);
+            studio.toggle_recording();
+            assert!(studio.recorder_is_finalizing());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.recorder.is_some() {
+                studio.poll_recording_input();
+                assert!(Instant::now() < deadline, "JACK take finalization timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            for track_id in [1_u64, 2] {
+                assert_eq!(
+                    studio
+                        .audio_health
+                        .jack_capture_to_restore
+                        .get(&track_id)
+                        .map(JackRoute::peer_channels),
+                    Some(expected.clone()),
+                    "lane {track_id} lost its saved JACK mapping after Stop"
+                );
+            }
+        };
+
+        for take in 1..=2 {
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "take {take}: {:?}", studio.error);
+            assert_eq!(fanout.jack_restores().len(), take);
+            assert_eq!(fanout.jack_restores().last().unwrap(), &expected);
+            finish_take(&mut studio);
+        }
+
+        let _prepare_failure = FakeFanoutGuard::enable()
+            .enable_transport()
+            .fail_next_prepare("simulated writer preparation failure");
+        let before = studio.project.clone();
+        let restores = TEST_JACK_RESTORE_EVENTS.with(|events| events.borrow().len());
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none());
+        let error = studio.error.clone().expect("prepare failure must be reported");
+        assert!(error.contains("simulated writer preparation failure"), "{error}");
+        assert_eq!(studio.project, before);
+        assert_eq!(fanout.jack_restores().len(), restores + 1);
+        assert_eq!(fanout.jack_restores().last().unwrap(), &expected);
+        for track_id in [1_u64, 2] {
+            assert_eq!(
+                studio
+                    .audio_health
+                    .jack_capture_to_restore
+                    .get(&track_id)
+                    .map(JackRoute::peer_channels),
+                Some(expected.clone()),
+                "failed preflight discarded lane {track_id}'s JACK mapping"
+            );
+        }
+        drop(_prepare_failure);
+
+        let _restore_failure = FakeFanoutGuard::enable()
+            .enable_transport()
+            .fail_next_jack_restore("previous JACK peer is still missing");
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none());
+        let error = studio.error.clone().expect("restore failure must be reported");
+        assert!(error.contains("previous JACK peer is still missing"), "{error}");
+        for track_id in [1_u64, 2] {
+            assert_eq!(
+                studio
+                    .audio_health
+                    .jack_capture_to_restore
+                    .get(&track_id)
+                    .map(JackRoute::peer_channels),
+                Some(expected.clone()),
+                "failed restore discarded lane {track_id}'s JACK mapping"
+            );
+        }
+        drop(_restore_failure);
+
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "retry after failures: {:?}", studio.error);
+        assert_eq!(fanout.jack_restores().last().unwrap(), &expected);
+        finish_take(&mut studio);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn queued_jack_restart_rejects_changed_peer_mapping() {
+        let rate = 48_000_u32;
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Jack, "input"),
+            label: "JACK capture (stereo)".into(),
+            channels: 2,
+        };
+        let expected = vec![
+            vec!["system:capture_1".to_string()],
+            vec!["system:capture_2".to_string()],
+        ];
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "jack-queue-change");
+        for track in &mut studio.project.tracks {
+            track.record_input_id = Some(source.saved_id().into_owned());
+            track.record_input = Some(source.label.clone());
+            track.armed = true;
+        }
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.capture_devices = Some((Instant::now(), Ok(vec![source.clone()])));
+        let route = JackRoute::from_channel_peers(&expected);
+        studio.audio_health.jack_capture_to_restore.insert(1, route.clone());
+        studio.audio_health.jack_capture_to_restore.insert(2, route);
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        let queued = studio
+            .recorder
+            .as_ref()
+            .unwrap()
+            .preview
+            .control
+            .lock()
+            .unwrap()
+            .queued
+            .clone()
+            .expect("queued intent");
+        assert_eq!(queued.targets.len(), 2);
+        assert!(queued.targets.iter().all(|target| target.jack_peers.as_ref() == Some(&expected)));
+        let changed = JackRoute::from_channel_peers(&[
+            vec!["system:capture_2".into()],
+            vec!["system:capture_1".into()],
+        ]);
+        studio.audio_health.jack_capture_to_restore.insert(1, changed.clone());
+        studio.audio_health.jack_capture_to_restore.insert(2, changed);
+        let restores_before = fanout.jack_restores().len();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "queued JACK finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = studio.error.clone().expect("changed JACK route must cancel queued take");
+        assert!(error.contains("saved JACK capture route"), "{error}");
+        assert!(error.contains("queued recording canceled"), "{error}");
+        assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
+        assert!(studio.recorder.is_none());
+        assert_eq!(
+            fanout.jack_restores().len(),
+            restores_before,
+            "queued take must not reopen with a changed JACK mapping"
+        );
         drop(studio);
         drop(fanout);
     }
@@ -11808,6 +12281,12 @@ mod recorder_tests {
                 studio.error,
                 studio.status
             );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some() {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "deferred fallback restart timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
         let error = studio.error.clone().expect("capture warning must survive restart");
@@ -11929,6 +12408,432 @@ mod recorder_tests {
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
         assert_eq!(read_mono_bits(&path, rate).len(), frames + padding as usize);
         drop(studio);
+    }
+
+    #[test]
+    fn watchdog_stall_latches_interruption_and_vetoes_queued_restart_after_ui_error_clears() {
+        let rate = 48_000_u32;
+        let frames = 128_usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "watchdog-stall");
+        studio.backend = Backend::Alsa;
+        studio.settings.alsa_output = None;
+        studio.hardware_outputs.device = None;
+        studio.audio_health.pinned_output = None;
+        let fanout = FakeFanoutGuard::enable().enable_transport();
+        studio.playing = false;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let path = studio.recorder.as_ref().unwrap().path.clone();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (gate, _state) = PublicationGateGuard::new(&path);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, frames);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        assert_eq!(clock.committed_frames(), frames as u64);
+        {
+            let recording = studio.recorder.as_mut().unwrap();
+            recording.progress_frames = frames as u64;
+            recording.progress_at = Instant::now() - CAPTURE_STALL_TIMEOUT - Duration::from_millis(20);
+        }
+        studio.poll_recording_input();
+        assert_eq!(clock.fault_kind(), Some(CaptureFaultKind::Stalled));
+        assert_eq!(
+            clock.fault_metrics().map(|metrics| metrics.captured_frames),
+            Some(frames as u64)
+        );
+        assert!(studio.recorder_is_finalizing());
+        let stall_error = studio.error.clone().expect("watchdog must report interruption");
+        assert!(stall_error.contains("stopped delivering frames"), "{stall_error}");
+        // A successful Return + armed-monitor rebuild clears the presentation
+        // error while the finalizer is still draining.
+        assert_eq!(studio.return_to_start_action(), Some("refresh"));
+        studio.menu_action(Some("refresh"));
+        assert!(studio.error.is_none(), "monitor refresh did not clear error: {:?}", studio.error);
+        assert!(studio.driver.is_some(), "armed monitor driver was not rebuilt");
+        studio.toggle_recording();
+        assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "watchdog finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = studio.error.clone().expect("durable watchdog warning missing");
+        assert!(error.contains("capture watchdog stopped the group"), "{error}");
+        assert!(error.contains("input stopped delivering audio"), "{error}");
+        assert!(error.contains("captured frames: 128"), "{error}");
+        assert!(error.contains("queued recording canceled"), "{error}");
+        assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
+        assert!(studio.recorder.is_none(), "queued take restarted after watchdog interruption");
+        for track in &studio.project.tracks {
+            assert_eq!(track.clips.len(), 1);
+        }
+        assert_eq!(studio.history.undo_len(), 1);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn failed_automatic_arm_keeps_live_monitor_silent_and_empty_detail_transaction_clean() {
+        let rate = 48_000_u32;
+        let build = |tag: &str| {
+            let mut studio = Studio::with_sample_rate(rate);
+            studio.project = Project::new(tag, Tempo::from_bpm(120.0).unwrap());
+            studio.project.metronome_enabled = false;
+            studio.view = View::Arrangement;
+            studio.playback_view = View::Arrangement;
+            studio.next_id = 100;
+            let mut track = Track::new(1, "Mic", TrackKind::Audio);
+            track.record_input_id = Some("missing-input".into());
+            track.record_input = Some("Missing Input".into());
+            studio.project.tracks = vec![track];
+            studio.selected_track = Some(1);
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.capture_devices = Some((
+                Instant::now(),
+                Err("simulated input discovery failure".into()),
+            ));
+            studio
+        };
+        let render_monitor_peak = |studio: &mut Studio| -> f32 {
+            let monitor = Arc::clone(
+                studio
+                    .track_monitors
+                    .entry(1)
+                    .or_insert_with(|| Arc::new(RecordingMonitor::new())),
+            );
+            let mut graph = studio.compiled_graph().unwrap();
+            let mut peak = 0.0_f32;
+            for frame in 0..512_u64 {
+                monitor.write(StereoFrame { left: 0.5, right: 0.5 });
+                peak = peak.max(graph.render_midi_frame(frame).left.abs());
+            }
+            peak
+        };
+
+        // Toolbar/selected-track shortcut with a live output graph.
+        let mut studio = build("Failed auto arm");
+        install_private_alsa_driver(&mut studio);
+        TEST_MONITOR_GAINS.with(|gains| gains.borrow_mut().clear());
+        let before = studio.project.clone();
+        let dirty = studio.dirty;
+        let undo = studio.history.undo_len();
+        let status = studio.status.clone();
+        studio.toggle_recording();
+        assert!(studio.recorder.is_none());
+        assert!(studio.error.as_deref().is_some_and(|error| error.contains("simulated input discovery failure")));
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.dirty, dirty);
+        assert_eq!(studio.history.undo_len(), undo);
+        assert_eq!(studio.status, status);
+        assert!(!studio.project.tracks[0].armed);
+        let gains = TEST_MONITOR_GAINS.with(|gains| gains.borrow().clone());
+        assert!(
+            gains.iter().all(|&(track, gain)| track != 1 || gain <= 0.0),
+            "failed auto-arm ramped the live monitor: {gains:?}"
+        );
+        assert_eq!(render_monitor_peak(&mut studio), 0.0, "monitor graph is audible");
+        drop(studio);
+
+        // Empty audio-track detail action routes through the same transaction.
+        let mut studio = build("Failed empty detail arm");
+        install_private_alsa_driver(&mut studio);
+        TEST_MONITOR_GAINS.with(|gains| gains.borrow_mut().clear());
+        assert!(studio.empty_audio_track_record_control().2);
+        let before = studio.project.clone();
+        let dirty = studio.dirty;
+        let undo = studio.history.undo_len();
+        let status = studio.status.clone();
+        studio.record_empty_audio_track_action();
+        assert!(studio.recorder.is_none());
+        assert!(studio.error.as_deref().is_some_and(|error| error.contains("simulated input discovery failure")));
+        assert_eq!(studio.project, before);
+        assert_eq!(studio.dirty, dirty);
+        assert_eq!(studio.history.undo_len(), undo);
+        assert_eq!(studio.status, status);
+        assert!(!studio.project.tracks[0].armed);
+        let gains = TEST_MONITOR_GAINS.with(|gains| gains.borrow().clone());
+        assert!(
+            gains.iter().all(|&(track, gain)| track != 1 || gain <= 0.0),
+            "empty-track detail action ramped the live monitor: {gains:?}"
+        );
+        assert_eq!(render_monitor_peak(&mut studio), 0.0, "monitor graph is audible");
+        drop(studio);
+    }
+
+    #[test]
+    fn publication_live_rebuild_demotes_media_off_ui_while_cache_lock_is_held() {
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "publication-demote");
+        let source = dir.dir.join("resident-source.wav");
+        {
+            let mut wav = hound::WavWriter::create(
+                &source,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: rate,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .unwrap();
+            for index in 0..160_000_i32 {
+                let left = (index % 2000) as i16 - 1000;
+                wav.write_sample(left).unwrap();
+                wav.write_sample(-left / 2).unwrap();
+            }
+            wav.finalize().unwrap();
+        }
+        let cache = dir.dir.join("publication-demote-cache");
+        studio.media_loader = MediaLoader::new(cache.clone(), true);
+        studio.decode_cached(&source).unwrap();
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+        let mut media_track = Track::new(3, "Resident", TrackKind::Audio);
+        media_track.clips.push(Clip {
+            id: 90,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(media_track);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.settings.media_budget_mb = 1;
+        let lock_path = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("lock")).then_some(path)
+            })
+            .next()
+            .expect("resident media created a cache lock");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+
+        let fanout = FakeFanoutGuard::enable();
+        studio.playing = true;
+        studio.playback_view = View::Arrangement;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+        pulseaudio::RecordSink::write(&mut sink, &bytes);
+        drop(sink);
+        let before_compiles = studio.graph_compiles;
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "publication blocked the UI thread: {:?}",
+                started.elapsed()
+            );
+            assert!(Instant::now() < deadline, "publication finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(
+            studio.publication_rebuild_job.is_some(),
+            "background graph media preparation was not scheduled"
+        );
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+        std::thread::sleep(Duration::from_millis(30));
+        let started = Instant::now();
+        studio.poll_publication_live_rebuild();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "contended cache lock blocked the UI thread: {:?}",
+            started.elapsed()
+        );
+        assert!(studio.publication_rebuild_job.is_some(), "worker should be blocked on the cache lock");
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+        assert_eq!(studio.graph_compiles, before_compiles);
+
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some() {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(
+                started.elapsed() < Duration::from_millis(300),
+                "prepared live rebuild blocked the UI thread: {:?}",
+                started.elapsed()
+            );
+            assert!(Instant::now() < deadline, "background live rebuild timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Streamed(_)));
+        assert!(studio.media_retained_bytes().unwrap() <= studio.settings.media_budget_bytes());
+        assert!(studio.graph_compiles > before_compiles, "live graph did not refresh");
+        assert!(studio.playing);
+        assert!(studio.driver.is_some());
+        assert!(studio.media_transport.is_some());
+        assert!(studio.prepared_live_media_override.is_none());
+        for track in &studio.project.tracks {
+            assert_eq!(track.clips.len(), 1);
+        }
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn loop_fault_reports_folded_positions_for_later_and_boundary_passes() {
+        let metrics = |captured_frames| CaptureFaultMetrics {
+            kind: CaptureFaultKind::Overflow,
+            captured_frames,
+        };
+        let position = |captured| LoopCaptureFaultPosition::from_loop(metrics(captured), 256, captured, 48_000);
+        assert_eq!(
+            (position(128).pass_number, position(128).current_pass_frames, position(128).project_frame),
+            (1, 128, 48_128)
+        );
+        assert_eq!(
+            (position(256).pass_number, position(256).current_pass_frames, position(256).project_frame),
+            (1, 256, 48_256),
+            "exact first wrap boundary"
+        );
+        assert_eq!(
+            (position(257).pass_number, position(257).current_pass_frames, position(257).project_frame),
+            (2, 1, 48_001)
+        );
+        assert_eq!(
+            (position(384).pass_number, position(384).current_pass_frames, position(384).project_frame),
+            (2, 128, 48_128),
+            "partially completed second pass folds into the loop"
+        );
+        assert_eq!(
+            (position(512).pass_number, position(512).current_pass_frames, position(512).project_frame),
+            (2, 256, 48_256),
+            "exact second wrap boundary"
+        );
+        assert_eq!(
+            (position(600).pass_number, position(600).current_pass_frames, position(600).project_frame),
+            (3, 88, 48_088),
+            "third pass folds into the loop"
+        );
+        let padded = LoopCaptureFaultPosition::from_loop(metrics(384), 256, 389, 48_000);
+        assert_eq!(padded.leading_padding, 5);
+        assert_eq!((padded.pass_number, padded.current_pass_frames, padded.project_frame), (2, 133, 48_133));
+    }
+
+    #[test]
+    fn loop_overflow_reports_cumulative_and_folded_project_positions_across_passes() {
+        let rate = 48_000_u32;
+        let pass_frames = 256_u64;
+        let frames = 384_usize;
+        let start_frame = 48_000_u64;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "loop-fault-passes");
+        studio.project.tracks[1].armed = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        let path = next_take_path(1).unwrap();
+        let passes = LoopPasses::new(pass_frames, path.clone());
+        let clock = Arc::new(CaptureClock {
+            sample_rate: rate,
+            generation: next_capture_generation(),
+            ..CaptureClock::default()
+        });
+        arm_capture(&clock);
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<StereoFrame>::new(frames + 8);
+        for index in 0..frames {
+            producer
+                .push(StereoFrame {
+                    left: index as f32 / 384.0,
+                    right: -(index as f32 / 512.0),
+                })
+                .unwrap();
+        }
+        drop(producer);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::clone(&stop);
+        let preview = Arc::new(CapturePreview::new());
+        let worker = spawn_wav_writer_from(
+            partial_path(&path),
+            move |_| consumer.pop().ok(),
+            move || writer_stop.load(Ordering::Acquire),
+            rate,
+            2,
+            Arc::clone(&preview),
+            Some(Arc::clone(&clock)),
+            Some(Arc::clone(&passes)),
+        )
+        .unwrap();
+        for _ in 0..frames {
+            assert!(clock.commit_frame());
+        }
+        clock.latch_group_fault(1, frames as u64);
+        let plan = RecordingPlan {
+            play_from: start_frame,
+            start: start_frame,
+            end: None,
+            count_in: None,
+            loop_pass: Some((start_frame, start_frame + pass_frames)),
+            session_ticket: 0,
+        };
+        studio.recorder = Some(ActiveRecording {
+            input_stream: None,
+            #[cfg(feature = "native-pipewire")]
+            native: None,
+            tap: None,
+            timing: Some(plan),
+            stop,
+            worker: Some(worker),
+            dropped: Arc::new(AtomicU64::new(0)),
+            path: path.clone(),
+            track_id: 1,
+            start_frame,
+            arm_frame: 0,
+            armed_ns: 0,
+            clock: Arc::clone(&clock),
+            output_delay_frames: 0,
+            calibration: None,
+            preview,
+            alignment: RecordingAlignment::default(),
+            progress_frames: 0,
+            progress_at: Instant::now(),
+            passes: Some(Arc::clone(&passes)),
+        });
+        studio.finish_recording();
+        let error = studio.error.clone().expect("loop fault warning missing");
+        assert!(error.contains("recording buffer overran on the loop take"), "{error}");
+        assert!(
+            error.contains("captured frames: 384; WAV extent: 384 frames; leading padding: 0; loop pass: 2; current-pass extent: 128 frames; loop length: 256 frames; folded project position: frame 48128"),
+            "{error}"
+        );
+        let track = studio.project.tracks.iter().find(|track| track.id == 1).unwrap();
+        assert_eq!(track.take_lanes.len(), 2);
+        assert!(!track.take_lanes[0].partial);
+        assert!(track.take_lanes[1].partial);
+        for (lane, expected) in track.take_lanes.iter().zip([256_u64, 128]) {
+            let ClipKind::Audio(audio) = &lane.take.kind else { panic!("audio") };
+            assert_eq!(read_wav_frame_count(&audio.source), expected);
+            assert_eq!(
+                studio.arrangement_audio_placement(&lane.take, audio).unwrap().start_frame,
+                start_frame,
+                "every published pass starts at the loop start"
+            );
+        }
+    }
+
+    fn read_wav_frame_count(path: &Path) -> u64 {
+        let wav = hound::WavReader::open(path).unwrap();
+        wav.duration() as u64
     }
 
 }

@@ -59,6 +59,13 @@ const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 const TRACK_TAP_OFFSET: u32 = 1_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, PluginScanFailure>;
 
+#[cfg(test)]
+thread_local! {
+    /// Monitor target gains computed for the live graph, for observing failed
+    /// automatic-arm rollback without a physical audio sink.
+    pub(crate) static TEST_MONITOR_GAINS: RefCell<Vec<(u64, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Clone)]
 struct PreparedAudio {
     asset: Arc<AudioAsset>,
@@ -287,7 +294,10 @@ pub struct Studio {
     pending_after_save: Option<NewProjectTarget>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
-    media_transport: Option<(u32, MediaTransport)>,
+    media_transport: Option<(u32, Arc<MediaTransport>)>,
+    publication_rebuild_job: Option<PublicationRebuildJob>,
+    publication_rebuild_needed: bool,
+    prepared_live_media_override: Option<PreparedLiveMedia>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -1289,6 +1299,9 @@ impl Studio {
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
+            publication_rebuild_job: None,
+            publication_rebuild_needed: false,
+            prepared_live_media_override: None,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -2239,7 +2252,10 @@ impl Studio {
             return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
-            self.prepare_live_media(session)?
+            match self.prepared_live_media_override.take() {
+                Some(prepared) => prepared,
+                None => self.prepare_live_media(session)?,
+            }
         } else {
             PreparedLiveMedia::default()
         };
@@ -4280,6 +4296,8 @@ impl Studio {
                 }
             }
             if let Some((node, target_gain, pan)) = monitor {
+                #[cfg(test)]
+                TEST_MONITOR_GAINS.with(|gains| gains.borrow_mut().push((track.id, target_gain)));
                 commands.push(EngineCommand::RampGain {
                     node,
                     target_gain,
@@ -4799,6 +4817,9 @@ impl Studio {
         self.media = media;
         self.media_other_rate = None;
         self.media_transport = None;
+        self.publication_rebuild_job = None;
+        self.publication_rebuild_needed = false;
+        self.prepared_live_media_override = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
@@ -5129,11 +5150,7 @@ impl Studio {
                                 let (label, help, enabled) = self.empty_audio_track_record_control();
                                 if ui.add_enabled(enabled, egui::Button::new(label))
                                     .help("RECORD", help).clicked() {
-                                    if self.recorder.is_none()
-                                        && !self.project.track_mut(id).is_some_and(|t| t.armed) {
-                                        self.toggle_arm(id);
-                                    }
-                                    self.toggle_recording();
+                                    self.record_empty_audio_track_action();
                                 }
                             });
                         } else {
@@ -5538,6 +5555,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
+        self.poll_publication_live_rebuild();
         self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
@@ -5561,6 +5579,7 @@ impl Studio {
             || self.track_print_job.is_some()
             || self.recorder.is_some()
             || self.session_performance.is_some()
+            || self.publication_rebuild_job.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

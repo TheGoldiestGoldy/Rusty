@@ -967,7 +967,6 @@ impl Studio {
                     .input_stream
                     .as_ref()
                     .and_then(PinnedCaptureStream::jack_route)
-                    .cloned()
             });
         if let Some(route) = active_jack_route {
             if self.recorder.as_ref().is_some_and(|recording| {

@@ -3,7 +3,7 @@ use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
 
 enum LiveMediaClip {
     Arrangement { id: u64, placement: daw_engine::LaneClipPlacement },
-    Session(Box<Clip>),
+    Session { clip: Box<Clip>, placement: daw_engine::LaneClipPlacement },
 }
 
 #[derive(Default)]
@@ -26,6 +26,81 @@ impl PreparedLiveMedia {
         self.arrangement.extend(other.arrangement);
         self.session.extend(other.session);
     }
+}
+
+/// Everything a live graph compilation needs from media, snapshotted on the
+/// control thread so blocking demotion and streamed-window preparation can run
+/// on a worker thread.
+struct LiveMediaSnapshot {
+    sample_rate: u32,
+    clips: HashMap<AssetId, Vec<LiveMediaClip>>,
+    assets: HashMap<AssetId, (PathBuf, Arc<AudioAsset>)>,
+    media_entries: Vec<(PathBuf, AssetId, bool)>,
+    budget: usize,
+    streaming_enabled: bool,
+    loader: MediaLoader,
+    transport: Option<(u32, Arc<MediaTransport>)>,
+    playhead_frame: u64,
+    loop_start: Option<u64>,
+    other_rate_assets: Vec<Arc<AudioAsset>>,
+}
+
+struct PreparedLiveMediaWork {
+    loader: MediaLoader,
+    prepared: PreparedLiveMedia,
+    replacements: HashMap<AssetId, Arc<AudioAsset>>,
+    created_transport: Option<(u32, Arc<MediaTransport>)>,
+    clear_other_rate: bool,
+}
+
+fn ensure_live_transport(
+    sample_rate: u32,
+    transport: &mut Option<(u32, Arc<MediaTransport>)>,
+    created: &mut Option<(u32, Arc<MediaTransport>)>,
+) -> Arc<MediaTransport> {
+    if transport.as_ref().map(|(rate, _)| *rate) != Some(sample_rate) {
+        let next = Arc::new(MediaTransport::new(sample_rate));
+        *transport = Some((sample_rate, Arc::clone(&next)));
+        *created = Some((sample_rate, next));
+    }
+    Arc::clone(&transport.as_ref().expect("transport exists").1)
+}
+
+fn prepare_streamed_clips_for(
+    path: &Path,
+    clips: &[LiveMediaClip],
+    asset: &Arc<StreamedAsset>,
+    transport: &MediaTransport,
+    playhead_frame: u64,
+    loop_start: Option<u64>,
+) -> Result<PreparedLiveMedia, String> {
+    let mut prepared = PreparedLiveMedia::default();
+    if clips.is_empty() {
+        return Ok(prepared);
+    }
+    let error = |error| format!("{}: {error}", path.display());
+    for clip in clips {
+        match clip {
+            LiveMediaClip::Session { clip, placement } => {
+                let voice = daw_engine::session::SessionVoice::new(clip)
+                    .with_streamed_audio(asset, transport, *placement)
+                    .map_err(error)?;
+                prepared.session.insert(clip.id, voice);
+            }
+            LiveMediaClip::Arrangement { id, placement } => {
+                let voice = daw_engine::StreamedLaneClip::new(
+                    *placement,
+                    asset,
+                    transport,
+                    playhead_frame,
+                    loop_start,
+                )
+                .map_err(error)?;
+                prepared.arrangement.insert(*id, voice);
+            }
+        }
+    }
+    Ok(prepared)
 }
 
 impl Studio {
@@ -109,55 +184,9 @@ impl Studio {
         }
     }
 
-    fn prepare_streamed_clips(
-        &self,
-        path: &Path,
-        clips: &[LiveMediaClip],
-        asset: &Arc<StreamedAsset>,
-    ) -> Result<PreparedLiveMedia, String> {
-        let mut prepared = PreparedLiveMedia::default();
-        if clips.is_empty() {
-            return Ok(prepared);
-        }
-        let (_, transport) = self
-            .media_transport
-            .as_ref()
-            .ok_or("audio media reader is unavailable")?;
-        let loop_start = self
-            .project
-            .arrangement_loop
-            .filter(|range| range.active())
-            .map(|range| self.tick_to_frame(range.start.ticks()));
-        let error = |error| format!("{}: {error}", path.display());
-        for clip in clips {
-            match clip {
-                LiveMediaClip::Session(clip) => {
-                    let ClipKind::Audio(audio) = &clip.kind else { continue };
-                    let placement = self.session_audio_placement(clip, audio);
-                    let voice = daw_engine::session::SessionVoice::new(clip)
-                        .with_streamed_audio(asset, transport, placement)
-                        .map_err(error)?;
-                    prepared.session.insert(clip.id, voice);
-                }
-                LiveMediaClip::Arrangement { id, placement } => {
-                    let voice = daw_engine::StreamedLaneClip::new(
-                        *placement,
-                        asset,
-                        transport,
-                        self.playhead_frame,
-                        loop_start,
-                    )
-                    .map_err(error)?;
-                    prepared.arrangement.insert(*id, voice);
-                }
-            }
-        }
-        Ok(prepared)
-    }
-
-    /// Plan the candidate's actual windows before building effects or posting
-    /// the graph. Every alias of demoted PCM changes together on success.
-    fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
+    /// Snapshot all pure placement/media inputs on the control thread. No
+    /// file reopening, cache locking or streamed window reads happen here.
+    fn live_media_snapshot(&self, session: bool) -> Result<LiveMediaSnapshot, String> {
         let mut clips = HashMap::<AssetId, Vec<LiveMediaClip>>::new();
         for track in &self.project.tracks {
             if !session && let Some(frozen) = &track.frozen {
@@ -179,7 +208,10 @@ impl Studio {
                     && let Some(media) = self.media.get(&audio.source)
                 {
                     let clip = if session || clip.session_capture.is_some() {
-                        LiveMediaClip::Session(Box::new(clip.clone()))
+                        LiveMediaClip::Session {
+                            clip: Box::new(clip.clone()),
+                            placement: self.session_audio_placement(clip, audio),
+                        }
                     } else {
                         LiveMediaClip::Arrangement {
                             id: clip.id,
@@ -190,10 +222,15 @@ impl Studio {
                 }
             }
         }
-        let mut prepared = PreparedLiveMedia::default();
         let mut assets = HashMap::new();
+        let mut media_entries = Vec::with_capacity(self.media.len());
         for (path, media) in &self.media {
             let id = media.asset.id();
+            media_entries.push((
+                path.clone(),
+                id,
+                matches!(media.asset.as_ref(), AudioAsset::Resident(_)),
+            ));
             assets
                 .entry(id)
                 .and_modify(|(saved_path, asset): &mut (PathBuf, Arc<AudioAsset>)| {
@@ -206,37 +243,93 @@ impl Studio {
                 })
                 .or_insert_with(|| (path.clone(), Arc::clone(&media.asset)));
         }
-        let budget = self.settings.media_budget_bytes();
-        let streaming_enabled = self.media_loader.streaming_enabled();
+        let loop_start = self
+            .project
+            .arrangement_loop
+            .filter(|range| range.active())
+            .map(|range| self.tick_to_frame(range.start.ticks()));
+        let other_rate_assets = self
+            .media_other_rate
+            .iter()
+            .flat_map(|(_, media)| media.values())
+            .map(|media| Arc::clone(&media.asset))
+            .collect();
+        Ok(LiveMediaSnapshot {
+            sample_rate: self.sample_rate,
+            clips,
+            assets,
+            media_entries,
+            budget: self.settings.media_budget_bytes(),
+            streaming_enabled: self.media_loader.streaming_enabled(),
+            loader: self.media_loader.worker_clone(),
+            transport: self
+                .media_transport
+                .as_ref()
+                .map(|(rate, transport)| (*rate, Arc::clone(transport))),
+            playhead_frame: self.playhead_frame,
+            loop_start,
+            other_rate_assets,
+        })
+    }
+
+    /// Perform all potentially blocking demotion, cache-lock and streamed
+    /// window preparation for a live graph. Safe to run on a worker thread.
+    fn prepare_live_media_work(snapshot: LiveMediaSnapshot) -> Result<PreparedLiveMediaWork, String> {
+        let LiveMediaSnapshot {
+            sample_rate,
+            clips,
+            mut assets,
+            media_entries,
+            budget,
+            streaming_enabled,
+            mut loader,
+            mut transport,
+            playhead_frame,
+            loop_start,
+            other_rate_assets,
+        } = snapshot;
+        let mut prepared = PreparedLiveMedia::default();
+        let mut created_transport = None;
         let will_stream = clips
             .keys()
             .any(|id| matches!(assets[id].1.as_ref(), AudioAsset::Streamed(_)));
-        if will_stream
-            && self.media_transport.as_ref().map(|(rate, _)| *rate) != Some(self.sample_rate)
-        {
-            self.media_transport = Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
+        if will_stream {
+            ensure_live_transport(sample_rate, &mut transport, &mut created_transport);
         }
         for (id, clip_group) in &clips {
             let (path, asset) = &assets[id];
             if let AudioAsset::Streamed(asset) = asset.as_ref() {
-                prepared.include(self.prepare_streamed_clips(path, clip_group, asset)?);
+                let transport = ensure_live_transport(
+                    sample_rate,
+                    &mut transport,
+                    &mut created_transport,
+                );
+                prepared.include(prepare_streamed_clips_for(
+                    path,
+                    clip_group,
+                    asset,
+                    &transport,
+                    playhead_frame,
+                    loop_start,
+                )?);
             }
         }
         if !streaming_enabled {
-            return Ok(prepared);
+            return Ok(PreparedLiveMediaWork {
+                loader,
+                prepared,
+                replacements: HashMap::new(),
+                created_transport,
+                clear_other_rate: false,
+            });
         }
         let mut memory = Self::candidate_media_memory(&assets, &prepared);
         let mut demotion_error = None;
         let mut replacements = HashMap::new();
-        for media in self.media.values() {
-            let (_, asset) = &assets[&media.asset.id()];
-            if matches!(media.asset.as_ref(), AudioAsset::Resident(_))
-                && matches!(asset.as_ref(), AudioAsset::Streamed(_))
-            {
-                replacements.insert(
-                    media.asset.id(),
-                    Self::prepare_audio_asset(Arc::clone(asset)),
-                );
+        for (_, id, resident) in &media_entries {
+            let (_, asset) = &assets[id];
+            if *resident && matches!(asset.as_ref(), AudioAsset::Streamed(_)) {
+                replacements.insert(*id, Arc::clone(asset));
             }
         }
         if memory.bytes() > budget {
@@ -244,7 +337,7 @@ impl Studio {
                 .iter()
                 .filter_map(|(&id, (path, asset))| {
                     if let AudioAsset::Resident(resident) = asset.as_ref()
-                        && resident.frames.len() as u64 > u64::from(self.sample_rate) * 2
+                        && resident.frames.len() as u64 > u64::from(sample_rate) * 2
                     {
                         return Some((
                             std::cmp::Reverse(resident.frames.len()),
@@ -263,7 +356,7 @@ impl Studio {
                 if memory.bytes() <= budget {
                     break;
                 }
-                let replacement = match self.media_loader.demote(&path, &resident) {
+                let replacement = match loader.demote(&path, &resident) {
                     Ok(replacement) => replacement,
                     Err(error) => {
                         demotion_error =
@@ -271,28 +364,33 @@ impl Studio {
                         continue;
                     }
                 };
-                if clips.contains_key(&id)
-                    && self.media_transport.as_ref().map(|(rate, _)| *rate)
-                        != Some(self.sample_rate)
-                {
-                    self.media_transport =
-                        Some((self.sample_rate, MediaTransport::new(self.sample_rate)));
-                }
                 let AudioAsset::Streamed(asset) = replacement.as_ref() else {
                     unreachable!("demotion produces a disk asset")
                 };
-                let extra = self.prepare_streamed_clips(
-                    &path,
-                    clips.get(&id).map_or(&[], Vec::as_slice),
-                    asset,
-                )?;
+                let extra = if let Some(clip_group) = clips.get(&id) {
+                    let transport = ensure_live_transport(
+                        sample_rate,
+                        &mut transport,
+                        &mut created_transport,
+                    );
+                    prepare_streamed_clips_for(
+                        &path,
+                        clip_group,
+                        asset,
+                        &transport,
+                        playhead_frame,
+                        loop_start,
+                    )?
+                } else {
+                    PreparedLiveMedia::default()
+                };
                 let old = assets
                     .insert(id, (path.clone(), Arc::clone(&replacement)))
                     .expect("resident candidate exists");
                 let mut next = Self::candidate_media_memory(&assets, &prepared);
                 extra.account_windows(&mut next);
                 if next.bytes() < memory.bytes() {
-                    replacements.insert(id, Self::prepare_audio_asset(replacement));
+                    replacements.insert(id, replacement);
                     memory = next;
                     prepared.include(extra);
                 } else {
@@ -304,30 +402,67 @@ impl Studio {
             let budget_error = format!(
                 "prepared audio needs {:.1} MB. raise the media budget in settings > audio ({} MB).",
                 memory.bytes() as f64 / (1024.0 * 1024.0),
-                self.settings.media_budget_mb
+                budget / (1024 * 1024)
             );
             return Err(demotion_error.map_or_else(
                 || budget_error.clone(),
                 |error| format!("{budget_error} {error}"),
             ));
         }
-        for replacement in replacements.values() {
-            self.media_loader.remember_demotion(&replacement.asset);
+        let mut clear_other_rate = false;
+        if !other_rate_assets.is_empty() {
+            let mut other = memory;
+            for asset in &other_rate_assets {
+                other.include_asset(asset);
+            }
+            clear_other_rate = other.bytes() > budget;
+        }
+        Ok(PreparedLiveMediaWork {
+            loader,
+            prepared,
+            replacements,
+            created_transport,
+            clear_other_rate,
+        })
+    }
+
+    /// Install a worker-prepared live-media result on the control thread.
+    fn apply_prepared_live_media(&mut self, work: PreparedLiveMediaWork) -> PreparedLiveMedia {
+        let PreparedLiveMediaWork {
+            loader,
+            prepared,
+            replacements,
+            created_transport,
+            clear_other_rate,
+        } = work;
+        self.media_loader.merge_worker(loader);
+        if let Some((rate, transport)) = created_transport {
+            self.media_transport = Some((rate, transport));
+        }
+        let prepared_replacements: HashMap<AssetId, PreparedAudio> = replacements
+            .iter()
+            .map(|(id, asset)| (*id, Self::prepare_audio_asset(Arc::clone(asset))))
+            .collect();
+        for asset in replacements.values() {
+            self.media_loader.remember_demotion(asset);
         }
         for media in self.media.values_mut() {
-            if let Some(replacement) = replacements.get(&media.asset.id()) {
+            if let Some(replacement) = prepared_replacements.get(&media.asset.id()) {
                 *media = replacement.clone();
             }
         }
-        if let Some((_, previous)) = &self.media_other_rate {
-            for media in previous.values() {
-                memory.include_asset(&media.asset);
-            }
-            if memory.bytes() > budget {
-                self.media_other_rate = None;
-            }
+        if clear_other_rate {
+            self.media_other_rate = None;
         }
-        Ok(prepared)
+        prepared
+    }
+
+    /// Prepare the current live graph's media synchronously. Publication uses
+    /// `live_media_snapshot` + `prepare_live_media_work` on a worker instead.
+    fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
+        let snapshot = self.live_media_snapshot(session)?;
+        let work = Self::prepare_live_media_work(snapshot)?;
+        Ok(self.apply_prepared_live_media(work))
     }
 
     fn candidate_media_memory(

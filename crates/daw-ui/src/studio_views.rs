@@ -2007,6 +2007,7 @@ impl Studio {
             clear_midi_lane_drag_state(ui.ctx());
         }
 
+        let mut pending_seek_transport_change = false;
         let surface = egui::ScrollArea::both();
         let surface = match pending_scroll {
             Some(x) => surface.horizontal_scroll_offset(x),
@@ -2322,6 +2323,11 @@ impl Studio {
                                         tempo_map, self.sample_rate,
                                     );
                                     if kind == TrackKind::Midi {
+                                        // A pending click is already a new transport
+                                        // intent: cancel any queued auto-take now so
+                                        // it cannot start before the double-click
+                                        // deadline resolves or a finalizer finishes.
+                                        pending_seek_transport_change = true;
                                         self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
                                             frame,
                                             deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
@@ -3669,6 +3675,9 @@ impl Studio {
                         (grid_now, snap_now), !recording && self.read_only.is_none());
                 }
             });
+        if pending_seek_transport_change && self.note_explicit_transport_change() {
+            self.status = "queued recording canceled • resolving lane click".into();
+        }
         if crossfade_commit {
             self.restart_for_edit();
         }
@@ -3987,7 +3996,8 @@ impl Studio {
         // Resolve an expired click only after this frame's other gestures
         // have had a chance to cancel it. A held press may still become a
         // competing click or drag on a later frame.
-        if self.audio_take_active()
+        if self.transport_take_active()
+            || self.session_performance.is_some()
             || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
             || egui::Popup::is_any_open(ui.ctx())
             || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())
