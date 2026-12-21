@@ -13019,6 +13019,199 @@ mod library_dnd_tests {
     }
 
     #[test]
+    fn held_gate_knob_owns_same_target_midi_after_returning_to_origin() {
+        let ctx = eg_test_context();
+        let (mut studio, track, dir) = drum_rack_studio("held-gate-net-zero");
+        let _scratch = ScratchDir(dir);
+        suppress_history_test_midi(&mut studio);
+        studio.view = View::Arrangement;
+        studio.select_master();
+        studio.detail_height = 500.0;
+        assert!(!studio.automation_write_active());
+
+        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+        let threshold = daw_core::EffectParam::Threshold as u16;
+        let lookahead = daw_core::EffectParam::GateLookahead as u16;
+        let initial_threshold = daw_core::params::effect_param_info(gate.kind, threshold)
+            .unwrap().denormalize(0.0);
+        gate.set_param_value(threshold, initial_threshold);
+        for (controller, param) in [(7, threshold), (8, lookahead)] {
+            studio.project.midi_mappings.push(MidiMapping {
+                port: "Virtual".into(),
+                channel: None,
+                control: MidiControl::Cc(controller),
+                mode: MidiLearnMode::Absolute,
+                min: 0.0,
+                max: 1.0,
+                takeover: MidiTakeover::Jump,
+                target: MidiTarget::Param(AutomationTarget::MasterDevice { device_uid: gate.uid, param }),
+            });
+        }
+        studio.project.master.effects.push(gate);
+        studio.midi_ports.insert("Virtual".into(), MidiPortSetting { remote: true, ..Default::default() });
+        let (midi_tx, midi_rx) = std::sync::mpsc::channel::<RoutedMidi>();
+        studio.midi_receivers.push(("Virtual".into(), midi_rx));
+        let original = studio.project.clone();
+        studio.history = ProjectHistory::new(&original);
+        let mut frame = eframe::Frame::_new_kittest();
+        let step = |studio: &mut Studio, frame: &mut eframe::Frame, events| {
+            ctx.run(full_frame_raw(events), |ctx| eframe::App::update(studio, ctx, frame))
+        };
+        let mut output = step(&mut studio, &mut frame, Vec::new());
+        for _ in 0..2 {
+            output = step(&mut studio, &mut frame, Vec::new());
+        }
+        let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == "thresh" => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        }).expect("GATE threshold label");
+        let center = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::epaint::Shape::Circle(circle)
+                if (circle.center.x - label.x).abs() < 3.0 && circle.center.y < label.y => Some(circle.center),
+            _ => None,
+        }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("GATE threshold knob");
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let threshold_now = |studio: &Studio| studio.project.master.effects[0].param_values()[usize::from(threshold)];
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center), button(center, true)]);
+        let up = center - Vec2::new(0.0, 40.0);
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(up)]);
+        assert!(threshold_now(&studio) > initial_threshold, "first drag moves the GATE threshold");
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center)]);
+        assert_eq!(threshold_now(&studio), initial_threshold, "held knob returns exactly to the origin");
+        assert!(studio.automation_gesture.is_none());
+        assert_eq!(studio.history.undo_len(), 0);
+
+        for (controller, value) in [(7, 64), (8, 127)] {
+            midi_tx.send(RoutedMidi {
+                port: std::sync::Arc::from("Virtual"),
+                event: MidiInputEvent::ControlChange { channel: 0, controller, value },
+                time_ns: 0, node: None, delivered: false,
+            }).unwrap();
+        }
+        let _ = step(&mut studio, &mut frame, Vec::new());
+        let midi_threshold = threshold_now(&studio);
+        assert!(midi_threshold > initial_threshold, "same-target MIDI stays live");
+        let mut disjoint = original.clone();
+        let ahead = studio.project.master.effects[0].param_values()[usize::from(lookahead)];
+        assert!(disjoint.master.effects[0].set_param_value(lookahead, ahead));
+
+        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(up)]);
+        assert!(threshold_now(&studio) > midi_threshold, "held GATE knob still drives the parameter");
+        let _ = step(&mut studio, &mut frame, vec![button(up, false)]);
+        let final_project = studio.project.clone();
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        assert_eq!(threshold_now(&studio), initial_threshold, "one Undo restores the knob's pre-drag value");
+        assert_eq!(studio.project, disjoint);
+        studio.history_step(false);
+        assert_eq!(studio.project, original);
+        studio.history_step(true);
+        assert_eq!(studio.project, disjoint);
+        studio.history_step(true);
+        assert_eq!(studio.project, final_project);
+        assert!(studio.project.tracks.iter().any(|t| t.id == track));
+        assert!(studio.midi_connections.is_empty());
+    }
+
+    #[test]
+    fn escape_cancels_a_dragged_clip_preview_and_commits_one_undo() {
+        let ctx = eg_test_context();
+        let dir = std::env::temp_dir().join(format!(
+            "rusty-460-cancel-drag-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let midi = dir.join("cancel-drag.mid");
+        let (bytes, _) = Studio::with_sample_rate(48_000).midi_export_bytes(true).unwrap();
+        fs::write(&midi, bytes).unwrap();
+        let mut studio = midi_drop_studio("cancel-drag");
+        studio.import_midi_file(&midi, None);
+        let (track, clip) = studio.selected_clip_pair().unwrap();
+        let (track_id, clip_id, start) = (track.id, clip.id, clip.start);
+        studio.select_arrangement_clip(track_id, clip_id, false, false);
+        let before = studio.project.clone();
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        let lane = ctx
+            .read_response(egui::Id::new(("arrangement_track_lane", track_id)))
+            .expect("arrangement lane")
+            .rect;
+        let pos = Pos2::new(700.0, lane.center().y);
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            Vec::new(),
+            None,
+        );
+        studio.clip_gesture_snap = Some(studio.arrange_gesture_snap(0.0, 0.0));
+        studio.clip_drag_origin_x = Some(pos.x);
+        studio.clip_drag_preview = Some((clip_id, 48.0));
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerMoved(Pos2::new(pos.x + 48.0, pos.y)), escape],
+            Vec::new(),
+            None,
+        );
+        assert!(studio.clip_drag_preview.is_none(), "drag preview released on Escape");
+        assert!(studio.clip_drag_origin_x.is_none());
+        assert!(studio.clip_gesture_snap.is_none());
+        assert_eq!(studio.project, before, "Escape leaves the project untouched");
+        assert_eq!(studio.history.undo_len(), 0, "cancelled drag adds no undo step");
+        assert_eq!(studio.arrangement_selection, vec![clip_id], "one clip selection stays");
+        assert_eq!(studio.selected_clip, Some(clip_id));
+        let _ = full_frame_step(
+            &ctx,
+            &mut studio,
+            &mut frame,
+            vec![egui::Event::PointerButton {
+                pos: Pos2::new(pos.x + 48.0, pos.y),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            Vec::new(),
+            None,
+        );
+        assert_eq!(studio.project, before, "release after Escape moves nothing");
+        assert_eq!(studio.history.undo_len(), 0);
+        studio.move_arrangement_selection(PPQ);
+        observe_swap(&mut studio);
+        assert_ne!(studio.project, before);
+        assert_eq!(studio.history.undo_len(), 1, "committed move is one undo step");
+        studio.history_step(false);
+        assert_eq!(studio.project, before, "one Undo restores the cancelled drag origin");
+        assert_eq!(studio.arrangement_selection, vec![clip_id], "selection survives Undo");
+        assert_eq!(studio.project.tracks[0].clips[0].start, start);
+        assert!(studio.midi_connections.is_empty());
+    }
+
+    #[test]
     fn staged_pad_x_superseded_by_newer_os_y_leaves_pad_and_history_untouched() {
         let ctx = eg_test_context();
         let StagedDragHarness {

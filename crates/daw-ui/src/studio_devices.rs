@@ -522,6 +522,7 @@ impl Studio {
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
+        let mut touched_controls: Vec<(u64, AutomationTarget)> = Vec::new();
         let mut preset_action = None;
         let mut impulse_load = None;
         let mut impulse_error = None;
@@ -831,12 +832,23 @@ impl Studio {
                 });
                 });
                 // Report the knobs this card moved to the automation gesture
-                // recorder, in the lane's normalized (0..=1) domain.
+                // recorder, in the lane's normalized (0..=1) domain. Every
+                // changed effect parameter also belongs to the active gesture
+                // transaction until the pointer is released, including after a
+                // drag returns to the starting value.
                 let values_after = effect.param_values();
                 for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
-                    if before != after && daw_engine::effects::supports_native_effect_automation(card_kind,bank as u16)
-                        && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
-                    {
+                    if before == after { continue; }
+                    let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16) else {
+                        continue;
+                    };
+                    let target = if master {
+                        AutomationTarget::MasterDevice { device_uid: card_uid, param: info.index }
+                    } else {
+                        AutomationTarget::DeviceParam { device_uid: card_uid, param: info.index }
+                    };
+                    touched_controls.push((id, target));
+                    if daw_engine::effects::supports_native_effect_automation(card_kind, bank as u16) {
                         gesture_reports.push((card_uid, info.index, info.normalize(*after)));
                     }
                 }
@@ -900,6 +912,9 @@ impl Studio {
             // Knobs go to the live parameter banks; only structural edits
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
+        }
+        for (owner, target) in touched_controls {
+            self.history.gesture_faders.insert((owner, target));
         }
         for (uid, param, normalized) in gesture_reports {
             let target = if master {
