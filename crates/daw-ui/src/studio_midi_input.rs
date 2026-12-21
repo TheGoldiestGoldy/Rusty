@@ -6651,7 +6651,7 @@ mod live_midi_router_tests {
         studio.playing = true;
         studio.playhead_frame = 0;
         studio.view = View::Arrangement;
-        studio.start_midi_take();
+        studio.start_midi_take(1);
         assert!(studio.midi_take.is_some(), "arrangement take started");
         studio.apply_routed_midi(routed(
             "Port A",
