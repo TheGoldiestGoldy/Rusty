@@ -893,6 +893,14 @@ impl Studio {
         self.arrangement_schedule_with_routes(&self.live_routes)
     }
 
+    fn compiled_playback_schedule(&mut self) -> ArrangementSchedule {
+        let visible = self.view;
+        self.view = self.playback_view;
+        let schedule = self.with_playback_tempo_map(|studio| studio.compiled_arrangement_schedule());
+        self.view = visible;
+        schedule
+    }
+
     fn arrangement_schedule_with_routes(&self, routes: &[LiveRoute]) -> ArrangementSchedule {
         if self.view == View::Session {
             return ArrangementSchedule::default();
@@ -1121,6 +1129,11 @@ impl Studio {
         if self.recorder.is_some() || self.midi_take.is_some() {
             return;
         }
+        self.observe_clock_adoption();
+        if self.external_clock.pending.is_some() {
+            self.schedule_refresh_pending = true;
+            return;
+        }
         if self.playback_loop_frames() != self.display_loop
             && self.project.tracks.iter().flat_map(|track| &track.clips).any(|clip| {
                 matches!(&clip.kind, ClipKind::Audio(audio) if self.media.get(&audio.source)
@@ -1131,10 +1144,7 @@ impl Studio {
             self.restart_for_edit();
             return;
         }
-        let visible = self.view;
-        self.view = self.playback_view;
-        let schedule = self.with_playback_tempo_map(|studio| studio.compiled_arrangement_schedule());
-        self.view = visible;
+        let schedule = self.compiled_playback_schedule();
         if schedule != self.schedule {
             let sequencer = self.arrangement_sequencer(&schedule);
             let sent = self.driver.as_mut().is_some_and(|driver| {

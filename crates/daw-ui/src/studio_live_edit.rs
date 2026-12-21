@@ -95,6 +95,11 @@ impl Studio {
         {
             return false;
         }
+        self.observe_clock_adoption();
+        if self.external_clock.pending.is_some() {
+            self.fx_rebuild_pending = true;
+            return true;
+        }
         let Some(driver) = self.driver.as_ref() else { return false };
         let frames = driver.spatial_buffer_frames();
         // Compiling can transfer live plug-in workers and publish new mixer

@@ -3077,6 +3077,160 @@ mod beat_fx_panel_tests {
     }
 
     #[test]
+    fn studio_live_rebuild_defers_for_pending_external_clock_and_reconciles() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime};
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let has_note_at = |schedule: &daw_engine::ArrangementSchedule, frame: u64| {
+            schedule.events().iter().any(|(at, action)| {
+                *at == frame
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            })
+        };
+        let studio_with_note = || {
+            let mut studio = tempo_synced_studio(saved_map.clone(), &[], LfoSync::Bar);
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+            studio.view = View::Arrangement;
+            studio.playback_view = View::Arrangement;
+            studio.playing = true;
+            studio
+        };
+
+        // Pending update not yet observed by the UI: do not compile a stale
+        // replacement while the renderer may apply the followed clock.
+        let mut studio = studio_with_note();
+        studio.external_clock.pending = Some((11, followed.clone()));
+        studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        let compiles = studio.graph_compiles;
+        assert!(studio.live_rebuild(), "pending clock must defer the live rebuild");
+        assert!(studio.fx_rebuild_pending);
+        assert_eq!(studio.graph_compiles, compiles, "no stale graph compile");
+        assert!(!studio.live_swap_pending);
+
+        // Rejection keeps the saved map.
+        studio.external_clock.pending = None;
+        studio.fx_rebuild_pending = false;
+        let rejected = studio.compile_live_replacement().unwrap();
+        assert!(
+            has_note_at(&rejected.schedule, saved_note),
+            "rejected clock update must compile against saved map {saved_note}"
+        );
+
+        // Acceptance uses the followed map once reconciled.
+        studio.external_clock.pending = Some((12, followed.clone()));
+        assert!(studio.live_rebuild());
+        assert!(studio.fx_rebuild_pending);
+        studio.adopt_followed_map(followed);
+        studio.external_clock.pending = None;
+        let accepted = studio.compile_live_replacement().unwrap();
+        assert!(
+            has_note_at(&accepted.schedule, followed_note),
+            "accepted clock update must compile against followed map {followed_note}, not saved {saved_note}"
+        );
+    }
+
+    #[test]
+    fn studio_schedule_refresh_defers_for_pending_external_clock_and_uses_confirmed_map() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime};
+
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), 48_000)
+            .unwrap();
+        let has_note_at = |schedule: &daw_engine::ArrangementSchedule, frame: u64| {
+            schedule.events().iter().any(|(at, action)| {
+                *at == frame
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            })
+        };
+        let mut studio = tempo_synced_studio(saved_map, &[], LfoSync::Bar);
+        {
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        studio.playing = true;
+        studio.schedule = studio.compiled_arrangement_schedule();
+        assert!(has_note_at(&studio.schedule, saved_note));
+
+        studio.external_clock.pending = Some((21, followed.clone()));
+        studio.refresh_arrangement_schedule();
+        assert!(studio.schedule_refresh_pending);
+        assert!(has_note_at(&studio.schedule, saved_note), "stale schedule kept while pending");
+
+        // Rejection compiles the saved map.
+        studio.external_clock.pending = None;
+        let rejected = studio.compiled_playback_schedule();
+        assert!(has_note_at(&rejected, saved_note));
+
+        // Acceptance compiles the confirmed followed map.
+        studio.external_clock.pending = Some((22, followed.clone()));
+        studio.schedule_refresh_pending = false;
+        studio.refresh_arrangement_schedule();
+        assert!(studio.schedule_refresh_pending);
+        studio.adopt_followed_map(followed);
+        studio.external_clock.pending = None;
+        let accepted = studio.compiled_playback_schedule();
+        assert!(
+            has_note_at(&accepted, followed_note),
+            "confirmed schedule must place tick 1200 at followed frame {followed_note}, not saved {saved_note}"
+        );
+    }
+
+    #[test]
     fn disabled_stepped_knob_ignores_wheel_and_drag_until_reenabled() {
         let ctx = eg_test_context();
         let mut studio = single_effect_studio(BuiltinEffectKind::AutoPan);

@@ -317,6 +317,7 @@ pub struct Studio {
     session_input_channels: HashMap<u64, InputChannelMap>,
     hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
+    schedule_refresh_pending: bool,
     spatial_ui: SpatialUi,
     /// The MASTER strip is selected (its chain shows in the CHANNEL tab).
     /// Holds the track selection at that moment: selecting any track
@@ -1290,6 +1291,7 @@ impl Studio {
             session_input_channels: HashMap::new(),
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
+            schedule_refresh_pending: false,
             spatial_ui: SpatialUi::default(),
             master_focus: None,
             live_routes: Vec::new(),
@@ -5484,9 +5486,19 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
-        if self.fx_rebuild_pending && !ctx.input(|i| i.pointer.any_down()) {
+        if self.fx_rebuild_pending || self.schedule_refresh_pending {
+            self.observe_clock_adoption();
+        }
+        if self.fx_rebuild_pending
+            && self.external_clock.pending.is_none()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
             self.fx_rebuild_pending = false;
             self.restart_for_edit();
+        }
+        if self.schedule_refresh_pending && self.external_clock.pending.is_none() {
+            self.schedule_refresh_pending = false;
+            self.refresh_arrangement_schedule();
         }
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
