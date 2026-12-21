@@ -95,6 +95,11 @@ impl Studio {
             self.error = Some("finish the take before switching views.".into());
             return;
         }
+        self.cancel_pending_queued_recording(Some(
+            "queued recording canceled: the view changed.",
+        ));
+        self.recording_context_generation =
+            self.recording_context_generation.wrapping_add(1);
         self.view = next;
         self.detail = if next == View::Session {
             Detail::Mixer

@@ -1279,6 +1279,7 @@ impl Studio {
         } else {
             self.playhead_frame = 0;
             let _ = self.note_explicit_transport_change();
+            self.explicit_restart_destination = Some((0, self.transport_context_revision));
             self.oled.reset_motion();
             Some("refresh")
         }

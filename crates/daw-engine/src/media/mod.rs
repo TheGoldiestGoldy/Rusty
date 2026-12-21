@@ -14,6 +14,9 @@ mod transport;
 
 pub use cache::{AudioAsset, MediaLoader, SampleWindow, StreamedAsset};
 pub use pcm::BlockingReader;
+
+#[cfg(feature = "test-gates")]
+pub mod test_gates;
 pub use peaks::{Peak, PeakFile};
 pub use recording::{FinalizedRecording, RecordingIndex};
 pub use transport::{

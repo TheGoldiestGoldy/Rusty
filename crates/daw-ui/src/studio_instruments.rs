@@ -287,6 +287,7 @@ impl Studio {
             return;
         }
         self.driver = Some(driver);
+        self.explicit_restart_destination = None;
         self.sync_live_midi();
     }
 

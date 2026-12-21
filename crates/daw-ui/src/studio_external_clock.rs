@@ -4,6 +4,7 @@
 #[derive(Default)]
 struct ExternalClock {
     applied: Option<daw_core::TempoMap>,
+    revision: u64,
     evaluated_pulse: Option<u64>,
     last_queued: Option<Instant>,
     pending: Option<PendingExternalClock>,
@@ -73,6 +74,7 @@ impl Studio {
             take.tempo_map = map.clone();
         }
         self.external_clock.applied = Some(map);
+        self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
     }
 
     fn observe_clock_adoption(&mut self) {
