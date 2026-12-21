@@ -548,6 +548,8 @@ impl Studio {
             self.error = Some("finish the take before changing the buffer size".into());
             return;
         }
+        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
+        self.cancel_queued_recording_for_audio_reconfiguration("the audio buffer changed.");
         self.input_probes.clear();
         self.buffer_frames = frames;
         #[cfg(feature = "native-pipewire")]
@@ -568,6 +570,9 @@ impl Studio {
         if rate == self.sample_rate {
             return;
         }
+        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
+        self.prepared_live_media_override = None;
+        self.cancel_queued_recording_for_audio_reconfiguration("the audio sample rate changed.");
         let old = std::mem::replace(&mut self.sample_rate, rate);
         let current = std::mem::take(&mut self.media);
         self.media = match self.media_other_rate.take() {
@@ -1000,6 +1005,8 @@ impl Studio {
         if self.settings.calibration_job.is_some() {
             return;
         }
+        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
+        self.cancel_queued_recording_for_audio_reconfiguration("audio was restarted.");
         self.audio_health.engine_failed = false;
         self.error = None;
         self.drop_all_drivers();
@@ -1126,6 +1133,22 @@ impl Studio {
         }
         if probe.server_rate.is_some() {
             self.audio_health.server_rate = probe.server_rate;
+            if let Some(intent_rate) = self
+                .pending_queued_resume
+                .as_ref()
+                .map(|intent| intent.sample_rate)
+            {
+                let effective = if self.follows_stream_rate() {
+                    self.play_sample_rate()
+                } else {
+                    self.sample_rate
+                };
+                if effective != intent_rate {
+                    self.cancel_queued_recording_for_audio_reconfiguration(
+                        "the sound server sample rate changed.",
+                    );
+                }
+            }
         }
         if probe.server_default.is_some() {
             self.audio_health.server_default = probe.server_default;

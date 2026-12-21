@@ -215,6 +215,27 @@ struct PreparedLiveMediaWork {
     clear_other_rate: bool,
 }
 
+/// Dropping a prepared work item can release the last `MediaTransport` owner,
+/// whose Drop joins the read-ahead thread (potentially blocked in disk I/O).
+/// Retire rejected/superseded/canceled work off the UI thread.
+fn retire_prepared_live_media_work(work: PreparedLiveMediaWork) {
+    let spawned = std::thread::Builder::new()
+        .name("rustie-media-retire".into())
+        .spawn(move || drop(work));
+    if let Err(error) = spawned {
+        eprintln!("Rusty media retirement thread could not start: {error}");
+    }
+}
+
+fn retire_media_transport(transport: Arc<MediaTransport>) {
+    let spawned = std::thread::Builder::new()
+        .name("rustie-media-transport-retire".into())
+        .spawn(move || drop(transport));
+    if let Err(error) = spawned {
+        eprintln!("Rusty media transport retirement thread could not start: {error}");
+    }
+}
+
 fn ensure_live_transport(
     sample_rate: u32,
     transport: &mut Option<(u32, Arc<MediaTransport>)>,
@@ -806,6 +827,11 @@ impl Studio {
         } = work;
         self.media_loader.merge_worker(loader);
         if let Some((rate, transport)) = created_transport {
+            if let Some((old_rate, old)) = self.media_transport.take()
+                && (old_rate != rate || !Arc::ptr_eq(&old, &transport))
+            {
+                retire_media_transport(old);
+            }
             self.media_transport = Some((rate, transport));
         }
         let prepared_replacements: HashMap<AssetId, PreparedAudio> = replacements

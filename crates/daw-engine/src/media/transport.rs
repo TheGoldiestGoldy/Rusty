@@ -1098,6 +1098,8 @@ fn service_voice(
     let slot = &mut voices[index];
     slot.ready_rounds = 0;
     let scratch = &mut scratch[..plan.take];
+    #[cfg(feature = "test-gates")]
+    super::test_gates::maybe_block_read_ahead();
     let count = match slot.reader.read_at(plan.start, scratch) {
         Ok(count) if count == plan.take => count,
         _ => {

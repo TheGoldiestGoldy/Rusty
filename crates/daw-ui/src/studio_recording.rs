@@ -126,6 +126,13 @@ struct SecondaryTake {
 struct QueuedRecordIntent {
     context_generation: u64,
     cursor_frame: u64,
+    /// Cursor translated into the saved project map that playback restarts on.
+    resolved_cursor_frame: u64,
+    /// Complete recording plan (seek, gate, count-in, punch/loop) resolved in
+    /// that same saved-map coordinate system for priming and publication.
+    plan: RecordingPlan,
+    sample_rate: u32,
+    audio_reconfig_generation: u64,
     was_playing: bool,
     transport_revision: u64,
     view: View,
@@ -408,6 +415,7 @@ struct FinalizerWork {
     generation: u64,
     clock: Arc<CaptureClock>,
     stream: Option<PinnedCaptureStream>,
+    stream_teardown: Option<std::sync::mpsc::Receiver<()>>,
     stop: Arc<AtomicBool>,
     primary: Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>,
     secondary: Vec<Option<std::thread::JoinHandle<Result<FinalizedRecording, String>>>>,
@@ -551,20 +559,58 @@ impl FinalizerWork {
                 .all(|worker| worker.as_ref().is_none_or(std::thread::JoinHandle::is_finished))
     }
 
+    fn start_stream_teardown(&mut self) {
+        if self.stream_teardown.is_some() {
+            return;
+        }
+        let Some(stream) = self.stream.take() else {
+            return;
+        };
+        let slot = Arc::new(Mutex::new(Some(stream)));
+        let worker_slot = Arc::clone(&slot);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rustie-capture-teardown".into())
+            .spawn(move || {
+                // Backend Stream::drop may join a callback thread (ALSA/JACK)
+                // or wait for Pulse callback completion. Keep that blocking
+                // teardown off the UI thread.
+                let stream = worker_slot
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .take();
+                drop(stream);
+                let _ = sender.send(());
+            });
+        if spawned.is_ok() {
+            self.stream_teardown = Some(receiver);
+        } else {
+            self.stream = slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+        }
+    }
+
     /// Advance persistent-failure recovery without blocking the UI. Returns
     /// true once producers are quiesced, writers are stopped and have all
-    /// retired, and the stream can be destroyed without waiting for a callback.
+    /// retired, and the stream teardown owner has finished.
     fn advance_recovery_shutdown(&mut self) -> bool {
-        if let Some(stream) = self.stream.as_mut()
-            && !stream.callback_retired_nonblocking()
-        {
-            return false;
+        if self.stream.is_some() {
+            self.start_stream_teardown();
         }
-        // Producer quiescence is established (or there is no stream): closing
-        // the stream now cannot wait on a live callback. Only then signal the
-        // writers so every committed frame drains to every lane.
+        if let Some(receiver) = &self.stream_teardown {
+            match receiver.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stream_teardown = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            }
+        }
+        // Producer quiescence is established: closing the stream has
+        // completed. Only then signal the writers so every committed frame
+        // drains to every lane.
         self.clock.begin_teardown();
-        drop(self.stream.take());
         self.clock.latch_end_after_stream_closed();
         self.stop.store(true, Ordering::Release);
         self.workers_finished()
@@ -620,7 +666,13 @@ impl FinalizerWork {
         // first so backend errors caused by closing the stream are not
         // mistaken for a capture failure.
         self.clock.begin_teardown();
-        drop(self.stream.take());
+        if let Some(receiver) = self.stream_teardown.take() {
+            // A recovery teardown thread already owns the stream; wait for
+            // its callback retirement off the UI thread before stopping writers.
+            let _ = receiver.recv();
+        } else {
+            drop(self.stream.take());
+        }
         self.clock.latch_end_after_stream_closed();
         self.stop.store(true, Ordering::Release);
         let primary = join_take_worker(self.primary.take());
@@ -664,10 +716,18 @@ impl Drop for FinalizerWork {
     fn drop(&mut self) {
         // Last-resort synchronous drain (drop/exit path): close the stream
         // before signalling writers so committed frames reach every lane.
-        if self.stream.is_some() || self.primary.is_some() || !self.secondary.is_empty() {
+        if self.stream.is_some()
+            || self.stream_teardown.is_some()
+            || self.primary.is_some()
+            || !self.secondary.is_empty()
+        {
             self.clock.request_stop();
             self.clock.begin_teardown();
-            drop(self.stream.take());
+            if let Some(receiver) = self.stream_teardown.take() {
+                let _ = receiver.recv();
+            } else {
+                drop(self.stream.take());
+            }
             self.clock.latch_end_after_stream_closed();
             self.stop.store(true, Ordering::Release);
             let _ = join_take_worker(self.primary.take());
@@ -725,6 +785,7 @@ fn spawn_group_finalizer(
         generation,
         clock,
         stream,
+        stream_teardown: None,
         stop,
         primary,
         secondary,
@@ -1101,10 +1162,25 @@ impl CapturePreview {
     /// Join a transferred finalizer when the recorder is dropped before poll.
     fn shutdown_finalization(&self) {
         let channel = self.control.lock().unwrap().finalization.take();
-        if let Some(channel) = channel
-            && let Some(handle) = channel.handle
-        {
+        let Some(channel) = channel else {
+            return;
+        };
+        if let Some(handle) = channel.handle {
             let _ = handle.join();
+        } else if let Some(recovery) = channel.recovery {
+            let work = recovery
+                .slot
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            if let Some(work) = work {
+                let spawned = std::thread::Builder::new()
+                    .name("rustie-take-recovery-drop".into())
+                    .spawn(move || drop(work));
+                if let Err(error) = spawned {
+                    eprintln!("Rusty recovery teardown thread could not start: {error}");
+                }
+            }
         }
     }
 
@@ -1430,22 +1506,38 @@ enum PinnedCaptureStream {
     Test,
     #[cfg(test)]
     TestJack { route: Mutex<Option<daw_engine::driver::JackRoute>> },
+    #[cfg(test)]
+    #[allow(dead_code)]
+    TestBackendCallback(DelayedBackendStream),
+}
+
+#[cfg(test)]
+struct DelayedBackendStream {
+    entered: Arc<AtomicBool>,
+    dropped: Arc<AtomicBool>,
+    release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+#[cfg(test)]
+impl Drop for DelayedBackendStream {
+    fn drop(&mut self) {
+        self.entered.store(true, Ordering::Release);
+        let (lock, cvar) = &*self.release;
+        let mut released = lock.lock().unwrap_or_else(|error| error.into_inner());
+        while !*released {
+            released = cvar.wait(released).unwrap_or_else(|error| error.into_inner());
+        }
+        self.dropped.store(true, Ordering::Release);
+    }
 }
 
 impl PinnedCaptureStream {
     /// Begin nonblocking stream teardown for a recovery owner. The callback
     /// owner may still be delivering a committed frame; writers must not be
-    /// stopped until `callback_retired_nonblocking()` returns true.
+    /// stopped until the teardown owner completes the stream drop.
     fn begin_shutdown_nonblocking(&mut self) {
         if let Self::Pulse { _stream } = self {
             _stream.begin_shutdown();
-        }
-    }
-
-    fn callback_retired_nonblocking(&mut self) -> bool {
-        match self {
-            Self::Pulse { _stream } => _stream.poll_callback_retired(),
-            _ => true,
         }
     }
 
@@ -1465,7 +1557,7 @@ impl PinnedCaptureStream {
         if let Some(previous) = previous {
             #[cfg(test)]
             match self {
-                Self::Test => {
+                Self::Test | Self::TestBackendCallback(_) => {
                     let _ = previous;
                     return Ok(());
                 }
@@ -1528,21 +1620,6 @@ impl PulseCaptureStream {
         }
     }
 
-    /// Nonblocking retirement check used by recovery polling. Returns true
-    /// once the callback owner has dropped its sink and signalled done.
-    fn poll_callback_retired(&mut self) -> bool {
-        if self.callback_retired {
-            return true;
-        }
-        self.begin_shutdown();
-        match self.callback_done.try_recv() {
-            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                self.callback_retired = true;
-                true
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => false,
-        }
-    }
 }
 
 impl Drop for PulseCaptureStream {
@@ -3786,6 +3863,14 @@ impl Studio {
     /// Record every armed audio track from one shared multichannel stream.
     /// One start barrier and one transport origin cover all lanes.
     fn start_multi_audio_take(&mut self, track_ids: Vec<u64>) {
+        self.start_multi_audio_take_with_plan(track_ids, None);
+    }
+
+    fn start_multi_audio_take_with_plan(
+        &mut self,
+        track_ids: Vec<u64>,
+        plan_override: Option<RecordingPlan>,
+    ) {
         if track_ids.len() < 2 {
             return;
         }
@@ -3821,7 +3906,11 @@ impl Studio {
             self.error = Some("waiting for the selected jack capture ports to return".into());
             return;
         }
-        if self.audio_recording_plan().and_then(|plan| plan.loop_pass).is_some() {
+        if plan_override
+            .or_else(|| self.audio_recording_plan())
+            .and_then(|plan| plan.loop_pass)
+            .is_some()
+        {
             self.error = Some(
                 "loop recording captures one armed track at a time. turn the loop off or disarm all but one track."
                     .into(),
@@ -3840,9 +3929,18 @@ impl Studio {
         }
         self.view = View::Arrangement;
         let started_transport = !self.playing;
+        let rate_before = self.sample_rate;
         self.prepare_recording_rate();
-        let stopped_cursor = self.playhead_frame;
-        let mut timing = self.audio_recording_plan();
+        if plan_override.is_some() && self.sample_rate != rate_before {
+            self.error = Some(
+                "queued recording canceled: the audio sample rate changed before capture opened."
+                    .into(),
+            );
+            self.status = "queued recording canceled".into();
+            return;
+        }
+        let stopped_cursor = self.recording_cursor_on_saved_map(self.playhead_frame);
+        let mut timing = plan_override.or_else(|| self.audio_recording_plan());
         if timing.and_then(|plan| plan.loop_pass).is_some() {
             self.error = Some(
                 "loop recording captures one armed track at a time. turn the loop off or disarm all but one track."
@@ -4088,13 +4186,14 @@ impl Studio {
     }
 
     fn start_audio_take(&mut self, slot: Option<SessionRecordTarget>) {
-        self.start_audio_take_for(slot, None);
+        self.start_audio_take_for(slot, None, None);
     }
 
     fn start_audio_take_for(
         &mut self,
         slot: Option<SessionRecordTarget>,
         explicit_target: Option<u64>,
+        plan_override: Option<RecordingPlan>,
     ) {
         if self.recorder.is_some() { return; }
         if self.pending_queued_resume.take().is_some() {
@@ -4116,7 +4215,7 @@ impl Studio {
             Vec::new()
         };
         if slot.is_none() && explicit_target.is_none() && armed_audio.len() > 1 {
-            self.start_multi_audio_take(armed_audio);
+            self.start_multi_audio_take_with_plan(armed_audio, plan_override);
             return;
         }
         let selected = if let Some(target) = explicit_target {
@@ -4204,9 +4303,22 @@ impl Studio {
             self.view = View::Arrangement;
         }
         let started_transport = !self.playing;
+        let rate_before = self.sample_rate;
         self.prepare_recording_rate();
-        let mut timing = if slot.is_none() { self.audio_recording_plan() } else { None };
-        let stopped_cursor = self.playhead_frame;
+        if plan_override.is_some() && self.sample_rate != rate_before {
+            self.error = Some(
+                "queued recording canceled: the audio sample rate changed before capture opened."
+                    .into(),
+            );
+            self.status = "queued recording canceled".into();
+            return;
+        }
+        let mut timing = if slot.is_none() {
+            plan_override.or_else(|| self.audio_recording_plan())
+        } else {
+            None
+        };
+        let stopped_cursor = self.recording_cursor_on_saved_map(self.playhead_frame);
         if slot.is_none() && started_transport && timing.is_none() {
             timing = Some(RecordingPlan {
                 play_from: stopped_cursor,
@@ -4591,6 +4703,7 @@ impl Studio {
     /// from natural playback movement and cancels any retained queued take.
     fn note_explicit_transport_change(&mut self) -> bool {
         self.transport_context_revision = self.transport_context_revision.wrapping_add(1);
+        self.explicit_restart_destination = None;
         let mut canceled = self.pending_queued_resume.take().is_some();
         if let Some(recording) = self.recorder.as_ref() {
             let mut control = recording.preview.control.lock().unwrap();
@@ -4778,7 +4891,7 @@ impl Studio {
         if targets.len() > 1 {
             self.start_multi_audio_take(targets);
         } else {
-            self.start_audio_take_for(None, Some(track_id));
+            self.start_audio_take_for(None, Some(track_id), None);
         }
         if self.recorder.is_some() && !target_was_armed {
             self.arm_track_after_recording_start(track_id);
@@ -5048,11 +5161,21 @@ impl Studio {
     }
 
     fn restart_after_publication(&mut self, warning: Option<String>) {
-        if self.playing && self.current_audio_driver().is_some() {
-            // Media demotion and streamed-window preparation run off the UI
-            // thread; a generation-checked worker result applies the refresh
-            // and restores any capture warning after a fallback restart.
-            self.schedule_publication_live_rebuild(warning.clone());
+        if self.playing {
+            self.publication_refresh_pending = Some(PendingPublicationRefresh {
+                warning: warning.clone(),
+                preserve_error: None,
+                preserve_status: None,
+            });
+            if self.current_audio_driver().is_some() {
+                // Media demotion and streamed-window preparation run off the UI
+                // thread; a generation-checked worker result applies the refresh
+                // and restores any capture warning after a fallback restart.
+                self.schedule_publication_live_rebuild(warning.clone());
+            } else if self.deferred_publication_refresh.is_none() {
+                self.deferred_publication_refresh =
+                    Some(DeferredPublicationRefresh::FullRestart);
+            }
         }
         self.merge_publication_warning(warning);
     }
@@ -6993,9 +7116,16 @@ impl Studio {
                 return;
             }
         };
+        let cursor_frame = self.playhead_frame;
+        let resolved_cursor_frame = self.recording_cursor_on_saved_map(cursor_frame);
+        let plan = self.recording_plan_for_saved_cursor(resolved_cursor_frame);
         let intent = QueuedRecordIntent {
             context_generation: self.recording_context_generation,
-            cursor_frame: self.playhead_frame,
+            cursor_frame,
+            resolved_cursor_frame,
+            plan,
+            sample_rate: self.sample_rate,
+            audio_reconfig_generation: self.audio_reconfig_generation,
             was_playing: self.playing,
             transport_revision: self.transport_context_revision,
             view: self.view,
@@ -7014,6 +7144,21 @@ impl Studio {
         self.error = Some(message.into());
         self.status = "queued recording canceled".into();
         false
+    }
+
+    fn cancel_queued_recording_for_audio_reconfiguration(&mut self, reason: &str) -> bool {
+        let mut canceled = self.pending_queued_resume.take().is_some();
+        if let Some(recording) = self.recorder.as_ref() {
+            let mut control = recording.preview.control.lock().unwrap();
+            canceled |= control.queued.take().is_some();
+        }
+        if canceled {
+            self.recording_context_generation =
+                self.recording_context_generation.wrapping_add(1);
+            self.error = Some(format!("queued recording canceled: {reason}"));
+            self.status = "queued recording canceled".into();
+        }
+        canceled
     }
 
     /// Clear a published-but-not-started queued take because the recording
@@ -7057,6 +7202,23 @@ impl Studio {
         if self.transport_context_revision != intent.transport_revision {
             return self.cancel_queued_recording(
                 "queued recording canceled: a later seek or Return changed the transport position.",
+            );
+        }
+        if self.audio_reconfig_generation != intent.audio_reconfig_generation
+            || self.sample_rate != intent.sample_rate
+        {
+            return self.cancel_queued_recording(
+                "queued recording canceled: the audio clock or sample rate changed.",
+            );
+        }
+        if self.follows_stream_rate() && self.play_sample_rate() != intent.sample_rate {
+            return self.cancel_queued_recording(
+                "queued recording canceled: the sound server sample rate changed.",
+            );
+        }
+        if intent.plan != self.recording_plan_for_saved_cursor(intent.resolved_cursor_frame) {
+            return self.cancel_queued_recording(
+                "queued recording canceled: the recording plan changed.",
             );
         }
         if self.project.name != intent.project_name
@@ -7194,19 +7356,23 @@ impl Studio {
             .map(|target| target.track_id)
             .collect::<Vec<_>>();
         if !intent.was_playing {
-            self.playhead_frame = intent.cursor_frame;
+            self.playhead_frame = intent.resolved_cursor_frame;
         } else {
             // Restart from the explicit queued cursor, never the later live
             // transport position that advanced while the previous take drained.
             self.pause_playback_for_queued_recording();
-            self.playhead_frame = intent.cursor_frame;
+            self.playhead_frame = intent.resolved_cursor_frame;
             self.playing = false;
         }
         eprintln!(
-            "Rusty queued recording start: context={}; cursor={}; tracks={:?}",
-            intent.context_generation, intent.cursor_frame, expected
+            "Rusty queued recording start: context={}; cursor={}; resolved_cursor={}; plan_start={}; tracks={:?}",
+            intent.context_generation,
+            intent.cursor_frame,
+            intent.resolved_cursor_frame,
+            intent.plan.start,
+            expected
         );
-        self.start_audio_take(None);
+        self.start_audio_take_for(None, None, Some(intent.plan));
         if self.recorder.is_none() {
             if self.error.is_none() {
                 self.error = Some("queued recording could not start; nothing was recorded.".into());
@@ -11854,47 +12020,57 @@ mod recorder_tests {
             studio.recorder.as_ref().unwrap().timing.is_some(),
             "the draining take must still carry its ordinary timing plan"
         );
-        // Toolbar Return refreshes the stopped monitor driver because the
-        // audio track remains armed.
+        // Toolbar Return requests a deferred monitor refresh while the take
+        // is still finalizing; it must not compile synchronously on the UI.
         studio.playhead_frame = 432;
+        let before_compiles = studio.graph_compiles;
         assert_eq!(studio.return_to_start_action(), Some("refresh"));
         studio.menu_action(Some("refresh"));
         assert!(studio.error.is_none(), "{:?}", studio.error);
-        let driver = studio
-            .driver
-            .as_ref()
-            .expect("armed track Return must rebuild the stopped monitor driver");
         assert_eq!(
-            driver.telemetry().recording_start.load(Ordering::Acquire),
-            0,
-            "a rebuilt monitor driver has no waiting recording start"
+            studio.graph_compiles, before_compiles,
+            "Return compiled a monitor graph during finalization"
+        );
+        assert!(
+            matches!(
+                studio.deferred_publication_refresh,
+                Some(DeferredPublicationRefresh::Monitor)
+            ),
+            "Return must keep its monitor refresh scheduled"
         );
         assert!(studio.recorder_is_finalizing());
         // Pressing Record now must queue the next take, never be consumed as
-        // Pause because the draining timing plan still exists while the
-        // monitor driver reports recording_start == 0.
+        // Pause because the draining timing plan still exists.
         studio.toggle_recording();
         assert!(
             studio.recorder.as_ref().unwrap().preview.has_queued(),
-            "Record during draining monitor-driver state was consumed as Pause"
+            "Record during draining state was consumed as Pause"
         );
         assert!(studio.status.contains("record queued"), "{}", studio.status);
-        assert!(
-            studio.driver.is_some(),
-            "Record during finalization parked the monitor driver like Pause"
-        );
         // Cancel the queued intent, then release the blocked writer and drain.
         studio.finish_recording();
         assert!(!studio.recorder.as_ref().unwrap().preview.has_queued());
         release_blocked_gate(&gate);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while studio.recorder.is_some() {
+        while studio.recorder.is_some()
+            || studio.publication_rebuild_job.is_some()
+            || studio.deferred_publication_refresh.is_some()
+        {
             studio.poll_recording_input();
             assert!(Instant::now() < deadline, "blocked finalizer did not finish");
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        let driver = studio
+            .driver
+            .as_ref()
+            .expect("deferred Return must rebuild the stopped monitor driver after finalization");
+        assert_eq!(
+            driver.telemetry().recording_start.load(Ordering::Acquire),
+            0,
+            "a rebuilt monitor driver has no waiting recording start"
+        );
     }
 
     #[test]
@@ -13505,21 +13681,34 @@ mod recorder_tests {
         assert!(studio.recorder_is_finalizing());
         let stall_error = studio.error.clone().expect("watchdog must report interruption");
         assert!(stall_error.contains("stopped delivering frames"), "{stall_error}");
-        // A successful Return + armed-monitor rebuild clears the presentation
-        // error while the finalizer is still draining.
+        // Return requests a deferred monitor refresh; while the finalizer is
+        // still draining it must stay scheduled rather than compiling now.
+        let before_compiles = studio.graph_compiles;
         assert_eq!(studio.return_to_start_action(), Some("refresh"));
         studio.menu_action(Some("refresh"));
-        assert!(studio.error.is_none(), "monitor refresh did not clear error: {:?}", studio.error);
-        assert!(studio.driver.is_some(), "armed monitor driver was not rebuilt");
+        assert!(studio.error.is_some(), "deferred refresh must not clear the warning yet");
+        assert_eq!(
+            studio.graph_compiles, before_compiles,
+            "Return compiled during finalization"
+        );
+        assert!(studio.driver.is_none(), "monitor driver built before finalizer retired");
+        assert!(matches!(
+            studio.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::Monitor)
+        ));
         studio.toggle_recording();
         assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
         gate.release();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while studio.recorder.is_some() {
+        while studio.recorder.is_some()
+            || studio.publication_rebuild_job.is_some()
+            || studio.deferred_publication_refresh.is_some()
+        {
             studio.poll_recording_input();
             assert!(Instant::now() < deadline, "watchdog finalization timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+        assert!(studio.driver.is_some(), "deferred monitor refresh did not complete");
         let error = studio.error.clone().expect("durable watchdog warning missing");
         assert!(error.contains("capture watchdog stopped the group"), "{error}");
         assert!(error.contains("input stopped delivering audio"), "{error}");
@@ -15543,6 +15732,1393 @@ mod recorder_tests {
         drop(studio);
     }
 
+    static NEW_RECORDING_TEST_SERIAL: Mutex<()> = Mutex::new(());
+
+    fn write_silent_stereo_wav(path: &Path, rate: u32, frames: usize) {
+        let mut wav = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: rate,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..frames {
+            wav.write_sample(0_i16).unwrap();
+            wav.write_sample(0_i16).unwrap();
+        }
+        wav.finalize().unwrap();
+    }
+
+    fn add_silent_streamed_test_clip(
+        studio: &mut Studio,
+        dir: &Path,
+        rate: u32,
+        name: &str,
+        frames: usize,
+    ) -> PathBuf {
+        let source = dir.join(name);
+        write_silent_stereo_wav(&source, rate, frames);
+        let cache = dir.join(format!("{name}-cache"));
+        studio.media_loader = MediaLoader::new(cache, true).with_resident_threshold(0);
+        studio.decode_cached(&source).unwrap();
+        assert!(matches!(
+            studio.media[&source].asset.as_ref(),
+            AudioAsset::Streamed(_)
+        ));
+        let clip = Clip {
+            id: 90,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let mut track = Track::new(30, "Silent streamed", TrackKind::Audio);
+        track.clips.push(clip);
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        source
+    }
+
+    fn add_session_test_media(
+        studio: &mut Studio,
+        dir: &Path,
+        rate: u32,
+    ) -> (PathBuf, PathBuf) {
+        let cached = dir.join("session-cached.wav");
+        let uncached = dir.join("session-uncached.wav");
+        write_test_stereo_wav(&cached, rate, 80_000);
+        write_test_stereo_wav(&uncached, rate, 80_000);
+        studio.media_loader =
+            MediaLoader::new(dir.join("session-media-cache"), true).with_resident_threshold(0);
+        studio.decode_cached(&cached).unwrap();
+        assert!(matches!(
+            studio.media[&cached].asset.as_ref(),
+            AudioAsset::Streamed(_)
+        ));
+        studio.project.session = Some(daw_core::Session::default());
+        let clip = |id: u64, path: PathBuf| Clip {
+            id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(path)),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let mut track = Track::new(40, "Session media", TrackKind::Audio);
+        track.session_slots.insert(1, clip(200, cached.clone()));
+        track.session_slots.insert(2, clip(201, uncached.clone()));
+        studio.project.tracks.push(track);
+        studio.history = ProjectHistory::new(&studio.project);
+        (cached, uncached)
+    }
+
+    fn started_resident_source_studio(
+        rate: u32,
+        tag: &str,
+    ) -> (Studio, TestTakeDir, PathBuf, fs::File) {
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, tag);
+        let source = dir.dir.join("resident-source.wav");
+        write_test_stereo_wav(&source, rate, 160_000);
+        let cache = dir.dir.join("resident-cache");
+        studio.media_loader = MediaLoader::new(cache.clone(), true);
+        studio.decode_cached(&source).unwrap();
+        assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+        let mut media_track = Track::new(30, "Resident", TrackKind::Audio);
+        media_track.clips.push(Clip {
+            id: 90,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(8 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(source.clone())),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(media_track);
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        studio.settings.media_budget_mb = 1;
+        let lock_path = fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(|entry| {
+                let path = entry.ok()?.path();
+                (path.extension().and_then(|ext| ext.to_str()) == Some("lock")).then_some(path)
+            })
+            .next()
+            .expect("resident media created a cache lock");
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        held.lock().unwrap();
+        (studio, dir, source, held)
+    }
+
+    #[test]
+    fn queued_recording_uses_one_saved_map_plan_for_engine_gate_and_clip_placement() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        use daw_core::time::{Tempo, TempoMap};
+        let rate = 48_000_u32;
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let tick = 1_920;
+        let followed_cursor = followed
+            .sample_frame_at(MusicalTime::from_ticks(tick), rate)
+            .unwrap();
+        let saved_cursor = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(tick), rate)
+            .unwrap();
+        assert_eq!(saved_cursor, 48_000);
+        assert_ne!(followed_cursor, saved_cursor);
+        let (mut studio, _dir, _devices) =
+            two_armed_audio_studio(rate, "queued-followed-plan");
+        studio.project.tempo_map = saved_map.clone();
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let fanout = FakeFanoutGuard::enable();
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let first_clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (_, _, first_bytes) = fixture_bytes(rate, 1, 64);
+        let first_ns = first_clock.elapsed_ns().saturating_add(1);
+        CaptureSinkCore::write_at(&mut sink, &first_bytes, first_ns);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.adopt_followed_map(followed.clone());
+        studio.playhead_frame = followed_cursor;
+        studio.toggle_recording();
+        let queued = studio
+            .recorder
+            .as_ref()
+            .unwrap()
+            .preview
+            .control
+            .lock()
+            .unwrap()
+            .queued
+            .clone()
+            .expect("queued intent");
+        assert_eq!(queued.cursor_frame, followed_cursor);
+        assert_eq!(queued.resolved_cursor_frame, saved_cursor);
+        assert_eq!(queued.plan.play_from, saved_cursor);
+        assert_eq!(queued.plan.start, saved_cursor);
+        assert_eq!(queued.plan.end, None);
+        assert!(queued.plan.count_in.is_none());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !(studio
+            .recorder
+            .as_ref()
+            .is_some_and(|recording| !recording.preview.is_finalizing())
+            && studio
+                .recorder
+                .as_ref()
+                .is_some_and(|recording| recording.timing.is_some()))
+        {
+            studio.poll_recording_input();
+            if studio.error.is_some() && studio.recorder.is_none() {
+                panic!("queued followed recording failed: {:?}", studio.error);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "queued followed recording timed out: {:?} {} {:?}",
+                studio.error,
+                studio.status,
+                studio.playhead_frame
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(studio.error, None);
+        assert!(studio.playing);
+        assert!(
+            studio.external_clock.applied.is_none(),
+            "queued restart must compile the saved project map"
+        );
+        assert_eq!(studio.playhead_frame, saved_cursor);
+        let recording_plan = studio.recorder.as_ref().unwrap().timing.unwrap();
+        assert_eq!(recording_plan.start, saved_cursor);
+        assert_eq!(studio.recorder.as_ref().unwrap().start_frame, saved_cursor);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry.recording_start.load(Ordering::Acquire) == 0
+            || telemetry.rendered_frames.load(Ordering::Acquire)
+                < telemetry.recording_start.load(Ordering::Acquire).saturating_add(4)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "engine never reached recording gate: start={} rendered={}",
+                telemetry.recording_start.load(Ordering::Acquire),
+                telemetry.rendered_frames.load(Ordering::Acquire)
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let start_engine = telemetry.recording_start.load(Ordering::Acquire) - 1;
+        let rendered = telemetry.rendered_frames.load(Ordering::Acquire);
+        assert!(
+            start_engine <= rendered,
+            "recording gate scheduled at {start_engine} beyond rendered {rendered}"
+        );
+        assert!(
+            rendered.saturating_sub(start_engine) < 24_000,
+            "queued recording kept an unexpected pre-roll: gate {start_engine}, rendered {rendered}"
+        );
+        let mut sink = take_fake_fanout_sink();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let snapshot = telemetry.live_clock().expect("live clock");
+        let start = telemetry.recording_start.load(Ordering::Acquire) - 1;
+        let delay_ns =
+            (telemetry.predicted_playback_delay_us.load(Ordering::Relaxed) as f64 * 1000.0).round()
+                as i128;
+        let delta = (i128::from(start) - i128::from(snapshot.clock.ref_frame)) * 1_000_000_000
+            / i128::from(rate);
+        let desired_stamp = (snapshot.clock.ref_ns.round() as i128 + delta + delay_ns).max(0) as u64;
+        let callback_ns = desired_stamp.saturating_sub(clock.live_origin_ns);
+        let marker_left = 0.25_f32;
+        let marker_right = -0.5_f32;
+        let marker_bytes = constant_stereo_bytes(4_096, marker_left, marker_right);
+        CaptureSinkCore::write_at(&mut sink, &marker_bytes, callback_ns);
+        drop(sink);
+        assert!(clock.committed_frames() > 0, "timed marker was not accepted");
+        let padding = clock.timed_first_offset.load(Ordering::Acquire) as usize;
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some()
+            || studio.publication_rebuild_job.is_some()
+            || studio.publication_refresh_pending.is_some()
+        {
+            studio.poll_recording_input();
+            assert!(
+                Instant::now() < deadline,
+                "queued take finalization timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.project.tracks[0].clips.len(), 2, "{:?}", studio.error);
+        let clip = &studio.project.tracks[0].clips[1];
+        assert_eq!(clip.start.ticks(), tick);
+        let ClipKind::Audio(audio) = &clip.kind else {
+            panic!("audio")
+        };
+        let bits = read_mono_bits(&audio.source, rate);
+        assert!(!bits.is_empty());
+        let prefix = bits.iter().take_while(|bits| **bits == 0).count();
+        assert_eq!(prefix, padding);
+        assert!(bits.len() > prefix, "marker PCM was not decoded into the take");
+        assert!(bits[prefix..].iter().all(|bits| *bits == marker_left.to_bits()));
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn queued_recording_cancels_on_preferred_rate_change_and_refreshes_backing_media() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let new_rate = 96_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "queued-rate-change");
+        let source = add_streamed_test_clip(
+            &mut studio,
+            &dir.dir,
+            rate,
+            "rate-change-backing.wav",
+            120_000,
+            0,
+            8 * PPQ,
+            None,
+        );
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let fanout = FakeFanoutGuard::enable();
+        let gate = PrepGateGuard::media(&source, 2);
+        studio.playhead_frame = 48_000;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+        let callback_ns = clock.elapsed_ns().saturating_add(1);
+        CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        assert!(studio.recorder.as_ref().unwrap().preview.has_queued());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(Instant::now() < deadline, "rate finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.pending_queued_resume.is_some());
+        assert!(studio.publication_rebuild_job.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(Instant::now() < deadline, "rate worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        studio.set_preferred_sample_rate(Some(new_rate));
+        assert_eq!(studio.sample_rate, new_rate);
+        assert!(studio.pending_queued_resume.is_none());
+        assert!(studio.error.as_deref().is_some_and(|error| {
+            error.contains("queued recording canceled") && error.contains("sample rate")
+        }), "{:?}", studio.error);
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+            || studio.publication_refresh_pending.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "rate publication poll blocked UI: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "rate publication timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.playing, "{:?}", studio.error);
+        assert!(studio.driver.is_some());
+        assert!(studio.recorder.is_none(), "queued take started after rate change");
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        let media = studio.media.get(&source).expect("backing source at new rate");
+        assert_eq!(media.asset.id().sample_rate.get(), new_rate);
+        assert!(matches!(media.asset.as_ref(), AudioAsset::Streamed(_)));
+        assert_eq!(
+            studio.media_transport.as_ref().map(|(rate, _)| *rate),
+            Some(new_rate)
+        );
+        studio.project.tracks[0].clips.clear();
+        let mut actual = studio.compiled_graph().unwrap();
+        let mut reference = Studio::with_sample_rate(new_rate);
+        reference.project = studio.project.clone();
+        reference.project.metronome_enabled = false;
+        reference.view = View::Arrangement;
+        reference.playback_view = View::Arrangement;
+        reference.media_loader =
+            MediaLoader::new(dir.dir.join("rate-ref-cache"), true).with_resident_threshold(0);
+        reference.decode_cached(&source).unwrap();
+        reference.playhead_frame = 48_000;
+        let mut expected = reference.compiled_graph().unwrap();
+        let mut nonzero = false;
+        for position in 48_000..48_000 + 512 {
+            let actual_frame = actual.render_frame(position);
+            let expected_frame = expected.render_frame(position);
+            assert_eq!(
+                (actual_frame.left.to_bits(), actual_frame.right.to_bits()),
+                (expected_frame.left.to_bits(), expected_frame.right.to_bits()),
+                "backing PCM differs at new rate frame {position}"
+            );
+            nonzero |= actual_frame.left != 0.0 || actual_frame.right != 0.0;
+        }
+        assert!(nonzero, "backing source is silent after rate change");
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn queued_recording_cancels_on_auto_server_rate_update_before_application() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "queued-auto-rate");
+        let source = add_streamed_test_clip(
+            &mut studio,
+            &dir.dir,
+            rate,
+            "auto-rate-backing.wav",
+            120_000,
+            0,
+            8 * PPQ,
+            None,
+        );
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        studio.backend = Backend::PulseAudio;
+        studio.settings.preferred_sample_rate = None;
+        studio.audio_health.server_rate = Some(rate);
+        let fanout = FakeFanoutGuard::enable();
+        let gate = PrepGateGuard::media(&source, 2);
+        studio.playhead_frame = 48_000;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+        let callback_ns = clock.elapsed_ns().saturating_add(1);
+        CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "auto-rate finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "auto-rate worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        studio.apply_device_probe(DeviceProbe {
+            jack_destination: None,
+            jack_without_cards: false,
+            jack_capture_channels: None,
+            outputs: None,
+            server_rate: Some(96_000),
+            server_default: None,
+            #[cfg(feature = "native-pipewire")]
+            pipewire_reachable: None,
+            returned_output: None,
+            returned_capture: None,
+            pending_output: None,
+            output_loss: None,
+        });
+        assert!(studio.pending_queued_resume.is_none());
+        assert!(studio.error.as_deref().is_some_and(|error| {
+            error.contains("queued recording canceled") && error.contains("sample rate")
+        }), "{:?}", studio.error);
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+            || studio.publication_refresh_pending.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(
+                Instant::now() < deadline,
+                "auto-rate publication timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.playing, "{:?}", studio.error);
+        assert!(studio.recorder.is_none(), "queued take started after AUTO rate update");
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        let media = studio.media.get(&source).expect("backing source retained");
+        assert_eq!(media.asset.id().sample_rate.get(), rate);
+        assert_eq!(
+            studio.media_transport.as_ref().map(|(rate, _)| *rate),
+            Some(rate)
+        );
+        let mut graph = studio.compiled_graph().unwrap();
+        let mut reference = Studio::with_sample_rate(rate);
+        reference.project = studio.project.clone();
+        reference.project.metronome_enabled = false;
+        reference.view = View::Arrangement;
+        reference.playback_view = View::Arrangement;
+        reference.media_loader =
+            MediaLoader::new(dir.dir.join("auto-rate-ref-cache"), true).with_resident_threshold(0);
+        reference.decode_cached(&source).unwrap();
+        reference.playhead_frame = 48_000;
+        let mut expected = reference.compiled_graph().unwrap();
+        let mut nonzero = false;
+        for position in 48_000..48_000 + 256 {
+            let actual_frame = graph.render_frame(position);
+            let expected_frame = expected.render_frame(position);
+            assert_eq!(
+                (actual_frame.left.to_bits(), actual_frame.right.to_bits()),
+                (expected_frame.left.to_bits(), expected_frame.right.to_bits())
+            );
+            nonzero |= actual_frame.left != 0.0 || actual_frame.right != 0.0;
+        }
+        assert!(nonzero, "backing source was skipped after AUTO rate update");
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn queued_cancel_refreshes_first_take_live_graph_asynchronously() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "queued-cancel-refresh");
+        let source =
+            add_silent_streamed_test_clip(&mut studio, &dir.dir, rate, "cancel-refresh.wav", 120_000);
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let fanout = FakeFanoutGuard::enable();
+        let gate = PrepGateGuard::media(&source, 2);
+        studio.playhead_frame = 0;
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (_, _, bytes) = fixture_bytes(rate, 1, 96_000);
+        let callback_ns = clock.elapsed_ns().saturating_add(1);
+        CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+        drop(sink);
+        let before_compiles = studio.graph_compiles;
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(Instant::now() < deadline, "cancel refresh finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.pending_queued_resume.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(Instant::now() < deadline, "queued worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.pending_queued_resume.is_some());
+        assert!(matches!(
+            studio.publication_rebuild_job.as_ref().map(|job| job.purpose),
+            Some(PublicationRebuildPurpose::QueuedMedia)
+        ));
+        let ctx = eg_test_context();
+        let _ = ctx.run(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| studio.poll_track_input(ctx),
+        );
+        assert!(studio.pending_queued_resume.is_none());
+        let clip_start = studio.project.tracks[0].clips[0].start.ticks();
+        let clip_frame = studio.tick_to_frame(clip_start);
+        studio.toggle_arm(1);
+        studio.toggle_arm(2);
+        let seek_frame = clip_frame.saturating_add(1_000);
+        studio.seek_to_frame(seek_frame);
+        assert!(studio.playing);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let swaps_before = telemetry.graph_swaps.load(Ordering::Acquire);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_refresh_pending.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "cancel refresh poll blocked UI: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "cancel refresh timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.graph_compiles > before_compiles);
+        assert!(studio.live_swap_pending, "committed take was not live-refreshed");
+        assert!(studio.recorder.is_none(), "canceled second take started");
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut audible = false;
+        while Instant::now() < deadline {
+            if telemetry.graph_swaps.load(Ordering::Acquire) > swaps_before {
+                studio.seek_to_frame(seek_frame);
+                std::thread::sleep(Duration::from_millis(5));
+                if f32::from_bits(telemetry.current_peak_bits.load(Ordering::Relaxed)) > 0.0 {
+                    audible = true;
+                    break;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(
+            audible,
+            "first take was not audible after the live refresh: swaps {swaps_before}->{}, peak {}, callbacks {}, project_frame {}, playing {}",
+            telemetry.graph_swaps.load(Ordering::Acquire),
+            telemetry.current_peak_bits.load(Ordering::Relaxed),
+            telemetry.callbacks.load(Ordering::Acquire),
+            telemetry.project_frame.load(Ordering::Acquire),
+            studio.playing
+        );
+        drop(gate);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn deferred_audio_reconfiguration_reopens_or_stops_without_dead_playback() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        for case in ["buffer", "backend", "restart"] {
+            let (mut studio, _dir, _source, held) =
+                started_resident_source_studio(rate, &format!("deferred-reconfig-{case}"));
+            let fanout = FakeFanoutGuard::enable();
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "{case}: {:?}", studio.error);
+            let mut sink = take_fake_fanout_sink();
+            let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+            let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+            let callback_ns = clock.elapsed_ns().saturating_add(1);
+            CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+            drop(sink);
+            let before_compiles = studio.graph_compiles;
+            studio.toggle_recording();
+            assert!(studio.recorder_is_finalizing());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.recorder.is_some() {
+                let started = Instant::now();
+                studio.poll_recording_input();
+                assert!(started.elapsed() < Duration::from_secs(5));
+                assert!(Instant::now() < deadline, "{case}: finalization timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{case}: {:?}", studio.error);
+            assert!(studio.publication_rebuild_job.is_some(), "{case}: publication job missing");
+            assert!(studio.playing);
+            match case {
+                "buffer" => studio.set_buffer_frames(256),
+                "backend" => studio.set_backend(Backend::Jack),
+                "restart" => studio.restart_audio(),
+                _ => unreachable!(),
+            }
+            assert!(studio.playing, "{case}: playback state dropped");
+            assert!(
+                studio.driver.is_none() && studio.parked_driver.is_none(),
+                "{case}: test did not clear both drivers"
+            );
+            drop(held);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.publication_rebuild_job.is_some()
+                || studio.publication_rebuild_needed
+                || studio.deferred_publication_refresh.is_some()
+                || studio.publication_refresh_pending.is_some()
+            {
+                let started = Instant::now();
+                studio.poll_publication_live_rebuild();
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{case}: deferred restart poll blocked UI: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: deferred restart timed out: {:?} {}",
+                    studio.error,
+                    studio.status
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if studio.playing {
+                assert!(
+                    studio.driver.is_some() || studio.parked_driver.is_some(),
+                    "{case}: playing with no audio driver"
+                );
+                let driver = studio.current_audio_driver().unwrap();
+                let callbacks = driver.telemetry().callbacks.load(Ordering::Acquire);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while driver.telemetry().callbacks.load(Ordering::Acquire) <= callbacks {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{case}: reopened driver stopped delivering callbacks"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert!(
+                    studio.graph_compiles > before_compiles,
+                    "{case}: deferred restart did not compile playback"
+                );
+                assert_eq!(studio.project.tracks[0].clips.len(), 1);
+            } else {
+                assert!(
+                    studio.error.is_some(),
+                    "{case}: deferred restart stopped without reporting failure"
+                );
+            }
+            drop(studio);
+            drop(fanout);
+        }
+    }
+
+    #[test]
+    fn finalizer_spawn_failure_retires_delayed_backend_callback_off_ui() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) =
+            two_armed_audio_studio(rate, "finalizer-delayed-backend");
+        let path = next_take_path(1).unwrap();
+        let preview = Arc::new(CapturePreview::new());
+        let clock = Arc::new(CaptureClock {
+            sample_rate: rate,
+            generation: next_capture_generation(),
+            ..CaptureClock::default()
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let writer_done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let gate = Arc::clone(&writer_gate);
+            let done = Arc::clone(&writer_done);
+            std::thread::spawn(move || -> Result<FinalizedRecording, String> {
+                let (lock, cvar) = &*gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cvar.wait(released).unwrap();
+                }
+                done.store(true, Ordering::Release);
+                Err("simulated delayed writer retired".into())
+            })
+        };
+        let entered = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let callback_release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        studio.recorder = Some(ActiveRecording {
+            input_stream: Some(PinnedCaptureStream::TestBackendCallback(DelayedBackendStream {
+                entered: Arc::clone(&entered),
+                dropped: Arc::clone(&dropped),
+                release: Arc::clone(&callback_release),
+            })),
+            #[cfg(feature = "native-pipewire")]
+            native: None,
+            tap: None,
+            timing: None,
+            stop,
+            worker: Some(writer),
+            dropped: Arc::new(AtomicU64::new(0)),
+            path,
+            track_id: 1,
+            start_frame: 0,
+            arm_frame: 0,
+            armed_ns: 0,
+            clock,
+            output_delay_frames: 0,
+            calibration: None,
+            preview,
+            alignment: RecordingAlignment::default(),
+            progress_frames: 0,
+            progress_at: Instant::now(),
+            passes: None,
+        });
+        let _spawn_failure = FinalizerSpawnFailureGuard::fail();
+        let started = Instant::now();
+        studio.toggle_recording();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "Stop blocked on finalizer spawn failure: {:?}",
+            started.elapsed()
+        );
+        assert!(studio.recorder_is_finalizing());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !entered.load(Ordering::Acquire) {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "recovery poll blocked while backend callback delayed: {:?}",
+                started.elapsed()
+            );
+            assert!(Instant::now() < deadline, "teardown never entered delayed backend drop");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        for _ in 0..3 {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "delayed backend callback blocked UI polling: {:?}",
+                started.elapsed()
+            );
+            assert!(!dropped.load(Ordering::Acquire));
+            let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
+            let control = preview.control.lock().unwrap();
+            let recovery = control
+                .finalization
+                .as_ref()
+                .and_then(|channel| channel.recovery.as_ref())
+                .expect("recovery owner retained");
+            let slot = recovery.slot.lock().unwrap();
+            let work = slot.as_ref().expect("finalizer work retained");
+            assert!(
+                !work.stop.load(Ordering::Acquire),
+                "writers stopped before delayed backend callback retired"
+            );
+            drop(slot);
+            drop(control);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let (lock, cvar) = &*callback_release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dropped.load(Ordering::Acquire) {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "delayed backend callback never dropped");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        for _ in 0..3 {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "writer stop polling blocked UI: {:?}",
+                started.elapsed()
+            );
+            assert!(studio.recorder_is_finalizing());
+            assert!(!writer_done.load(Ordering::Acquire));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        {
+            let preview = Arc::clone(&studio.recorder.as_ref().unwrap().preview);
+            let control = preview.control.lock().unwrap();
+            let recovery = control
+                .finalization
+                .as_ref()
+                .and_then(|channel| channel.recovery.as_ref())
+                .expect("recovery owner retained");
+            let slot = recovery.slot.lock().unwrap();
+            let work = slot.as_ref().expect("finalizer work retained");
+            assert!(
+                work.stop.load(Ordering::Acquire),
+                "writers were not stopped after callback retirement"
+            );
+        }
+        {
+            let (lock, cvar) = &*writer_gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(
+                started.elapsed() < Duration::from_millis(150),
+                "writer retirement blocked UI: {:?}",
+                started.elapsed()
+            );
+            assert!(Instant::now() < deadline, "delayed writer finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(writer_done.load(Ordering::Acquire));
+        let error = studio.error.clone().expect("spawn failure must be reported");
+        assert!(error.contains("finalizer thread could not start"), "{error}");
+        assert!(error.contains("simulated delayed writer retired"), "{error}");
+        assert!(studio.project.tracks.iter().all(|track| track.clips.is_empty()));
+        assert_eq!(studio.history.undo_len(), 0);
+    }
+
+    #[test]
+    fn cancellation_handlers_defer_during_initial_finalization_with_cache_lock() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        for case in ["stop", "pause", "return-playing"] {
+            let (mut studio, _dir, _devices, source, held) =
+                resident_publication_studio(rate, &format!("initial-finalizing-{case}"));
+            let fanout = FakeFanoutGuard::enable().enable_transport();
+            studio.playing = true;
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "{case}: {:?}", studio.error);
+            let path = studio.recorder.as_ref().unwrap().path.clone();
+            let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+            let mut sink = take_fake_fanout_sink();
+            let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+            let callback_ns = clock.elapsed_ns().saturating_add(1);
+            CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+            drop(sink);
+            let (gate, _state) = PublicationGateGuard::new(&path);
+            studio.toggle_recording();
+            assert!(studio.recorder_is_finalizing());
+            studio.toggle_recording();
+            assert!(
+                studio.recorder.as_ref().unwrap().preview.has_queued(),
+                "{case}: queued intent missing"
+            );
+            let _midi = ForceMidiConnectionGuard::enable();
+            let before_compiles = studio.graph_compiles;
+            let started = Instant::now();
+            match case {
+                "stop" => studio.stop_playback(),
+                "pause" => studio.pause_playback(),
+                "return-playing" => {
+                    assert_eq!(studio.return_to_start_action(), Some("refresh"));
+                    studio.menu_action(Some("refresh"));
+                }
+                _ => unreachable!(),
+            }
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(150),
+                "{case}: initial-finalization handler blocked on media preparation: {elapsed:?}"
+            );
+            assert_eq!(
+                studio.graph_compiles, before_compiles,
+                "{case}: handler compiled synchronously during finalization"
+            );
+            assert!(studio.recorder_is_finalizing());
+            assert!(
+                studio.deferred_publication_refresh.is_some(),
+                "{case}: deferred refresh request was lost"
+            );
+            assert!(
+                !studio.recorder.as_ref().unwrap().preview.has_queued(),
+                "{case}: queued intent was not canceled"
+            );
+            for _ in 0..2 {
+                let started = Instant::now();
+                studio.poll_publication_live_rebuild();
+                assert!(
+                    started.elapsed() < Duration::from_millis(150),
+                    "{case}: poll blocked during initial finalization"
+                );
+                assert_eq!(studio.graph_compiles, before_compiles);
+                assert!(studio.deferred_publication_refresh.is_some());
+                assert!(studio.recorder_is_finalizing());
+            }
+            gate.release();
+            drop(held);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.recorder.is_some()
+                || studio.publication_rebuild_job.is_some()
+                || studio.deferred_publication_refresh.is_some()
+                || studio.publication_rebuild_needed
+                || studio.publication_refresh_pending.is_some()
+            {
+                let started = Instant::now();
+                studio.poll_recording_input();
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "{case}: deferred completion blocked UI: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "{case}: deferred completion timed out: {:?} {}",
+                    studio.error,
+                    studio.status
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{case}: {:?}", studio.error);
+            assert!(
+                studio.graph_compiles > before_compiles,
+                "{case}: deferred graph refresh never ran"
+            );
+            assert!(studio.driver.is_some(), "{case}: driver missing after deferred refresh");
+            assert!(
+                matches!(studio.media[&source].asset.as_ref(), AudioAsset::Streamed(_)),
+                "{case}: prepared media was not applied"
+            );
+            assert!(studio.recorder.is_none(), "{case}: queued take started");
+            for track in &studio.project.tracks {
+                assert_eq!(track.clips.len(), 1, "{case}: unexpected take clip");
+            }
+            if case == "return-playing" {
+                assert!(studio.playing);
+                assert_eq!(studio.playhead_frame, 0);
+            }
+            drop(studio);
+            drop(fanout);
+        }
+    }
+
+    #[test]
+    fn playing_return_keeps_frame_zero_destination_across_deferred_publication() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _source, held) =
+            started_resident_source_studio(rate, "playing-return-destination");
+        let fanout = FakeFanoutGuard::enable();
+        studio.toggle_recording();
+        assert!(studio.recorder.is_some(), "{:?}", studio.error);
+        let mut sink = take_fake_fanout_sink();
+        let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+        let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+        let callback_ns = clock.elapsed_ns().saturating_add(1);
+        CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+        drop(sink);
+        studio.toggle_recording();
+        assert!(studio.recorder_is_finalizing());
+        studio.toggle_recording();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            let started = Instant::now();
+            studio.poll_recording_input();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(Instant::now() < deadline, "return finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.pending_queued_resume.is_some());
+        assert!(studio.publication_rebuild_job.is_some());
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        std::thread::sleep(Duration::from_millis(20));
+        full_ui_step(&ctx, &mut studio, &mut frame);
+        assert!(studio.playhead_frame > 0);
+        let before_compiles = studio.graph_compiles;
+        assert_eq!(studio.return_to_start_action(), Some("refresh"));
+        studio.menu_action(Some("refresh"));
+        assert!(studio.pending_queued_resume.is_none());
+        assert_eq!(studio.playhead_frame, 0);
+        assert!(studio.explicit_restart_destination.is_some());
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(10));
+            full_ui_step(&ctx, &mut studio, &mut frame);
+        }
+        assert!(
+            studio.playhead_frame > 0,
+            "advancing telemetry did not overwrite the deferred cursor"
+        );
+        assert!(studio.publication_rebuild_job.is_some());
+        assert!(matches!(
+            studio.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::FullRestart)
+        ));
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+            || studio.publication_refresh_pending.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "return publication poll blocked UI: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                Instant::now() < deadline,
+                "return publication timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert!(studio.playing);
+        assert_eq!(studio.playhead_frame, 0, "deferred restart lost frame-zero destination");
+        assert_eq!(studio.pending_arrangement_seek, Some(0));
+        assert!(studio.driver.is_some());
+        assert!(studio.graph_compiles > before_compiles);
+        assert!(studio.recorder.is_none());
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn deferred_monitor_prepares_session_media_for_current_view() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        // Switch views while the monitor worker itself is running.
+        {
+            let (mut studio, dir, _devices) =
+                two_armed_audio_studio(rate, "monitor-session-view-switch");
+            studio.project.tracks[1].armed = false;
+            let gate_source =
+                add_silent_streamed_test_clip(&mut studio, &dir.dir, rate, "view-gate.wav", 80_000);
+            let (cached, uncached) = add_session_test_media(&mut studio, &dir.dir, rate);
+            studio.settings.media_budget_mb = 512;
+            install_private_alsa_driver(&mut studio);
+            studio.view = View::Arrangement;
+            studio.playback_view = View::Arrangement;
+            let before_compiles = studio.graph_compiles;
+            let gate = PrepGateGuard::media(&gate_source, 1);
+            assert!(studio.schedule_publication_monitor_refresh_preserving(None, None));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+                studio.poll_publication_live_rebuild();
+                assert!(Instant::now() < deadline, "monitor worker never blocked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            studio.change_view(View::Session);
+            assert!(studio.view == View::Session);
+            drop(gate);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.publication_rebuild_job.is_some()
+                || studio.deferred_publication_refresh.is_some()
+                || studio.publication_rebuild_needed
+            {
+                let started = Instant::now();
+                studio.poll_publication_live_rebuild();
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "session monitor poll blocked UI: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "session monitor reprepare timed out: {:?} {}",
+                    studio.error,
+                    studio.status
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert!(studio.view == View::Session);
+            assert!(studio.graph_compiles > before_compiles);
+            assert!(studio.driver.is_some());
+            assert!(studio.media.contains_key(&uncached), "uncached session source was not loaded");
+            assert!(studio.media.contains_key(&cached));
+            assert!(matches!(
+                studio.media[&cached].asset.as_ref(),
+                AudioAsset::Streamed(_)
+            ));
+            assert!(studio.prepared_live_media_override.is_none());
+            drop(studio);
+        }
+        // Cancel a delayed queued recording with a MIDI monitor refresh
+        // requested, switch to Session, then release the worker.
+        {
+            let (mut studio, dir, _devices) =
+                two_armed_audio_studio(rate, "monitor-session-queued-cancel");
+                let gate_source =
+                add_silent_streamed_test_clip(&mut studio, &dir.dir, rate, "cancel-gate.wav", 80_000);
+            let (cached, uncached) = add_session_test_media(&mut studio, &dir.dir, rate);
+            studio.settings.media_budget_mb = 512;
+            install_private_alsa_driver(&mut studio);
+            let fanout = FakeFanoutGuard::enable();
+            studio.playing = true;
+            studio.playback_view = View::Arrangement;
+            let gate = PrepGateGuard::media(&gate_source, 2);
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "{:?}", studio.error);
+            let mut sink = take_fake_fanout_sink();
+            let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+            let (_, _, bytes) = fixture_bytes(rate, 1, 128);
+            let callback_ns = clock.elapsed_ns().saturating_add(1);
+            CaptureSinkCore::write_at(&mut sink, &bytes, callback_ns);
+            drop(sink);
+            studio.toggle_recording();
+            assert!(studio.recorder_is_finalizing());
+            studio.toggle_recording();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.recorder.is_some() {
+                studio.poll_recording_input();
+                assert!(Instant::now() < deadline, "session queued finalization timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert!(studio.pending_queued_resume.is_some());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+                studio.poll_publication_live_rebuild();
+                assert!(Instant::now() < deadline, "queued worker never blocked");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _midi = ForceMidiConnectionGuard::enable();
+            let before_compiles = studio.graph_compiles;
+            studio.stop_playback();
+            assert!(studio.pending_queued_resume.is_none());
+            assert!(matches!(
+                studio.deferred_publication_refresh,
+                Some(DeferredPublicationRefresh::Monitor)
+            ));
+            studio.change_view(View::Session);
+            assert!(studio.view == View::Session);
+            drop(gate);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.publication_rebuild_job.is_some()
+                || studio.deferred_publication_refresh.is_some()
+                || studio.publication_rebuild_needed
+            {
+                let started = Instant::now();
+                studio.poll_publication_live_rebuild();
+                assert!(
+                    started.elapsed() < Duration::from_secs(5),
+                    "session monitor cancel poll blocked UI: {:?}",
+                    started.elapsed()
+                );
+                assert!(
+                    Instant::now() < deadline,
+                    "session monitor cancel timed out: {:?} {}",
+                    studio.error,
+                    studio.status
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(studio.error.is_none(), "{:?}", studio.error);
+            assert!(studio.recorder.is_none(), "canceled take started");
+            assert_eq!(studio.project.tracks[0].clips.len(), 1);
+            assert!(studio.graph_compiles > before_compiles);
+            assert!(studio.driver.is_some());
+            assert!(studio.view == View::Session);
+            assert!(studio.media.contains_key(&uncached));
+            assert!(studio.media.contains_key(&cached));
+            assert!(studio.prepared_live_media_override.is_none());
+            drop(studio);
+            drop(fanout);
+        }
+    }
+
+    #[test]
+    fn rejected_canceled_and_superseded_prepared_media_retire_read_ahead_off_ui() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        for case in ["rejected", "canceled", "superseded"] {
+            let (mut studio, dir, _devices) =
+                two_armed_audio_studio(rate, &format!("retire-media-{case}"));
+            let source = dir.dir.join("resident-retire.wav");
+            write_test_stereo_wav(&source, rate, 160_000);
+            let cache = dir.dir.join("retire-cache");
+            studio.media_loader = MediaLoader::new(cache, true);
+            studio.decode_cached(&source).unwrap();
+            assert!(matches!(studio.media[&source].asset.as_ref(), AudioAsset::Resident(_)));
+            let mut media_track = Track::new(30, "Resident", TrackKind::Audio);
+            media_track.clips.push(Clip {
+                id: 90,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(8 * PPQ),
+                kind: ClipKind::Audio(AudioClip::new(source.clone())),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+            studio.project.tracks.push(media_track);
+            studio.history = ProjectHistory::new(&studio.project);
+            studio.settings.media_budget_mb = 512;
+            install_private_alsa_driver(&mut studio);
+            studio.start_playback();
+            assert!(studio.playing, "{case}: {:?}", studio.error);
+            studio.settings.media_budget_mb = 1;
+            assert!(studio.media_transport.is_none());
+            let gate = daw_engine::media::test_gates::arm_read_ahead_gate();
+            studio.schedule_publication_live_rebuild(None);
+            assert!(studio.publication_rebuild_job.is_some());
+            assert!(
+                gate.wait_entered(Duration::from_secs(10)),
+                "{case}: read-ahead thread never reached gate"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+            let started = Instant::now();
+            match case {
+                "rejected" => {
+                    studio.playing = false;
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    loop {
+                        let started = Instant::now();
+                        studio.poll_publication_live_rebuild();
+                        let elapsed = started.elapsed();
+                        assert!(
+                            elapsed < Duration::from_millis(150),
+                            "{case}: discarding prepared media blocked UI: {elapsed:?}"
+                        );
+                        if studio.publication_rebuild_job.is_none() {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "{case}: prepared result never arrived");
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                "canceled" => {
+                    let job = studio.publication_rebuild_job.take().expect("job exists");
+                    retire_publication_job(job);
+                }
+                "superseded" => {
+                    let tempo_map = studio.project.tempo_map.clone();
+                    assert!(studio.spawn_publication_rebuild(
+                        false,
+                        tempo_map,
+                        false,
+                        PublicationRebuildPurpose::FullRestart,
+                        None,
+                        None,
+                        None,
+                    ));
+                    if let Some(job) = studio.publication_rebuild_job.take() {
+                        retire_publication_job(job);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            if case != "rejected" {
+                let elapsed = started.elapsed();
+                assert!(
+                    elapsed < Duration::from_millis(150),
+                    "{case}: retirement blocked UI: {elapsed:?}"
+                );
+            }
+            assert!(studio.media_transport.is_none(), "{case}: rejected transport was installed");
+            assert!(matches!(
+                studio.media[&source].asset.as_ref(),
+                AudioAsset::Resident(_)
+            ));
+            gate.release();
+            drop(studio);
+        }
+    }
 }
 
 /// Best-effort output latency prediction for probe reporting only. Starts a
@@ -15787,4 +17363,5 @@ mod monitoring_tests {
             assert!(!source.contains(label), "monitoring must not be a checkbox");
         }
     }
+
 }

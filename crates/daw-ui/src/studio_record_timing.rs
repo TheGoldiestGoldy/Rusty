@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use daw_engine::engine::{CountIn, EngineTelemetry};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct RecordingPlan {
     play_from: u64,
     start: u64,
@@ -31,8 +31,24 @@ impl Studio {
         }
     }
 
+    /// Playback restarts compile the saved project map. Resolve a transport
+    /// cursor from any adopted followed map into that same coordinate system
+    /// so worker priming, seek, capture gating and publication agree.
+    fn recording_cursor_on_saved_map(&self, frame: u64) -> u64 {
+        if let Some(applied) = &self.external_clock.applied {
+            let tick = tick_at_project_frame(applied, self.sample_rate, frame);
+            self.project
+                .tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
+                .unwrap_or(frame)
+        } else {
+            frame
+        }
+    }
+
     fn recording_plan(&self) -> Option<RecordingPlan> {
-        self.recording_plan_for(self.playhead_frame, self.playback_tempo_map())
+        let cursor = self.recording_cursor_on_saved_map(self.playhead_frame);
+        self.recording_plan_for(cursor, &self.project.tempo_map)
     }
 
     fn recording_plan_for(
@@ -67,7 +83,20 @@ impl Studio {
     /// active Arrangement loop records one take per pass, starting at the
     /// loop start after a count-in or a pre-roll.
     fn audio_recording_plan(&self) -> Option<RecordingPlan> {
-        self.audio_recording_plan_for(self.playhead_frame, self.playback_tempo_map())
+        let cursor = self.recording_cursor_on_saved_map(self.playhead_frame);
+        self.audio_recording_plan_for(cursor, &self.project.tempo_map)
+    }
+
+    fn recording_plan_for_saved_cursor(&self, cursor: u64) -> RecordingPlan {
+        self.audio_recording_plan_for(cursor, &self.project.tempo_map)
+            .unwrap_or(RecordingPlan {
+                play_from: cursor,
+                start: cursor,
+                end: None,
+                count_in: None,
+                loop_pass: None,
+                session_ticket: 0,
+            })
     }
 
     fn audio_recording_plan_for(
@@ -146,23 +175,6 @@ impl Studio {
             count_in,
             loop_pass: None,
             session_ticket: 0,
-        }
-    }
-
-    /// The graph compile playhead a queued recording will use after it is
-    /// resumed: the resolved recording plan's `play_from`, translated from any
-    /// adopted followed map back to the saved project map by playback start.
-    fn queued_recording_compile_origin(&self, cursor_frame: u64) -> u64 {
-        let plan = self.audio_recording_plan_for(cursor_frame, self.playback_tempo_map());
-        let raw_origin = plan.map_or(cursor_frame, |plan| plan.play_from);
-        if let Some(applied) = &self.external_clock.applied {
-            let tick = tick_at_project_frame(applied, self.sample_rate, raw_origin);
-            self.project
-                .tempo_map
-                .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
-                .unwrap_or(raw_origin)
-        } else {
-            raw_origin
         }
     }
 
@@ -399,6 +411,52 @@ mod record_timing_tests {
         );
         assert_eq!(clock.timed_first_offset.load(Ordering::Acquire), 0);
         assert!(clock.timed_finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn queued_plan_translates_count_in_punch_and_loop_to_saved_map() {
+        use daw_core::time::{Tempo, TempoMap};
+        let rate = 48_000_u32;
+        let saved = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let mut studio = Studio::with_sample_rate(rate);
+        studio.project = Project::new("Queued followed", Tempo::from_bpm(120.0).unwrap());
+        studio.project.tempo_map = saved.clone();
+        studio.external_clock.applied = Some(followed.clone());
+        studio.project.count_in_bars = 1;
+        studio.project.punch_range = Some(ArrangementLoop {
+            start: MusicalTime::from_ticks(1_920),
+            end: MusicalTime::from_ticks(3_840),
+            enabled: true,
+        });
+        let cursor = followed
+            .sample_frame_at(MusicalTime::from_ticks(3_840), rate)
+            .unwrap();
+        let resolved = studio.recording_cursor_on_saved_map(cursor);
+        assert_eq!(resolved, 96_000);
+        let plan = studio.recording_plan_for_saved_cursor(resolved);
+        assert_eq!((plan.start, plan.end), (48_000, Some(96_000)));
+        let count = plan.count_in.unwrap();
+        assert_eq!(count.frames(), 96_000);
+        assert_eq!(plan.play_from, 0);
+        studio.project.punch_range = None;
+        studio.project.arrangement_loop = Some(ArrangementLoop {
+            start: MusicalTime::from_ticks(1_920),
+            end: MusicalTime::from_ticks(3_840),
+            enabled: true,
+        });
+        let loop_plan = studio.audio_recording_plan_for(resolved, &saved).unwrap();
+        assert_eq!(
+            (loop_plan.start, loop_plan.end, loop_plan.loop_pass),
+            (48_000, None, Some((48_000, 96_000)))
+        );
+        assert_eq!(loop_plan.play_from, 0);
+        assert_eq!(loop_plan.count_in.unwrap().frames(), 96_000);
     }
 
     #[test]

@@ -945,9 +945,14 @@ mod first_song_tests {
         let preview = Arc::new(CapturePreview::new());
         let (sender, receiver) = std::sync::mpsc::channel();
         preview.begin_finalization(1, receiver, None, None).unwrap();
+        let plan = studio.recording_plan_for_saved_cursor(0);
         preview.control.lock().unwrap().queued = Some(QueuedRecordIntent {
             context_generation: studio.recording_context_generation,
             cursor_frame: 0,
+            resolved_cursor_frame: 0,
+            plan,
+            sample_rate: studio.sample_rate,
+            audio_reconfig_generation: studio.audio_reconfig_generation,
             was_playing: false,
             transport_revision: studio.transport_context_revision,
             view: studio.view,

@@ -789,10 +789,7 @@ impl Studio {
             return;
         }
         self.park_driver();
-        if self.publication_rebuild_job.is_some()
-            || self.publication_rebuild_needed
-            || self.pending_queued_resume.is_some()
-        {
+        if self.publication_transaction_blocks_restart() {
             self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
             return;
         }

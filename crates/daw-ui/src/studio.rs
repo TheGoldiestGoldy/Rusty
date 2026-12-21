@@ -257,6 +257,15 @@ enum DeferredPublicationRefresh {
     FullRestart,
 }
 
+/// A committed publication still needs its live playback graph refreshed.
+/// This is tracked independently from any queued recording intent.
+#[derive(Clone, Default)]
+struct PendingPublicationRefresh {
+    warning: Option<String>,
+    preserve_error: Option<String>,
+    preserve_status: Option<String>,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -304,8 +313,15 @@ pub struct Studio {
     publication_rebuild_job: Option<PublicationRebuildJob>,
     publication_rebuild_needed: bool,
     deferred_publication_refresh: Option<DeferredPublicationRefresh>,
+    publication_refresh_pending: Option<PendingPublicationRefresh>,
     prepared_live_media_override: Option<PreparedLiveMedia>,
     pending_queued_resume: Option<QueuedRecordIntent>,
+    /// Explicit toolbar Return destination (frame, transport revision) kept
+    /// across a deferred restart so advancing telemetry cannot replace it.
+    explicit_restart_destination: Option<(u64, u64)>,
+    /// Increments whenever the effective output clock/configuration changes,
+    /// invalidating queued recording intents prepared for the old clock.
+    audio_reconfig_generation: u64,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -1331,8 +1347,11 @@ impl Studio {
             publication_rebuild_job: None,
             publication_rebuild_needed: false,
             deferred_publication_refresh: None,
+            publication_refresh_pending: None,
             prepared_live_media_override: None,
             pending_queued_resume: None,
+            explicit_restart_destination: None,
+            audio_reconfig_generation: 0,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -3916,9 +3935,12 @@ impl Studio {
             return;
         }
         self.observe_clock_adoption();
+        let timed_recording = recording.is_some();
         if let Some(map) = self.external_clock.applied.take() {
-            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
-            self.playhead_frame = self.tick_to_frame(tick);
+            if !timed_recording {
+                let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+                self.playhead_frame = self.tick_to_frame(tick);
+            }
             self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
         }
         self.external_clock.pending = None;
@@ -4069,6 +4091,8 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.publication_refresh_pending = None;
+        self.explicit_restart_destination = None;
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
@@ -4085,6 +4109,8 @@ impl Studio {
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
         self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -4112,6 +4138,8 @@ impl Studio {
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
         self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4139,11 +4167,16 @@ impl Studio {
     /// Apply a project edit to the sound. While the Arrangement plays, the
     /// new graph is swapped in live (short crossfade, transport keeps
     /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
-    fn restart_for_edit(&mut self) {
-        if self.publication_rebuild_job.is_some()
+    fn publication_transaction_blocks_restart(&self) -> bool {
+        self.publication_rebuild_job.is_some()
             || self.publication_rebuild_needed
             || self.pending_queued_resume.is_some()
-        {
+            || self.recorder_is_finalizing()
+            || self.recorder_has_queued_intent()
+    }
+
+    fn restart_for_edit(&mut self) {
+        if self.publication_transaction_blocks_restart() {
             self.deferred_publication_refresh = Some(if self.playing {
                 DeferredPublicationRefresh::FullRestart
             } else {
@@ -4171,10 +4204,7 @@ impl Studio {
             self.error = Some("finish recording before restarting the output clock".into());
             return;
         }
-        if self.publication_rebuild_job.is_some()
-            || self.publication_rebuild_needed
-            || self.pending_queued_resume.is_some()
-        {
+        if self.publication_transaction_blocks_restart() {
             self.deferred_publication_refresh = Some(if self.playing {
                 DeferredPublicationRefresh::FullRestart
             } else {
@@ -4199,12 +4229,20 @@ impl Studio {
             return;
         }
         if self.playing {
+            if let Some((frame, revision)) = self.explicit_restart_destination.take()
+                && revision == self.transport_context_revision
+            {
+                self.playhead_frame = frame;
+            }
             let visible = self.view;
             self.view = self.playback_view;
             self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
             self.view = visible;
+            if !self.playing {
+                self.publication_refresh_pending = None;
+            }
         } else if self.midi_monitor_connections_present()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
@@ -4911,12 +4949,18 @@ impl Studio {
         self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
-        self.media_transport = None;
-        self.publication_rebuild_job = None;
+        if let Some((_, transport)) = self.media_transport.take() {
+            retire_media_transport(transport);
+        }
+        if let Some(job) = self.publication_rebuild_job.take() {
+            retire_publication_job(job);
+        }
         self.publication_rebuild_needed = false;
         self.deferred_publication_refresh = None;
+        self.publication_refresh_pending = None;
         self.prepared_live_media_override = None;
         self.pending_queued_resume = None;
+        self.explicit_restart_destination = None;
         self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.session_active.clear();
         self.session_meters.clear();
