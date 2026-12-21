@@ -5258,14 +5258,24 @@ impl Studio {
                 frames,
                 prepared,
             } => {
-                let expected_frames = recording.clock.expected_wav_frames();
-                if frames != expected_frames {
-                    self.status = format!("wav take saved at {}; not added to the project", path.display());
-                    self.error = Some(format!(
-                        "recording finalizer integrity check failed: finalized WAV has {frames} frames, but the committed capture endpoint requires {expected_frames} frames. saved take remains at {}.",
-                        path.display()
-                    ));
-                    return PublicationOutcome::failed();
+                // Only validate the committed writer endpoint where the clock
+                // owns the authoritative frame count. Tap and native captures
+                // use independent capture timing, including interrupted takes.
+                let validate_endpoint = recording.tap.is_none()
+                    && recording.passes.is_none()
+                    && recording.clock.generation != 0;
+                #[cfg(feature = "native-pipewire")]
+                let validate_endpoint = validate_endpoint && recording.native.is_none();
+                if validate_endpoint {
+                    let expected_frames = recording.clock.expected_wav_frames();
+                    if frames != expected_frames {
+                        self.status = format!("wav take saved at {}; not added to the project", path.display());
+                        self.error = Some(format!(
+                            "recording finalizer integrity check failed: finalized WAV has {frames} frames, but the committed capture endpoint requires {expected_frames} frames. saved take remains at {}.",
+                            path.display()
+                        ));
+                        return PublicationOutcome::failed();
+                    }
                 }
                 let timing = recording.timing;
                 let first_capture = recording.clock.first_capture.load(Ordering::Acquire);
@@ -15154,6 +15164,7 @@ mod recorder_tests {
         let clip = |id: u64, pitch: u8| {
             let mut midi = MidiClip::new(Vec::new());
             midi.notes.push(MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 velocity: 100,
