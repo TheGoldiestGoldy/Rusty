@@ -1,6 +1,6 @@
 ## Rusty launch bar chart
 
-When a request mentions the Rusty bar chart or launch progress, use the [chart standard and current snapshot](docs/launch-progress/README.md) and [all 65 published scores](docs/launch-progress/SCORES.md). Use one widescreen chart for all tasks; report dated, evidence-backed gains by stable task ID. Do not equate merges with owner acceptance.
+For the Rusty bar chart and new launch work, use the [Launch Queue](docs/launch-progress/README.md) and its [162-brief roster](docs/launch-progress/roster.json). Report current assignments as **Queue NN** plus the exact title, including the word Queue (for example, **Queue 01**). Earlier IDs are historical references, not assignments or transferable scores. Do not select work or clear holds from the chart. Report dated evidence and distinguish merge, installed verification, and owner acceptance.
 
 # Publication snapshot — 22 November 2026
 

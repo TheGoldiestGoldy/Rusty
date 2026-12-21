@@ -1,94 +1,221 @@
 # Rusty launch scores
 
-Snapshot: 21 DEC 2026 · LISBON.
+Snapshot: 21 DEC 2026 22:16 · LISBON.
 
-#232 merged: per-note MIDI expression through capture, playback and export. Physical MPE, clock and installed listening open; Link deferred.
+Launch Queue engineering estimates. Main CI passed on cc8ed18. Draft repairs and installed or physical acceptance remain open. No legacy scores transferred.
 
-These are last charted estimates. 0% means no verified progress charted.
+These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
 Source: [progress.json](progress.json). Do not edit this generated table separately.
 
-## Audio & recovery
+## First session
 
-| ID | Launch task | Estimate |
-|:---|:---|---:|
-| 010 | Identify the actual audio route | 100% |
-| 020 | Open the AIR through direct ALSA | 90% |
-| 030 | Connect Rusty to standalone JACK | 83% |
-| 040 | Measure and repair tracking clicks | 0% |
-| 050 | Stream long clips in Arrangement | 75% |
-| 060 | Stream Session clips and recorded takes | 75% |
-| 070 | Use peak files and enforce the media budget | 75% |
-| 080 | Qualify streaming under load and during export | 75% |
-| 090 | Calibrate recorded input and monitor drift | 75% |
-| 092 | Recover direct audio devices without losing a take | 75% |
-| 095 | Route physical channels in ALSA and JACK | 83% |
-| 100 | Recover remaining edits from the early worktrees | 100% |
-| 110 | Finish the plug-in editor host split | 75% |
-| 120 | Plug-in latency · crossfade issue open | 70% |
-| 130 | Finish shared-memory IPC for both formats | 75% |
-| 140 | Set the measured plug-in bridge delay | 83% |
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 01 | Record independent takes and restart cleanly | 75% | Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235), [#237](https://github.com/TheGoldiestGoldy/Rusty/pull/237), [#239](https://github.com/TheGoldiestGoldy/Rusty/pull/239), [#242](https://github.com/TheGoldiestGoldy/Rusty/pull/242) |
+| 02 | Assign inputs and survive device loss | — |   |
+| 03 | Explain real latency and apply buffers safely | — |   |
+| 04 | Close the direct ALSA listening gap | — |   |
+| 05 | Verify the installed editable chain prerequisite | 50% | Relevant editable-chain change merged; the new brief still requires verification on a matched installation. [#209](https://github.com/TheGoldiestGoldy/Rusty/pull/209) |
+| 06 | Close delayed sample import and selection gaps | 75% | Queued import and Undo fixes merged; remaining hold-through-drag and direct Library drag or installed acceptance are not signed off. [#226](https://github.com/TheGoldiestGoldy/Rusty/pull/226), [#230](https://github.com/TheGoldiestGoldy/Rusty/pull/230), [#234](https://github.com/TheGoldiestGoldy/Rusty/pull/234) |
+| 07 | Edit selected notes and zoom pitch rows | — |   |
+| 08 | Reproduce mixed CLAP and LV2 export | — |   |
 
-## Core editing
+## Daily use
 
-| ID | Launch task | Estimate |
-|:---|:---|---:|
-| 150 | Finish plug-in manager and chain editing | 83% |
-| 160 | Complete native parameter automation | 75% |
-| 170 | Land the recovered MIDI effects chain | 75% |
-| 180 | Integrate tempo and meter maps | 75% |
-| 190 | Record and edit automation gestures | 75% |
-| 200 | Repair the existing export pull request | 75% |
-| 201 | Verify freeze, codecs and aligned stems | 75% |
-| 210 | Record loop takes and comp a track | 83% |
-| 220 | Collect project media and relink missing assets | 65% |
-| 230 | Finish backup recovery, templates and history | 86% |
-| 240 | Deliver non-destructive stretch and pitch | 92% |
-| 250 | Edit warp markers and detect loop tempo | 75% |
-| 260 | Complete Arrangement editing and navigation | 93% |
-| 270 | Finish mixer controls, meters and solo | 73% |
-| 280 | Route sidechains to external plug-ins | 65% |
-| 290 | Host LV2 audio, MIDI and parameters | 72% |
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 09 | Verify transport on the paired build | 50% | Transport layout merged; the new brief requires paired-build verification. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213) |
+| 10 | Finish worker capacity and expression qualification | 75% | Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243) |
+| 11 | Verify plug-in lifecycle under load | — |   |
+| 12 | Keep plug-in parameter searches local | — |   |
+| 13 | Fix only outstanding drum step gestures | — |   |
+| 14 | Make wheel controls and BPM consistent | — |   |
+| 15 | Check 96 kHz compensation transitions | — |   |
+| 16 | Check modulation across tempo and meter changes | 75% | Timeline-following modulation merged; integration and listening are open. Queue 15 compensation is separate. [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228) |
+| 17 | Recover supported existing SFZ patches | — |   |
+| 18 | Verify recorded patches and factory previews | 25% | Draft accepted-catalogue filtering and missing preview handling. Merge, installed verification and listening remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
+| 19 | Close only unmatched desktop and hardening cases | — |   |
 
-## Instruments, MIDI & library
+## Release
 
-| ID | Launch task | Estimate |
-|:---|:---|---:|
-| 300 | Complete LV2 state, editors and export | 75% |
-| 310 | Close desktop acceptance on merged early features | 70% |
-| 320 | Save device presets and compare A and B | 65% |
-| 330 | Build parallel racks and macro mapping | 65% |
-| 340 | Deliver multi-zone sampler editing | 88% |
-| 350 | Expand drum pads, routing and steps | 90% |
-| 360 | Ship modulation effects | 75% |
-| 370 | Ship dynamics and transient effects | 85% |
-| 380 | Ship spatial and analysis devices | 75% |
-| 390 | Qualify and integrate the flagship synth voice | 0% |
-| 400 | Finish the flagship synth editor and sounds | 45% |
-| 410 | Map controllers and external MIDI | 74% |
-| 420 | Qualify clock sync, Link and MPE | 75% |
-| 430 | Complete Session launching and follow actions | 65% |
-| 440 | Record Session into slots and Arrangement | 88% |
-| 450 | Index the user library and search it | 83% |
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 20 | Complete keyboard and screen-reader access | — |   |
+| 21 | Clear source and sound rights once | — |   |
+| 22 | Measure and repair proven performance regressions | — |   |
+| 23 | Build one paired Linux staging tree | — |   |
+| 24 | Qualify the Flatpak sandbox | — |   |
+| 25 | Qualify Debian RPM and Arch recipes | — |   |
+| 26 | Prove safe updates and rollback | — |   |
+| 27 | Refresh shortcuts manual and demo evidence | — |   |
+| 28 | Finish the optional desktop tour | — |   |
+| 29 | Update the architecture explainer by difference | — |   |
+| 30 | Run the reliability matrix on one candidate | — |   |
+| 31 | Run the musical acceptance on both machines | — |   |
+| 32 | Verify final packages and reproducibility | — |   |
+| 33 | Validate site and launch assets against the build | — |   |
+| 34 | Issue the candidate release decision | — |   |
+| 35 | Cut the specifically approved release | — |   |
 
-## Packaging & release
+## Composition and guidance
 
-| ID | Launch task | Estimate |
-|:---|:---|---:|
-| 460 | Finish cue preview and library hot-swap | 75% |
-| 470 | Finish keyboard and screen-reader access | 0% |
-| 480 | Measure and repair performance regressions | 0% |
-| 490 | Clear the licence and content inventory | 0% |
-| 500 | Package the paired app and worker | 0% |
-| 502 | Build and test the Flatpak | 0% |
-| 504 | Build Debian, RPM and Arch packages | 0% |
-| 510 | Finish opt-in updates and distro installation tests | 0% |
-| 520 | Refresh manual, shortcuts and demo projects | 90% |
-| 530 | Deliver the opt-in guided tour | 0% |
-| 540 | Refresh the architecture explainer | 85% |
-| 550 | Exercise reliability and triage defects | 0% |
-| 560 | Run the two-machine musical acceptance | 0% |
-| 570 | Verify release compliance and build reproducibility | 0% |
-| 580 | Prepare site and launch material | 98% |
-| 590 | Freeze the candidate and issue go or no-go | 0% |
-| 600 | Cut the owner-approved release | 0% |
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 36 | Build one chord library and insertion path | — |   |
+| 37 | Recognize chords and follow the effective scale | — |   |
+| 38 | Suggest and audition the next chord | — |   |
+| 39 | Guide a private mastering pass | — |   |
+
+## Usability run
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 40 | Compare named mixer snapshots | — |   |
+| 41 | Program conditional notes and ratchets | — |   |
+| 42 | Recover the last minute of master audio | — |   |
+| 43 | Find similar sounds and exact duplicates | — |   |
+| 44 | Audition ranked replacements in context | — |   |
+| 45 | Extract a groove from a recording | — |   |
+| 46 | Render a playable SFZ instrument | — |   |
+| 47 | Switch between named track versions | — |   |
+| 48 | Follow a drifting performance tempo | — |   |
+| 49 | Convert a single melody to MIDI | — |   |
+| 50 | Edit an Arrangement chord lane | — |   |
+| 51 | Preview repeatable MIDI variations | — |   |
+| 52 | Bring selected tracks into another project | — |   |
+| 53 | Import DAWproject tracks | — |   |
+| 54 | Import LMMS patterns | — |   |
+| 55 | Import Ableton Arrangement clips | — |   |
+| 56 | Import FL Studio note patterns | — |   |
+| 57 | Import GarageBand audio regions | — |   |
+| 58 | Align a doubled vocal to its guide | — |   |
+
+## Mix and master
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 59 | Bind existing services | — |   |
+| 60 | Capture and measure | — |   |
+| 61 | Audition and commit | — |   |
+| 62 | Verify delivery | — |   |
+| 63 | Finish | — |   |
+| 64 | Set trim | — |   |
+| 65 | Ride a phrase | — |   |
+| 66 | Make room | — |   |
+| 67 | Find costly peaks | — |   |
+| 68 | Check translation | — |   |
+| 69 | Rough balance | — |   |
+| 70 | Use this balance | — |   |
+| 71 | Check a reference | — |   |
+| 72 | Separate kick and bass | — |   |
+| 73 | Clear a return | — |   |
+| 74 | Keep punch | — |   |
+| 75 | Glue a group | — |   |
+| 76 | Soften sibilance | — |   |
+| 77 | Place supporting parts | — |   |
+| 78 | Desk color | — |   |
+| 79 | Capture check | — |   |
+| 80 | Check related microphones | — |   |
+| 81 | One dynamic bell | — |   |
+| 82 | Control a ringing note | — |   |
+| 83 | Whole toolkit qualification | — |   |
+
+## Foundry start
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 84 | Compare the legacy renders | — |   |
+| 85 | Draw the basic rack face | — |   |
+| 86 | Decode a strict v1 recipe | — |   |
+| 87 | Replay the numeric design oracle | — |   |
+| 88 | Generate fixed listening assets and blind order | — |   |
+| 89 | Canonical bytes and seed streams | — |   |
+| 90 | Declare worker-only render types | — |   |
+| 91 | Wire style tables and Bank A | — |   |
+| 92 | Resolve bounded physical roles | — |   |
+| 93 | Contact pulse and stable modes | — |   |
+| 94 | Reserve render memory before dispatch | — |   |
+| 95 | Render tuned kick and tom bodies | — |   |
+| 96 | Filtered noise and metal oscillator | — |   |
+| 97 | Define sample-table swap messages | — |   |
+| 98 | Head-driven snare wires | — |   |
+| 99 | Shared hat pole bank | — |   |
+
+## Foundry core
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 100 | Bound and cancel background jobs | — |   |
+| 101 | Calibrate physical and rack gain | — |   |
+| 102 | Four-times clean saturator | — |   |
+| 103 | Keep retired pad voices alive through the fade | — |   |
+| 104 | Dither and PCM conversion | — |   |
+| 105 | Add electronic kick transient | — |   |
+| 106 | Rim and clap voices | — |   |
+| 107 | Hat contact and pedal tick | — |   |
+| 108 | Attach a versioned per-bank binding | — |   |
+| 109 | Stage document-owned immutable WAVs | — |   |
+| 110 | Final PCM ceiling and room | — |   |
+| 111 | Lock and evolve per pad | — |   |
+| 112 | Publish verified decoded samples to the cache | — |   |
+| 113 | Swap one complete bank at a block boundary | — |   |
+| 114 | Route render jobs to registered voices | — |   |
+| 115 | Index live drum targets as the graph is built | — |   |
+| 116 | Relocate on save and collect | — |   |
+| 117 | Connect generation to the encoder and UI job result | — |   |
+| 118 | Keep undo and recovery assets reachable | — |   |
+| 119 | Drive the audition transaction from control state | — |   |
+| 120 | Hand, wood and bell voices | — |   |
+| 121 | Route preview and Apply to the live rack | — |   |
+| 122 | Shaker collisions and bounded FM | — |   |
+| 123 | Exercise persisted Apply and restore | — |   |
+| 124 | Linear ride and crash | — |   |
+| 125 | Connect Basic controls and keyboard flow | — |   |
+| 126 | Snare articulations | — |   |
+| 127 | Prove the first playable project | — |   |
+| 128 | Complete sixteen-pad dispatch | — |   |
+| 129 | Compile velocity intervals | — |   |
+| 130 | Write the portable export directory | — |   |
+| 131 | Plate ablation fixtures | — |   |
+| 132 | Prepare and record producer pilot | — |   |
+| 133 | Apply accepted 350 layer slots | — |   |
+| 134 | Freeze descriptor scoring for discovery | — |   |
+| 135 | Add the family-specific voice inspector | — |   |
+| 136 | Bounded similarity selection | — |   |
+| 137 | Import and share canonical recipes | — |   |
+| 138 | Verify full kit bundle import | — |   |
+| 139 | Layer playback and export parity | — |   |
+| 140 | Build the rights and package inventory | — |   |
+| 141 | Map all Advanced pages and file controls | — |   |
+| 142 | Audit release DSP against reference fixtures | — |   |
+| 143 | Benchmark click-to-audition and RAM | — |   |
+| 144 | Expose native accessibility and verify focus | — |   |
+| 145 | Stress callback, failure paths and portability | — |   |
+| 146 | Apply the blinded confirmation rule | — |   |
+| 147 | Capture portability and recovery evidence | — |   |
+| 148 | Write and walk the user procedure | — |   |
+| 149 | Verify final candidate and integrate | — |   |
+| 150 | Qualify installed app with owner | — |   |
+
+## Foundry optional
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 151 | Write a deterministic stored ZIP | — |   |
+| 152 | Reject invalid or oversized ZIP directories | — |   |
+| 153 | Build the inverse target and loss fixture | — |   |
+| 154 | Run fixed-budget fitting comparison | — |   |
+| 155 | Run the differentiable membrane comparator | — |   |
+| 156 | Evaluate tabulated and learned priors | — |   |
+| 157 | Decide learned prior from blind evidence | — |   |
+| 158 | Implement the offline nonlinear plate reference | — |   |
+| 159 | Implement the bounded Studio transfer comparator | — |   |
+| 160 | Score the Studio comparison | — |   |
+
+## Post-beta
+
+| Queue | Launch brief | Estimate | Evidence and remaining gates |
+|:---|:---|---:|:---|
+| 161 | Qualify Atomik Rack before synth integration | — |   |
+| 162 | Add the qualified synth editor and sounds | — |   |

@@ -1,39 +1,29 @@
-# The Rusty bar chart
+# Rusty Launch Queue bar chart
 
-A **Rusty bar chart** is the launch progress snapshot for all 65 numbered launch-plan tasks. It is not a PR count, a release-readiness verdict, or a feature-completion claim. This directory is the shared reference for people, Dots, and coding agents. Start with the latest files on `main`.
+The current plan has **162 briefs, Queue 01 through Queue 162**. Start from the [current chart](Rusty-Launch-Progress.png), [scores and evidence](SCORES.md), [roster](roster.json), and [dataset](progress.json). The chart is a record of progress, not authorization to dispatch work or a release decision. The [legacy 65-task snapshot](legacy/README.md) is historical.
 
-- [Current chart](Rusty-Launch-Progress.png) · [All 65 published scores](SCORES.md) · [Dataset and session history](progress.json)
-- [Renderer](../../scripts/render-launch-chart.py)
+![One widescreen bar chart with all 162 Launch Queue briefs](Rusty-Launch-Progress.png)
 
-![Rusty launch progress: all 65 tasks grouped on one widescreen bar chart](Rusty-Launch-Progress.png)
+## For agents
 
-## Appearance
+- Use **Queue NN** and the exact brief title from the roster. The owner’s active queue, prerequisites, holds, and writer assignments govern execution. A legacy ID can identify evidence, never a new assignment. Automated chart updates must use the active Queue dataset and renderer; retire old 65-task publishing jobs and never write new files into the archive. Do not count a similarly named legacy item twice or copy its score onto a new brief.
+- Submit the Queue ID, title, earlier estimate and proposed estimate, dated source and exact build, completed checks, and remaining gates. Distinguish the kind of evidence: work in draft, changes merged, installed verification, and owner or hardware acceptance.
+- A dash means **not yet scored**, not zero work. Initial estimates use 25% for scoped draft work, 50% for a substantive part or prerequisite delivered with the brief's own verification open, and 75% for a substantial merged implementation with major acceptance open. 100% requires the brief's full acceptance. Merger alone is not a score.
+- Preserve the one-image 16:9 Ember/Grid format. Show all briefs in roster order with group headings and section continuations. Orange denotes new or recent evidence; re-render with the actual evidence timestamp. Do not add a percentage for an unverified claim or launch decision.
 
-- One 16:9 image (1920 × 1080), with all four sections visible together. No separate section images and no summary-only replacement. Two columns keep every stable task ID, short label and exact percentage visible.
-- Use the Rusty Ember/Grid style: near-black background, bone text, cobalt accents, high contrast, a shared 0–100 scale and progress stacked by session.
-- Use distinct colors for distinct sessions. Use orange in the progress bars and session swatches **only** for gains first appearing on a published chart or backed by evidence from the last two hours. An older, already-charted gain uses its non-orange session color. Use an evidence timestamp with offset and label dates in Lisbon time. Recolor on the next authorized render, not as a standalone update.
+## Regenerate and verify
 
-## What the numbers mean
-
-- A row’s score is its baseline plus its recorded percentage-point gains. **0% means no verified progress charted**, not that nothing works. **100% requires the complete acceptance scope for that task.** As a calibration point, about 75% can mean merged implementation with major hardware or acceptance checks still open; merger alone is not a score.
-- Resolve stable IDs against the launch plan; use dated agent reports or exact-build acceptance evidence. Keep local verification, review, hosted checks, merge status, installed app/worker verification and hardware/listening separate. Do not infer completion from a PR comment, timestamp, test count or lines changed. Keep rejected tests and open gates explicit.
-- The initial repository snapshot is the last published chart, based on the Dec 8 launch roster and GitHub evidence. It does not claim coverage of private manual runs. Use a newer verified live plan or owner acceptance when available; do not assume an unseen run passed or failed. One passing test is not automatically acceptance of an entire launch item.
-- Any agent can report an increase. Include **task ID, last published → proposed estimate, dated evidence link or owner-approved reference, exact build if applicable, and remaining gates**. Use public-safe summaries in this repository; keep private files, paths and raw logs out of commits.
-
-## Updating
-
-Publish automatically when a task is **strictly more than 5 percentage points** above its last published score, not at exactly 5. Smaller verified gains can accumulate. A manual request for the chart can show the latest published snapshot without implying a new gain. Before publishing, re-read `main` to avoid double-counting another agent’s update. Do not inflate estimates to meet the threshold.
-
-Append genuine dated sessions and positive score deltas to a patch; do not recreate or overwrite existing history. For a correction that lowers a score, document the reason and reconcile its baseline or segments explicitly rather than inserting a fake gain. All chart deliverables should be kept in the same commit, through the repository’s normal update process:
+Use the verified roster with `scripts/render-launch-chart.py`. The current chart is 3840 × 2160. The renderer rejects a different plan, row order, grouping, or title, and will not let a legacy chart serve as the prior for this queue.
 
 ```sh
 python3 scripts/render-launch-chart.py patch.json \
+  --roster docs/launch-progress/roster.json \
   --prior docs/launch-progress/Rusty-Launch-Progress.png \
   --write-dataset /tmp/rusty-progress.json \
   --write-scores /tmp/rusty-scores.md \
   -o /tmp/Rusty-Launch-Progress.png
 ```
 
-The renderer uses Pillow, the bundled Rusty fonts when present, and standard Linux fallback fonts. A patch has `sessions` entries of `[label, archive_color, evidence_timestamp]`, `asof`, `note`, and an `append` mapping from stable task ID to pairs of zero-based session index and positive percentage-point gain. Each new gain must use a session appended in that patch; new session indexes start at the prior dataset’s session count. Keep the first sentence of `note` short: it supplies the visible provenance in the PNG footer. Verify the 65 IDs, exact deltas, 16:9 dimensions, matching JSON/PNG metadata and the orange rule before replacing the three files. The PNG embeds the identical dataset under `Rusty launch chart dataset`.
+With no patch, use `--dataset docs/launch-progress/progress.json` instead of `--prior` to re-render without adding evidence. A patch has `sessions` entries of `[label, archive_color, evidence_timestamp_with_offset]`, optional `asof` and `note`, `append` mapping each Queue ID to pairs of new session indexes and positive integer percentage-point gains, and `evidence` mapping each changed Queue ID to a `summary` and `sources` list. Keep the existing publish threshold of **more than five verified percentage points** for automated progress updates; a manual request can show the current snapshot without inventing a gain.
 
-The chart updater watches GitHub PR activity, not all private agent sessions. Agents working elsewhere should send the evidence to the chart owner or add an approved, public-safe report to the repository. Do not tell the owner an update was published until the new snapshot is actually available.
+Verify exact roster order and scores, image size, and equality of the embedded JSON and the dataset. Keep PNG, scores, roster and dataset synchronized. Do not publish private paths, plan notes, worktree logs, or internal assignment metadata; link to public evidence where available.
