@@ -3293,9 +3293,11 @@ mod tests {
             Err("note expression channel must be a member channel 1-15")
         );
         for channel in 1..16u8 {
-            assert!(track_with_expression_channel(channel)
-                .validate_note_expression()
-                .is_ok());
+            assert!(
+                track_with_expression_channel(channel)
+                    .validate_note_expression()
+                    .is_ok()
+            );
         }
     }
 
