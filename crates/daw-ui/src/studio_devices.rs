@@ -915,10 +915,10 @@ impl Studio {
         }
         let pointer_drag_active = ui.ctx().input(|input| {
             input.pointer.any_down()
+                && !input.key_pressed(egui::Key::Escape)
                 && !input.events.iter().any(|event| matches!(
                     event,
                     egui::Event::PointerButton {
-                        button: egui::PointerButton::Primary,
                         pressed: false,
                         ..
                     }
@@ -950,16 +950,18 @@ impl Studio {
 
     /// Effect knobs own same-target MIDI only while their drag is held. A TAP
     /// burst, keyboard capture or LATCH hold can keep the History transaction
-    /// pending after release; retire effect-pointer ownership on the actual
-    /// drag-ending release even when a new press occurs in the same frame,
-    /// while automation ownership remains covered by `automation_gesture`.
+    /// pending after release; retire effect-pointer ownership whenever egui
+    /// ends the drag: no pointer buttons remain down, any pointer button is
+    /// released even with another press in the frame, or Escape cancels the
+    /// drag while held. Automation ownership remains covered by
+    /// `automation_gesture`.
     fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
         let drag_ended = ctx.input(|input| {
             !input.pointer.any_down()
+                || input.key_pressed(egui::Key::Escape)
                 || input.events.iter().any(|event| matches!(
                     event,
                     egui::Event::PointerButton {
-                        button: egui::PointerButton::Primary,
                         pressed: false,
                         ..
                     }

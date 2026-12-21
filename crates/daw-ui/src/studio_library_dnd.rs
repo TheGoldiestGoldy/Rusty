@@ -13217,134 +13217,280 @@ mod library_dnd_tests {
         assert!(studio.midi_connections.is_empty());
     }
 
-    fn run_released_gate_knob_during_tap_burst_case(repress_after_release: bool) {
-        let ctx = eg_test_context();
-        let tag = format!("tap-released-gate-knob-{repress_after_release}");
-        let (mut studio, track, dir) = drum_rack_studio(&tag);
-        let _scratch = ScratchDir(dir);
-        suppress_history_test_midi(&mut studio);
-        studio.view = View::Arrangement;
-        studio.select_master();
-        studio.detail_height = 500.0;
-        assert!(!studio.automation_write_active());
+    struct GateTapHarness {
+        ctx: egui::Context,
+        studio: Studio,
+        frame: eframe::Frame,
+        midi_tx: std::sync::mpsc::Sender<RoutedMidi>,
+        center: Pos2,
+        initial_threshold: f32,
+        threshold: u16,
+        lookahead: u16,
+        gate_uid: u64,
+        original: Project,
+        _scratch: ScratchDir,
+    }
 
-        let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
-        let threshold = daw_core::EffectParam::Threshold as u16;
-        let lookahead = daw_core::EffectParam::GateLookahead as u16;
-        let initial_threshold = daw_core::params::effect_param_info(gate.kind, threshold)
-            .unwrap().denormalize(0.0);
-        gate.set_param_value(threshold, initial_threshold);
-        for (controller, param) in [(7, threshold), (8, lookahead)] {
-            studio.project.midi_mappings.push(MidiMapping {
-                port: "Virtual".into(),
-                channel: None,
-                control: MidiControl::Cc(controller),
-                mode: MidiLearnMode::Absolute,
-                min: 0.0,
-                max: 1.0,
-                takeover: MidiTakeover::Jump,
-                target: MidiTarget::Param(AutomationTarget::MasterDevice { device_uid: gate.uid, param }),
-            });
-        }
-        studio.project.master.effects.push(gate);
-        studio.midi_ports.insert("Virtual".into(), MidiPortSetting { remote: true, ..Default::default() });
-        let (midi_tx, midi_rx) = std::sync::mpsc::channel::<RoutedMidi>();
-        studio.midi_receivers.push(("Virtual".into(), midi_rx));
-        let original = studio.project.clone();
-        studio.history = ProjectHistory::new(&original);
-        let mut frame = eframe::Frame::_new_kittest();
-        let step = |studio: &mut Studio, frame: &mut eframe::Frame, events: Vec<egui::Event>| {
-            ctx.run(full_frame_raw(events), |ctx| eframe::App::update(studio, ctx, frame))
-        };
-        // Start a tempo-changing TAP burst; its pending History transaction stays
-        // open after the knob pointer is released until the burst expires.
-        let now = Instant::now();
-        studio.tap_tempo(now - Duration::from_millis(600));
-        assert!(studio.tap_tempo(now), "second tap changes the project tempo");
-        let mut output = step(&mut studio, &mut frame, Vec::new());
-        for _ in 0..2 {
-            output = step(&mut studio, &mut frame, Vec::new());
-        }
-        let label = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == "thresh" => {
-                Some(text.visual_bounding_rect().center())
+    impl GateTapHarness {
+        fn new(tag: &str) -> Self {
+            let ctx = eg_test_context();
+            let (mut studio, _track, dir) = drum_rack_studio(tag);
+            let scratch = ScratchDir(dir);
+            suppress_history_test_midi(&mut studio);
+            studio.view = View::Arrangement;
+            studio.select_master();
+            studio.detail_height = 500.0;
+            assert!(!studio.automation_write_active());
+            let mut gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
+            let threshold = daw_core::EffectParam::Threshold as u16;
+            let lookahead = daw_core::EffectParam::GateLookahead as u16;
+            let gate_uid = gate.uid;
+            let initial_threshold = daw_core::params::effect_param_info(gate.kind, threshold)
+                .unwrap().denormalize(0.0);
+            gate.set_param_value(threshold, initial_threshold);
+            for (controller, param) in [(7, threshold), (8, lookahead)] {
+                studio.project.midi_mappings.push(MidiMapping {
+                    port: "Virtual".into(),
+                    channel: None,
+                    control: MidiControl::Cc(controller),
+                    mode: MidiLearnMode::Absolute,
+                    min: 0.0,
+                    max: 1.0,
+                    takeover: MidiTakeover::Jump,
+                    target: MidiTarget::Param(AutomationTarget::MasterDevice { device_uid: gate.uid, param }),
+                });
             }
-            _ => None,
-        }).expect("GATE threshold label");
-        let center = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Circle(circle)
-                if (circle.center.x - label.x).abs() < 3.0 && circle.center.y < label.y => Some(circle.center),
-            _ => None,
-        }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("GATE threshold knob");
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
-        };
-        let threshold_now = |studio: &Studio| studio.project.master.effects[0].param_values()[usize::from(threshold)];
-        let lookahead_now = |studio: &Studio| studio.project.master.effects[0].param_values()[usize::from(lookahead)];
-        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center), button(center, true)]);
-        let up = center - Vec2::new(0.0, 40.0);
-        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(up)]);
-        assert!(threshold_now(&studio) > initial_threshold);
-        let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center)]);
-        assert_eq!(threshold_now(&studio), initial_threshold, "held knob returns to origin");
-        // Release while the TAP burst is still open. The re-press case puts an
-        // unrelated press into the same input frame, leaving any_down() true.
-        let inert = Pos2::new(1590.0, 990.0);
-        let release_events = if repress_after_release {
-            vec![button(center, false), button(inert, true)]
-        } else {
-            vec![button(center, false)]
-        };
-        let _ = step(&mut studio, &mut frame, release_events);
-        assert_eq!(studio.history.undo_len(), 0, "TAP burst keeps one pending History step");
-        if repress_after_release {
-            assert!(ctx.input(|input| input.pointer.any_down()), "unrelated press remains held");
+            studio.project.master.effects.push(gate);
+            studio.midi_ports.insert("Virtual".into(), MidiPortSetting { remote: true, ..Default::default() });
+            let (midi_tx, midi_rx) = std::sync::mpsc::channel::<RoutedMidi>();
+            studio.midi_receivers.push(("Virtual".into(), midi_rx));
+            let original = studio.project.clone();
+            studio.history = ProjectHistory::new(&original);
+            let mut frame = eframe::Frame::_new_kittest();
+            let now = Instant::now();
+            studio.tap_tempo(now - Duration::from_millis(600));
+            assert!(studio.tap_tempo(now), "second tap changes the project tempo");
+            let mut output = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            for _ in 0..2 {
+                output = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+            }
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) if text.galley.text() == "thresh" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            }).expect("GATE threshold label");
+            let center = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Circle(circle)
+                    if (circle.center.x - label.x).abs() < 3.0 && circle.center.y < label.y => Some(circle.center),
+                _ => None,
+            }).max_by(|a, b| a.y.total_cmp(&b.y)).expect("GATE threshold knob");
+            Self {
+                ctx, studio, frame, midi_tx, center, initial_threshold, threshold, lookahead,
+                gate_uid, original, _scratch: scratch,
+            }
         }
-        for (controller, value) in [(7, 64), (8, 127)] {
-            midi_tx.send(RoutedMidi {
+
+        fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            full_frame_step(&self.ctx, &mut self.studio, &mut self.frame, events, Vec::new(), None)
+        }
+
+        fn threshold(&self) -> f32 {
+            self.studio.project.master.effects[0].param_values()[usize::from(self.threshold)]
+        }
+
+        fn lookahead(&self) -> f32 {
+            self.studio.project.master.effects[0].param_values()[usize::from(self.lookahead)]
+        }
+
+        fn send_midi(&self, controller: u8, value: u8) {
+            self.midi_tx.send(RoutedMidi {
                 port: std::sync::Arc::from("Virtual"),
                 event: MidiInputEvent::ControlChange { channel: 0, controller, value },
                 time_ns: 0, node: None, delivered: false,
             }).unwrap();
         }
-        let _ = step(&mut studio, &mut frame, Vec::new());
-        let release_threshold = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, threshold)
-            .unwrap().denormalize(64.0 / 127.0);
-        let release_lookahead = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, lookahead)
-            .unwrap().denormalize(1.0);
-        assert_eq!(threshold_now(&studio), release_threshold, "post-release CC7 applies live");
-        assert_eq!(lookahead_now(&studio), release_lookahead, "post-release CC8 applies live");
-        let after_midi = studio.project.clone();
-        if repress_after_release {
-            let _ = step(&mut studio, &mut frame, vec![button(inert, false)]);
+    }
+
+    fn gate_button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button, pressed, modifiers: egui::Modifiers::NONE,
         }
-        // End the TAP burst and let the frame commit the pending transaction.
-        studio.tap.taps.clear();
-        let _ = step(&mut studio, &mut frame, Vec::new());
-        let final_project = studio.project.clone();
-        assert_eq!(studio.history.undo_len(), 2, "TAP gesture and post-release MIDI are separate");
-        // Expected chronological order: Undo restores TAP only, keeping both MIDI writes.
-        let mut midi_only = after_midi.clone();
-        midi_only.tempo_map = original.tempo_map.clone();
-        studio.history_step(false);
-        assert_eq!(threshold_now(&studio), release_threshold, "Undo TAP keeps post-release CC7");
-        assert_eq!(lookahead_now(&studio), release_lookahead, "Undo TAP keeps post-release CC8");
-        assert_eq!(studio.project, midi_only, "Undo TAP restores only its own tempo change");
-        studio.history_step(false);
-        assert_eq!(studio.project, original, "second Undo restores both MIDI writes");
-        assert_eq!(threshold_now(&studio), initial_threshold);
-        studio.history_step(true);
-        assert_eq!(studio.project, midi_only, "redo restores both MIDI writes first");
-        studio.history_step(true);
-        assert_eq!(studio.project, final_project, "second redo restores the TAP tempo");
-        assert!(studio.project.tracks.iter().any(|t| t.id == track));
-        assert!(studio.midi_connections.is_empty());
+    }
+
+    #[derive(Clone, Copy)]
+    enum TapDragEnd {
+        PrimaryRelease,
+        PrimaryReleaseThenPrimaryPress,
+        MiddleReleaseThenPrimaryPress,
+        EscapeWhileHeld,
     }
 
     #[test]
     fn released_gate_knob_during_tap_burst_keeps_later_midi_writes_independent() {
-        run_released_gate_knob_during_tap_burst_case(false);
-        run_released_gate_knob_during_tap_burst_case(true);
+        for ending in [
+            TapDragEnd::PrimaryRelease,
+            TapDragEnd::PrimaryReleaseThenPrimaryPress,
+            TapDragEnd::MiddleReleaseThenPrimaryPress,
+            TapDragEnd::EscapeWhileHeld,
+        ] {
+            let ending_name = match ending {
+                TapDragEnd::PrimaryRelease => "primary-release",
+                TapDragEnd::PrimaryReleaseThenPrimaryPress => "primary-repress",
+                TapDragEnd::MiddleReleaseThenPrimaryPress => "middle-repress",
+                TapDragEnd::EscapeWhileHeld => "escape-held",
+            };
+            let mut h = GateTapHarness::new(&format!("tap-gate-ending-{ending_name}"));
+            let original = h.original.clone();
+            let drag_button = if matches!(ending, TapDragEnd::MiddleReleaseThenPrimaryPress) {
+                egui::PointerButton::Middle
+            } else {
+                egui::PointerButton::Primary
+            };
+            let _ = h.step(vec![egui::Event::PointerMoved(h.center), gate_button(h.center, drag_button, true)]);
+            let up = h.center - Vec2::new(0.0, 40.0);
+            let _ = h.step(vec![egui::Event::PointerMoved(up)]);
+            assert!(h.threshold() > h.initial_threshold, "{ending_name}: drag moves threshold");
+            let _ = h.step(vec![egui::Event::PointerMoved(h.center)]);
+            assert_eq!(h.threshold(), h.initial_threshold, "{ending_name}: knob returns to origin");
+            let inert = Pos2::new(1590.0, 990.0);
+            match ending {
+                TapDragEnd::PrimaryRelease => {
+                    let _ = h.step(vec![gate_button(h.center, egui::PointerButton::Primary, false)]);
+                }
+                TapDragEnd::PrimaryReleaseThenPrimaryPress => {
+                    let _ = h.step(vec![
+                        gate_button(h.center, egui::PointerButton::Primary, false),
+                        gate_button(inert, egui::PointerButton::Primary, true),
+                    ]);
+                    assert!(h.ctx.input(|input| input.pointer.any_down()), "unrelated primary press stays held");
+                }
+                TapDragEnd::MiddleReleaseThenPrimaryPress => {
+                    let _ = h.step(vec![
+                        gate_button(h.center, egui::PointerButton::Middle, false),
+                        gate_button(inert, egui::PointerButton::Primary, true),
+                    ]);
+                    assert!(h.ctx.input(|input| input.pointer.any_down()), "unrelated primary press stays held");
+                }
+                TapDragEnd::EscapeWhileHeld => {
+                    let escape = egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let _ = h.step(vec![escape]);
+                    assert!(h.ctx.input(|input| input.pointer.any_down()), "Escape ended drag while button stayed held");
+                }
+            }
+            assert_eq!(h.studio.history.undo_len(), 0, "{ending_name}: TAP burst keeps one pending History step");
+            h.send_midi(7, 64);
+            h.send_midi(8, 127);
+            let _ = h.step(Vec::new());
+            let release_threshold = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, h.threshold)
+                .unwrap().denormalize(64.0 / 127.0);
+            let release_lookahead = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, h.lookahead)
+                .unwrap().denormalize(1.0);
+            assert_eq!(h.threshold(), release_threshold, "{ending_name}: post-release CC7 applies live");
+            assert_eq!(h.lookahead(), release_lookahead, "{ending_name}: post-release CC8 applies live");
+            let after_midi = h.studio.project.clone();
+            match ending {
+                TapDragEnd::PrimaryRelease => {}
+                TapDragEnd::EscapeWhileHeld => {
+                    let _ = h.step(vec![gate_button(h.center, egui::PointerButton::Primary, false)]);
+                }
+                TapDragEnd::PrimaryReleaseThenPrimaryPress | TapDragEnd::MiddleReleaseThenPrimaryPress => {
+                    let _ = h.step(vec![gate_button(inert, egui::PointerButton::Primary, false)]);
+                }
+            }
+            // End the TAP burst and let the frame commit the pending transaction.
+            h.studio.tap.taps.clear();
+            let _ = h.step(Vec::new());
+            let final_project = h.studio.project.clone();
+            assert_eq!(h.studio.history.undo_len(), 2, "{ending_name}: TAP gesture and MIDI are separate");
+            let mut midi_only = after_midi.clone();
+            midi_only.tempo_map = original.tempo_map.clone();
+            h.studio.history_step(false);
+            assert_eq!(h.threshold(), release_threshold, "{ending_name}: Undo TAP keeps post-release CC7");
+            assert_eq!(h.lookahead(), release_lookahead, "{ending_name}: Undo TAP keeps post-release CC8");
+            assert_eq!(h.studio.project, midi_only, "{ending_name}: Undo TAP restores only its tempo change");
+            h.studio.history_step(false);
+            assert_eq!(h.studio.project, original, "{ending_name}: second Undo restores both MIDI writes");
+            assert_eq!(h.threshold(), h.initial_threshold);
+            h.studio.history_step(true);
+            assert_eq!(h.studio.project, midi_only, "{ending_name}: redo restores both MIDI writes first");
+            h.studio.history_step(true);
+            assert_eq!(h.studio.project, final_project, "{ending_name}: second redo restores TAP tempo");
+            assert!(h.studio.midi_connections.is_empty());
+        }
+    }
+
+    #[test]
+    fn later_real_gate_knob_drag_reacquires_same_target_midi_ownership() {
+        let mut h = GateTapHarness::new("tap-gate-reacquire");
+        let original = h.original.clone();
+        // First drag is cancelled by Escape while held; ownership must retire.
+        let _ = h.step(vec![egui::Event::PointerMoved(h.center), gate_button(h.center, egui::PointerButton::Primary, true)]);
+        let up = h.center - Vec2::new(0.0, 40.0);
+        let _ = h.step(vec![egui::Event::PointerMoved(up)]);
+        assert!(h.threshold() > h.initial_threshold);
+        let _ = h.step(vec![egui::Event::PointerMoved(h.center)]);
+        assert_eq!(h.threshold(), h.initial_threshold);
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = h.step(vec![escape]);
+        let _ = h.step(vec![gate_button(h.center, egui::PointerButton::Primary, false)]);
+        assert!(!h.studio.history.gesture_faders.contains(&(
+            MASTER_CHANNEL_KEY,
+            AutomationTarget::MasterDevice { device_uid: h.gate_uid, param: h.threshold },
+        )), "Escaped drag released effect ownership");
+        // Second genuine drag reacquires ownership while held, even net-zero.
+        let _ = h.step(vec![egui::Event::PointerMoved(h.center), gate_button(h.center, egui::PointerButton::Primary, true)]);
+        let _ = h.step(vec![egui::Event::PointerMoved(up)]);
+        assert!(h.threshold() > h.initial_threshold);
+        let _ = h.step(vec![egui::Event::PointerMoved(h.center)]);
+        assert_eq!(h.threshold(), h.initial_threshold);
+        assert!(h.studio.history.gesture_faders.contains(&(
+            MASTER_CHANNEL_KEY,
+            AutomationTarget::MasterDevice { device_uid: h.gate_uid, param: h.threshold },
+        )), "second real drag reacquired effect ownership");
+        h.send_midi(7, 64);
+        h.send_midi(8, 127);
+        let _ = h.step(Vec::new());
+        let release_threshold = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, h.threshold)
+            .unwrap().denormalize(64.0 / 127.0);
+        let release_lookahead = daw_core::params::effect_param_info(BuiltinEffectKind::Gate, h.lookahead)
+            .unwrap().denormalize(1.0);
+        assert_eq!(h.threshold(), release_threshold);
+        assert_eq!(h.lookahead(), release_lookahead);
+        let after_midi = h.studio.project.clone();
+        let _ = h.step(vec![gate_button(h.center, egui::PointerButton::Primary, false)]);
+        h.studio.tap.taps.clear();
+        let _ = h.step(Vec::new());
+        let final_project = h.studio.project.clone();
+        assert_eq!(h.studio.history.undo_len(), 2, "TAP+held knob and disjoint MIDI are separate");
+        let mut midi_only = after_midi.clone();
+        midi_only.tempo_map = original.tempo_map.clone();
+        let mut undo_tap_expected = original.clone();
+        assert!(undo_tap_expected.master.effects[0].set_param_value(h.lookahead, release_lookahead));
+        h.studio.history_step(false);
+        assert_eq!(h.threshold(), h.initial_threshold, "owned same-target CC7 stayed in the knob gesture");
+        assert_eq!(h.lookahead(), release_lookahead, "disjoint CC8 stayed independent");
+        assert_eq!(h.studio.project, undo_tap_expected);
+        assert_ne!(undo_tap_expected, midi_only);
+        h.studio.history_step(false);
+        assert_eq!(h.studio.project, original);
+        h.studio.history_step(true);
+        assert_eq!(h.studio.project, undo_tap_expected);
+        h.studio.history_step(true);
+        assert_eq!(h.studio.project, final_project);
+        assert!(h.studio.midi_connections.is_empty());
     }
 
     #[test]
