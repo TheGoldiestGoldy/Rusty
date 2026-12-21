@@ -1038,10 +1038,36 @@ pub(crate) fn deliver_live_midi(
     effects.live_midi(channel, message);
 }
 
+/// Ordinary live input delivery: keep its provenance across rack levels so
+/// only the addressed native SYN-1 leaf applies the MPE-disabled CC74 rule.
+pub(super) fn deliver_live_input_midi(
+    source: &mut Source,
+    effects: &mut EffectRack,
+    channel: u8,
+    message: LiveMidiMessage,
+    sample_rate: u32,
+) {
+    if let Source::RackMidi(source) = source {
+        source.push(MidiRackMessage::LiveMidi(channel, message));
+        return;
+    }
+    deliver_live_midi(source, effects, channel, message, sample_rate);
+}
+
 /// Controller messages that return an instrument to rest.
 const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
     LiveMidiMessage::PitchBend(8192),
     LiveMidiMessage::ControlChange(1, 0),
+    LiveMidiMessage::ChannelPressure(0),
+    LiveMidiMessage::Sustain(0),
+];
+
+/// Member-channel expression rest values. CC74 returns to its neutral 64
+/// rather than channel 0's synth filter cutoff.
+const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 5] = [
+    LiveMidiMessage::PitchBend(8192),
+    LiveMidiMessage::ControlChange(1, 0),
+    LiveMidiMessage::ControlChange(74, 64),
     LiveMidiMessage::ChannelPressure(0),
     LiveMidiMessage::Sustain(0),
 ];
@@ -1065,6 +1091,11 @@ pub struct NodeSpec {
     /// Fixed-capacity MIDI processors before this node's instrument.
     /// Prepared by the control thread for tracks with MIDI effects.
     pub midi_fx: Option<Box<MidiFxChain>>,
+    /// Native SYN-1 keeps its legacy MPE-disabled CC74 behaviour: ordinary
+    /// member-channel CC74 drives the master filter rather than member
+    /// timbre. Other native and raw-MIDI plug-in destinations preserve the
+    /// incoming channel.
+    legacy_syn1_cc74: bool,
     /// Session playback: every slot clip of one track (see `session.rs`).
     pub session: Option<crate::session::SessionLane>,
     /// Structural identity of this node's sound source for state-preserving
@@ -1234,9 +1265,16 @@ impl NodeSpec {
             source,
             effects: EffectRack::default(),
             midi_fx: None,
+            legacy_syn1_cc74: false,
             session: None,
             state_key: 0,
         }
+    }
+
+    /// Restrict the legacy MPE-disabled CC74 channel-0 compatibility rule
+    /// to native SYN-1 destinations.
+    pub fn set_legacy_syn1_cc74(&mut self, enabled: bool) {
+        self.legacy_syn1_cc74 = enabled;
     }
 
     fn fader_at(&self, frame: u64, gain: f32, pan: f32) -> (f32, f32) {
@@ -1298,6 +1336,72 @@ impl NodeSpec {
         sample_rate: u32,
         scale: Option<daw_core::ScaleDefinition>,
     ) {
+        self.deliver_live_midi_with_scale_at(frame, channel, message, sample_rate, scale);
+    }
+
+    /// Ordinary live input path: preserves native SYN-1's historical
+    /// MPE-disabled CC74-to-channel-0 compatibility without changing saved
+    /// clip/expression/export semantics.
+    pub(crate) fn live_input_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
+        let channel = if self.legacy_syn1_cc74
+            && channel > 0
+            && matches!(message, LiveMidiMessage::ControlChange(74, _))
+        {
+            0
+        } else {
+            channel
+        };
+        self.deliver_live_input_with_scale_at(frame, channel, message, sample_rate, scale);
+    }
+
+    fn deliver_live_input_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
+        let Some(chain) = &mut self.midi_fx else {
+            deliver_live_input_midi(
+                &mut self.source,
+                &mut self.effects,
+                channel,
+                message,
+                sample_rate,
+            );
+            return;
+        };
+        let mut output = MidiFxEventBuffer::default();
+        chain.input_with_scale(frame, channel, message, scale, &mut output);
+        for event in output.as_slice() {
+            if let Some(message) = event.message {
+                deliver_live_input_midi(
+                    &mut self.source,
+                    &mut self.effects,
+                    event.channel,
+                    message,
+                    sample_rate,
+                );
+            }
+        }
+    }
+
+    fn deliver_live_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
         let Some(chain) = &mut self.midi_fx else {
             deliver_live_midi(
                 &mut self.source,
@@ -1345,11 +1449,19 @@ impl NodeSpec {
     /// Send the pitch-bend range as RPN 0 to this node's instrument and live
     /// plug-ins. Runs on the control thread before the graph is handed over.
     pub fn apply_pitch_bend_range(&mut self, semitones: u8) {
-        if self.kind != NodeKind::MidiTrack {
+        self.apply_pitch_bend_range_on_channel(0, semitones);
+    }
+
+    pub fn apply_pitch_bend_range_on_channel(&mut self, channel: u8, semitones: u8) {
+        if self.kind != NodeKind::MidiTrack || channel >= 16 {
             return;
         }
         for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
-            self.live_midi(0, LiveMidiMessage::ControlChange(controller, value), 48_000);
+            self.live_midi(
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+                48_000,
+            );
         }
     }
 
@@ -2541,6 +2653,7 @@ impl AudioGraph {
         &mut self,
         frame: u64,
         id: u32,
+        channel: u8,
         note: u8,
         velocity: u8,
         scale: daw_core::ScaleDefinition,
@@ -2553,7 +2666,7 @@ impl AudioGraph {
         {
             node.live_midi_with_scale_at(
                 frame,
-                0,
+                channel,
                 LiveMidiMessage::NoteOn(note, velocity),
                 rate,
                 Some(scale),
@@ -2600,6 +2713,23 @@ impl AudioGraph {
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
             node.live_midi_at(frame, channel, message, rate);
+        }
+    }
+
+    pub(crate) fn live_input_midi_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    ) {
+        let rate = self.sample_rate;
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
+        {
+            node.live_input_midi_with_scale_at(frame, channel, message, rate, None);
         }
     }
 
@@ -2741,9 +2871,10 @@ impl AudioGraph {
         );
     }
 
-    /// Return pitch bend, mod wheel, pressure and sustain of every MIDI node
-    /// to rest. Called on Stop and Seek so a bent note never leaks into the
-    /// next play; the bend *range* (RPN 0) is left as configured.
+    /// Return pitch bend, mod wheel, member timbre, pressure and sustain on
+    /// their applicable MIDI channels to rest. Called on Stop and Seek so
+    /// expression never leaks into the next play; the bend range (RPN 0) is
+    /// left as configured.
     pub fn reset_controllers(&mut self) {
         let rate = self.sample_rate;
         for node in self
@@ -2753,6 +2884,11 @@ impl AudioGraph {
         {
             for message in REST_CONTROLLERS {
                 node.live_midi(0, message, rate);
+            }
+            for channel in 1..16u8 {
+                for message in MEMBER_REST_CONTROLLERS {
+                    node.live_midi(channel, message, rate);
+                }
             }
         }
     }
@@ -2783,12 +2919,13 @@ impl AudioGraph {
     }
 
     pub fn reset(&mut self) {
+        let restore_midi_setup = self.sequencer.is_none();
         for node in &mut self.nodes {
             node.source.all_notes_off();
             if let Some(chain) = &mut node.midi_fx {
                 chain.reset();
             }
-            node.effects.reset();
+            node.effects.reset_with_midi_setup(restore_midi_setup);
         }
         self.reset_controllers();
         // The sustain reset can trigger SFZ pedal processing and consume a
@@ -6224,6 +6361,922 @@ mod soundfont_graph_routing_tests {
         // Stop / Seek reset: the wheel is centred, the range stays.
         graph.reset();
         assert_eq!(bend_of(&graph), 1.0);
+    }
+
+    #[test]
+    fn reset_controllers_rests_member_channels_without_changing_channel_zero_cutoff() {
+        use std::sync::{Arc, Mutex};
+        type MidiLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug, Default)]
+        struct MidiRecorder {
+            messages: MidiLog,
+        }
+        impl Instrument for MidiRecorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.messages
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        let messages = Arc::new(Mutex::new(Vec::new()));
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(7);
+        node.source = Source::SoundFont {
+            instrument: Box::new(MidiRecorder {
+                messages: Arc::clone(&messages),
+            }),
+        };
+        builder.add_node(node).add_node(NodeSpec::master(99));
+        builder.route(7, 99, 1.0);
+        let mut graph = builder.build().unwrap();
+        graph.reset();
+        let sent = messages.lock().unwrap().clone();
+        assert!(sent.contains(&(0, 0xE0, 0, 64)));
+        assert!(
+            !sent.contains(&(0, 0xB0, 74, 64)),
+            "channel 0 CC74 is filter cutoff"
+        );
+        for channel in 1..16u8 {
+            assert!(sent.contains(&(channel, 0xE0, 0, 64)));
+            assert!(sent.contains(&(channel, 0xB0, 1, 0)));
+            assert!(sent.contains(&(channel, 0xB0, 74, 64)));
+            assert!(sent.contains(&(channel, 0xD0, 0, 0)));
+            assert!(sent.contains(&(channel, 0xB0, 64, 0)));
+        }
+    }
+
+    #[test]
+    fn full_zone_member_expression_seek_fits_worker_midi_packet() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let live = |channel, message| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message,
+        };
+        let mut events = Vec::new();
+        for channel in 1..16u8 {
+            events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+            events.push((0, live(channel, LiveMidiMessage::PitchBend(9000))));
+            events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+            events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+        }
+        let mut setup = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                setup.push(live(
+                    channel,
+                    LiveMidiMessage::ControlChange(controller, value),
+                ));
+            }
+        }
+        let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker received first block");
+        assert_eq!(
+            worker.missed_blocks(),
+            0,
+            "combined seek packet overflowed the worker block"
+        );
+        assert_eq!(
+            usize::from(sent.midi_count),
+            236,
+            "combined seek packet event count"
+        );
+        assert!(
+            usize::from(sent.midi_count) < LIVE_MIDI_CAPACITY,
+            "combined seek packet should retain headroom"
+        );
+        let mut note_ons = 0;
+        let mut panics = 0;
+        for event in &sent.midi[..usize::from(sent.midi_count)] {
+            match event.kind {
+                1 => note_ons += 1,
+                2 => panics += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(note_ons, 15);
+        assert_eq!(panics, 1);
+    }
+
+    #[test]
+    fn full_zone_boundary_seek_bounds_chase_and_does_not_resurrect_ending_notes() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let live = |channel, message| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message,
+        };
+        let mut events = Vec::new();
+        for channel in 1..16u8 {
+            events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+            events.push((
+                0,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+            events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+            events.push((
+                240,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+            events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+            events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+        }
+        let mut setup = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                setup.push(live(
+                    channel,
+                    LiveMidiMessage::ControlChange(controller, value),
+                ));
+            }
+        }
+        let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.seek_arrangement(240, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker received boundary seek block");
+        assert_eq!(
+            worker.missed_blocks(),
+            0,
+            "boundary seek overflowed the worker packet"
+        );
+        let count = usize::from(sent.midi_count);
+        assert_eq!(
+            count, 281,
+            "boundary seek should drop resurrected ending notes and stay bounded: {count}"
+        );
+        let mut old_onsets = 0;
+        let mut new_onsets = 0;
+        for event in &sent.midi[..count] {
+            if event.kind == 1 {
+                if event.note == 60 {
+                    old_onsets += 1;
+                }
+                if event.note == 67 {
+                    new_onsets += 1;
+                }
+            }
+        }
+        assert_eq!(new_onsets, 15);
+        assert_eq!(
+            old_onsets, 0,
+            "chase resurrected notes that ended at the seek frame"
+        );
+        assert!(count < LIVE_MIDI_CAPACITY);
+    }
+
+    #[test]
+    fn session_graph_reset_preserves_configured_bend_range_before_first_member_bend() {
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LiveMidiMessage, live_plugin_pair};
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        node.apply_pitch_bend_range_on_channel(1, 12);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let graph = builder.build().unwrap();
+        let (mut controller, mut engine) = create_engine(graph);
+        controller
+            .immediate(EngineCommand::Seek { project_frame: 0 })
+            .unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        controller
+            .immediate(EngineCommand::LiveMidi {
+                node: 1,
+                channel: 1,
+                message: LiveMidiMessage::PitchBend(12_288),
+            })
+            .unwrap();
+        controller
+            .immediate(EngineCommand::LiveMidi {
+                node: 1,
+                channel: 1,
+                message: LiveMidiMessage::NoteOn(60, 100),
+            })
+            .unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker received seek/play block");
+        assert_eq!(worker.missed_blocks(), 0);
+        let events = &sent.midi[..usize::from(sent.midi_count)];
+        let rpn = events
+            .iter()
+            .position(|event| {
+                event.kind == 6 && event.channel == 1 && event.note == 6 && event.velocity == 12
+            })
+            .expect("configured RPN range 12 must survive the Session Seek graph reset");
+        let bend = events
+            .iter()
+            .position(|event| {
+                event.kind == 4 && event.channel == 1 && event.note == 0 && event.velocity == 96
+            })
+            .expect("first half-up member bend must be in the first packet");
+        assert!(rpn < bend, "RPN setup must precede the first member bend");
+        controller
+            .immediate(EngineCommand::LiveMidi {
+                node: 1,
+                channel: 1,
+                message: LiveMidiMessage::ChannelPanic,
+            })
+            .unwrap();
+        controller
+            .immediate(EngineCommand::LiveMidi {
+                node: 1,
+                channel: 1,
+                message: LiveMidiMessage::PitchBend(12_288),
+            })
+            .unwrap();
+        let mut next = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut next, 2);
+        let second = worker.recv().expect("worker received clip-switch block");
+        assert_eq!(worker.missed_blocks(), 0);
+        assert!(
+            second.midi[..usize::from(second.midi_count)]
+                .iter()
+                .any(|event| {
+                    event.kind == 4 && event.channel == 1 && event.note == 0 && event.velocity == 96
+                }),
+            "second half-up bend after clip switch must reach the worker"
+        );
+    }
+
+    #[test]
+    fn production_arrangement_full_zone_onset_and_boundary_seeks_fit_worker() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        for boundary in [false, true] {
+            let (effect, mut worker) = live_plugin_pair();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(1);
+            node.source = Source::Silence;
+            node.effects.set_input_instrument(effect, 0);
+            for channel in 0..16u8 {
+                node.apply_pitch_bend_range_on_channel(channel, 12);
+            }
+            builder.add_node(node).add_node(NodeSpec::master(2));
+            builder.route(1, 2, 1.0);
+            let live = |channel, message| EngineCommand::LiveMidi {
+                node: 1,
+                channel,
+                message,
+            };
+            let mut events = Vec::new();
+            for channel in 1..16u8 {
+                events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+                events.push((
+                    0,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+                events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+                if boundary {
+                    events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+                    events.push((
+                        240,
+                        live(
+                            channel,
+                            LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                        ),
+                    ));
+                    events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+                    events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+                    events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+                }
+            }
+            let mut setup = Vec::new();
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    setup.push(live(
+                        channel,
+                        LiveMidiMessage::ControlChange(controller, value),
+                    ));
+                }
+            }
+            let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = create_engine(graph);
+            controller
+                .seek_arrangement(if boundary { 240 } else { 0 }, 1)
+                .unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            engine.process_interleaved(&mut block, 2);
+            let sent = worker
+                .recv()
+                .expect("worker received production seek block");
+            assert_eq!(
+                worker.missed_blocks(),
+                0,
+                "production seek overflowed worker (boundary={boundary})"
+            );
+            let count = usize::from(sent.midi_count);
+            let expected = if boundary { 281 } else { 236 };
+            assert_eq!(
+                count, expected,
+                "unexpected production packet count (boundary={boundary})"
+            );
+            let mut intended_onsets = 0;
+            let mut old_onsets = 0;
+            let mut panics = 0;
+            for event in &sent.midi[..count] {
+                if event.kind == 1 {
+                    if (!boundary && event.note == 60) || (boundary && event.note == 67) {
+                        intended_onsets += 1;
+                    }
+                    if boundary && event.note == 60 {
+                        old_onsets += 1;
+                    }
+                }
+                if event.kind == 2 {
+                    panics += 1;
+                }
+            }
+            assert_eq!(
+                intended_onsets, 15,
+                "missing intended onsets (boundary={boundary})"
+            );
+            if boundary {
+                assert_eq!(old_onsets, 0);
+            }
+            assert_eq!(
+                panics, 1,
+                "expected only the graph-reset panic (boundary={boundary})"
+            );
+        }
+    }
+
+    #[test]
+    fn production_arrangement_pre_boundary_seeks_stay_within_worker_capacity() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        for seek_frame in 113_u64..=239 {
+            let (effect, mut worker) = live_plugin_pair();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(1);
+            node.source = Source::Silence;
+            node.effects.set_input_instrument(effect, 0);
+            for channel in 0..16u8 {
+                node.apply_pitch_bend_range_on_channel(channel, 12);
+            }
+            builder.add_node(node).add_node(NodeSpec::master(2));
+            builder.route(1, 2, 1.0);
+            let live = |channel, message| EngineCommand::LiveMidi {
+                node: 1,
+                channel,
+                message,
+            };
+            let mut events = Vec::new();
+            for channel in 1..16u8 {
+                events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+                events.push((
+                    0,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+                events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+                events.push((
+                    240,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+                events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+                events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+            }
+            for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+                events.push((
+                    480,
+                    live(0, LiveMidiMessage::ControlChange(controller, value)),
+                ));
+            }
+            let mut setup = Vec::new();
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    setup.push(live(
+                        channel,
+                        LiveMidiMessage::ControlChange(controller, value),
+                    ));
+                }
+            }
+            let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = create_engine(graph);
+            controller.seek_arrangement(seek_frame, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            engine.process_interleaved(&mut block, 2);
+            let sent = worker
+                .recv()
+                .expect("worker received pre-boundary seek block");
+            assert_eq!(
+                worker.missed_blocks(),
+                0,
+                "pre-boundary seek at {seek_frame} overflowed the worker"
+            );
+            let count = usize::from(sent.midi_count);
+            assert!(
+                count <= LIVE_MIDI_CAPACITY,
+                "packet at {seek_frame} exceeded capacity: {count}"
+            );
+            let events = &sent.midi[..count];
+            let panics = events.iter().filter(|event| event.kind == 2).count();
+            assert_eq!(
+                panics, 1,
+                "overflow panic at pre-boundary seek {seek_frame}"
+            );
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    assert!(
+                        events.iter().any(|event| {
+                            event.kind == 6
+                                && event.channel == channel
+                                && event.note == controller
+                                && event.velocity == value
+                                && event.offset == 0
+                        }),
+                        "missing RPN {controller}={value} on channel {channel} at seek {seek_frame}"
+                    );
+                }
+            }
+            let new_offset = (240 - seek_frame) as u8;
+            let old_onsets = events
+                .iter()
+                .filter(|event| event.kind == 1 && event.note == 60)
+                .count();
+            let new_onsets = events
+                .iter()
+                .filter(|event| event.kind == 1 && event.note == 67 && event.offset == new_offset)
+                .count();
+            assert_eq!(old_onsets, 15, "old onsets at seek {seek_frame}");
+            assert_eq!(new_onsets, 15, "new onsets at seek {seek_frame}");
+            for channel in 1..16u8 {
+                let has = |kind: u8, note: u8, velocity: u8, offset: u8, wanted_channel: u8| {
+                    events.iter().any(|event| {
+                        event.kind == kind
+                            && event.channel == wanted_channel
+                            && event.note == note
+                            && event.velocity == velocity
+                            && event.offset == offset
+                    })
+                };
+                let old_pitch = 9_000 + u16::from(channel);
+                let new_pitch = 8_000 + u16::from(channel);
+                assert!(has(
+                    4,
+                    (old_pitch & 0x7F) as u8,
+                    (old_pitch >> 7) as u8,
+                    0,
+                    channel
+                ));
+                assert!(has(
+                    4,
+                    (new_pitch & 0x7F) as u8,
+                    (new_pitch >> 7) as u8,
+                    new_offset,
+                    channel
+                ));
+                assert!(has(6, 74, 100, 0, channel));
+                assert!(has(6, 74, 90, new_offset, channel));
+                assert!(has(8, 60, 70, 0, channel));
+                assert!(has(8, 67, 60, new_offset, channel));
+                assert!(has(1, 60, 100, 0, channel));
+                assert!(has(0, 60, 0, new_offset, channel));
+                assert!(has(1, 67, 100, new_offset, channel));
+            }
+        }
+    }
+
+    #[test]
+    fn reused_worker_full_zone_backward_seek_stays_bounded_after_controller_activity() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let (effect, mut worker) = live_plugin_pair();
+        let mut builder = GraphBuilder::new(48_000);
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::Silence;
+        node.effects.set_input_instrument(effect, 0);
+        for channel in 0..16u8 {
+            node.apply_pitch_bend_range_on_channel(channel, 12);
+        }
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        let live = |channel, message| EngineCommand::LiveMidi {
+            node: 1,
+            channel,
+            message,
+        };
+        let mut events = Vec::new();
+        for channel in 1..16u8 {
+            events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+            events.push((
+                0,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+            events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+            events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+            events.push((
+                240,
+                live(
+                    channel,
+                    LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                ),
+            ));
+            events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+            events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+            events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+        }
+        for (controller, value) in [
+            (2, 80),
+            (4, 70),
+            (5, 50),
+            (7, 100),
+            (10, 64),
+            (11, 127),
+            (71, 0),
+            (74, 0),
+        ] {
+            events.push((
+                480,
+                live(0, LiveMidiMessage::ControlChange(controller, value)),
+            ));
+        }
+        let mut setup = Vec::new();
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                setup.push(live(
+                    channel,
+                    LiveMidiMessage::ControlChange(controller, value),
+                ));
+            }
+        }
+        let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+        let mut graph = builder.build().unwrap();
+        graph.set_sequencer(ArrangementSequencer::new(&schedule));
+        let (mut controller, mut engine) = create_engine(graph);
+        controller.seek_arrangement(0, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let opening = worker
+            .recv()
+            .expect("initial arrangement block reached worker");
+        assert!(opening.midi_count > 0);
+        // Play prior non-default controller activity while the worker is
+        // already running; no later chase cleans it until the backward seek.
+        for channel in 1..16u8 {
+            controller
+                .immediate(live(channel, LiveMidiMessage::ChannelPressure(90)))
+                .unwrap();
+        }
+        for message in [
+            LiveMidiMessage::PitchBend(12_000),
+            LiveMidiMessage::ControlChange(1, 80),
+            LiveMidiMessage::ChannelPressure(90),
+            LiveMidiMessage::Sustain(127),
+            LiveMidiMessage::ControlChange(2, 80),
+            LiveMidiMessage::ControlChange(4, 70),
+            LiveMidiMessage::ControlChange(5, 50),
+            LiveMidiMessage::ControlChange(7, 80),
+            LiveMidiMessage::ControlChange(10, 30),
+            LiveMidiMessage::ControlChange(11, 90),
+            LiveMidiMessage::ControlChange(71, 100),
+            LiveMidiMessage::ControlChange(74, 50),
+        ] {
+            controller.immediate(live(0, message)).unwrap();
+        }
+        engine.process_interleaved(&mut block, 2);
+        let first = worker.recv().expect("prior activity block reached worker");
+        let first_master: Vec<_> = first.midi[..usize::from(first.midi_count)]
+            .iter()
+            .filter(|event| event.channel == 0)
+            .map(|event| (event.kind, event.note, event.velocity))
+            .collect();
+        assert!(
+            first.midi[..usize::from(first.midi_count)]
+                .iter()
+                .any(|event| {
+                    event.kind == 6 && event.channel == 0 && event.note == 7 && event.velocity == 80
+                }),
+            "prior controller activity must reach the worker; master {first_master:?}"
+        );
+        controller.seek_arrangement(239, 1).unwrap();
+        controller.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker
+            .recv()
+            .expect("reused worker received backward seek block");
+        assert_eq!(
+            worker.missed_blocks(),
+            0,
+            "reused worker overflows after prior controller activity"
+        );
+        let count = usize::from(sent.midi_count);
+        assert!(
+            count <= LIVE_MIDI_CAPACITY,
+            "backward seek after activity exceeded capacity: {count}"
+        );
+        let events = &sent.midi[..count];
+        assert_eq!(
+            events.iter().filter(|event| event.kind == 2).count(),
+            1,
+            "overflow substituted a second panic"
+        );
+        for channel in 0..16u8 {
+            for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                assert!(
+                    events.iter().any(|event| {
+                        event.kind == 6
+                            && event.channel == channel
+                            && event.note == controller
+                            && event.velocity == value
+                            && event.offset == 0
+                    }),
+                    "missing RPN {controller}={value} on channel {channel}"
+                );
+            }
+        }
+        for channel in 1..16u8 {
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == 7 && event.channel == channel && event.velocity == 0
+                }),
+                "missing member channel-pressure rest for channel {channel}"
+            );
+            assert!(events.iter().any(|event| {
+                event.kind == 1 && event.channel == channel && event.note == 60 && event.offset == 0
+            }));
+            assert!(events.iter().any(|event| {
+                event.kind == 1 && event.channel == channel && event.note == 67 && event.offset == 1
+            }));
+        }
+        let master_events: Vec<_> = events
+            .iter()
+            .filter(|event| event.channel == 0)
+            .map(|event| (event.offset, event.kind, event.note, event.velocity))
+            .collect();
+        for (controller, value) in [
+            (2, 0),
+            (4, 0),
+            (5, 0),
+            (7, 100),
+            (10, 64),
+            (11, 127),
+            (71, 0),
+            (74, 0),
+        ] {
+            assert!(
+                events.iter().any(|event| {
+                    event.kind == 6
+                        && event.channel == 0
+                        && event.note == controller
+                        && event.velocity == value
+                        && event.offset == 0
+                }),
+                "missing ordinary controller chase rest CC{controller}={value}; count {count}; master events {master_events:?}"
+            );
+        }
+        let master_cc121 = events.iter().any(|event| {
+            event.kind == 6
+                && event.channel == 0
+                && event.note == 121
+                && event.velocity == 0
+                && event.offset == 0
+        });
+        let explicit_master_rests = [(4, 0, 64), (6, 1, 0), (7, 0, 0), (3, 64, 0)]
+            .into_iter()
+            .all(|(kind, note, velocity)| {
+                events.iter().any(|event| {
+                    event.kind == kind
+                        && event.channel == 0
+                        && event.note == note
+                        && event.velocity == velocity
+                        && event.offset == 0
+                })
+            });
+        assert!(
+            !master_cc121,
+            "master reset must use explicit backend-neutral controller rests, not CC121 compaction"
+        );
+        assert!(
+            explicit_master_rests,
+            "master controller reset was lost under capacity compaction"
+        );
+    }
+
+    #[test]
+    fn full_zone_seek_restores_many_ordinary_controllers_without_overflow() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let controllers: Vec<(u8, u8, u8)> = (0..96_u8)
+            .filter(|cc| {
+                !matches!(
+                    cc,
+                    0 | 1 | 6 | 7 | 10 | 11 | 32 | 38 | 64 | 74 | 96..=101 | 120..=127
+                )
+            })
+            .map(|cc| (cc, 8_u8 + cc % 100, 1_u8 + cc % 100))
+            .take(64)
+            .collect();
+        for seek_frame in [0_u64, 113, 239] {
+            let (effect, mut worker) = live_plugin_pair();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(1);
+            node.source = Source::Silence;
+            node.effects.set_input_instrument(effect, 0);
+            for channel in 0..16u8 {
+                node.apply_pitch_bend_range_on_channel(channel, 12);
+            }
+            builder.add_node(node).add_node(NodeSpec::master(2));
+            builder.route(1, 2, 1.0);
+            let live = |channel, message| EngineCommand::LiveMidi {
+                node: 1,
+                channel,
+                message,
+            };
+            let mut events = Vec::new();
+            for channel in 1..16u8 {
+                events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+                events.push((
+                    0,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+                events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+                events.push((
+                    240,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+                events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+                events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+            }
+            for &(controller, future_value, _) in &controllers {
+                events.push((
+                    480,
+                    live(0, LiveMidiMessage::ControlChange(controller, future_value)),
+                ));
+            }
+            let mut setup = Vec::new();
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    setup.push(live(
+                        channel,
+                        LiveMidiMessage::ControlChange(controller, value),
+                    ));
+                }
+            }
+            let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            engine.process_interleaved(&mut block, 2);
+            let _opening = worker.recv().expect("opening block");
+            for &(cc, _, live_value) in &controllers {
+                controller
+                    .immediate(live(0, LiveMidiMessage::ControlChange(cc, live_value)))
+                    .unwrap();
+            }
+            for message in [
+                LiveMidiMessage::PitchBend(12_000),
+                LiveMidiMessage::ControlChange(1, 80),
+                LiveMidiMessage::ChannelPressure(90),
+                LiveMidiMessage::Sustain(127),
+            ] {
+                controller.immediate(live(0, message)).unwrap();
+            }
+            engine.process_interleaved(&mut block, 2);
+            let _ = worker.recv().expect("activity block");
+            controller.seek_arrangement(seek_frame, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            engine.process_interleaved(&mut block, 2);
+            let sent = worker.recv().expect("chase block");
+            assert_eq!(
+                worker.missed_blocks(),
+                0,
+                "many-controller chase overflowed at seek {seek_frame}"
+            );
+            let count = usize::from(sent.midi_count);
+            assert!(count <= LIVE_MIDI_CAPACITY);
+            let events = &sent.midi[..count];
+            assert_eq!(events.iter().filter(|event| event.kind == 2).count(), 1);
+            for &(controller, _, _) in &controllers {
+                assert!(
+                    events.iter().any(|event| {
+                        event.kind == 6
+                            && event.channel == 0
+                            && event.note == controller
+                            && event.velocity == 0
+                            && event.offset == 0
+                    }),
+                    "missing rest CC{controller} at seek {seek_frame}; count {count}"
+                );
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| { event.kind == 6 && event.channel == 0 && event.note == 121 }),
+                "CC121 folding must not replace explicit rests"
+            );
+            for channel in 1..16u8 {
+                assert!(events.iter().any(|event| {
+                    event.kind == 1 && event.channel == channel && event.offset == 0
+                }));
+                assert!(events.iter().any(|event| {
+                    event.kind == 7 && event.channel == channel && event.velocity == 0
+                }));
+            }
+        }
     }
 
     #[test]

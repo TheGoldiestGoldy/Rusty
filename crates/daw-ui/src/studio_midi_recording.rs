@@ -2,6 +2,8 @@
 // Non-destructive realtime MIDI take capture. Each message is stored at the
 // project frame it played at, from the stamp the MIDI input thread gave it
 // (`Studio::midi_event_frame`), so UI frame timing does not move notes.
+type NoteKey = (u8, u8, Option<Arc<str>>);
+
 struct MidiTake {
     track_id: u64,
     start_tick: i64,
@@ -11,11 +13,30 @@ struct MidiTake {
     timing: Option<RecordingPlan>,
     session_loop_offset: i64,
     session_overdub: Option<Arc<daw_engine::session::SlotMeter>>,
-    held: HashMap<(u8, u8), (u64, u8)>,
-    session_held_ports: HashMap<(u8, u8), Arc<str>>,
+    /// Held notes keyed by (source channel, pitch, input port). Each value is
+    /// (start frame, velocity, effective playback member channel).
+    held: HashMap<NoteKey, (u64, u8, u8)>,
+    expression: HashMap<NoteKey, daw_core::model::NoteExpression>,
+    /// Effective member channel assigned to each active (source channel, port)
+    /// group, keeping simultaneous port notes independent in playback/export.
+    group_channels: HashMap<(u8, Option<Arc<str>>), u8>,
+    /// Active source groups whose sustain pedal is currently down. Keeps
+    /// controller-only reservations until pedal-up, matching live routing.
+    group_sustain: std::collections::HashSet<(u8, Option<Arc<str>>)>,
+    mpe_enabled: bool,
+    mpe_pitch: [u16; 16],
+    mpe_pressure: [u8; 16],
+    mpe_timbre: [u8; 16],
+    /// Input port that currently owns each member channel's live snapshot.
+    mpe_port: [Option<Arc<str>>; 16],
+    /// Independent member-channel expression snapshots per input port.
+    port_states: HashMap<(u8, Arc<str>), (u16, u8, u8)>,
     notes: Vec<MidiNote>,
     /// Pitch bend, mod wheel, sustain, other CCs and aftertouch, as played.
     controllers: std::collections::BTreeMap<ControllerTarget, ControllerLane>,
+    /// Recorded member-channel ordinary controllers (notably sustain) kept
+    /// on their effective playback channel instead of collapsing to master.
+    member_controllers: std::collections::BTreeMap<(u8, ControllerTarget), ControllerLane>,
 }
 
 impl MidiTake {
@@ -25,8 +46,101 @@ impl MidiTake {
             track_id, start_tick, sample_rate, tempo_map, overdub_clip: None, timing: None,
             session_loop_offset: 0,
             session_overdub: None,
-            held: HashMap::new(), session_held_ports: HashMap::new(), notes: Vec::new(),
-            controllers: Default::default(),
+            held: HashMap::new(), expression: HashMap::new(), group_channels: HashMap::new(),
+            group_sustain: std::collections::HashSet::new(),
+            mpe_enabled: false, mpe_pitch: [8192; 16], mpe_pressure: [0; 16], mpe_timbre: [64; 16],
+            mpe_port: std::array::from_fn(|_| None), port_states: HashMap::new(), notes: Vec::new(),
+            controllers: Default::default(), member_controllers: Default::default(),
+        }
+    }
+
+    /// A CC121 Reset All Controllers is an instantaneous return of every
+    /// applicable ordinary lane that had moved. Anchor the previous value one
+    /// tick earlier as a hold and put the rest on the reset frame so later
+    /// replay cannot ramp toward neutral ahead of the gesture.
+    fn reset_lane_at(lane: &mut ControllerLane, target: ControllerTarget, rest: u16, tick: i64) {
+        let Some(last) = lane.points.last().copied() else {
+            return;
+        };
+        if target.to_raw(last.value) == rest {
+            return;
+        }
+        if last.time.ticks() < tick {
+            if tick > 0 {
+                lane.set_point(tick - 1, last.value, true);
+            }
+            lane.set_point(tick, target.from_raw(rest), true);
+        } else {
+            // A controller already recorded at the reset frame is replaced by
+            // the instantaneous final state at that frame.
+            lane.set_point(tick, target.from_raw(rest), true);
+        }
+    }
+
+    fn reset_controller_lanes(&mut self, frame: u64, channel: u8, effective: Option<u8>) {
+        if self.timing.is_some_and(|plan| {
+            !plan.includes(frame)
+                || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
+        }) {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let mut resets = vec![
+            (ControllerTarget::PitchBend, 8192_u16),
+            (ControllerTarget::ChannelPressure, 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
+            (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
+        ];
+        if channel == 0 || !self.mpe_enabled {
+            if channel > 0 {
+                resets.push((ControllerTarget::Cc(74), 64));
+            }
+            for (target, rest) in resets {
+                if let Some(lane) = self.controllers.get_mut(&target) {
+                    Self::reset_lane_at(lane, target, rest, tick);
+                }
+            }
+            return;
+        }
+        // MPE member CC121 resets that member's ordinary lanes (including
+        // sustain captured on its effective channel), never master lanes.
+        let effective = effective.unwrap_or(channel);
+        if !(1..16).contains(&effective) {
+            return;
+        }
+        resets.push((ControllerTarget::Cc(74), 64));
+        for (target, rest) in resets {
+            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
+                Self::reset_lane_at(lane, target, rest, tick);
+            }
+        }
+    }
+
+    fn reset_member_lanes_effective(&mut self, effective: u8, frame: u64) {
+        if !(1..16).contains(&effective)
+            || self.timing.is_some_and(|plan| {
+                !plan.includes(frame)
+                    || plan
+                        .end
+                        .is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
+            })
+        {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let resets = [
+            (ControllerTarget::PitchBend, 8192_u16),
+            (ControllerTarget::ChannelPressure, 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
+            (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
+            (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
+            (ControllerTarget::Cc(74), 64),
+        ];
+        for (target, rest) in resets {
+            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
+                Self::reset_lane_at(lane, target, rest, tick);
+            }
         }
     }
 
@@ -42,7 +156,51 @@ impl MidiTake {
         }
         let tick = self.ticks_at(frame);
         let lane = self.controllers.entry(target)
-            .or_insert_with(|| ControllerLane::new(target));
+            .or_insert_with(|| {
+                let mut lane = ControllerLane::new(target);
+                lane.start_at_first = true;
+                lane
+            });
+        let value = target.from_raw(raw);
+        if lane.points.last().is_some_and(|point| point.value == value) {
+            return;
+        }
+        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        lane.set_point(tick, value, step);
+    }
+
+    fn member_controller(
+        &mut self,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            self.controller(target, raw, frame);
+            return;
+        }
+        if self.timing.is_some_and(|plan| {
+            !plan.includes(frame)
+                || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
+        }) {
+            return;
+        }
+        if let ControllerTarget::Cc(cc) = target
+            && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
+        {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let lane = self
+            .member_controllers
+            .entry((channel, target))
+            .or_insert_with(|| {
+                let mut lane = ControllerLane::new(target);
+                lane.midi_channel = Some(channel);
+                lane.start_at_first = true;
+                lane
+            });
         let value = target.from_raw(raw);
         if lane.points.last().is_some_and(|point| point.value == value) {
             return;
@@ -56,48 +214,526 @@ impl MidiTake {
             .saturating_sub(self.start_tick).max(0)
     }
 
+    /// Associate a member channel's live snapshot with an input port. Each
+    /// port keeps its own channel state; a port that has never owned this
+    /// channel starts neutral instead of inheriting another controller.
+    fn prepare_expression_port(&mut self, channel: u8, port: &Arc<str>) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            return;
+        }
+        let index = usize::from(channel);
+        if let Some(owner) = self.mpe_port[index].clone()
+            && owner.as_ref() != port.as_ref()
+        {
+            // Preserve the outgoing owner's latest live snapshot before the
+            // shared arrays are repurposed for another port.
+            self.port_states.insert(
+                (channel, owner),
+                (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+            );
+        }
+        let key = (channel, Arc::clone(port));
+        let state = if let Some(state) = self.port_states.get(&key).copied() {
+            state
+        } else {
+            let state = match &self.mpe_port[index] {
+                None => (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+                Some(owner) if owner.as_ref() == port.as_ref() => (
+                    self.mpe_pitch[index],
+                    self.mpe_pressure[index],
+                    self.mpe_timbre[index],
+                ),
+                Some(_) => (8192, 0, 64),
+            };
+            self.port_states.insert(key, state);
+            state
+        };
+        self.mpe_port[index] = Some(Arc::clone(port));
+        self.mpe_pitch[index] = state.0;
+        self.mpe_pressure[index] = state.1;
+        self.mpe_timbre[index] = state.2;
+    }
+
+    fn seed_port_snapshots(
+        &mut self,
+        snapshots: impl IntoIterator<Item = MidiSnapshotSeed>,
+    ) {
+        if !self.mpe_enabled {
+            return;
+        }
+        for (port, channel, state) in snapshots {
+            if channel < 16 {
+                self.port_states.insert((channel, port), state);
+            }
+        }
+    }
+
+    fn store_port_snapshot(&mut self, channel: u8, port: &Arc<str>) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            return;
+        }
+        let index = usize::from(channel);
+        self.port_states.insert(
+            (channel, Arc::clone(port)),
+            (
+                self.mpe_pitch[index],
+                self.mpe_pressure[index],
+                self.mpe_timbre[index],
+            ),
+        );
+    }
+
+    fn append_curve_reset(
+        points: &mut Vec<daw_core::model::NoteExpressionPoint>,
+        tick: i64,
+        neutral: u16,
+    ) {
+        if points.is_empty() {
+            return;
+        }
+        if tick > 0
+            && let Some(before) = points
+                .iter()
+                .rfind(|point| point.tick < tick)
+                .map(|point| point.value)
+        {
+            // Anchor the old value one tick before reset so linear
+            // interpolation cannot slide toward neutral beforehand.
+            daw_core::model::push_note_expression_point(
+                points,
+                tick - 1,
+                before,
+            );
+        }
+        daw_core::model::push_note_expression_point(points, tick, neutral);
+    }
+
+    fn reset_curve(
+        expression: &mut daw_core::model::NoteExpression,
+        tick: i64,
+    ) {
+        Self::append_curve_reset(&mut expression.pitch, tick, 8192);
+        Self::append_curve_reset(&mut expression.pressure, tick, 0);
+        Self::append_curve_reset(&mut expression.timbre, tick, 64);
+    }
+
+    fn reset_member_expression_for(
+        &mut self,
+        channel: u8,
+        frame: u64,
+        port: Option<&Arc<str>>,
+    ) {
+        if channel >= 16 {
+            return;
+        }
+        let index = usize::from(channel);
+        self.mpe_pitch[index] = 8192;
+        self.mpe_pressure[index] = 0;
+        self.mpe_timbre[index] = 64;
+        match port {
+            Some(port) => {
+                if self.mpe_enabled {
+                    self.port_states
+                        .insert((channel, Arc::clone(port)), (8192, 0, 64));
+                    self.mpe_port[index] = Some(Arc::clone(port));
+                }
+            }
+            None => {
+                for ((stored_channel, _), state) in &mut self.port_states {
+                    if *stored_channel == channel {
+                        *state = (8192, 0, 64);
+                    }
+                }
+                self.mpe_port[index] = None;
+            }
+        }
+        if self
+            .timing
+            .is_some_and(|plan| !plan.includes(frame))
+        {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let held: Vec<_> = self
+            .held
+            .iter()
+            .filter(|((holder, _pitch, owner), (start, _, _))| {
+                *holder == channel
+                    && frame >= *start
+                    && port.is_none_or(|port| {
+                        owner
+                            .as_ref()
+                            .is_some_and(|saved| saved.as_ref() == port.as_ref())
+                    })
+            })
+            .map(|(key, (start, _, _))| (key.clone(), self.ticks_at(*start)))
+            .collect();
+        for (key, start_tick) in held {
+            if let Some(expression) = self.expression.get_mut(&key) {
+                Self::reset_curve(expression, tick.saturating_sub(start_tick));
+            }
+        }
+    }
+
+    /// CC121/panic resets member expression in the worker; record neutral
+    /// points on held member notes and neutralize future snapshots.
+    fn reset_member_expression(&mut self, channel: u8, frame: u64) {
+        self.reset_member_expression_for(channel, frame, None);
+    }
+
+    fn reset_member_expression_from_port(
+        &mut self,
+        channel: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            self.prepare_expression_port(channel, port);
+        }
+        self.reset_member_expression_for(channel, frame, Some(port));
+    }
+
+    fn group_has_held(&self, channel: u8, port: &Option<Arc<str>>) -> bool {
+        self.held.keys().any(|(ch, _, owner)| {
+            *ch == channel
+                && match (owner, port) {
+                    (Some(a), Some(b)) => a.as_ref() == b.as_ref(),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+    }
+
+    fn release_idle_group(&mut self, channel: u8, port: &Option<Arc<str>>) {
+        let key = (channel, port.clone());
+        if !self.group_has_held(channel, port) && !self.group_sustain.contains(&key) {
+            self.group_channels.remove(&key);
+        }
+    }
+
+    fn capture_member_effective(
+        &mut self,
+        channel: u8,
+        port: &Arc<str>,
+        hint: Option<u8>,
+    ) -> Option<u8> {
+        if !(1..16).contains(&channel) {
+            return Some(channel);
+        }
+        let key = (channel, Some(Arc::clone(port)));
+        if let Some(effective) = hint.filter(|effective| (1..16).contains(effective)) {
+            if self.group_has_held(channel, &key.1) || self.group_sustain.contains(&key) {
+                self.group_channels.insert(key, effective);
+            }
+            return Some(effective);
+        }
+        if let Some(effective) = self.group_channels.get(&key).copied() {
+            return Some(effective);
+        }
+        self.allocate_channel(channel, &key.1)
+    }
+
     fn session_overdub_valid(&self) -> bool {
         self.session_overdub.as_ref().and_then(|meter| meter.first_overdub_change())
             .is_none_or(|frame| self.timing.and_then(|plan| plan.end).is_some_and(|end| frame >= end))
     }
 
-    fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
-        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
-        self.note_off(channel, pitch, frame);
-        self.held.insert((channel, pitch), (frame, velocity));
-    }
-
-    fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
-        self.session_held_ports.remove(&(channel, pitch));
-        let Some((start, velocity)) = self.held.remove(&(channel, pitch)) else {
-            return;
+    fn allocate_channel(&mut self, channel: u8, port: &Option<Arc<str>>) -> Option<u8> {
+        if !(1..16).contains(&channel) {
+            return Some(channel);
+        }
+        let group = (channel, port.clone());
+        if let Some(&effective) = self.group_channels.get(&group) {
+            return Some(effective);
+        }
+        let used: Vec<u8> = self.group_channels.values().copied().collect();
+        let effective = if !used.contains(&channel) {
+            channel
+        } else {
+            (1..16).find(|candidate| !used.contains(candidate))?
         };
-        let start_tick = self.ticks_at(start);
-        let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
-        self.notes.push(MidiNote {
-            step: Default::default(),
-            pitch, velocity, muted: false,
-            start: MusicalTime::from_ticks(start_tick),
-            duration: MusicalTime::from_ticks(end_tick.saturating_sub(start_tick).max(1)),
-        });
+        self.group_channels.insert(group, effective);
+        Some(effective)
     }
 
-    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) {
-        self.note_on(channel, pitch, velocity, frame);
-        if self.held.get(&(channel, pitch)) == Some(&(frame, velocity)) {
-            self.session_held_ports.insert((channel, pitch), port);
+    #[cfg(test)]
+    fn note_on_with_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+    ) -> bool {
+        self.note_on_with_port_channel(channel, pitch, velocity, frame, port, None)
+    }
+
+    fn note_on_with_port_channel(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+        routed_channel: Option<u8>,
+    ) -> bool {
+        if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return true; }
+        let key: NoteKey = (channel, pitch, port.clone());
+        self.note_off_key(&key, frame);
+        let effective = if self.mpe_enabled && (1..16).contains(&channel) {
+            match routed_channel {
+                Some(effective) if (1..16).contains(&effective) => {
+                    if let Some(port) = &port {
+                        self.group_channels.insert((channel, Some(Arc::clone(port))), effective);
+                    }
+                    effective
+                }
+                Some(_) => return false,
+                None => match self.allocate_channel(channel, &port) {
+                    Some(effective) => effective,
+                    None => return false,
+                },
+            }
+        } else {
+            channel
+        };
+        self.held.insert(key.clone(), (frame, velocity, effective));
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            use daw_core::model::{NoteExpression, NoteExpressionPoint};
+            let index = usize::from(channel);
+            self.expression.insert(key, NoteExpression {
+                channel: Some(effective),
+                pitch: vec![NoteExpressionPoint { tick: 0, value: self.mpe_pitch[index] }],
+                pressure: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_pressure[index]) }],
+                timbre: vec![NoteExpressionPoint { tick: 0, value: u16::from(self.mpe_timbre[index]) }],
+            });
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn note_on(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64) {
+        self.note_on_with_port(channel, pitch, velocity, frame, None);
+    }
+
+    #[cfg(test)]
+    fn poly_pressure(&mut self, channel: u8, pitch: u8, value: u8, frame: u64) -> bool {
+        self.poly_pressure_for_port(channel, pitch, value, frame, None)
+    }
+
+    fn poly_pressure_from_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        value: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) -> bool {
+        self.poly_pressure_for_port(channel, pitch, value, frame, Some(Arc::clone(port)))
+    }
+
+    fn poly_pressure_for_port(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        value: u8,
+        frame: u64,
+        port: Option<Arc<str>>,
+    ) -> bool {
+        let member = channel > 0;
+        if member && !self.mpe_enabled {
+            return false;
+        }
+        let key: NoteKey = (channel, pitch, port);
+        let Some((start, _, _)) = self.held.get(&key).copied() else {
+            return false;
+        };
+        if frame < start || self.timing.is_some_and(|plan| !plan.includes(frame)) {
+            return false;
+        }
+        let tick = self.ticks_at(frame).saturating_sub(self.ticks_at(start));
+        let points = &mut self
+            .expression
+            .entry(key)
+            .or_insert_with(|| daw_core::model::NoteExpression {
+                channel: member.then_some(channel),
+                ..Default::default()
+            })
+            .pressure;
+        daw_core::model::push_note_expression_point(
+            points,
+            tick,
+            u16::from(value.min(127)),
+        )
+    }
+
+    /// Record a member-channel gesture for every note currently held there.
+    #[cfg(test)]
+    fn member_expression(&mut self, channel: u8, kind: u8, value: u16, frame: u64) {
+        self.apply_member_expression(channel, kind, value, frame, None);
+    }
+
+    fn member_expression_from_port(
+        &mut self,
+        channel: u8,
+        kind: u8,
+        value: u16,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            self.prepare_expression_port(channel, port);
+        }
+        self.apply_member_expression(channel, kind, value, frame, Some(port));
+    }
+
+    fn apply_member_expression(
+        &mut self,
+        channel: u8,
+        kind: u8,
+        value: u16,
+        frame: u64,
+        port: Option<&Arc<str>>,
+    ) {
+        if !self.mpe_enabled || !(1..16).contains(&channel) {
+            return;
+        }
+        let value = if kind == 0 { value.min(16_383) } else { value.min(127) };
+        let index = usize::from(channel);
+        match kind {
+            0 => self.mpe_pitch[index] = value.min(16_383),
+            1 => self.mpe_pressure[index] = value.min(127) as u8,
+            2 => self.mpe_timbre[index] = value.min(127) as u8,
+            _ => return,
+        }
+        if let Some(port) = port {
+            self.store_port_snapshot(channel, port);
+        }
+        if self.timing.is_some_and(|plan| !plan.includes(frame)) { return; }
+        let tick = self.ticks_at(frame);
+        let held: Vec<_> = self
+            .held
+            .iter()
+            .filter(|((ch, _pitch, owner), (start, _, _))| {
+                *ch == channel
+                    && frame >= *start
+                    && port.is_none_or(|port| {
+                        owner
+                            .as_ref()
+                            .is_some_and(|saved| saved.as_ref() == port.as_ref())
+                    })
+            })
+            .map(|(key, (start, _, _))| (key.clone(), self.ticks_at(*start)))
+            .collect();
+        for (key, start_tick) in held {
+            let Some(expression) = self.expression.get_mut(&key) else { continue };
+            let points = match kind { 0 => &mut expression.pitch, 1 => &mut expression.pressure, _ => &mut expression.timbre };
+            daw_core::model::push_note_expression_point(
+                points,
+                tick.saturating_sub(start_tick),
+                value,
+            );
         }
     }
 
+    fn note_off_key(&mut self, key: &NoteKey, frame: u64) {
+        let Some((start, velocity, _effective)) = self.held.remove(key) else {
+            return;
+        };
+        let (channel, pitch, owner) = key;
+        let active = self
+            .held
+            .keys()
+            .any(|(ch, _, port)| *ch == *channel && *port == *owner);
+        if !active && !self.group_sustain.contains(&(*channel, owner.clone())) {
+            self.group_channels.remove(&(*channel, owner.clone()));
+        }
+        let start_tick = self.ticks_at(start);
+        let end_tick = self.ticks_at(self.timing.map_or(frame, |plan| plan.clamp_end(frame)));
+        let duration = end_tick.saturating_sub(start_tick).max(1);
+        let expression = self
+            .expression
+            .remove(key)
+            .map(|expression| expression.cropped(0, duration));
+        self.notes.push(MidiNote { expression,
+            step: Default::default(),
+            pitch: *pitch, velocity, muted: false,
+            start: MusicalTime::from_ticks(start_tick),
+            duration: MusicalTime::from_ticks(duration),
+        });
+    }
+
+    fn note_off(&mut self, channel: u8, pitch: u8, frame: u64) {
+        let key: NoteKey = (channel, pitch, None);
+        self.note_off_key(&key, frame);
+    }
+
+    fn note_off_from_port(&mut self, channel: u8, pitch: u8, frame: u64, port: &Arc<str>) {
+        let key: NoteKey = (channel, pitch, Some(Arc::clone(port)));
+        self.note_off_key(&key, frame);
+    }
+
+    #[cfg(test)]
+    fn note_on_from_port(&mut self, channel: u8, pitch: u8, velocity: u8, frame: u64, port: Arc<str>) -> bool {
+        self.note_on_from_port_with_channel(channel, pitch, velocity, frame, port, None)
+    }
+
+    fn note_on_from_port_with_channel(
+        &mut self,
+        channel: u8,
+        pitch: u8,
+        velocity: u8,
+        frame: u64,
+        port: Arc<str>,
+        routed_channel: Option<u8>,
+    ) -> bool {
+        self.prepare_expression_port(channel, &port);
+        self.note_on_with_port_channel(
+            channel,
+            pitch,
+            velocity,
+            frame,
+            Some(port),
+            routed_channel,
+        )
+    }
+
     fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
-        self.session_held_ports.get(&(channel, pitch)).is_some_and(|held| held.as_ref() == port)
+        self.held
+            .keys()
+            .any(|(ch, p, owner)| {
+                *ch == channel
+                    && *p == pitch
+                    && owner
+                        .as_ref()
+                        .is_some_and(|saved| saved.as_ref() == port)
+            })
+    }
+
+    fn has_unowned_note(&self, channel: u8, pitch: u8) -> bool {
+        self.held
+            .contains_key(&(channel, pitch, None))
+    }
+
+    fn has_note(&self, channel: u8, pitch: u8) -> bool {
+        self.held
+            .keys()
+            .any(|(ch, p, _)| *ch == channel && *p == pitch)
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
         let frame = self.timing.map_or(frame, |plan| plan.clamp_end(frame));
-        let keys = self.held.keys().copied().collect::<Vec<_>>();
-        for (channel, note) in keys {
-            self.note_off(channel, note, frame);
+        let keys = self.held.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            self.note_off_key(&key, frame);
         }
         self.notes.sort_by_key(|note| note.start.ticks());
         let duration = self.ticks_at(frame).max(
@@ -105,7 +741,16 @@ impl MidiTake {
                 note.start.ticks().saturating_add(note.duration.ticks()))
                 .max().unwrap_or(0)
         ).max(1);
-        let clip = MidiClip { notes: self.notes, controllers: self.controllers.into_values().collect(), step_view: None };
+        let clip = MidiClip {
+            notes: self.notes,
+            controllers: self
+                .controllers
+                .into_values()
+                .chain(self.member_controllers.into_values())
+                .collect(),
+            midi_channel: None,
+            step_view: None,
+        };
         (self.track_id, clip, duration)
     }
 }
@@ -127,7 +772,24 @@ impl Studio {
         }).max_by_key(|clip| (Some(clip.id) == self.selected_clip, clip.start.ticks())).map(|clip| clip.id)
     }
 
-    fn start_midi_take(&mut self, track_id: u64) {
+    /// Build the initial recording take with every relevant pre-record
+    /// route/port/channel expression snapshot already seeded. Shared by
+    /// Arrangement and Session recording start paths.
+    fn initial_midi_take(
+        &self,
+        track_id: u64,
+        start: u64,
+        timing: Option<RecordingPlan>,
+    ) -> MidiTake {
+        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
+        take.timing = timing;
+        take.mpe_enabled = self.midi_mpe_recording;
+        let snapshots = self.midi_expression_snapshots_for(track_id);
+        take.seed_port_snapshots(snapshots);
+        take
+    }
+
+    fn start_midi_take(&mut self) {
         if self.midi_take.is_some() || self.recorder.is_some() {
             return;
         }
@@ -169,8 +831,7 @@ impl Studio {
             return;
         }
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
-        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
-        take.timing = timing;
+        let mut take = self.initial_midi_take(track_id, start, timing);
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;
@@ -224,9 +885,17 @@ impl Studio {
             }
             existing.notes.sort_by_key(|note| note.start.ticks());
             for lane in midi.controllers {
-                let destination = existing.controller_mut(lane.target);
+                let destination =
+                    existing.controller_mut_for_channel(lane.target, lane.midi_channel);
+                if destination.points.is_empty() {
+                    destination.start_at_first = lane.start_at_first || offset > 0;
+                }
                 for point in lane.points {
-                    destination.set_point(offset.saturating_add(point.time.ticks()), point.value, point.step);
+                    destination.set_point(
+                        offset.saturating_add(point.time.ticks()),
+                        point.value,
+                        point.step,
+                    );
                 }
             }
             clip.duration = MusicalTime::from_ticks(clip.duration.ticks().max(offset.saturating_add(duration)));
@@ -311,7 +980,7 @@ mod midi_take_tests {
         let mut track = Track::new(1, "Keys", TrackKind::Midi);
         let mut original = MidiClip::new(Vec::new());
         original.controller_mut(ControllerTarget::Cc(1)).set_point(12, 0.1, false);
-        original.notes.push(MidiNote {
+        original.notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch: 48, velocity: 127, muted: false, start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(90),
@@ -349,6 +1018,128 @@ mod midi_take_tests {
         let lane = midi.controller(ControllerTarget::Cc(1)).unwrap();
         assert_eq!(lane.points[0].time.ticks(), 12);
         assert_eq!(lane.points[1].time.ticks(), PPQ + PPQ / 2);
+    }
+
+    #[test]
+    fn lower_zone_capture_keeps_member_gestures_independent() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        take.member_expression(1, 0, 9000, 0);
+        take.note_on(1, 60, 90, 0);
+        take.note_on(2, 60, 91, 0);
+        take.member_expression(1, 0, 10_000, 12_000);
+        take.member_expression(1, 1, 65, 12_000);
+        take.member_expression(1, 2, 85, 12_000);
+        take.member_expression(2, 0, 7000, 12_000);
+        take.note_off(1, 60, 24_000);
+        take.note_off(2, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let a = clip.notes.iter().find(|note| note.velocity == 90).unwrap().expression.as_ref().unwrap();
+        let b = clip.notes.iter().find(|note| note.velocity == 91).unwrap().expression.as_ref().unwrap();
+        assert_eq!(a.channel, Some(1));
+        assert_eq!(a.pitch.iter().map(|point| point.value).collect::<Vec<_>>(), [9000, 10_000]);
+        assert_eq!(a.pressure.last().unwrap().value, 65);
+        assert_eq!(a.timbre.last().unwrap().value, 85);
+        assert_eq!(b.channel, Some(2));
+        assert_eq!(b.pitch.iter().map(|point| point.value).collect::<Vec<_>>(), [8192, 7000]);
+        assert_eq!(b.pressure[0].value, 0);
+        assert_eq!(b.timbre[0].value, 64);
+    }
+
+    #[test]
+    fn poly_pressure_is_recorded_only_on_its_channel_and_pitch() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 90, 0);
+        take.note_on(2, 60, 91, 0);
+        take.poly_pressure(1, 60, 70, 12_000);
+        take.poly_pressure(2, 60, 40, 12_000);
+        take.poly_pressure(1, 61, 99, 12_000);
+        take.note_off(1, 60, 24_000);
+        take.note_off(2, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let first = clip.notes.iter().find(|note| note.velocity == 90).unwrap().expression.as_ref().unwrap();
+        let second = clip.notes.iter().find(|note| note.velocity == 91).unwrap().expression.as_ref().unwrap();
+        assert_eq!(first.channel, Some(1));
+        assert_eq!(second.channel, Some(2));
+        assert_eq!(
+            first.pressure.iter().map(|point| point.value).collect::<Vec<_>>(),
+            [0, 70]
+        );
+        assert_eq!(
+            second.pressure.iter().map(|point| point.value).collect::<Vec<_>>(),
+            [0, 40]
+        );
+        assert_eq!(first.pressure.last().unwrap().tick, PPQ / 2);
+        assert_eq!(second.pressure.last().unwrap().tick, PPQ / 2);
+    }
+
+    #[test]
+    fn poly_pressure_requires_mpe_for_member_channels_but_keeps_channel_zero_expression() {
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.note_on(1, 60, 90, 0);
+        take.note_on(0, 60, 91, 0);
+        assert!(!take.poly_pressure(1, 60, 70, 12_000));
+        assert!(take.poly_pressure(0, 60, 55, 12_000));
+        assert!(!take.poly_pressure(2, 60, 40, 12_000));
+        take.note_off(1, 60, 24_000);
+        take.note_off(0, 60, 24_000);
+        let (_, clip, _) = take.finish(24_000);
+        let member = clip.notes.iter().find(|note| note.velocity == 90).unwrap();
+        let master = clip.notes.iter().find(|note| note.velocity == 91).unwrap();
+        assert!(member.expression.is_none(), "member capture needs the MPE opt-in");
+        let expression = master.expression.as_ref().unwrap();
+        assert_eq!(expression.channel, None);
+        assert_eq!(expression.pressure[0].value, 55);
+        assert_eq!(expression.pressure[0].tick, PPQ / 2);
+    }
+
+    #[test]
+    fn recording_bounds_expression_curve_and_project_saves() {
+        use daw_core::model::MAX_NOTE_EXPRESSION_POINTS;
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Bounded take", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.next_id = 10;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 100, 0);
+        for index in 0..=MAX_NOTE_EXPRESSION_POINTS {
+            let frame = (index as u64).saturating_mul(25);
+            let value = if index % 2 == 0 { 0 } else { 16_383 };
+            take.member_expression(1, 0, value, frame);
+        }
+        let end_frame = ((MAX_NOTE_EXPRESSION_POINTS + 1) as u64) * 25;
+        take.note_off(1, 60, end_frame);
+        studio.midi_take = Some(take);
+        studio.playhead_frame = end_frame;
+        studio.finish_midi_take();
+        let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected a MIDI clip")
+        };
+        let note = &midi.notes[0];
+        let expression = note.expression.as_ref().unwrap();
+        assert_eq!(expression.pitch.len(), MAX_NOTE_EXPRESSION_POINTS);
+        assert!(
+            expression
+                .pitch
+                .windows(2)
+                .all(|pair| pair[0].tick < pair[1].tick)
+        );
+        assert!(
+            expression
+                .pitch
+                .iter()
+                .all(|point| point.tick <= note.duration.ticks())
+        );
+        assert!(
+            daw_core::project_to_json(&studio.project, false).is_ok(),
+            "bounded take must save"
+        );
     }
 
     #[test]
@@ -412,5 +1203,457 @@ mod midi_take_tests {
         assert!(clip.controller(ControllerTarget::Cc(1)).is_some());
         assert!(clip.controller(ControllerTarget::Cc(101)).is_none());
         assert_eq!(clip.notes.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod midi_recording_late_event_tests {
+    use super::*;
+
+    #[test]
+    fn recorded_member_sustain_first_event_timing_survives_replay_and_export() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Late sustain", Tempo::from_bpm(120.0).unwrap());
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.next_id = 10;
+        studio.view = View::Arrangement;
+        let port: Arc<str> = Arc::from("Port A");
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.note_on_from_port_with_channel(1, 60, 90, frame_at(&studio, 0), Arc::clone(&port), Some(1));
+        take.note_off_from_port(1, 60, frame_at(&studio, 120), &port);
+        take.member_controller(1, ControllerTarget::Cc(64), 127, frame_at(&studio, 480));
+        let (_, clip, duration) = take.finish(frame_at(&studio, 960));
+        let lane = clip
+            .controller(ControllerTarget::Cc(64))
+            .expect("member sustain lane");
+        assert_eq!(lane.midi_channel, Some(1));
+        assert!(lane.start_at_first);
+        assert_eq!(lane.points[0].time.ticks(), 480);
+        let events = daw_core::clip_controller_events(&clip.controllers, 960, false);
+        assert!(
+            events.iter().all(|event| event.target != ControllerTarget::Cc(64) || event.tick >= 480),
+            "recorded sustain leaked to tick zero: {events:?}"
+        );
+        let clip_id = clip_export_id(studio.next_id);
+        studio.project.tracks[0].clips.push(Clip {
+            id: clip_id,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(duration),
+            kind: ClipKind::Midi(clip.clone()),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.selected_clip = Some(clip_id);
+        let compiled = studio.compiled_midi_events();
+        let sustain = |events: &[(u64, daw_engine::EngineCommand)]| {
+            events
+                .iter()
+                .filter_map(|(frame, command)| match command {
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 1,
+                        message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(64, 127),
+                        ..
+                    } => Some(*frame),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sustain(&compiled), vec![studio.tick_to_frame(480)]);
+        assert!(!sustain(&compiled).contains(&studio.tick_to_frame(0)));
+
+        // Direct retrospective capture uses the same timed lane.
+        let mut replay = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        replay.mpe_enabled = true;
+        let captured = |frame, message: LiveMidiMessage, effective| CapturedMidi {
+            time_ns: frame,
+            channel: 1,
+            message,
+            position: CapturePosition::Playing {
+                frame,
+                sample_rate: 48_000,
+                seek_revision: 0,
+                clock_origin: 0,
+            },
+            port: Arc::clone(&port),
+            effective_channel: effective,
+        };
+        assert!(replay.capture_message(
+            captured(frame_at(&studio, 0), LiveMidiMessage::NoteOn(60, 90), Some(1)),
+            frame_at(&studio, 0),
+        ));
+        assert!(replay.capture_message(
+            captured(frame_at(&studio, 120), LiveMidiMessage::NoteOff(60), Some(1)),
+            frame_at(&studio, 120),
+        ));
+        assert!(replay.capture_message(
+            captured(frame_at(&studio, 480), LiveMidiMessage::Sustain(127), Some(1)),
+            frame_at(&studio, 480),
+        ));
+        let (_, captured_clip, _) = replay.finish(frame_at(&studio, 960));
+        let lane = captured_clip
+            .controller(ControllerTarget::Cc(64))
+            .expect("retrospective sustain lane");
+        assert!(lane.start_at_first);
+        assert_eq!(lane.points[0].time.ticks(), 480);
+        let events = daw_core::clip_controller_events(&captured_clip.controllers, 960, false);
+        assert!(events.iter().all(|event| {
+            event.target != ControllerTarget::Cc(64) || event.tick >= 480
+        }));
+
+        let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+        let imported = daw_core::import_midi(&bytes).unwrap();
+        let track = imported
+            .tracks
+            .iter()
+            .find(|track| track.channel == 1)
+            .expect("exported channel 1");
+        let lane = track
+            .clip
+            .controller(ControllerTarget::Cc(64))
+            .expect("exported sustain lane");
+        assert!(
+            lane.points
+                .first()
+                .is_some_and(|point| point.time.ticks() == 480),
+            "SMF export must not move sustain to tick zero: {:?}",
+            lane.points
+        );
+    }
+
+    fn clip_export_id(next_id: u64) -> u64 {
+        next_id
+    }
+
+    fn frame_at(studio: &Studio, tick: i64) -> u64 {
+        studio.tick_to_frame(tick)
+    }
+
+    #[test]
+    fn arrangement_overdub_merges_member_lanes_by_channel_and_preserves_timing() {
+        for preload in [false, true] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.project = Project::new("Overdub", Tempo::from_bpm(120.0).unwrap());
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            let mut existing = MidiClip::new(vec![MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 48,
+                velocity: 90,
+                muted: false,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(240),
+            }]);
+            if preload {
+                for channel in [1u8, 2u8] {
+                    let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+                    lane.midi_channel = Some(channel);
+                    lane.start_at_first = true;
+                    lane.set_point(0, ControllerTarget::Cc(64).from_raw(0), true);
+                    existing.controllers.push(lane);
+                }
+            }
+            let clip_id = 7;
+            track.clips.push(Clip {
+                id: clip_id,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(4 * PPQ),
+                kind: ClipKind::Midi(existing),
+                scale_override: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+                groove: None,
+                color: None,
+            });
+            studio.project.tracks = vec![track];
+            studio.selected_track = Some(1);
+            studio.next_id = 10;
+            studio.view = View::Arrangement;
+            studio.midi_overdub = true;
+            let start_frame = studio.tick_to_frame(PPQ);
+            let mut take = MidiTake::new(1, start_frame, 48_000, studio.project.tempo_map.clone());
+            take.mpe_enabled = true;
+            take.overdub_clip = studio.midi_overdub_target(1, take.start_tick);
+            assert_eq!(take.overdub_clip, Some(clip_id));
+            take.member_controller(1, ControllerTarget::Cc(64), 127, studio.tick_to_frame(PPQ + 120));
+            take.member_controller(1, ControllerTarget::Cc(64), 0, studio.tick_to_frame(PPQ + 240));
+            take.member_controller(2, ControllerTarget::Cc(64), 127, studio.tick_to_frame(PPQ + 60));
+            take.member_controller(2, ControllerTarget::Cc(64), 0, studio.tick_to_frame(PPQ + 300));
+            studio.midi_take = Some(take);
+            studio.playhead_frame = studio.tick_to_frame(3 * PPQ);
+            studio.finish_midi_take();
+            assert_eq!(studio.project.tracks[0].clips.len(), 1, "overdub edited target clip");
+            let ClipKind::Midi(clip) = &studio.project.tracks[0].clips[0].kind else {
+                panic!("expected MIDI clip")
+            };
+            for (channel, expected) in [
+                (1u8, vec![(120, 127), (240, 0)]),
+                (2u8, vec![(60, 127), (300, 0)]),
+            ] {
+                let lane = clip
+                    .controllers
+                    .iter()
+                    .find(|lane| {
+                        lane.target == ControllerTarget::Cc(64)
+                            && lane.midi_channel == Some(channel)
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("channel {channel} sustain lane missing: {:?}", clip.controllers)
+                    });
+                assert!(lane.start_at_first, "recorded timing mode lost");
+                if !preload {
+                    assert!(
+                        lane.points.iter().all(|point| point.time.ticks() > 0),
+                        "new overdub lane emitted before its first recorded event: {:?}",
+                        lane.points
+                    );
+                }
+                for (relative, raw) in expected {
+                    let tick = PPQ + relative;
+                    assert!(
+                        lane.points.iter().any(|point| {
+                            point.time.ticks() == tick
+                                && ControllerTarget::Cc(64).to_raw(point.value) == raw
+                        }),
+                        "channel {channel} tick {tick} raw {raw} missing: {:?}",
+                        lane.points
+                    );
+                }
+                assert!(
+                    lane.points.iter().all(|point| !(point.time.ticks() == 0
+                        && ControllerTarget::Cc(64).to_raw(point.value) == 127)),
+                    "overdub sustain leaked to clip start: {:?}",
+                    lane.points
+                );
+            }
+            assert!(
+                clip.controllers
+                    .iter()
+                    .all(|lane| lane.midi_channel.as_ref().is_none_or(|channel| matches!(channel, 1 | 2))),
+                "member lanes collapsed into another channel: {:?}",
+                clip.controllers
+            );
+            let saved = daw_core::project_to_json(&studio.project, false).unwrap();
+            let reopened = daw_core::load_project_bytes(&saved).unwrap();
+            assert_eq!(reopened.project, studio.project);
+            let events = studio.compiled_midi_events();
+            let has = |channel: u8, want_tick: i64, raw: u8| {
+                events.iter().any(|(frame, command)| {
+                    *frame == studio.tick_to_frame(want_tick)
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: event_channel,
+                                message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(64, value),
+                                ..
+                            } if *event_channel == channel && *value == raw
+                        )
+                })
+            };
+            assert!(has(1, PPQ + 120, 127), "channel 1 overdub missing from playback");
+            assert!(has(2, PPQ + 60, 127), "channel 2 overdub missing from playback");
+            assert!(!has(1, 0, 127) && !has(2, 0, 127));
+            studio.selected_clip = Some(clip_id);
+            let (bytes, _) = studio.midi_export_bytes(true).unwrap();
+            let imported = daw_core::import_midi(&bytes).unwrap();
+            for channel in [1u8, 2u8] {
+                let track = imported
+                    .tracks
+                    .iter()
+                    .find(|track| track.channel == channel)
+                    .unwrap_or_else(|| panic!("export missing channel {channel}"));
+                assert!(
+                    track.clip.controller(ControllerTarget::Cc(64)).is_some(),
+                    "SMF lost channel {channel} member sustain after overdub"
+                );
+            }
+            assert!(
+                imported
+                    .tracks
+                    .iter()
+                    .filter(|track| track.channel == 0)
+                    .all(|track| track.clip.controller(ControllerTarget::Cc(64)).is_none()),
+                "overdub sustain leaked to master SMF channel"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod recording_start_snapshot_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn monitor_router(studio: &Studio, port: &str) -> LiveMidiRouter {
+        LiveMidiRouter::with_port(
+            studio.midi_live.clone(),
+            Arc::from(port),
+            Arc::clone(&studio.midi_live.targets),
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    #[test]
+    fn stopped_arrangement_and_session_record_start_preserve_live_and_take_snapshots() {
+        for (session, count_in, punch) in [
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (true, false, false),
+        ] {
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.backend = Backend::Alsa;
+            studio.project =
+                Project::new("Stopped record snapshots", Tempo::from_bpm(120.0).unwrap());
+            studio.project.session = Some(daw_core::Session::default());
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            track.armed = true;
+            studio.project.tracks.push(track);
+            studio.selected_track = Some(1);
+            studio.midi_mpe_recording = true;
+            studio.computer_keyboard = true;
+            studio.next_id = 10;
+            studio.view = if session {
+                View::Session
+            } else {
+                View::Arrangement
+            };
+            if count_in {
+                studio.project.count_in_bars = 1;
+            }
+            if punch {
+                studio.project.punch_range = Some(daw_core::ArrangementLoop {
+                    start: MusicalTime::from_ticks(0),
+                    end: MusicalTime::from_ticks(4 * PPQ),
+                    enabled: true,
+                });
+            }
+            studio.sync_live_midi();
+            studio.start_monitor_driver();
+            assert!(
+                studio.driver.is_some(),
+                "private ALSA monitor stream did not start: {:?}",
+                studio.error
+            );
+            let mut port_a = monitor_router(&studio, "Port A");
+            let mut port_b = monitor_router(&studio, "Port B");
+            let mut time = live_clock_ns();
+            for (port, bend, pressure, timbre) in
+                [(&mut port_a, 13_000, 80, 110), (&mut port_b, 7_000, 20, 30)]
+            {
+                for event in [
+                    MidiInputEvent::PitchBend {
+                        channel: 1,
+                        value: bend,
+                    },
+                    MidiInputEvent::ChannelPressure {
+                        channel: 1,
+                        value: pressure,
+                    },
+                    MidiInputEvent::ControlChange {
+                        channel: 1,
+                        controller: 74,
+                        value: timbre,
+                    },
+                ] {
+                    time = time.saturating_add(100_000);
+                    let routed = port.route(event, time);
+                    assert!(routed.delivered, "monitor delivery failed: {routed:?}");
+                    studio.apply_routed_midi(routed);
+                }
+            }
+            assert_eq!(studio.midi_expression_snapshots_for(1).len(), 2);
+            let node = Studio::track_midi_node(1).unwrap();
+            for (port, state) in [("Port A", (13_000, 80, 110)), ("Port B", (7_000, 20, 30))] {
+                assert_eq!(
+                    studio
+                        .midi_live
+                        .member_expression
+                        .lock()
+                        .unwrap()
+                        .get(&(node, Arc::from(port), 1))
+                        .map(|state| (state.pitch, state.pressure, state.timbre)),
+                    Some(state),
+                    "live expression store before record"
+                );
+            }
+
+            if session {
+                studio.start_session_midi_take(SessionRecordTarget {
+                    track: 1,
+                    scene: 1,
+                    overdub: None,
+                    bars: None,
+                });
+            } else {
+                studio.start_midi_take();
+            }
+            assert!(
+                studio.playing && studio.midi_take.is_some(),
+                "stopped record start did not run (session={session}, count_in={count_in}, punch={punch}): {:?}",
+                studio.error
+            );
+            let take = studio.midi_take.as_ref().unwrap();
+            for (port, state) in [("Port A", (13_000, 80, 110)), ("Port B", (7_000, 20, 30))] {
+                assert_eq!(
+                    take.port_states.get(&(1, Arc::from(port))).copied(),
+                    Some(state),
+                    "take seed lost pre-record state (session={session}, count_in={count_in}, punch={punch})"
+                );
+                assert_eq!(
+                    studio
+                        .midi_live
+                        .member_expression
+                        .lock()
+                        .unwrap()
+                        .get(&(node, Arc::from(port), 1))
+                        .map(|state| (state.pitch, state.pressure, state.timbre)),
+                    Some(state),
+                    "live state lost across record playback start (session={session}, count_in={count_in}, punch={punch})"
+                );
+            }
+            if !session && !count_in && !punch {
+                let mut routed = port_a.route(
+                    MidiInputEvent::NoteOn {
+                        channel: 1,
+                        note: 60,
+                        velocity: 90,
+                    },
+                    time + 100_000,
+                );
+                assert!(routed.delivered);
+                // No routing notice is needed here because the take is the
+                // active recipient and all live member input lands in it.
+                studio.apply_routed_midi(routed);
+                routed = port_a.route(
+                    MidiInputEvent::NoteOff {
+                        channel: 1,
+                        note: 60,
+                    },
+                    time + 200_000,
+                );
+                studio.apply_routed_midi(routed);
+                let (_, clip, _) = studio.midi_take.take().unwrap().finish(48_000);
+                let recorded = clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+                let expression = recorded.expression.as_ref().unwrap();
+                assert_eq!(
+                    (
+                        expression.pitch[0].value,
+                        expression.pressure[0].value,
+                        expression.timbre[0].value
+                    ),
+                    (13_000, 80, 110),
+                    "Arrangement take must record the pre-record snapshots"
+                );
+            }
+            studio.stop_playback();
+            studio.drop_all_drivers();
+        }
     }
 }

@@ -606,7 +606,7 @@ mod send_return_tests {
             studio.project.tracks.push(Track::new(id, format!("Return {id}"), TrackKind::Return));
         }
         let last = studio.project.track_mut(SOURCES).unwrap().session_slots.get_mut(&1).unwrap();
-        last.kind = ClipKind::Midi(MidiClip::new(vec![MidiNote {
+        last.kind = ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
             step: Default::default(),
             pitch: 67,
             start: MusicalTime::ZERO,
@@ -788,7 +788,7 @@ mod send_return_tests {
             id: 10,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
@@ -1137,7 +1137,7 @@ mod send_return_tests {
             id: 10,
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            kind: ClipKind::Midi(MidiClip::new(vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch: 64,
                 start: MusicalTime::ZERO,

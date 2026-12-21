@@ -258,7 +258,7 @@ impl Studio {
                                     start: MusicalTime::from_ticks(
                                         offset.saturating_add(note.start.ticks()),
                                     ),
-                                    ..*note
+                                    ..note.clone()
                                 },
                             );
                         }
@@ -429,7 +429,7 @@ impl Studio {
                     } else {
                         self.piano_selection.contains(&id)
                     };
-                    used.then_some(*note)
+                    used.then(|| note.clone())
                 })
             })
             .collect();
@@ -484,7 +484,7 @@ impl Studio {
                             ghosts.push(MidiNote {
                                 start: MusicalTime::from_ticks(start),
                                 duration: MusicalTime::from_ticks(end - start),
-                                ..*note
+                                ..note.clone()
                             });
                         }
                     }
@@ -646,7 +646,7 @@ impl Studio {
                 self.scale_lock.then_some(scale),
             )
         } else {
-            vec![MidiNote {
+            vec![MidiNote { expression: None,
                 step: Default::default(),
                 pitch,
                 start,

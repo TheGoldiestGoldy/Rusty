@@ -284,7 +284,7 @@ fn apply_step_op(notes: &mut Vec<MidiNote>, pitch: u8, start: i64, len: i64, cli
     }
     let cell = step_cell(notes, pitch, start, len, clip_ticks);
     let add = |notes: &mut Vec<MidiNote>, velocity: u8| {
-        notes.push(MidiNote {
+        notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
@@ -350,7 +350,7 @@ fn apply_half_fill(notes: &mut Vec<MidiNote>, pitch: u8, step_ticks: i64, clip_t
     if !clear {
         let steps = (clip_ticks - 1) / step_ticks + 1;
         for step in (0..steps).filter(|step| (step % 2 == 1) == odd) {
-            notes.push(MidiNote {
+            notes.push(MidiNote { expression: None,
                 pitch,
                 start: MusicalTime::from_ticks(step * step_ticks),
                 duration: MusicalTime::from_ticks(step_ticks),
@@ -626,14 +626,20 @@ impl Studio {
         if !(2..=4).contains(&count) || span < count {
             return false;
         }
-        let note = midi.notes[index];
+        let note = midi.notes[index].clone();
         midi.notes.splice(index..=index, (0..count).map(|part| {
             let from = span * part / count;
             let to = span * (part + 1) / count;
+            let duration = note.duration.ticks().clamp(1, to - from);
+            let expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(from, from.saturating_add(duration)));
             MidiNote {
                 start: MusicalTime::from_ticks(tick + from),
-                duration: MusicalTime::from_ticks(note.duration.ticks().clamp(1, to - from)),
-                ..note
+                duration: MusicalTime::from_ticks(duration),
+                expression,
+                ..note.clone()
             }
         }));
         self.piano_selected = None;
@@ -1609,10 +1615,10 @@ mod step_sequencer_tests {
     fn half_fill_lights_every_other_step_and_a_second_press_clears() {
         let step = PPQ / 4;
         let clip = 16 * step;
-        let mut notes = vec![MidiNote {
+        let mut notes = vec![MidiNote { expression: None,
             pitch: 36, start: MusicalTime::from_ticks(3 * step), duration: MusicalTime::from_ticks(step),
             velocity: 90, muted: false, step: Default::default(),
-        }, MidiNote {
+        }, MidiNote { expression: None,
             pitch: 38, start: MusicalTime::from_ticks(0), duration: MusicalTime::from_ticks(step),
             velocity: 90, muted: false, step: Default::default(),
         }];
@@ -1719,11 +1725,11 @@ mod step_sequencer_tests {
     #[test]
     fn off_grid_notes_show_dim_are_never_moved_and_click_deletes_them() {
         let (mut studio, ctx, track_id, clip_id) = drum_studio();
-        let off = MidiNote { step: Default::default(), pitch: 42, start: MusicalTime::from_ticks(PPQ / 4 * 6 + 17),
+        let off = MidiNote { expression: None, step: Default::default(), pitch: 42, start: MusicalTime::from_ticks(PPQ / 4 * 6 + 17),
             duration: MusicalTime::from_ticks(30), velocity: 88, muted: false };
         if let Some(clip) = studio.project.track_mut(track_id).unwrap().clips.iter_mut().find(|c| c.id == clip_id)
             && let ClipKind::Midi(midi) = &mut clip.kind {
-            midi.notes.push(off);
+            midi.notes.push(off.clone());
         }
         let none = egui::Modifiers::NONE;
         frame(&ctx, &mut studio, vec![], none);
@@ -1979,7 +1985,7 @@ mod step_sequencer_tests {
         frame(&ctx, &mut studio, vec![button(outside, false, none)], none);
         observe(&mut studio);
         let expected = before.iter().filter(|note| note.pitch != bank_d ||
-            !(step..=6 * step).contains(&note.start.ticks())).copied().collect::<Vec<_>>();
+            !(step..=6 * step).contains(&note.start.ticks())).cloned().collect::<Vec<_>>();
         assert_eq!(notes(&studio, clip), expected);
         studio.history.undo(&mut studio.project, EditorSelection::default());
         assert_eq!(notes(&studio, clip), before);

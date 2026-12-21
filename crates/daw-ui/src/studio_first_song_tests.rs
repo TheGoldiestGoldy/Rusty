@@ -560,7 +560,7 @@ mod first_song_tests {
         let ClipKind::Midi(midi) = &mut studio.project.tracks[0].clips[0].kind else {
             panic!("midi clip");
         };
-        midi.notes.push(MidiNote {
+        midi.notes.push(MidiNote { expression: None,
             step: Default::default(),
             pitch: 60,
             start: MusicalTime::ZERO,

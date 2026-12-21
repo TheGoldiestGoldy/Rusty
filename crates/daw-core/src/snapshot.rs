@@ -222,9 +222,10 @@ impl ProjectSnapshot {
     /// Serialize with the current schema version. Safe to call on a
     /// background thread: the snapshot never changes.
     pub fn to_json(&self, pretty: bool) -> Result<Vec<u8>, String> {
-        self.tracks
-            .iter()
-            .try_for_each(|track| track.validate_warp_maps())?;
+        self.tracks.iter().try_for_each(|track| {
+            track.validate_warp_maps()?;
+            track.validate_note_expression()
+        })?;
         crate::device_rack::validate_project_racks(
             self.tracks.iter().map(Arc::as_ref),
             &self.meta.master,
@@ -687,6 +688,17 @@ pub fn track_bytes(track: &Track) -> usize {
                 ClipKind::Midi(midi) => {
                     midi.notes.len() * size_of::<crate::MidiNote>()
                         + midi
+                            .notes
+                            .iter()
+                            .filter_map(|note| note.expression.as_ref())
+                            .map(|expression| {
+                                (expression.pitch.len()
+                                    + expression.pressure.len()
+                                    + expression.timbre.len())
+                                    * size_of::<crate::model::NoteExpressionPoint>()
+                            })
+                            .sum::<usize>()
+                        + midi
                             .controllers
                             .iter()
                             .map(|lane| 64 + lane.points.len() * 24)
@@ -699,6 +711,11 @@ pub fn track_bytes(track: &Track) -> usize {
         + track.name.len()
         + track.clips.iter().map(clip_bytes).sum::<usize>()
         + track.session_slots.values().map(clip_bytes).sum::<usize>()
+        + track
+            .take_lanes
+            .iter()
+            .map(|lane| clip_bytes(&lane.take))
+            .sum::<usize>()
         + track
             .automation
             .iter()
@@ -775,5 +792,59 @@ mod tests {
         );
         let reopened = crate::load_project_bytes(&snapshot.to_json(false).unwrap()).unwrap();
         assert_eq!(reopened.project, live);
+    }
+
+    #[test]
+    fn snapshot_bytes_count_note_expression_points() {
+        let mut live = project();
+        let clip = crate::Clip {
+            id: 7,
+            start: crate::MusicalTime::ZERO,
+            duration: crate::MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(crate::MidiClip::new(vec![crate::MidiNote {
+                expression: Some(crate::model::NoteExpression {
+                    channel: Some(2),
+                    pitch: vec![crate::model::NoteExpressionPoint {
+                        tick: 0,
+                        value: 8192,
+                    }],
+                    pressure: vec![
+                        crate::model::NoteExpressionPoint { tick: 0, value: 10 },
+                        crate::model::NoteExpressionPoint {
+                            tick: 480,
+                            value: 90,
+                        },
+                    ],
+                    timbre: vec![crate::model::NoteExpressionPoint { tick: 0, value: 64 }],
+                }),
+                step: Default::default(),
+                pitch: 60,
+                start: crate::MusicalTime::ZERO,
+                duration: crate::MusicalTime::from_ticks(960),
+                velocity: 100,
+                muted: false,
+            }])),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let without_expression = {
+            let mut plain = clip.clone();
+            if let ClipKind::Midi(midi) = &mut plain.kind {
+                midi.notes[0].expression = None;
+            }
+            live.tracks[0].clips = vec![plain];
+            track_bytes(&live.tracks[0])
+        };
+        live.tracks[0].clips = vec![clip];
+        let with_expression = track_bytes(&live.tracks[0]);
+        assert!(
+            with_expression
+                >= without_expression
+                    + 4 * std::mem::size_of::<crate::model::NoteExpressionPoint>()
+        );
     }
 }

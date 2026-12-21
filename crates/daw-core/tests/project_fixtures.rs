@@ -124,6 +124,21 @@ fn full_project() -> Project {
         ..BuiltinInstrument::new(daw_core::DRUM_RACK_BANK, "Boom")
     });
     let mut notes = MidiClip::new(vec![MidiNote {
+        expression: Some(daw_core::model::NoteExpression {
+            channel: Some(2),
+            pitch: vec![daw_core::model::NoteExpressionPoint {
+                tick: 0,
+                value: 8192,
+            }],
+            pressure: vec![daw_core::model::NoteExpressionPoint {
+                tick: 10,
+                value: 75,
+            }],
+            timbre: vec![daw_core::model::NoteExpressionPoint {
+                tick: 20,
+                value: 64,
+            }],
+        }),
         step: daw_core::StepPerformance {
             probability: 70,
             offset_ticks: -25,
@@ -136,15 +151,17 @@ fn full_project() -> Project {
         muted: false,
     }]);
     let mut bend = ControllerLane::new(ControllerTarget::PitchBend);
+    bend.start_at_first = true;
     bend.points.push(ControllerPoint {
         time: ticks(0),
         value: 0.5,
         step: true,
     });
     notes.controllers.push(bend);
-    notes
-        .controllers
-        .push(ControllerLane::new(ControllerTarget::Cc(1)));
+    let mut channel_lane = ControllerLane::new(ControllerTarget::Cc(1));
+    channel_lane.midi_channel = Some(2);
+    channel_lane.start_at_first = true;
+    notes.controllers.push(channel_lane);
     drums.clips.push(Clip {
         id: 20,
         start: ticks(0),
@@ -765,6 +782,232 @@ fn every_fixture_opens_saves_and_reopens_identically() {
         assert!(!loaded.project.tracks.is_empty(), "{}", path.display());
     }
     assert!(seen >= 5, "expected the historical fixtures, found {seen}");
+}
+
+#[test]
+fn note_expression_migrates_empty_and_survives_round_trip() {
+    fn expressions(project: &Project) -> Vec<Option<daw_core::model::NoteExpression>> {
+        project
+            .tracks
+            .iter()
+            .flat_map(|track| track.all_clips())
+            .filter_map(|clip| match &clip.kind {
+                ClipKind::Midi(midi) => Some(&midi.notes),
+                ClipKind::Audio(_) => None,
+            })
+            .flat_map(|notes| notes.iter().map(|note| note.expression.clone()))
+            .collect()
+    }
+    let old =
+        load_project_bytes(&std::fs::read(fixtures().join("v19-current.slate.json")).unwrap())
+            .unwrap();
+    assert_eq!(old.file_version, 19);
+    assert_eq!(old.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(old.read_only.is_none());
+    let old_notes = expressions(&old.project);
+    assert!(!old_notes.is_empty());
+    assert!(old_notes.iter().all(Option::is_none));
+    let current =
+        load_project_bytes(&std::fs::read(fixtures().join("v20-current.slate.json")).unwrap())
+            .unwrap();
+    assert_eq!(current.file_version, CURRENT_SCHEMA_VERSION);
+    assert!(current.read_only.is_none());
+    let before = expressions(&current.project);
+    assert!(
+        before
+            .iter()
+            .any(|value| value.as_ref().is_some_and(|e| e.channel == Some(2)
+                && e.pitch.len() == 1
+                && e.pressure.len() == 1
+                && e.timbre.len() == 1))
+    );
+    let reopened = load_project_bytes(&project_to_json(&current.project, false).unwrap()).unwrap();
+    assert_eq!(expressions(&reopened.project), before);
+}
+
+fn first_expression_note(project: &mut Project) -> &mut MidiNote {
+    project
+        .tracks
+        .iter_mut()
+        .flat_map(|track| track.all_clips_mut())
+        .find_map(|clip| match &mut clip.kind {
+            ClipKind::Midi(midi) => midi.notes.iter_mut().find(|note| note.expression.is_some()),
+            ClipKind::Audio(_) => None,
+        })
+        .expect("fixture has a note with expression")
+}
+
+fn midi_take_lane_clip(id: u64, expression: daw_core::model::NoteExpression) -> Clip {
+    Clip {
+        id,
+        start: ticks(0),
+        duration: ticks(240),
+        kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            expression: Some(expression),
+            step: Default::default(),
+            pitch: 60,
+            start: ticks(0),
+            duration: ticks(240),
+            velocity: 100,
+            muted: false,
+        }])),
+        scale_override: None,
+        groove: None,
+        color: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+    }
+}
+
+#[test]
+fn malformed_note_expression_is_rejected_on_load_and_save() {
+    use daw_core::model::{MAX_NOTE_EXPRESSION_POINTS, NoteExpressionPoint as Point};
+    for case in 0..9 {
+        let mut project = full_project();
+        if case == 8 {
+            let note = first_expression_note(&mut project);
+            note.duration = ticks(MAX_NOTE_EXPRESSION_POINTS as i64 + 1);
+            note.expression = Some(daw_core::model::NoteExpression {
+                channel: Some(2),
+                pitch: (0..=MAX_NOTE_EXPRESSION_POINTS as i64)
+                    .map(|tick| Point { tick, value: 0 })
+                    .collect(),
+                ..Default::default()
+            });
+        } else {
+            let note = first_expression_note(&mut project);
+            let expression = note.expression.as_mut().unwrap();
+            match case {
+                0 => expression.channel = Some(16),
+                1 => expression.pitch[0].value = 16_384,
+                2 => expression.pressure[0].value = 128,
+                3 => expression.timbre[0].value = 128,
+                4 => expression.pressure[0].tick = -1,
+                5 => expression.pressure.push(expression.pressure[0].clone()),
+                6 => {
+                    expression.pitch =
+                        vec![Point { tick: 10, value: 1 }, Point { tick: 5, value: 0 }]
+                }
+                _ => expression.timbre[0].tick = 241,
+            }
+        }
+        let raw = serde_json::to_vec(&project).unwrap();
+        assert!(load_project_bytes(&raw).is_err(), "case {case}");
+        assert!(project_to_json(&project, false).is_err(), "case {case}");
+    }
+}
+
+#[test]
+fn malformed_controller_lane_channels_are_rejected_in_every_clip_scope() {
+    let base = full_project();
+    let track_id = 2;
+    for location in ["arrangement", "session", "take"] {
+        let mut project = base.clone();
+        let drums = project.track_mut(track_id).unwrap();
+        let target_clip = match location {
+            "arrangement" => drums.clips.first_mut().unwrap(),
+            "session" => drums.session_slots.get_mut(&1).unwrap(),
+            _ => {
+                let take = drums.clips[0].clone();
+                drums.take_lanes.push(daw_core::TakeLane {
+                    id: 99_003,
+                    take,
+                    partial: false,
+                });
+                &mut drums.take_lanes.last_mut().unwrap().take
+            }
+        };
+        let ClipKind::Midi(midi) = &mut target_clip.kind else {
+            panic!("fixture target is MIDI");
+        };
+        midi.controllers[0].midi_channel = Some(16);
+        midi.controllers[0].start_at_first = true;
+        let raw = serde_json::to_vec(&project).unwrap();
+        assert!(
+            load_project_bytes(&raw).is_err(),
+            "{location} invalid lane channel loaded"
+        );
+        assert!(
+            project_to_json(&project, false).is_err(),
+            "{location} invalid lane channel saved"
+        );
+        assert!(
+            ProjectSnapshot::new(&project).to_json(false).is_err(),
+            "{location} snapshot accepted invalid lane channel"
+        );
+    }
+}
+
+#[test]
+fn malformed_take_lane_note_expression_is_rejected_on_load_and_save() {
+    let mut project = full_project();
+    project.tracks[0].take_lanes.push(daw_core::TakeLane {
+        id: 99_001,
+        take: midi_take_lane_clip(
+            99_002,
+            daw_core::model::NoteExpression {
+                channel: Some(2),
+                pressure: vec![daw_core::model::NoteExpressionPoint {
+                    tick: 241,
+                    value: 10,
+                }],
+                ..Default::default()
+            },
+        ),
+        partial: false,
+    });
+    let raw = serde_json::to_vec(&project).unwrap();
+    assert!(load_project_bytes(&raw).is_err());
+    assert!(project_to_json(&project, false).is_err());
+}
+
+#[test]
+fn note_expression_endpoint_and_max_points_are_accepted() {
+    use daw_core::model::{MAX_NOTE_EXPRESSION_POINTS, NoteExpressionPoint as Point};
+    let mut project = full_project();
+    let note = first_expression_note(&mut project);
+    note.duration = ticks(MAX_NOTE_EXPRESSION_POINTS as i64);
+    let end = note.duration.ticks();
+    note.expression = Some(daw_core::model::NoteExpression {
+        channel: Some(2),
+        pitch: vec![
+            Point { tick: 0, value: 0 },
+            Point {
+                tick: end,
+                value: 16_383,
+            },
+        ],
+        pressure: (0..MAX_NOTE_EXPRESSION_POINTS as i64)
+            .map(|tick| Point { tick, value: 127 })
+            .collect(),
+        timbre: vec![Point {
+            tick: end,
+            value: 127,
+        }],
+    });
+    let saved = project_to_json(&project, false).unwrap();
+    let reopened = load_project_bytes(&saved).unwrap();
+    assert_eq!(reopened.file_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(reopened.project, project);
+}
+
+#[test]
+fn malformed_session_slot_note_expression_is_rejected_on_load_and_save() {
+    let mut project = full_project();
+    let slot = project
+        .tracks
+        .iter_mut()
+        .filter_map(|track| track.session_slots.get_mut(&1))
+        .find(|clip| matches!(clip.kind, ClipKind::Midi(_)))
+        .expect("fixture has a session MIDI clip");
+    let ClipKind::Midi(midi) = &mut slot.kind else {
+        unreachable!()
+    };
+    midi.notes[0].expression.as_mut().unwrap().channel = Some(16);
+    let raw = serde_json::to_vec(&project).unwrap();
+    assert!(load_project_bytes(&raw).is_err());
+    assert!(project_to_json(&project, false).is_err());
 }
 
 #[test]

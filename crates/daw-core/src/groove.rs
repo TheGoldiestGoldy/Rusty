@@ -422,7 +422,7 @@ pub struct GroovedNote {
 /// `pitch` carries drum-pad swing: a pitch with its own plan uses it
 /// instead of `plan`.
 ///
-/// Same-pitch notes never overlap afterwards: a note that would still sound
+/// Same-pitch notes on the same MIDI channel never overlap after groove: a note that would still sound
 /// when the next one of its pitch starts is shortened, so no NoteOff of an
 /// earlier note can cut a later one and nothing double-triggers.
 /// A playback caller supplies the stable clip ID as `clip_seed`. Editor
@@ -471,19 +471,37 @@ pub fn groove_clip_notes(
         })
         .collect();
     let grooved = plan.is_some() || pitch.is_some();
-    let mut shifted = [false; 128];
-    for note in &out {
-        shifted[usize::from(note.pitch)] |= notes[note.index].step.offset_ticks != 0;
+    if !grooved && !notes.iter().any(|note| note.step.offset_ticks != 0) {
+        // Common un-grooved, unshifted clips need only the filtered mapping
+        // above; avoid initializing/scanning the 128x16 ownership table.
+        return out;
     }
-    if grooved || shifted.contains(&true) {
-        let moved = |pitch: u8| grooved || shifted[usize::from(pitch)];
-        out.sort_by_key(|n| (n.pitch, n.start, n.index));
-        // Two moved notes of one pitch on one tick would retrigger: keep the first.
+    // Different MIDI member channels can hold the same pitch independently.
+    let key = |n: &GroovedNote| {
+        let channel = notes[n.index]
+            .expression
+            .as_ref()
+            .and_then(|e| e.channel)
+            .filter(|channel| *channel < 16)
+            .unwrap_or(0);
+        (n.pitch, channel)
+    };
+    let mut shifted = [[false; 16]; 128];
+    for note in &out {
+        let (pitch, channel) = key(note);
+        shifted[usize::from(pitch)][usize::from(channel)] |=
+            notes[note.index].step.offset_ticks != 0;
+    }
+    if grooved || shifted.iter().flatten().any(|value| *value) {
+        let moved = |(pitch, channel): (u8, u8)| {
+            grooved || shifted[usize::from(pitch)][usize::from(channel)]
+        };
+        out.sort_by_key(|n| (key(n), n.start, n.index));
         out.dedup_by(|later, kept| {
-            moved(later.pitch) && later.pitch == kept.pitch && later.start == kept.start
+            key(later) == key(kept) && moved(key(later)) && later.start == kept.start
         });
         for i in 1..out.len() {
-            if out[i - 1].pitch == out[i].pitch && moved(out[i].pitch) {
+            if key(&out[i - 1]) == key(&out[i]) && moved(key(&out[i])) {
                 out[i - 1].end = out[i - 1].end.min(out[i].start);
             }
         }
@@ -512,7 +530,7 @@ pub fn commit_groove(
             if !(0..clip_ticks).contains(&rel)
                 || pitch.is_some_and(|p| p.plan_for(n.pitch).is_some())
             {
-                return *n;
+                return n.clone();
             }
             let (abs, velocity) =
                 plan.apply(origin.saturating_add(rel), rel, n.pitch, n.velocity, tempo);
@@ -525,7 +543,7 @@ pub fn commit_groove(
                 start: MusicalTime::from_ticks(start),
                 velocity,
                 step,
-                ..*n
+                ..n.clone()
             }
         })
         .collect()
@@ -538,6 +556,7 @@ mod tests {
 
     fn note(pitch: u8, start: i64, length: i64) -> MidiNote {
         MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::from_ticks(start),
@@ -732,6 +751,22 @@ mod tests {
             assert_eq!(committed[p.index].start.ticks(), p.start);
             assert_eq!(committed[p.index].duration, notes[p.index].duration);
         }
+    }
+
+    #[test]
+    fn groove_keeps_equal_pitches_on_distinct_channels() {
+        let mut a = note(60, 0, PPQ);
+        a.expression = Some(crate::model::NoteExpression {
+            channel: Some(1),
+            ..Default::default()
+        });
+        let mut b = a.clone();
+        b.expression.as_mut().unwrap().channel = Some(2);
+        let plan = GroovePlan::swing(60.0, GrooveGrid::Sixteenth).unwrap();
+        let played = groove_clip_notes(&[a, b], 4 * PPQ, 0, Some(&plan), None, &map(), None);
+        assert_eq!(played.len(), 2);
+        assert_eq!(played[0].end, PPQ);
+        assert_eq!(played[1].end, PPQ);
     }
 
     #[test]

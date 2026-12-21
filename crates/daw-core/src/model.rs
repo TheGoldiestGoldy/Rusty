@@ -1823,6 +1823,58 @@ impl Track {
         Ok(())
     }
 
+    /// Reject malformed saved note curves before playback or publication.
+    /// Arrangement, Session and take-lane clips are all checked.
+    pub fn validate_note_expression(&self) -> Result<(), &'static str> {
+        for clip in self
+            .all_clips()
+            .chain(self.take_lanes.iter().map(|lane| &lane.take))
+        {
+            if let ClipKind::Midi(midi) = &clip.kind {
+                if midi.midi_channel.is_some_and(|channel| channel >= 16) {
+                    return Err("MIDI clip channel exceeds MIDI range");
+                }
+                for lane in &midi.controllers {
+                    if lane.midi_channel.is_some_and(|channel| channel >= 16) {
+                        return Err("MIDI controller lane channel exceeds MIDI range");
+                    }
+                }
+                for note in &midi.notes {
+                    let Some(expression) = &note.expression else {
+                        continue;
+                    };
+                    if expression
+                        .channel
+                        .is_some_and(|channel| !(1..16).contains(&channel))
+                    {
+                        return Err("note expression channel must be a member channel 1-15");
+                    }
+                    let duration = note.duration.ticks();
+                    for (points, limit) in [
+                        (&expression.pitch, 16_383),
+                        (&expression.pressure, 127),
+                        (&expression.timbre, 127),
+                    ] {
+                        if points.len() > MAX_NOTE_EXPRESSION_POINTS {
+                            return Err("note expression curve exceeds point limit");
+                        }
+                        if points
+                            .iter()
+                            .any(|point| point.tick < 0 || point.value > limit)
+                            || points.windows(2).any(|pair| pair[0].tick >= pair[1].tick)
+                        {
+                            return Err("invalid note expression curve");
+                        }
+                        if points.iter().any(|point| point.tick > duration) {
+                            return Err("note expression point outside note duration");
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn all_clips(&self) -> impl Iterator<Item = &Clip> {
         self.clips.iter().chain(self.session_slots.values())
     }
@@ -2806,6 +2858,11 @@ pub struct MidiClip {
     /// CC, pitch-bend and aftertouch lanes. Old projects have none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controllers: Vec<crate::controllers::ControllerLane>,
+    /// Original MIDI channel of an imported clip; authored clips omit it and
+    /// use the enclosing track/channel-zero routing. Expressed notes retain
+    /// their own recorded member channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub midi_channel: Option<u8>,
     /// Editor view this clip reopens in on a DRUM RACK track: `Some(true)`
     /// step sequencer, `Some(false)` piano roll, `None` the default (steps).
     /// A UI preference only; playback ignores it.
@@ -2818,6 +2875,7 @@ impl MidiClip {
         Self {
             notes,
             controllers: Vec::new(),
+            midi_channel: None,
             step_view: None,
         }
     }
@@ -2843,6 +2901,38 @@ impl MidiClip {
             None => {
                 self.controllers
                     .push(crate::controllers::ControllerLane::new(target));
+                self.controllers.len() - 1
+            }
+        };
+        &mut self.controllers[index]
+    }
+
+    /// Exact channel-owned controller lane (recorded member gestures).
+    pub fn controller_for_channel(
+        &self,
+        target: crate::controllers::ControllerTarget,
+        midi_channel: Option<u8>,
+    ) -> Option<&crate::controllers::ControllerLane> {
+        self.controllers
+            .iter()
+            .find(|lane| lane.target == target && lane.midi_channel == midi_channel)
+    }
+
+    pub fn controller_mut_for_channel(
+        &mut self,
+        target: crate::controllers::ControllerTarget,
+        midi_channel: Option<u8>,
+    ) -> &mut crate::controllers::ControllerLane {
+        let index = match self
+            .controllers
+            .iter()
+            .position(|lane| lane.target == target && lane.midi_channel == midi_channel)
+        {
+            Some(index) => index,
+            None => {
+                let mut lane = crate::controllers::ControllerLane::new(target);
+                lane.midi_channel = midi_channel;
+                self.controllers.push(lane);
                 self.controllers.len() - 1
             }
         };
@@ -2893,8 +2983,269 @@ impl StepPerformance {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Maximum authored points in one note-expression curve. Prevents a saved
+/// project or History snapshot from carrying an unbounded expression vector.
+pub const MAX_NOTE_EXPRESSION_POINTS: usize = 16_384;
+
+/// A point in a note's expression curve, measured in ticks from note-on.
+/// A point may sit at the note's end tick as a ramp endpoint; events at the
+/// exclusive note end are not emitted by [`NoteExpression::events`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteExpressionPoint {
+    pub tick: i64,
+    pub value: u16,
+}
+
+/// The MIDI member channel and expression recorded for an individual note.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteExpression {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pitch: Vec<NoteExpressionPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pressure: Vec<NoteExpressionPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timbre: Vec<NoteExpressionPoint>,
+}
+
+/// Append or update one expression point while keeping strictly increasing
+/// non-negative ticks and the schema point bound. Equal values at different
+/// ticks are retained because they anchor holds and discrete resets on
+/// linearly interpolated curves. Once a curve reaches the bound, the final
+/// point is advanced so later gestures still update the endpoint without
+/// producing an unsaveable project.
+pub fn push_note_expression_point(
+    points: &mut Vec<NoteExpressionPoint>,
+    tick: i64,
+    value: u16,
+) -> bool {
+    if tick < 0 {
+        return false;
+    }
+    if let Some(last) = points.last_mut() {
+        if tick < last.tick {
+            return false;
+        }
+        if tick == last.tick {
+            last.value = value;
+            return true;
+        }
+    }
+    if points.len() < MAX_NOTE_EXPRESSION_POINTS {
+        points.push(NoteExpressionPoint { tick, value });
+    } else if let Some(last) = points.last_mut() {
+        last.tick = tick;
+        last.value = value;
+    }
+    true
+}
+
+/// A sample of a note-owned expression curve.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteExpressionKind {
+    Pitch(u16),
+    Pressure(u8),
+    Timbre(u8),
+}
+
+impl NoteExpression {
+    /// Densify linear curves on the control thread, preserving breakpoints.
+    /// The end of the note is exclusive, matching MIDI note-off.
+    pub fn events(&self, length: i64) -> Vec<(i64, NoteExpressionKind)> {
+        fn append(
+            out: &mut Vec<(i64, NoteExpressionKind)>,
+            points: &[NoteExpressionPoint],
+            length: i64,
+            make: impl Fn(u16) -> NoteExpressionKind,
+        ) {
+            // Bound generated samples for very long notes while retaining
+            // every authored breakpoint.
+            let step = ((i128::from(length.max(0)) + 131_071) / 131_072)
+                .max(i128::from(crate::controllers::CONTROLLER_RESOLUTION_TICKS))
+                .min(i128::from(i64::MAX)) as i64;
+            let mut last = None;
+            for (index, point) in points.iter().enumerate() {
+                if point.tick < 0 {
+                    continue;
+                }
+                if point.tick >= length {
+                    break;
+                }
+                let mut emit = |tick, value| {
+                    if last != Some(value) {
+                        out.push((tick, make(value)));
+                        last = Some(value);
+                    }
+                };
+                emit(point.tick, point.value);
+                let Some(next) = points.get(index + 1) else {
+                    continue;
+                };
+                if next.tick <= point.tick || next.value == point.value {
+                    continue;
+                }
+                let span = i128::from(next.tick) - i128::from(point.tick);
+                let mut tick = point.tick.saturating_add(step);
+                while tick < next.tick && tick < length {
+                    let offset = i128::from(tick) - i128::from(point.tick);
+                    let delta = i128::from(next.value) - i128::from(point.value);
+                    let value = (i128::from(point.value) + delta * offset / span)
+                        .clamp(0, i128::from(u16::MAX)) as u16;
+                    emit(tick, value);
+                    let Some(next_tick) = tick.checked_add(step) else {
+                        break;
+                    };
+                    tick = next_tick;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        // A member-channel note expression owns its full note state: an
+        // omitted curve or a curve that starts after note-on means neutral,
+        // not stale pitch/timbre/pressure from the previous note on that
+        // channel. Master channel 0 keeps legacy channel-wide controller
+        // behaviour.
+        if length > 0 && matches!(self.channel, Some(channel) if (1..16).contains(&channel)) {
+            let starts_at_onset = |points: &[NoteExpressionPoint]| {
+                points
+                    .iter()
+                    .find(|point| point.tick >= 0)
+                    .is_some_and(|point| point.tick == 0)
+            };
+            if !starts_at_onset(&self.pitch) {
+                out.push((0, NoteExpressionKind::Pitch(8192)));
+            }
+            if !starts_at_onset(&self.timbre) {
+                out.push((0, NoteExpressionKind::Timbre(64)));
+            }
+            if !starts_at_onset(&self.pressure) {
+                out.push((0, NoteExpressionKind::Pressure(0)));
+            }
+        }
+        append(&mut out, &self.pitch, length, |value| {
+            NoteExpressionKind::Pitch(value.min(16_383))
+        });
+        append(&mut out, &self.timbre, length, |value| {
+            NoteExpressionKind::Timbre(value.min(127) as u8)
+        });
+        append(&mut out, &self.pressure, length, |value| {
+            NoteExpressionKind::Pressure(value.min(127) as u8)
+        });
+        out.sort_by_key(|event| event.0);
+        out
+    }
+
+    /// Return the portion from start (inclusive) to end (exclusive), with
+    /// point times rebased to the new note-on. A cut through a ramp carries
+    /// its interpolated value to each boundary. Curves must be ordered.
+    pub fn cropped(&self, start: i64, end: i64) -> Self {
+        fn crop(points: &[NoteExpressionPoint], start: i64, end: i64) -> Vec<NoteExpressionPoint> {
+            if end <= start {
+                return Vec::new();
+            }
+            let mut out = Vec::new();
+            if let Some(left) = points.iter().rfind(|point| point.tick < start) {
+                let value = match points.iter().find(|point| point.tick >= start) {
+                    Some(right) if right.tick > left.tick && right.tick > start => {
+                        let span = i128::from(right.tick) - i128::from(left.tick);
+                        let offset = i128::from(start) - i128::from(left.tick);
+                        let delta = i128::from(right.value) - i128::from(left.value);
+                        (i128::from(left.value) + delta * offset / span)
+                            .clamp(0, i128::from(u16::MAX)) as u16
+                    }
+                    Some(right) if right.tick == start => right.value,
+                    _ => left.value,
+                };
+                out.push(NoteExpressionPoint { tick: 0, value });
+            }
+            for point in points
+                .iter()
+                .filter(|point| point.tick >= start && point.tick < end)
+            {
+                let tick = point.tick.saturating_sub(start);
+                if tick == 0 && !out.is_empty() {
+                    out[0].value = point.value;
+                } else {
+                    out.push(NoteExpressionPoint {
+                        tick,
+                        value: point.value,
+                    });
+                }
+            }
+            // Keep a terminal point so a ramp cut before its next recorded
+            // point retains the same slope up to the boundary.
+            if let (Some(left), Some(right)) = (
+                points.iter().rfind(|point| point.tick < end),
+                points.iter().find(|point| point.tick >= end),
+            ) {
+                let span = i128::from(right.tick) - i128::from(left.tick);
+                if span > 0 {
+                    let offset = i128::from(end) - i128::from(left.tick);
+                    let delta = i128::from(right.value) - i128::from(left.value);
+                    let value = (i128::from(left.value) + delta * offset / span)
+                        .clamp(0, i128::from(u16::MAX)) as u16;
+                    out.push(NoteExpressionPoint {
+                        tick: end.saturating_sub(start),
+                        value,
+                    });
+                }
+            }
+            out
+        }
+        Self {
+            channel: self.channel,
+            pitch: crop(&self.pitch, start, end),
+            pressure: crop(&self.pressure, start, end),
+            timbre: crop(&self.timbre, start, end),
+        }
+    }
+
+    /// Rescale curve ticks from one note length to another. Used by explicit
+    /// MIDI time-stretch and length scaling so expression follows the note.
+    pub fn scaled_to(&self, old_length: i64, new_length: i64) -> Self {
+        fn scale(points: &[NoteExpressionPoint], old: i64, new: i64) -> Vec<NoteExpressionPoint> {
+            if old <= 0 || new <= 0 {
+                return Vec::new();
+            }
+            let mut out: Vec<NoteExpressionPoint> = Vec::with_capacity(points.len());
+            for point in points {
+                let tick = if point.tick == old {
+                    new
+                } else {
+                    ((i128::from(point.tick) * i128::from(new) + i128::from(old) / 2)
+                        / i128::from(old)) as i64
+                }
+                .max(0);
+                if let Some(last) = out.last_mut() {
+                    if tick < last.tick {
+                        continue;
+                    }
+                    if tick == last.tick {
+                        last.value = point.value;
+                        continue;
+                    }
+                }
+                out.push(NoteExpressionPoint {
+                    tick,
+                    value: point.value,
+                });
+            }
+            out
+        }
+        Self {
+            channel: self.channel,
+            pitch: scale(&self.pitch, old_length, new_length),
+            pressure: scale(&self.pressure, old_length, new_length),
+            timbre: scale(&self.timbre, old_length, new_length),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiNote {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<NoteExpression>,
     #[serde(default, skip_serializing_if = "StepPerformance::is_default")]
     pub step: StepPerformance,
     pub pitch: u8,
@@ -2906,6 +3257,241 @@ pub struct MidiNote {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn note_expression_curves_interpolate_and_keep_long_notes_bounded() {
+        use super::{NoteExpression, NoteExpressionKind, NoteExpressionPoint};
+        let expression = NoteExpression {
+            channel: Some(1),
+            pressure: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 96,
+                },
+            ],
+            ..Default::default()
+        };
+        let events = expression.events(1920);
+        assert!(events.contains(&(480, NoteExpressionKind::Pressure(48))));
+        assert!(events.contains(&(960, NoteExpressionKind::Pressure(96))));
+        let long = NoteExpression {
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: i64::MAX - 1,
+                    value: 16_383,
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(long.events(i64::MAX).len() <= 131_074);
+    }
+
+    #[test]
+    fn note_expression_channels_must_be_member_channels() {
+        use super::{
+            Clip, ClipKind, MidiClip, MidiNote, MusicalTime, NoteExpression, Track, TrackKind,
+        };
+
+        fn track_with_expression_channel(channel: u8) -> Track {
+            let mut track = Track::new(1, "Keys", TrackKind::Midi);
+            track.clips.push(Clip {
+                id: 1,
+                start: MusicalTime::from_ticks(0),
+                duration: MusicalTime::from_ticks(960),
+                kind: ClipKind::Midi(MidiClip {
+                    notes: vec![MidiNote {
+                        expression: Some(NoteExpression {
+                            channel: Some(channel),
+                            ..Default::default()
+                        }),
+                        step: Default::default(),
+                        pitch: 60,
+                        start: MusicalTime::from_ticks(0),
+                        duration: MusicalTime::from_ticks(960),
+                        velocity: 100,
+                        muted: false,
+                    }],
+                    ..Default::default()
+                }),
+                scale_override: None,
+                groove: None,
+                color: None,
+                envelopes: Vec::new(),
+                session_capture: None,
+                take_id: None,
+            });
+            track
+        }
+
+        assert_eq!(
+            track_with_expression_channel(0).validate_note_expression(),
+            Err("note expression channel must be a member channel 1-15")
+        );
+        assert_eq!(
+            track_with_expression_channel(16).validate_note_expression(),
+            Err("note expression channel must be a member channel 1-15")
+        );
+        for channel in 1..16u8 {
+            assert!(
+                track_with_expression_channel(channel)
+                    .validate_note_expression()
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn controller_lane_channel_validation_accepts_midi_range_only() {
+        use super::{Clip, ClipKind, MidiClip, MusicalTime, TakeLane, Track, TrackKind};
+        use crate::controllers::{ControllerLane, ControllerTarget};
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.start_at_first = true;
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            kind: ClipKind::Midi(MidiClip {
+                controllers: vec![lane],
+                ..Default::default()
+            }),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        };
+        track.clips.push(clip.clone());
+        for channel in 0..16u8 {
+            if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+                midi.controllers[0].midi_channel = Some(channel);
+            }
+            assert!(
+                track.validate_note_expression().is_ok(),
+                "channel {channel}"
+            );
+        }
+        for channel in [16u8, 255] {
+            if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+                midi.controllers[0].midi_channel = Some(channel);
+            }
+            assert_eq!(
+                track.validate_note_expression(),
+                Err("MIDI controller lane channel exceeds MIDI range")
+            );
+        }
+        if let ClipKind::Midi(midi) = &mut track.clips[0].kind {
+            midi.controllers[0].midi_channel = Some(42);
+        }
+        let invalid = track.clips[0].clone();
+        track.session_slots.insert(1, invalid.clone());
+        assert!(track.validate_note_expression().is_err());
+        track.session_slots.clear();
+        track.take_lanes.push(TakeLane {
+            id: 3,
+            take: invalid,
+            partial: false,
+        });
+        assert!(track.validate_note_expression().is_err());
+    }
+
+    #[test]
+    fn note_expression_scaled_to_keeps_order_and_endpoint() {
+        use super::{NoteExpression, NoteExpressionPoint};
+        let expression = NoteExpression {
+            channel: Some(4),
+            pitch: vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 480,
+                    value: 4096,
+                },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 16_383,
+                },
+            ],
+            ..Default::default()
+        };
+        let scaled = expression.scaled_to(960, 1920);
+        assert_eq!(
+            scaled.pitch,
+            vec![
+                NoteExpressionPoint { tick: 0, value: 0 },
+                NoteExpressionPoint {
+                    tick: 960,
+                    value: 4096,
+                },
+                NoteExpressionPoint {
+                    tick: 1920,
+                    value: 16_383,
+                },
+            ]
+        );
+        let tiny = expression.scaled_to(960, 1);
+        assert!(
+            tiny.pitch
+                .windows(2)
+                .all(|pair| pair[0].tick < pair[1].tick)
+        );
+        assert_eq!(tiny.pitch.last().unwrap().tick, 1);
+    }
+
+    #[test]
+    fn member_expression_emits_neutral_missing_curves_and_push_bounds_points() {
+        use super::{
+            MAX_NOTE_EXPRESSION_POINTS, NoteExpression, NoteExpressionKind, NoteExpressionPoint,
+            push_note_expression_point,
+        };
+        let partial = NoteExpression {
+            channel: Some(3),
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 70 }],
+            ..Default::default()
+        };
+        let events = partial.events(960);
+        assert!(events.contains(&(0, NoteExpressionKind::Pitch(8192))));
+        assert!(events.contains(&(0, NoteExpressionKind::Timbre(64))));
+        assert!(events.contains(&(0, NoteExpressionKind::Pressure(70))));
+        let master = NoteExpression {
+            channel: None,
+            pressure: vec![NoteExpressionPoint { tick: 0, value: 70 }],
+            ..Default::default()
+        };
+        assert!(!master.events(960).iter().any(|event| matches!(
+            event.1,
+            NoteExpressionKind::Pitch(_) | NoteExpressionKind::Timbre(_)
+        )));
+        let delayed = NoteExpression {
+            channel: Some(4),
+            pitch: vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            ..Default::default()
+        };
+        let events = delayed.events(960);
+        assert!(events.contains(&(0, NoteExpressionKind::Pitch(8192))));
+        assert!(events.contains(&(120, NoteExpressionKind::Pitch(10_000))));
+        assert!(events.contains(&(0, NoteExpressionKind::Timbre(64))));
+        assert!(events.contains(&(0, NoteExpressionKind::Pressure(0))));
+        let mut points = Vec::new();
+        for tick in 0..=(MAX_NOTE_EXPRESSION_POINTS as i64 + 3) {
+            assert!(push_note_expression_point(
+                &mut points,
+                tick,
+                (tick % 2) as u16 * 16_383
+            ));
+        }
+        assert_eq!(points.len(), MAX_NOTE_EXPRESSION_POINTS);
+        assert!(points.windows(2).all(|pair| pair[0].tick < pair[1].tick));
+        assert_eq!(
+            points.last().unwrap().tick,
+            MAX_NOTE_EXPRESSION_POINTS as i64 + 3
+        );
+    }
+
     #[test]
     fn warp_map_interpolates_both_directions_and_scales_sample_rate() {
         use super::{WarpAnchor, WarpMap};

@@ -1313,6 +1313,29 @@ impl MidiFxChain {
         map: impl FnOnce(u8) -> Option<u8>,
     ) {
         let start = index + 1;
+        if let LiveMidiMessage::PolyPressure(input, pressure) = message {
+            // Forward pressure to the actual held output, including any
+            // pitch, scale or random mapping selected at note-on.
+            let device = self.devices[index].as_ref().unwrap();
+            let mut outputs = [false; 128];
+            for mapping in &device.held_mappings[..device.held_mapping_len] {
+                if mapping.channel == channel && mapping.input == input {
+                    outputs[usize::from(mapping.output)] = true;
+                }
+            }
+            for (note, present) in outputs.into_iter().enumerate() {
+                if present {
+                    self.process_from(
+                        start,
+                        frame,
+                        channel,
+                        LiveMidiMessage::PolyPressure(note as u8, pressure),
+                        out,
+                    );
+                }
+            }
+            return;
+        }
         let (input, velocity) = match message {
             LiveMidiMessage::NoteOn(note, velocity) => (note, velocity),
             LiveMidiMessage::NoteOff(note) => (note, 0),
@@ -1772,7 +1795,7 @@ mod tests {
 #[cfg(test)]
 mod assembly_regressions {
     use super::*;
-    use LiveMidiMessage::{ChannelPanic, NoteOff, NoteOn, Panic};
+    use LiveMidiMessage::{ChannelPanic, NoteOff, NoteOn, Panic, PolyPressure};
 
     fn send(
         chain: &mut MidiFxChain,
@@ -1817,6 +1840,33 @@ mod assembly_regressions {
         assert_eq!(send(&mut chain, 3, 0, NoteOn(61, 0)), [(0, NoteOff(60))]);
         assert_eq!(scale_note(71, 0, 2, true), Some(70)); // C natural minor: B -> Bb on tie.
         assert_eq!(scale_note(127, 0, 1, true), Some(127));
+    }
+
+    #[test]
+    fn poly_pressure_follows_transposed_notes_and_channel_isolation() {
+        let mut pitch = MidiEffect::new(MidiEffectKind::Pitch);
+        pitch.params[0] = 12.0;
+        let mut chain = MidiFxChain::from_effects(&[pitch], 1);
+        assert_eq!(
+            send(&mut chain, 0, 1, NoteOn(60, 100)),
+            [(1, NoteOn(72, 100))]
+        );
+        assert_eq!(
+            send(&mut chain, 1, 2, NoteOn(60, 90)),
+            [(2, NoteOn(72, 90))]
+        );
+        assert_eq!(
+            send(&mut chain, 2, 1, PolyPressure(60, 70)),
+            [(1, PolyPressure(72, 70))]
+        );
+        assert_eq!(
+            send(&mut chain, 3, 2, PolyPressure(60, 40)),
+            [(2, PolyPressure(72, 40))]
+        );
+        assert!(send(&mut chain, 4, 1, PolyPressure(61, 80)).is_empty());
+        assert_eq!(send(&mut chain, 5, 1, ChannelPanic), [(1, ChannelPanic)]);
+        assert!(send(&mut chain, 6, 1, PolyPressure(60, 90)).is_empty());
+        assert_eq!(send(&mut chain, 7, 2, NoteOff(60)), [(2, NoteOff(72))]);
     }
 
     #[test]

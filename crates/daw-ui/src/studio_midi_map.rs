@@ -2008,7 +2008,7 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         studio.midi_ports.insert("Keys".into(), MidiPortSetting { track: true, ..Default::default() });
         studio.midi_port_targets.insert("Keys".into(), Arc::new(Mutex::new([(88, 8); 16])));
-        studio.midi_held.insert((0, 60), 88);
+        studio.midi_held.insert((Arc::from("Keys"), 0, 60), 88);
         studio.midi_disconnect_port("Keys", true);
         assert!(studio.midi_held.is_empty());
         assert!(!studio.midi_port_targets.contains_key("Keys"));

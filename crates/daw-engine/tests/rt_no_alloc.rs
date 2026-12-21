@@ -1800,6 +1800,7 @@ fn session_scene_queue_saturation_replacement_cancel_and_midi_without_ui_callbac
             groove: None,
             kind: ClipKind::Midi(MidiClip {
                 notes: vec![MidiNote {
+                    expression: None,
                     step: Default::default(),
                     pitch: 69,
                     start: MusicalTime::ZERO,
@@ -1895,6 +1896,7 @@ fn one_hundred_twenty_eight_session_lanes_launch_every_sixteenth_for_ten_seconds
         take_id: None,
         groove: None,
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch,
             start: MusicalTime::ZERO,
@@ -2512,6 +2514,7 @@ fn swung_session_midi_loops_without_allocating() {
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let notes = (0..8)
         .map(|i| MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 42 + (i % 2) as u8,
             start: MusicalTime::from_ticks(i * PPQ / 4),
@@ -2571,6 +2574,7 @@ fn controller_lanes_bend_and_mod_render_and_reset_without_allocating() {
     let map = TempoMap::default();
     let clock = Arc::new(SessionClock::new(&map, rate).unwrap());
     let mut midi = MidiClip::new(vec![MidiNote {
+        expression: None,
         step: Default::default(),
         pitch: 60,
         start: MusicalTime::ZERO,
@@ -3661,6 +3665,8 @@ fn retrospective_midi_feed_leaves_the_audio_callback_allocation_free() {
                     seek_revision: 0,
                     clock_origin: 0,
                 },
+                port: Arc::from("Test"),
+                effective_channel: None,
             },
             Arc::clone(&targets),
         );
@@ -4993,6 +4999,7 @@ fn arrangement_replay_lanes_prepare_launch_stop_and_seek_without_allocating() {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 60,
                 start: MusicalTime::ZERO,
@@ -5347,6 +5354,7 @@ fn external_clock_changes_arrangement_and_session_without_interrupting_a_take() 
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(PPQ * 2),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
                 pitch: 60,
                 velocity: 100,
                 muted: false,
@@ -5667,4 +5675,80 @@ fn monitored_output_true_peak_never_allocates() {
         }
     });
     assert!(stereo.iter().any(|sample| sample.abs() > 0.001));
+}
+
+#[test]
+fn member_channel_expression_events_never_allocate() {
+    use daw_engine::live_plugin::LiveMidiMessage;
+    use daw_engine::native::{NativeKind, NativeParamStore, build_native_instrument};
+    use daw_engine::{ArrangementSchedule, ArrangementSequencer};
+    let mut values = NativeKind::Poly.default_values();
+    values[3] = 0.0;
+    let mut builder = GraphBuilder::new(48_000);
+    let mut node = NodeSpec::midi(1);
+    node.source = Source::SoundFont {
+        instrument: build_native_instrument(
+            NativeKind::Poly,
+            48_000,
+            NativeParamStore::new(&values),
+        ),
+    };
+    builder.add_node(node).add_node(NodeSpec::master(2));
+    builder.route(1, 2, 1.0);
+    let live = |channel, message| EngineCommand::LiveMidi {
+        node: 1,
+        channel,
+        message,
+    };
+    let schedule = ArrangementSchedule::new(
+        vec![
+            (0, live(1, LiveMidiMessage::NoteOn(60, 100))),
+            (0, live(2, LiveMidiMessage::NoteOn(60, 100))),
+            (64, live(1, LiveMidiMessage::PitchBend(12_288))),
+            (64, live(2, LiveMidiMessage::PitchBend(4096))),
+            (64, live(1, LiveMidiMessage::ControlChange(74, 100))),
+            (64, live(2, LiveMidiMessage::ControlChange(74, 20))),
+            (128, live(1, LiveMidiMessage::PolyPressure(60, 100))),
+            (128, live(2, LiveMidiMessage::PolyPressure(60, 30))),
+            (192, live(1, LiveMidiMessage::ChannelPressure(80))),
+            (192, live(2, LiveMidiMessage::ChannelPressure(20))),
+            (512, live(1, LiveMidiMessage::NoteOff(60))),
+            (512, live(2, LiveMidiMessage::NoteOff(60))),
+        ],
+        Vec::new(),
+    );
+    let mut graph = builder.build().unwrap();
+    graph.set_sequencer(ArrangementSequencer::new(&schedule));
+    let (mut controller, mut engine) = create_engine(graph);
+    controller.seek_arrangement(0, 1).unwrap();
+    controller.immediate(EngineCommand::Play).unwrap();
+    let mut block = [0.0_f32; 256];
+    let mut peak = 0.0_f32;
+    assert_no_alloc(|| {
+        for _ in 0..300 {
+            engine.process_interleaved(&mut block, 2);
+            peak = block
+                .iter()
+                .fold(peak, |peak, sample| peak.max(sample.abs()));
+        }
+    });
+    assert!(peak > 0.001, "member expression produced audible output");
+}
+
+#[test]
+fn midi_fx_poly_pressure_mapping_never_allocates() {
+    use daw_engine::live_plugin::LiveMidiMessage;
+    let mut effect = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Pitch);
+    effect.params[0] = 12.0;
+    let mut chain = MidiFxChain::from_effects(&[effect], 1);
+    let mut out = MidiFxEventBuffer::default();
+    assert_no_alloc(|| {
+        chain.input(0, 1, LiveMidiMessage::NoteOn(60, 100), &mut out);
+        chain.input(1, 1, LiveMidiMessage::PolyPressure(60, 70), &mut out);
+        chain.input(2, 1, LiveMidiMessage::PolyPressure(61, 40), &mut out);
+        chain.input(3, 1, LiveMidiMessage::NoteOff(60), &mut out);
+    });
+    assert!(out.as_slice().iter().any(|event| {
+        event.channel == 1 && event.message == Some(LiveMidiMessage::PolyPressure(72, 70))
+    }));
 }

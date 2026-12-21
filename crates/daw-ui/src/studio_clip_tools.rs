@@ -429,7 +429,7 @@ impl Studio {
         let notes: Vec<MidiNote> = starts.iter().enumerate().map(|(index, &begin)| {
             let start = tick_of(begin);
             let end = starts.get(index + 1).map_or(source.duration_ticks, |&next| tick_of(next));
-            MidiNote {
+            MidiNote { expression: None,
                 step: Default::default(),
                 pitch: daw_core::DRUM_FIRST_NOTE + index as u8,
                 start: MusicalTime::from_ticks(start),

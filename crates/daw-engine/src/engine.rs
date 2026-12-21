@@ -176,11 +176,27 @@ pub enum EngineCommand {
         velocity: u8,
         scale: daw_core::ScaleDefinition,
     },
+    /// Clip-scale processing for a note on a recorded member channel.
+    MidiFxMemberNoteOn {
+        node: u32,
+        channel: u8,
+        note: u8,
+        velocity: u8,
+        scale: daw_core::ScaleDefinition,
+    },
     NoteOff {
         node: u32,
         note: u8,
     },
     LiveMidi {
+        node: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    },
+    /// Ordinary hardware/computer live input. Only this path keeps native
+    /// SYN-1's legacy MPE-disabled CC74-to-master-filter translation; saved
+    /// clips, chases and Session playback use the channel-exact event.
+    LiveInputMidi {
         node: u32,
         channel: u8,
         message: LiveMidiMessage,
@@ -1616,7 +1632,7 @@ impl RenderEngine {
             self.insert_pending(
                 ScheduledCommand {
                     at_engine_frame,
-                    command: EngineCommand::LiveMidi {
+                    command: EngineCommand::LiveInputMidi {
                         node: event.node,
                         channel: event.channel,
                         message: event.message,
@@ -1892,7 +1908,18 @@ impl RenderEngine {
             } => {
                 let frame = self.midi_fx_frame();
                 self.graph
-                    .note_on_with_scale_at(frame, node, note, velocity, scale);
+                    .note_on_with_scale_at(frame, node, 0, note, velocity, scale);
+            }
+            EngineCommand::MidiFxMemberNoteOn {
+                node,
+                channel,
+                note,
+                velocity,
+                scale,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph
+                    .note_on_with_scale_at(frame, node, channel, note, velocity, scale);
             }
             EngineCommand::NoteOff { node, note } => {
                 let frame = self.midi_fx_frame();
@@ -1905,6 +1932,14 @@ impl RenderEngine {
             } => {
                 let frame = self.midi_fx_frame();
                 self.graph.live_midi_at(frame, node, channel, message);
+            }
+            EngineCommand::LiveInputMidi {
+                node,
+                channel,
+                message,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph.live_input_midi_at(frame, node, channel, message);
             }
             EngineCommand::ControlChange {
                 node,
@@ -2365,7 +2400,13 @@ impl RenderEngine {
                     let held = match command.engine_command() {
                         Some(
                             EngineCommand::NoteOn { node, .. }
-                            | EngineCommand::MidiFxNoteOn { node, .. },
+                            | EngineCommand::MidiFxNoteOn { node, .. }
+                            | EngineCommand::MidiFxMemberNoteOn { node, .. }
+                            | EngineCommand::LiveMidi {
+                                node,
+                                message: LiveMidiMessage::NoteOn(..),
+                                ..
+                            },
                         ) => shared && self.graph.source_inherited(node),
                         _ => false,
                     };

@@ -2704,6 +2704,7 @@ mod beat_fx_panel_tests {
         let mut track = Track::new(1, "Sync Mod", TrackKind::Midi);
         let duration = daw_core::MusicalTime::from_ticks(32 * PPQ);
         let note = MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 69,
             start: daw_core::MusicalTime::ZERO,
@@ -2940,6 +2941,7 @@ mod beat_fx_panel_tests {
                 unreachable!()
             };
             midi.notes.push(MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 72,
                 start: MusicalTime::from_ticks(1200),
@@ -3216,6 +3218,7 @@ mod beat_fx_panel_tests {
                 unreachable!()
             };
             midi.notes.push(MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 72,
                 start: MusicalTime::from_ticks(1200),
@@ -3309,6 +3312,7 @@ mod beat_fx_panel_tests {
                 unreachable!()
             };
             midi.notes.push(MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 72,
                 start: MusicalTime::from_ticks(1200),
