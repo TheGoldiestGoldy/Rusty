@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 21 DEC 2026 · LISBON.
+Snapshot: 21 DEC 2026 22:16 · LISBON.
 
-Launch Queue roster; percentages are scoped engineering estimates. No legacy scores were transferred.
+Launch Queue engineering estimates. Main CI passed on cc8ed18. Draft repairs and installed or physical acceptance remain open. No legacy scores transferred.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -12,7 +12,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
-| 01 | Record independent takes and restart cleanly | 25% | Draft recording implementation; combined workspace and physical tests remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235) |
+| 01 | Record independent takes and restart cleanly | 75% | Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235), [#237](https://github.com/TheGoldiestGoldy/Rusty/pull/237), [#239](https://github.com/TheGoldiestGoldy/Rusty/pull/239), [#242](https://github.com/TheGoldiestGoldy/Rusty/pull/242) |
 | 02 | Assign inputs and survive device loss | — |   |
 | 03 | Explain real latency and apply buffers safely | — |   |
 | 04 | Close the direct ALSA listening gap | — |   |
@@ -26,7 +26,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
 | 09 | Verify transport on the paired build | 50% | Transport layout merged; the new brief requires paired-build verification. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213) |
-| 10 | Finish worker capacity and expression qualification | 50% | Worker work merged; per-note expression is still in draft and hardware qualification is open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232) |
+| 10 | Finish worker capacity and expression qualification | 75% | Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243) |
 | 11 | Verify plug-in lifecycle under load | — |   |
 | 12 | Keep plug-in parameter searches local | — |   |
 | 13 | Fix only outstanding drum step gestures | — |   |
@@ -34,7 +34,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 15 | Check 96 kHz compensation transitions | — |   |
 | 16 | Check modulation across tempo and meter changes | 75% | Timeline-following modulation merged; integration and listening are open. Queue 15 compensation is separate. [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228) |
 | 17 | Recover supported existing SFZ patches | — |   |
-| 18 | Verify recorded patches and factory previews | — |   |
+| 18 | Verify recorded patches and factory previews | 25% | Draft accepted-catalogue filtering and missing preview handling. Merge, installed verification and listening remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
 | 19 | Close only unmatched desktop and hardening cases | — |   |
 
 ## Release

@@ -62,6 +62,7 @@ fn stamped_notes_play_one_buffer_after_their_time_on_the_exact_frame() {
                     node: 2,
                     channel: 0,
                     message,
+                    generation: 0,
                 }));
             }
         }
@@ -163,4 +164,117 @@ fn jitter_stays_below_a_tenth_of_a_millisecond_with_noisy_callbacks() {
     println!("live MIDI jitter: before {before:.3} ms, after {after:.4} ms");
     assert!(after < 0.1, "{after}");
     assert!(before > 3.0, "{before}");
+}
+
+/// One callback of 256 stereo frames at the given engine clock time.
+fn process_callback(engine: &mut daw_engine::RenderEngine, block: &mut [f32], frame: f64) {
+    engine.process_interleaved_at(block, 2, ns_at(frame));
+}
+
+#[test]
+fn generation_barrier_drops_queued_stale_live_note_and_keeps_new_generation() {
+    let (mut controller, mut engine) = create_engine(synth_graph());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let sender = controller.live_midi_sender();
+    let mut block = vec![0.0_f32; BUFFER * 2];
+    // A generation-zero note is already queued in the live-input ring when
+    // recovery publishes a generation-one fence.
+    assert!(sender.send(TimedLiveMidi {
+        time_ns: 0,
+        node: 2,
+        channel: 0,
+        message: LiveMidiMessage::NoteOn(60, 100),
+        generation: 0,
+    }));
+    controller
+        .immediate(EngineCommand::LiveMidiBarrier { generation: 1 })
+        .unwrap();
+    process_callback(&mut engine, &mut block, 0.0);
+    assert!(
+        block.iter().all(|sample| *sample == 0.0),
+        "a queued stale-generation note must not sound after its barrier"
+    );
+    // A generation-one note sent after recovery survives the same fence.
+    assert!(sender.send(TimedLiveMidi {
+        time_ns: ns_at(0.0),
+        node: 2,
+        channel: 0,
+        message: LiveMidiMessage::NoteOn(60, 100),
+        generation: 1,
+    }));
+    process_callback(&mut engine, &mut block, BUFFER as f64);
+    assert!(
+        block.iter().any(|sample| *sample != 0.0),
+        "a subsequent-generation note must still play"
+    );
+}
+
+#[test]
+fn generation_barrier_compacts_pending_future_live_note() {
+    let (mut controller, mut engine) = create_engine(synth_graph());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let sender = controller.live_midi_sender();
+    let mut block = vec![0.0_f32; BUFFER * 2];
+    // Establish the callback clock with one silent callback.
+    process_callback(&mut engine, &mut block, 0.0);
+    assert!(block.iter().all(|sample| *sample == 0.0));
+    // Stamp a note well into the future so it is pending after this callback.
+    assert!(sender.send(TimedLiveMidi {
+        time_ns: ns_at(500.0),
+        node: 2,
+        channel: 0,
+        message: LiveMidiMessage::NoteOn(60, 100),
+        generation: 0,
+    }));
+    process_callback(&mut engine, &mut block, BUFFER as f64);
+    assert!(block.iter().all(|sample| *sample == 0.0));
+    controller
+        .immediate(EngineCommand::LiveMidiBarrier { generation: 1 })
+        .unwrap();
+    // The stale pending event would have played around engine frame 756;
+    // advance well past it and verify silence throughout.
+    for step in 2..8 {
+        process_callback(&mut engine, &mut block, (step * BUFFER) as f64);
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "stale pending note sounded at callback {step}"
+        );
+    }
+}
+
+#[test]
+fn generation_barrier_with_panic_silences_already_sounding_note() {
+    let (mut controller, mut engine) = create_engine(synth_graph());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let sender = controller.live_midi_sender();
+    let mut block = vec![0.0_f32; BUFFER * 2];
+    assert!(sender.send(TimedLiveMidi {
+        time_ns: 0,
+        node: 2,
+        channel: 0,
+        message: LiveMidiMessage::NoteOn(60, 100),
+        generation: 0,
+    }));
+    process_callback(&mut engine, &mut block, 0.0);
+    assert!(
+        block.iter().any(|sample| *sample != 0.0),
+        "the fixture note must be sounding before recovery"
+    );
+    controller
+        .immediate(EngineCommand::LiveMidiBarrier { generation: 1 })
+        .unwrap();
+    controller
+        .immediate(EngineCommand::AllNotesOff { node: 2 })
+        .unwrap();
+    process_callback(&mut engine, &mut block, BUFFER as f64);
+    assert!(
+        block.iter().all(|sample| *sample == 0.0),
+        "recovery must silence the already-sounding note and leave silence"
+    );
 }

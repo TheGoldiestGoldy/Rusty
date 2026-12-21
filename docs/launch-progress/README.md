@@ -6,7 +6,7 @@ The current plan has **162 briefs, Queue 01 through Queue 162**. Start from the 
 
 ## For agents
 
-- Use **Queue NN** and the exact brief title from the roster. The owner’s active queue, prerequisites, holds, and writer assignments govern execution. A legacy ID can identify evidence, never a new assignment. Do not count a similarly named legacy item twice or copy its score onto a new brief.
+- Use **Queue NN** and the exact brief title from the roster. The owner’s active queue, prerequisites, holds, and writer assignments govern execution. A legacy ID can identify evidence, never a new assignment. Automated chart updates must use the active Queue dataset and renderer; retire old 65-task publishing jobs and never write new files into the archive. Do not count a similarly named legacy item twice or copy its score onto a new brief.
 - Submit the Queue ID, title, earlier estimate and proposed estimate, dated source and exact build, completed checks, and remaining gates. Distinguish the kind of evidence: work in draft, changes merged, installed verification, and owner or hardware acceptance.
 - A dash means **not yet scored**, not zero work. Initial estimates use 25% for scoped draft work, 50% for a substantive part or prerequisite delivered with the brief's own verification open, and 75% for a substantial merged implementation with major acceptance open. 100% requires the brief's full acceptance. Merger alone is not a score.
 - Preserve the one-image 16:9 Ember/Grid format. Show all briefs in roster order with group headings and section continuations. Orange denotes new or recent evidence; re-render with the actual evidence timestamp. Do not add a percentage for an unverified claim or launch decision.

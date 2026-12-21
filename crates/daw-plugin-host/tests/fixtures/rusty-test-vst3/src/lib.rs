@@ -30,8 +30,11 @@ fn fixture_quantize(value: f32) -> u16 {
 }
 
 /// Test-only MIDI mapping: when observation mode is enabled, CC1 and CC64
-/// route to observation-only parameters 1 and 2. Other controllers remain
-/// unmapped, matching VST3's parameter-queue route for unmapped controllers.
+/// route to observation-only parameters 1 and 2 on every channel, while
+/// pitch bend (129), channel aftertouch (128) and CC74 route to distinct
+/// per-channel parameters so member-channel isolation can be observed.
+/// Other controllers remain unmapped, matching VST3's parameter-queue route
+/// for unmapped controllers.
 unsafe fn fixture_midi_mapping(
     bus_index: int32,
     channel: int16,
@@ -60,6 +63,9 @@ unsafe fn fixture_midi_mapping(
     let mapped = match midi_controller_number as u32 {
         1 => 1u32,
         64 => 2u32,
+        129 => 100u32 + channel as u32,
+        128 => 200u32 + channel as u32,
+        74 => 300u32 + channel as u32,
         _ => return kResultFalse,
     };
     if !id.is_null() {
@@ -118,7 +124,7 @@ fn fixture_midi_mapping2_count(direction: BusDirections, panic_batch_phase: u32)
         };
     }
     if direction == BusDirections_::kInput as BusDirections && fixture_observe_enabled() {
-        32
+        80
     } else {
         0
     }
@@ -235,17 +241,36 @@ unsafe fn fixture_midi_mapping2(
         return kResultOk;
     }
     for channel in 0..16u8 {
-        out[channel as usize * 2] = Midi1ControllerParamIDAssignment {
+        let base = channel as usize * 5;
+        out[base] = Midi1ControllerParamIDAssignment {
             pId: 1,
             busIndex: 0,
             channel,
             controller: 1,
         };
-        out[channel as usize * 2 + 1] = Midi1ControllerParamIDAssignment {
+        out[base + 1] = Midi1ControllerParamIDAssignment {
             pId: 2,
             busIndex: 0,
             channel,
             controller: 64,
+        };
+        out[base + 2] = Midi1ControllerParamIDAssignment {
+            pId: 100 + u32::from(channel),
+            busIndex: 0,
+            channel,
+            controller: 129,
+        };
+        out[base + 3] = Midi1ControllerParamIDAssignment {
+            pId: 200 + u32::from(channel),
+            busIndex: 0,
+            channel,
+            controller: 128,
+        };
+        out[base + 4] = Midi1ControllerParamIDAssignment {
+            pId: 300 + u32::from(channel),
+            busIndex: 0,
+            channel,
+            controller: 74,
         };
     }
     kResultOk

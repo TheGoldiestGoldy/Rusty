@@ -411,7 +411,7 @@ impl Studio {
                 .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
                 .map(|input| &input.stream);
             if let Some(stream) = active.or(meter) {
-                let path = stream.jack_route().map(daw_engine::driver::JackRoute::peer_label);
+                let path = stream.jack_route().map(|route| route.peer_label());
                 let name = match path.as_deref() {
                     Some("") => Some("awaiting manual jack connections"),
                     Some(ports) => Some(ports),
@@ -522,6 +522,7 @@ impl Studio {
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
+        let mut touched_controls: Vec<(u64, AutomationTarget)> = Vec::new();
         let mut preset_action = None;
         let mut impulse_load = None;
         let mut impulse_error = None;
@@ -831,12 +832,23 @@ impl Studio {
                 });
                 });
                 // Report the knobs this card moved to the automation gesture
-                // recorder, in the lane's normalized (0..=1) domain.
+                // recorder, in the lane's normalized (0..=1) domain. Every
+                // changed effect parameter also belongs to the active gesture
+                // transaction until the pointer is released, including after a
+                // drag returns to the starting value.
                 let values_after = effect.param_values();
                 for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
-                    if before != after && daw_engine::effects::supports_native_effect_automation(card_kind,bank as u16)
-                        && let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16)
-                    {
+                    if before == after { continue; }
+                    let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16) else {
+                        continue;
+                    };
+                    let target = if master {
+                        AutomationTarget::MasterDevice { device_uid: card_uid, param: info.index }
+                    } else {
+                        AutomationTarget::DeviceParam { device_uid: card_uid, param: info.index }
+                    };
+                    touched_controls.push((id, target));
+                    if daw_engine::effects::supports_native_effect_automation(card_kind, bank as u16) {
                         gesture_reports.push((card_uid, info.index, info.normalize(*after)));
                     }
                 }
@@ -901,6 +913,22 @@ impl Studio {
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
         }
+        let pointer_drag_active = ui.ctx().input(|input| {
+            input.pointer.any_down()
+                && !input.key_pressed(egui::Key::Escape)
+                && !input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        pressed: false,
+                        ..
+                    }
+                ))
+        });
+        if pointer_drag_active {
+            for (owner, target) in touched_controls {
+                self.history.gesture_faders.insert((owner, target));
+            }
+        }
         for (uid, param, normalized) in gesture_reports {
             let target = if master {
                 AutomationTarget::MasterDevice { device_uid: uid, param }
@@ -918,6 +946,34 @@ impl Studio {
                 "device settings are saved with the project. knobs act at once; adding, moving or bypassing an effect rebuilds after you release.")
                 .color(STUDIO_DIM).size(10.0));
         }
+    }
+
+    /// Effect knobs own same-target MIDI only while their drag is held. A TAP
+    /// burst, keyboard capture or LATCH hold can keep the History transaction
+    /// pending after release; retire effect-pointer ownership whenever egui
+    /// ends the drag: no pointer buttons remain down, any pointer button is
+    /// released even with another press in the frame, or Escape cancels the
+    /// drag while held. Automation ownership remains covered by
+    /// `automation_gesture`.
+    fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
+        let drag_ended = ctx.input(|input| {
+            !input.pointer.any_down()
+                || input.key_pressed(egui::Key::Escape)
+                || input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        pressed: false,
+                        ..
+                    }
+                ))
+        });
+        if !drag_ended {
+            return;
+        }
+        self.history.gesture_faders.retain(|(_, target)| !matches!(
+            target,
+            AutomationTarget::MasterDevice { .. } | AutomationTarget::DeviceParam { .. }
+        ));
     }
 }
 

@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded MIDI dependencies between a track's clip/monitor lane and its instruments.
-use super::{MAX_BLOCK, NodeSpec, Source, deliver_live_midi};
-use crate::live_plugin::LiveMidiMessage;
+use super::{MAX_BLOCK, NodeSpec, Source, deliver_live_input_midi, deliver_live_midi};
+use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage};
 
-const PENDING_EVENTS: usize =
-    crate::engine::COMMAND_RING_CAPACITY + 2 * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
-const BLOCK_EVENTS: usize = MAX_BLOCK * crate::midi_fx::MIDI_FX_MAX_OUTPUT;
+// Match the worker's per-block MIDI capacity end-to-end. One extra slot keeps
+// the fail-closed panic when the first excess event is rejected, without
+// letting any stage frame/block allocation grow beyond the effective limit.
+const PENDING_EVENTS: usize = LIVE_MIDI_CAPACITY + 1;
+const BLOCK_EVENTS: usize = LIVE_MIDI_CAPACITY + 1;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum MidiRackMessage {
     Midi(u8, LiveMidiMessage),
+    /// Ordinary live hardware/input provenance retained through nested racks
+    /// so only the native SYN-1 leaf applies its legacy CC74 translation.
+    LiveMidi(u8, LiveMidiMessage),
     Program(u8, u8),
 }
 
@@ -156,10 +161,27 @@ impl MidiRackLink {
                 MidiRackMessage::Midi(channel, message) if zone.allows(message) => {
                     deliver_live_midi(&mut node.source, &mut node.effects, channel, message, rate);
                 }
+                MidiRackMessage::LiveMidi(channel, message) if zone.allows(message) => {
+                    let channel = if node.legacy_syn1_cc74
+                        && channel > 0
+                        && matches!(message, LiveMidiMessage::ControlChange(74, _))
+                    {
+                        0
+                    } else {
+                        channel
+                    };
+                    deliver_live_input_midi(
+                        &mut node.source,
+                        &mut node.effects,
+                        channel,
+                        message,
+                        rate,
+                    );
+                }
                 MidiRackMessage::Program(channel, program) => {
                     node.source.midi_message(channel, 0xC0, program, 0, rate);
                 }
-                MidiRackMessage::Midi(_, _) => {}
+                MidiRackMessage::LiveMidi(_, _) | MidiRackMessage::Midi(_, _) => {}
             }
         }
         1.0
@@ -321,6 +343,7 @@ mod tests {
             start: MusicalTime::ZERO,
             duration: MusicalTime::from_ticks(960),
             kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch: 55,
                 start: MusicalTime::from_ticks(1),
@@ -430,5 +453,215 @@ mod tests {
         assert_no_alloc::assert_no_alloc(|| engine.process_interleaved(&mut out, 2));
         assert!(out[512..].chunks_exact(2).all(|pair| pair[0] == pair[1]));
         assert!(out[512..].chunks_exact(2).any(|pair| pair[0] != 0.0));
+    }
+    #[test]
+    fn live_input_syn1_cc74_compatibility_reaches_only_the_rack_syn1_leaf() {
+        use std::sync::{Arc, Mutex};
+        type Log = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug)]
+        struct Recorder {
+            log: Log,
+        }
+        impl crate::instruments::Instrument for Recorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        let logs = [
+            Arc::new(Mutex::new(Vec::new())),
+            Arc::new(Mutex::new(Vec::new())),
+        ];
+        let mut low = RackChain::new(4);
+        low.key_zone = Some([0, 60]);
+        low.instrument = Some(RackInstrument::Sine);
+        let mut high = RackChain::new(5);
+        high.key_zone = Some([61, 127]);
+        high.instrument = Some(RackInstrument::Sine);
+        let def = DeviceRack {
+            uid: 7,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![low, high],
+            macros: Default::default(),
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(NodeSpec::rack_midi(10));
+        let mut leaf = 0usize;
+        let prepared = builder
+            .add_instrument_rack(
+                10,
+                &def,
+                &mut |_, id| {
+                    let index = leaf;
+                    leaf += 1;
+                    let mut node = NodeSpec::midi(id);
+                    node.source = Source::SoundFont {
+                        instrument: Box::new(Recorder {
+                            log: Arc::clone(&logs[index]),
+                        }),
+                    };
+                    if index == 0 {
+                        node.set_legacy_syn1_cc74(true);
+                    }
+                    Ok(node)
+                },
+                &mut |_, _| unreachable!(),
+            )
+            .unwrap();
+        builder
+            .add_node(NodeSpec::returns(11))
+            .route(prepared.output, 11, 1.0)
+            .route(11, 20, 1.0)
+            .add_node(NodeSpec::master(20));
+        let mut graph = builder.build().unwrap();
+        graph.live_input_midi_at(0, 10, 2, LiveMidiMessage::ControlChange(74, 127));
+        let mut block = [StereoFrame::ZERO; 16];
+        graph.render_midi_block(0, &mut block);
+        let syn1 = logs[0].lock().unwrap().clone();
+        let raw = logs[1].lock().unwrap().clone();
+        assert!(
+            syn1.contains(&(0, 0xB0, 74, 127)),
+            "rack SYN-1 leaf must receive legacy channel-0 CC74: {syn1:?}"
+        );
+        assert!(
+            raw.contains(&(2, 0xB0, 74, 127)),
+            "raw rack leaf must keep its original channel: {raw:?}"
+        );
+        assert!(
+            !raw.iter().any(|&(channel, command, controller, _)| {
+                channel == 0 && command == 0xB0 && controller == 74
+            }),
+            "rack compatibility leaked into an unrelated raw branch: {raw:?}"
+        );
+    }
+    fn capacity_graph_with_midi_fx_and_nested_rack()
+    -> (crate::AudioGraph, crate::live_plugin::LivePluginWorker) {
+        use crate::graph::{GraphBuilder, NodeSpec, Source};
+        use crate::live_plugin::live_plugin_pair;
+        let (plugin_effect, worker) = live_plugin_pair();
+        let mut nested_chain = RackChain::new(4);
+        nested_chain.instrument = Some(RackInstrument::Sine);
+        let nested = DeviceRack {
+            uid: 2,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![nested_chain],
+            macros: Default::default(),
+        };
+        let mut root_chain = RackChain::new(3);
+        root_chain.instrument = Some(RackInstrument::Rack(Box::new(nested)));
+        let definition = DeviceRack {
+            uid: 1,
+            kind: RackKind::Instrument,
+            selector: 0,
+            chains: vec![root_chain],
+            macros: Default::default(),
+        };
+        let mut builder = GraphBuilder::new(48_000);
+        let mut input = NodeSpec::rack_midi(10);
+        let pitch = daw_core::MidiEffect::new(daw_core::MidiEffectKind::Pitch);
+        input.midi_fx = Some(Box::new(crate::MidiFxChain::from_effects(&[pitch], 0)));
+        builder.add_node(input);
+        let mut leaf_effect = Some(plugin_effect);
+        let prepared = builder
+            .add_instrument_rack(
+                10,
+                &definition,
+                &mut |_, id| {
+                    let mut node = NodeSpec::midi(id);
+                    node.source = Source::Silence;
+                    node.effects
+                        .set_input_instrument(leaf_effect.take().unwrap(), 0);
+                    Ok(node)
+                },
+                &mut |_, _| unreachable!(),
+            )
+            .unwrap();
+        builder
+            .add_node(NodeSpec::returns(11))
+            .route(prepared.output, 11, 1.0)
+            .route(11, 20, 1.0)
+            .add_node(NodeSpec::master(20));
+        (builder.build().unwrap(), worker)
+    }
+
+    fn send_capacity_controllers(graph: &mut crate::AudioGraph, count: usize) {
+        for index in 0..count {
+            let channel = (index % 15 + 1) as u8;
+            let slot = (index / 15) % 118;
+            let controller = (if slot >= 63 { slot + 2 } else { slot + 1 }) as u8;
+            let mut value = 20 + (index % 80) as u8;
+            if value == 64 {
+                value = 65;
+            }
+            graph.live_input_midi_at(
+                0,
+                10,
+                channel,
+                LiveMidiMessage::ControlChange(controller, value),
+            );
+        }
+    }
+
+    #[test]
+    fn rack_staging_delivers_exact_worker_capacity_through_midi_fx_and_nested_rack() {
+        use crate::live_plugin::LIVE_MIDI_CAPACITY;
+        let (mut graph, mut worker) = capacity_graph_with_midi_fx_and_nested_rack();
+        send_capacity_controllers(&mut graph, LIVE_MIDI_CAPACITY);
+        let (mut controller, mut engine) = crate::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker receives the capacity block");
+        assert_eq!(
+            usize::from(sent.midi_count),
+            LIVE_MIDI_CAPACITY,
+            "exactly 4096 ordinary controllers must reach the leaf"
+        );
+        assert_eq!(worker.missed_blocks(), 0);
+        assert!(
+            sent.midi[..LIVE_MIDI_CAPACITY]
+                .iter()
+                .all(|event| event.kind == 6),
+            "no overflow panic may replace a valid controller at the limit"
+        );
+    }
+
+    #[test]
+    fn rack_staging_first_excess_event_becomes_panic_and_stays_bounded() {
+        use crate::live_plugin::LIVE_MIDI_CAPACITY;
+        let (mut graph, mut worker) = capacity_graph_with_midi_fx_and_nested_rack();
+        send_capacity_controllers(&mut graph, LIVE_MIDI_CAPACITY + 1);
+        let (mut controller, mut engine) = crate::create_engine(graph);
+        controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        let mut block = [0.0_f32; 128 * 2];
+        engine.process_interleaved(&mut block, 2);
+        let sent = worker.recv().expect("worker receives the overflow block");
+        let count = usize::from(sent.midi_count);
+        assert!(
+            count <= LIVE_MIDI_CAPACITY,
+            "packet grew past capacity: {count}"
+        );
+        assert_eq!(count, LIVE_MIDI_CAPACITY);
+        assert!(
+            sent.midi[..count].iter().any(|event| event.kind == 2),
+            "first excess event must fail closed with a panic"
+        );
+        assert!(worker.missed_blocks() > 0, "overflow must be counted");
     }
 }

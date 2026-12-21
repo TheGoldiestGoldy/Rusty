@@ -860,6 +860,10 @@
             [
               109,
               5
+            ],
+            [
+              161,
+              20
             ]
           ]
         },
@@ -1934,10 +1938,15 @@
       "21 DEC 01:53 · #228 MOD SYNC",
       "#7f94e1",
       "2026-12-21T01:53:31+00:00"
+    ],
+    [
+      "21 DEC 16:17 · #232",
+      "#43c33c",
+      "2026-12-21T16:17:33+00:00"
     ]
   ],
   "asof": "21 DEC 2026  /  LISBON",
-  "note": "Dec 8 launch roster + GitHub evidence. #228 verifies modulation timing in live playback and export. 96 kHz dropout and installed listening remain open.",
+  "note": "#232 merged: per-note MIDI expression through capture, playback and export. Physical MPE, clock and installed listening open; Link deferred.",
   "session_display_colors": [
     "#6f6a66",
     "#bc6db4",
@@ -2099,10 +2108,11 @@
     "#3ca8c3",
     "#848cdb",
     "#748ac7",
+    "#7f94e1",
     "#ff6a32"
   ],
   "ember_session_indexes": [
-    160
+    161
   ],
-  "rendered_at": "2026-12-21T01:54:19.304685+00:00"
+  "rendered_at": "2026-12-21T16:18:32.897618+00:00"
 }

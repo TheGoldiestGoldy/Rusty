@@ -313,6 +313,7 @@ fn session_graph(b_clips: u64, a_never: bool) -> AudioGraph {
         start: MusicalTime::ZERO,
         duration: MusicalTime::from_ticks(8 * PPQ),
         kind: ClipKind::Midi(MidiClip::new(vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 57,
             start: MusicalTime::ZERO,

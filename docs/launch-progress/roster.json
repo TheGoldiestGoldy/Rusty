@@ -1,6 +1,5 @@
 {
   "plan_id": "rusty-launch-queue",
-  "source_sha256": "aa85a9f7cf4851dde8f823c19514beb30df6dca77fc1a77cc92e2462918412a8",
   "groups": [
     [
       "First session",
@@ -700,5 +699,18 @@
         }
       ]
     ]
-  ]
+  ],
+  "source": {
+    "description": "Owner-supplied Launch Queue plan verified on 2026-12-21",
+    "sha256_words": [
+      "aa85a9f7",
+      "cf4851dd",
+      "e8f823c1",
+      "9514beb3",
+      "0df6dca7",
+      "7fc1a77c",
+      "c92e2462",
+      "918412a8"
+    ]
+  }
 }

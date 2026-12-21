@@ -68,6 +68,7 @@ fn churn(seconds: u64, workers: usize) {
                     node,
                     channel: 0,
                     message,
+                    generation: 0,
                 });
             }
             notes += 1;

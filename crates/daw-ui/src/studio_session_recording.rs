@@ -28,6 +28,13 @@ impl Studio {
             self.error = Some("finish the current take or calibration first".into());
             return;
         }
+        // Starting a Session take is a competing capture context. Invalidate
+        // any Arrangement take waiting for publication media.
+        if self.pending_queued_resume.take().is_some() {
+            self.recording_context_generation =
+                self.recording_context_generation.wrapping_add(1);
+            self.status = "queued recording canceled".into();
+        }
         let Some(track) = self
             .project
             .tracks
@@ -211,6 +218,9 @@ impl Studio {
     }
 
     fn start_session_track_take(&mut self, slot: SessionRecordTarget, tap: AudioInputTap) {
+        if !self.recording_output_clock_available() {
+            return;
+        }
         self.prepare_recording_rate();
         let result = next_take_path(slot.track).and_then(|path| {
             let plan = self.session_record_plan(slot);
@@ -236,6 +246,9 @@ impl Studio {
     }
 
     fn start_session_midi_take(&mut self, slot: SessionRecordTarget) {
+        if !self.recording_output_clock_available() {
+            return;
+        }
         if !self.midi_keyboard_available() {
             self.error = Some(
                 "enable a midi port or the computer keys in devices before recording midi".into(),
@@ -244,13 +257,7 @@ impl Studio {
         }
         self.prepare_recording_rate();
         let plan = self.session_record_plan(slot);
-        let mut take = MidiTake::new(
-            slot.track,
-            plan.start,
-            self.sample_rate,
-            self.playback_tempo_map().clone(),
-        );
-        take.timing = Some(plan);
+        let mut take = self.initial_midi_take(slot.track, plan.start, Some(plan));
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
                 let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {
@@ -297,10 +304,14 @@ impl Studio {
         slot: SessionRecordTarget,
         plan: RecordingPlan,
         frames: u64,
+        sample_rate: u32,
     ) -> i64 {
         let start = self.playback_tick_at(plan.start);
         slot.bars.map_or_else(
-            || self.tap_take_placement(plan.start, frames).1,
+            || {
+                self.tap_take_placement_at_rate(plan.start, frames, sample_rate)
+                    .1
+            },
             |bars| {
                 self.session_record_end_tick(start, bars)
                     .saturating_sub(start)
@@ -371,14 +382,34 @@ impl Studio {
             for note in &mut midi.notes {
                 let start = phase_at(note.start.ticks());
                 note.start = MusicalTime::from_ticks(start);
-                note.duration = MusicalTime::from_ticks(note.duration.ticks().min(length - start));
+                let length = note.duration.ticks().min(length - start).max(1);
+                note.duration = MusicalTime::from_ticks(length);
+                if let Some(expression) = &note.expression {
+                    note.expression = Some(expression.cropped(0, length));
+                }
             }
             existing.notes.extend(midi.notes);
             existing.notes.sort_by_key(|note| note.start.ticks());
             for lane in midi.controllers {
-                let destination = existing.controller_mut(lane.target);
+                let destination =
+                    existing.controller_mut_for_channel(lane.target, lane.midi_channel);
+                if destination.points.is_empty() {
+                    destination.start_at_first = lane.start_at_first || phase != 0;
+                }
+                if let Some(earliest) = lane
+                    .points
+                    .iter()
+                    .map(|point| phase_at(point.time.ticks()))
+                    .min()
+                {
+                    destination.anchor_before_overdub(earliest);
+                }
                 for point in lane.points {
-                    destination.set_point(phase_at(point.time.ticks()), point.value, point.step);
+                    destination.set_point(
+                        phase_at(point.time.ticks()),
+                        point.value,
+                        point.step,
+                    );
                 }
             }
             self.selected_track = Some(slot.track);
@@ -436,10 +467,18 @@ impl Studio {
             self.project.time_signature.numerator,
             self.project.time_signature.denominator,
         );
+        let pitch_bend_range = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+            .map_or(daw_core::DEFAULT_PITCH_BEND_RANGE, |track| {
+                track.pitch_bend_range
+            });
         let export = [daw_core::ExportMidiTrack {
             name: "midi take",
             channel: 0,
-            pitch_bend_range: daw_core::DEFAULT_PITCH_BEND_RANGE,
+            pitch_bend_range,
             clips: vec![(0, duration.max(1), midi)],
         }];
         let bytes = daw_core::export_midi(bpm, signature, &export)?;
@@ -625,6 +664,7 @@ mod session_recording_tests {
         take.note_off(0, 67, 302_000);
         take.controller(ControllerTarget::Cc(1), 111, 296_000);
         studio.midi_take = Some(take);
+
         studio.session_record_target = Some(SessionRecordTarget {
             overdub: Some(original.id),
             ..destination(None)
@@ -706,7 +746,7 @@ mod session_recording_tests {
         let plan = studio.session_record_plan(slot);
         assert_eq!(plan.end, None);
         assert_eq!(
-            studio.session_take_duration(slot, plan, 51_000),
+            studio.session_take_duration(slot, plan, 51_000, studio.sample_rate),
             2 * PPQ + PPQ / 8
         );
         studio.session_append_midi(1, 1);
@@ -728,7 +768,7 @@ mod session_recording_tests {
         let slot = destination(Some(2));
         let plan = studio.session_record_plan(slot);
         assert_eq!(plan.end, Some(168_000));
-        assert_eq!(studio.session_take_duration(slot, plan, 1), 7 * PPQ);
+        assert_eq!(studio.session_take_duration(slot, plan, 1, studio.sample_rate), 7 * PPQ);
     }
 
     #[test]
@@ -1048,7 +1088,7 @@ mod session_recording_tests {
                                 .unwrap()
                         };
                         assert_eq!(plan.start, at(start_tick), "{label}");
-                        let clip_ticks = studio.session_take_duration(slot, plan, 0);
+                        let clip_ticks = studio.session_take_duration(slot, plan, 0, studio.sample_rate);
                         assert_eq!(clip_ticks, i64::from(bars) * 4 * PPQ, "{label}");
                         // The WAV length is the frame span of the clip's own ticks.
                         let wav_frames = plan.end.unwrap() - plan.start;
@@ -1110,14 +1150,18 @@ mod session_recording_tests {
         take.finish(96_000).1
     }
 
-    fn recovered_notes(directory: &std::path::Path) -> Vec<u8> {
+    fn recovered_import(directory: &std::path::Path) -> daw_core::ImportedMidi {
         let files: Vec<_> = fs::read_dir(directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "mid"))
             .collect();
         assert_eq!(files.len(), 1, "{files:?}");
-        let imported = daw_core::midi_file::import_midi(&fs::read(&files[0]).unwrap()).unwrap();
+        daw_core::import_midi(&fs::read(&files[0]).unwrap()).unwrap()
+    }
+
+    fn recovered_notes(directory: &std::path::Path) -> Vec<u8> {
+        let imported = recovered_import(directory);
         let mut pitches: Vec<u8> = imported
             .tracks
             .iter()
@@ -1125,6 +1169,41 @@ mod session_recording_tests {
             .collect();
         pitches.sort_unstable();
         pitches
+    }
+
+    #[test]
+    fn session_recovered_midi_take_keeps_recorded_track_bend_range() {
+        let scratch = ScratchDir::new("midi-range");
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = Some(scratch.path.clone()));
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.project.tracks[0].pitch_bend_range = 12;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.note_on(1, 60, 100, 0);
+        take.member_expression(1, 0, 9000, 0);
+        take.member_expression(1, 2, 70, 0);
+        take.note_off(1, 60, 24_000);
+        let clip = take.finish(48_000).1;
+        let slot = SessionRecordTarget {
+            scene: 99,
+            ..destination(Some(1))
+        };
+        studio.finish_session_midi_take(slot, clip, 4 * PPQ, 0);
+        let imported = recovered_import(&scratch.path);
+        let track = imported
+            .tracks
+            .iter()
+            .find(|track| track.clip.notes.iter().any(|note| note.pitch == 60))
+            .expect("recovered note track");
+        assert_eq!(
+            track.pitch_bend_range,
+            Some(12),
+            "unplaced session take must export the recorded track's configured bend range"
+        );
+        let expression = track.clip.notes[0].expression.as_ref().unwrap();
+        assert_eq!(expression.channel, Some(1));
+        assert!(!expression.pitch.is_empty());
+        TEST_TAKE_DIR.with(|dir| *dir.borrow_mut() = None);
     }
 
     #[test]
@@ -1203,5 +1282,147 @@ mod session_recording_tests {
         };
         // Ticket 3 was accepted; the stale 2 is now reported, not ignored.
         assert_eq!(rejected(), 2);
+    }
+    #[test]
+    fn phase_wrapped_session_overdub_preserves_an_existing_authored_hold() {
+        let mut studio = slot_studio(TrackKind::Midi);
+        studio.session_append_midi(1, 1);
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        {
+            let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+            clip.duration = MusicalTime::from_ticks(1920);
+            let ClipKind::Midi(existing) = &mut clip.kind else {
+                panic!("expected MIDI slot")
+            };
+            existing.notes.clear();
+            existing.controllers.clear();
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+            lane.midi_channel = Some(1);
+            lane.start_at_first = false;
+            lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+            existing.controllers.push(lane);
+        }
+        let mut incoming = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(240, ControllerTarget::Cc(64).from_raw(127), true);
+        incoming.controllers.push(lane);
+        studio.finish_session_midi_take(
+            SessionRecordTarget {
+                track: 1,
+                scene: 1,
+                overdub: Some(id),
+                bars: None,
+            },
+            incoming,
+            1920,
+            240,
+        );
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI slot")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(64)
+                    && lane.midi_channel == Some(1)
+            })
+            .expect("merged sustain lane");
+        let events = daw_core::clip_controller_events(
+            std::slice::from_ref(lane),
+            1920,
+            false,
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 0 && event.raw == 0),
+            "phase-wrapped overdub must preserve the authored tick-zero hold: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.tick >= 480 || event.raw == 0),
+            "wrapped pedal-down leaked before tick 480: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 480 && event.raw == 127),
+            "wrapped incoming pedal-down missing: {events:?}"
+        );
+    }
+
+}
+
+#[cfg(test)]
+mod equal_tick_session_overdub_tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_session_overdub_replacing_the_first_breakpoint_keeps_the_authored_hold() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("slot overdub", Tempo::from_bpm(120.0).unwrap());
+        studio.project.session = Some(daw_core::Session::default());
+        let mut track = Track::new(1, "record", TrackKind::Midi);
+        track.armed = true;
+        studio.project.tracks.push(track);
+        studio.view = View::Session;
+        studio.next_id = 10;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.session_append_midi(1, 1);
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        {
+            let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+            clip.duration = MusicalTime::from_ticks(1920);
+            let ClipKind::Midi(existing) = &mut clip.kind else {
+                panic!("expected MIDI slot")
+            };
+            existing.notes.clear();
+            existing.controllers.clear();
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+            lane.midi_channel = Some(1);
+            lane.start_at_first = false;
+            lane.set_point(960, ControllerTarget::Cc(64).from_raw(0), true);
+            existing.controllers.push(lane);
+        }
+        let mut incoming = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(64));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(480, ControllerTarget::Cc(64).from_raw(127), true);
+        incoming.controllers.push(lane);
+        // Phase 480 maps the incoming point exactly onto the existing first
+        // breakpoint at tick 960.
+        studio.finish_session_midi_take(
+            SessionRecordTarget {
+                track: 1,
+                scene: 1,
+                overdub: Some(id),
+                bars: None,
+            },
+            incoming,
+            1920,
+            480,
+        );
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI slot")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1)
+            })
+            .expect("merged sustain lane");
+        let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
+        assert!(
+            events.iter().any(|event| event.tick == 0 && event.raw == 0),
+            "wrapped equal-tick overdub must keep the authored hold: {events:?}"
+        );
+        assert!(
+            events.iter().all(|event| event.tick >= 960 || event.raw == 0),
+            "wrapped replacement leaked before tick 960: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 960 && event.raw == 127),
+            "wrapped replacement at tick 960 missing: {events:?}"
+        );
     }
 }

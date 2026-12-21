@@ -58,6 +58,16 @@ const MONITOR_OFFSET: u32 = 870_000;
 const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 const TRACK_TAP_OFFSET: u32 = 1_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, PluginScanFailure>;
+type MidiSnapshotState = (u16, u8, u8);
+type MidiSnapshotKey = (u32, Arc<str>, u8);
+type MidiSnapshotSeed = (Arc<str>, u8, MidiSnapshotState);
+
+#[cfg(test)]
+thread_local! {
+    /// Monitor target gains computed for the live graph, for observing failed
+    /// automatic-arm rollback without a physical audio sink.
+    pub(crate) static TEST_MONITOR_GAINS: RefCell<Vec<(u64, f32)>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Clone)]
 struct PreparedAudio {
@@ -72,6 +82,33 @@ struct PreparedAudio {
 impl PreparedAudio {
     fn frames(&self) -> u64 {
         self.asset.frame_count()
+    }
+
+    /// Build the control-thread media wrapper from an already loaded asset.
+    /// Recording finalizers call this off the UI thread after hashing and
+    /// decoding complete; moving the prepared value back is generation-checked.
+    fn from_asset(asset: Arc<AudioAsset>) -> Self {
+        let peaks = match asset.as_ref() {
+            AudioAsset::Resident(asset) => {
+                let step = (asset.frames.len() / 1200).max(1);
+                asset
+                    .frames
+                    .chunks(step)
+                    .map(|block| {
+                        block.iter().fold(0.0_f32, |peak, frame| {
+                            peak.max(frame.left.abs()).max(frame.right.abs())
+                        })
+                    })
+                    .collect()
+            }
+            AudioAsset::Streamed(_) => Arc::from([]),
+        };
+        Self {
+            asset,
+            peaks,
+            peak_windows: RefCell::default(),
+            resident_pcm: RefCell::default(),
+        }
     }
 
     /// Resident-only editing consumers can read from the validated asset
@@ -217,6 +254,32 @@ struct PendingEmptyLaneSeek {
     position: Pos2,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredPublicationRefresh {
+    Monitor,
+    FullRestart,
+}
+
+/// A committed publication still needs its live playback graph refreshed.
+/// This is tracked independently from any queued recording intent.
+#[derive(Clone, Default)]
+struct PendingPublicationRefresh {
+    warning: Option<String>,
+    preserve_error: Option<String>,
+    preserve_status: Option<String>,
+}
+
+/// Bounded failure state for background publication preparation. A failed
+/// refresh is never retried by the poll loop alone; an explicit operator
+/// action or a relevant settings change releases it.
+#[derive(Clone)]
+struct PublicationFailure {
+    message: String,
+    expected_budget_mb: usize,
+    expected_streaming: bool,
+    expected_sample_rate: u32,
+}
+
 pub struct Studio {
     project: Project,
     history: ProjectHistory,
@@ -260,7 +323,30 @@ pub struct Studio {
     pending_after_save: Option<NewProjectTarget>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
-    media_transport: Option<(u32, MediaTransport)>,
+    media_transport: Option<(u32, Arc<MediaTransport>)>,
+    publication_rebuild_job: Option<PublicationRebuildJob>,
+    publication_rebuild_needed: bool,
+    deferred_publication_refresh: Option<DeferredPublicationRefresh>,
+    publication_refresh_pending: Option<PendingPublicationRefresh>,
+    prepared_live_media_override: Option<PreparedLiveMedia>,
+    publication_failure: Option<PublicationFailure>,
+    publication_opening_rate: Option<u32>,
+    publication_opening_aborted: Option<u32>,
+    pending_queued_resume: Option<QueuedRecordIntent>,
+    /// Explicit toolbar Return destination (frame, transport revision) kept
+    /// across a deferred restart so advancing telemetry cannot replace it.
+    explicit_restart_destination: Option<(u64, u64)>,
+    /// Authoritative saved-map restart frame supplied by a publication job.
+    /// start_playback_inner uses it without re-translating a followed map.
+    pre_resolved_restart_origin: Option<u64>,
+    /// Increments whenever a playback transport instance is created or
+    /// replaced. Publication jobs bound to an older instance are obsolete.
+    playback_instance: u64,
+    /// Increments whenever the effective output clock/configuration changes,
+    /// invalidating queued recording intents prepared for the old clock.
+    audio_reconfig_generation: u64,
+    /// Monotonic revision of recording-plan inputs (count-in, punch, loop).
+    recording_plan_revision: u64,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -421,11 +507,32 @@ pub struct Studio {
     computer_velocity: u8,
     /// Target node and engine sender shared with the MIDI input thread.
     midi_live: LiveMidiShared,
-    midi_held: HashMap<(u8, u8), u32>,
-    midi_sustain_node: [Option<u32>; 16],
+    midi_held: HashMap<(Arc<str>, u8, u8), u32>,
+    midi_sustain_node: HashMap<(Arc<str>, u8), u32>,
     midi_pending_panics: std::collections::BTreeSet<u32>,
+    /// Recovery tickets queued for pending panic destinations, retained until
+    /// the callback acknowledges application.
+    midi_panics_sent: BTreeMap<u32, u64>,
+    /// Barrier generation that could not yet be admitted to the engine's
+    /// recovery ring and must be republished before panics.
+    midi_pending_barrier: Option<u64>,
+    /// External output ports whose emergency silence failed and must retry.
+    midi_pending_output_panics: std::collections::BTreeSet<String>,
+    midi_output_panic_retry_at: Option<Instant>,
     midi_overflow: Arc<std::sync::atomic::AtomicBool>,
     midi_take: Option<MidiTake>,
+    /// Opt-in lower-zone MPE capture for this app session.
+    midi_mpe_recording: bool,
+    midi_mpe_pitch: [u16; 16],
+    midi_mpe_pressure: [u8; 16],
+    midi_mpe_timbre: [u8; 16],
+    /// Route node and input port most recently seen by the UI mirror.
+    midi_mpe_route: Option<(u32, Arc<str>)>,
+    /// Complete pre-record expression snapshots by destination route, input
+    /// port and source channel. Multiple ports can hold state at once.
+    midi_mpe_snapshots: HashMap<MidiSnapshotKey, MidiSnapshotState>,
+    /// Selected live-MIDI target node last advertised by sync_live_midi.
+    midi_routed_node: Option<u32>,
     midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_banks: Vec<PathBuf>,
@@ -462,6 +569,12 @@ pub struct Studio {
     playhead_frame: u64,
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
+    /// Increments only for explicit user transport moves (seek/Return), not
+    /// natural playback advancement. Queued recording compares this context.
+    transport_context_revision: u64,
+    /// Increments when the recording context changes (view or a competing
+    /// capture start). Queued recording intents bind to this generation.
+    recording_context_generation: u64,
     pending_arrangement_seek: Option<u64>,
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
@@ -776,6 +889,24 @@ fn compile_warp_map(
     project: &Project,
     output_rate: u32,
 ) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
+    compile_warp_map_in_tempo(
+        warp,
+        clip,
+        placement,
+        source_frames,
+        &project.tempo_map,
+        output_rate,
+    )
+}
+
+fn compile_warp_map_in_tempo(
+    warp: &daw_core::WarpSettings,
+    clip: &Clip,
+    placement: daw_engine::LaneClipPlacement,
+    source_frames: u64,
+    tempo_map: &daw_core::TempoMap,
+    output_rate: u32,
+) -> Result<Option<Arc<daw_engine::WarpPlaybackMap>>, String> {
     let Some(map) = resolved_warp_map(
         warp,
         placement.source_offset_frames,
@@ -807,7 +938,7 @@ fn compile_warp_map(
     if source_end_at_output_rate > source_frames {
         return Err("warp map endpoint exceeds decoded source media".to_owned());
     }
-    let timeline = daw_core::time::TempoTimeline::new(&project.tempo_map, output_rate)
+    let timeline = daw_core::time::TempoTimeline::new(tempo_map, output_rate)
         .map_err(|error| error.to_string())?;
     let length = placement.end_frame.saturating_sub(placement.start_frame);
     let mut tick_at_output = BTreeMap::<u64, f64>::new();
@@ -834,7 +965,7 @@ fn compile_warp_map(
         }
         tick_at_output.insert(output_frame, anchor.tick as f64);
     }
-    let changes = project.tempo_map.changes().collect::<Vec<_>>();
+    let changes = tempo_map.changes().collect::<Vec<_>>();
     for (index, (at, _)) in changes.iter().enumerate() {
         let tick = at.ticks();
         if tick > clip_start_tick && tick < clip_end_tick {
@@ -848,7 +979,7 @@ fn compile_warp_map(
                 });
             }
         }
-        if project.tempo_map.is_ramp_start(*at)
+        if tempo_map.is_ramp_start(*at)
             && let Some((ramp_end, _)) = changes.get(index + 1)
         {
             let ramp_start_tick = tick.max(clip_start_tick);
@@ -992,7 +1123,7 @@ impl Studio {
 
     fn seek_to_frame(&mut self, frame: u64) {
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.transport_take_active() {
             self.error = Some(
                 "stop the current take before seeking: moving the transport while armed would misalign the recording."
                     .into(),
@@ -1000,14 +1131,17 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
-        if self.playing && self.playback_view == View::Arrangement {
+        let queued_canceled = self.note_explicit_transport_change();
+        if self.playing
+            && self.playback_view == View::Arrangement
+            && let Some(driver) = self.driver.as_mut()
+        {
             let revision = self.arrangement_seek_revision.wrapping_add(1);
-            if self.driver.as_mut().is_none_or(|driver| {
-                driver
-                    .controller()
-                    .seek_arrangement(frame, revision)
-                    .is_err()
-            }) {
+            if driver
+                .controller()
+                .seek_arrangement(frame, revision)
+                .is_err()
+            {
                 self.error =
                     Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
@@ -1019,10 +1153,19 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
-            self.restart_for_edit();
+            // A draining take has already handed its writers to the
+            // background finalizer; update the cursor without rebuilding the
+            // output/monitor stream on the UI thread.
+            if !self.recorder_is_finalizing() {
+                self.restart_for_edit();
+            }
         }
         self.oled.reset_motion();
-        self.status = format!("seek: {}", self.time_display());
+        self.status = if queued_canceled {
+            format!("seek: {} • queued recording canceled", self.time_display())
+        } else {
+            format!("seek: {}", self.time_display())
+        };
     }
 
     /// The engine rebased its timeline at `frame` (play, seek, live swap).
@@ -1107,6 +1250,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
@@ -1137,6 +1281,7 @@ impl Studio {
             .into_iter()
             .enumerate()
             .map(|(i, pitch)| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(i as i64 * PPQ),
@@ -1170,6 +1315,7 @@ impl Studio {
         .into_iter()
         .flat_map(|(beat, pitches)| {
             pitches.into_iter().map(move |pitch| MidiNote {
+                expression: None,
                 step: Default::default(),
                 pitch,
                 start: MusicalTime::from_ticks(beat * PPQ),
@@ -1247,6 +1393,20 @@ impl Studio {
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
+            publication_rebuild_job: None,
+            publication_rebuild_needed: false,
+            deferred_publication_refresh: None,
+            publication_refresh_pending: None,
+            prepared_live_media_override: None,
+            publication_failure: None,
+            publication_opening_rate: None,
+            publication_opening_aborted: None,
+            pending_queued_resume: None,
+            explicit_restart_destination: None,
+            pre_resolved_restart_origin: None,
+            playback_instance: 0,
+            audio_reconfig_generation: 0,
+            recording_plan_revision: 0,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -1345,10 +1505,21 @@ impl Studio {
             computer_velocity: computer_keys.velocity,
             midi_live: LiveMidiShared::default(),
             midi_held: HashMap::new(),
-            midi_sustain_node: [None; 16],
+            midi_sustain_node: HashMap::new(),
             midi_pending_panics: std::collections::BTreeSet::new(),
+            midi_panics_sent: BTreeMap::new(),
+            midi_pending_barrier: None,
+            midi_pending_output_panics: std::collections::BTreeSet::new(),
+            midi_output_panic_retry_at: None,
             midi_overflow: Arc::default(),
             midi_take: None,
+            midi_mpe_recording: false,
+            midi_mpe_pitch: [8192; 16],
+            midi_mpe_pressure: [0; 16],
+            midi_mpe_timbre: [64; 16],
+            midi_mpe_route: None,
+            midi_mpe_snapshots: HashMap::new(),
+            midi_routed_node: None,
             midi_overdub: false,
             soundfont_banks: Vec::new(),
             soundfonts: HashMap::new(),
@@ -1381,6 +1552,8 @@ impl Studio {
             playhead_frame: 0,
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
+            transport_context_revision: 0,
+            recording_context_generation: 0,
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
@@ -1630,27 +1803,7 @@ impl Studio {
     }
 
     fn prepare_audio_asset(asset: Arc<AudioAsset>) -> PreparedAudio {
-        let peaks = match asset.as_ref() {
-            AudioAsset::Resident(asset) => {
-                let step = (asset.frames.len() / 1200).max(1);
-                asset
-                    .frames
-                    .chunks(step)
-                    .map(|block| {
-                        block.iter().fold(0.0_f32, |peak, frame| {
-                            peak.max(frame.left.abs()).max(frame.right.abs())
-                        })
-                    })
-                    .collect()
-            }
-            AudioAsset::Streamed(_) => Arc::from([]),
-        };
-        PreparedAudio {
-            asset,
-            peaks,
-            peak_windows: RefCell::default(),
-            resident_pcm: RefCell::default(),
-        }
+        PreparedAudio::from_asset(asset)
     }
 
     fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
@@ -1678,11 +1831,12 @@ impl Studio {
         &mut self,
         path: &Path,
         take: FinalizedRecording,
+        sample_rate: u32,
     ) -> Result<(), String> {
         let frames = take.frames();
         let asset = self
             .media_loader
-            .load_recording(path, self.sample_rate, take)
+            .load_recording(path, sample_rate, take)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let prepared = Self::prepare_audio_asset(asset);
         if prepared.frames() != frames {
@@ -1692,12 +1846,17 @@ impl Studio {
                 path.display()
             ));
         }
-        // The path now holds different audio: drop its old tempo analysis.
+        self.commit_prepared_media(path, prepared);
+        Ok(())
+    }
+
+    /// Insert an asset prepared off the UI thread after generation and project
+    /// checks pass. The path may have held different audio before.
+    fn commit_prepared_media(&mut self, path: &Path, prepared: PreparedAudio) {
         if let Some(replaced) = self.media.get(path) {
             self.tempo_analyses.forget(replaced.asset.id());
         }
         self.media.insert(path.to_path_buf(), prepared);
-        Ok(())
     }
 
     /// Imports into the selected AUDIO lane, if any. A user-created empty
@@ -2191,8 +2350,20 @@ impl Studio {
             .collect::<Vec<_>>();
         let stream_live = plugin_mode == PluginGraphMode::Realtime;
         let stream_offline = plugin_mode == PluginGraphMode::Offline && !session;
+        let prepared_override = if stream_live {
+            self.prepared_live_media_override.take()
+        } else {
+            None
+        };
+        let preserve_prepared_missing = prepared_override.is_some();
         let mut resident_pcm = HashMap::new();
         for path in paths {
+            if preserve_prepared_missing && !self.media.contains_key(&path) {
+                // A prepared publication graph must not discover and load new
+                // media synchronously on the UI thread. Missing paths stay
+                // referenced and silent until a later worker preparation.
+                continue;
+            }
             // Skip missing media: its clip stays referenced and silent.
             let Ok(()) = self.decode_cached(&path) else {
                 continue;
@@ -2211,7 +2382,10 @@ impl Studio {
             return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
-            self.prepare_live_media(session)?
+            match prepared_override {
+                Some(prepared) => prepared,
+                None => self.prepare_live_media(session)?,
+            }
         } else {
             PreparedLiveMedia::default()
         };
@@ -2593,8 +2767,10 @@ impl Studio {
                         spec.session = session_lane;
                         spec.pan = track.pan;
                         spec.session_fader_audible = self.project.track_audible(track);
+                        let legacy_syn1_cc74 = !self.midi_mpe_recording;
                         let mut sources = InstrumentSources {
                             sample_rate: self.sample_rate,
+                            legacy_syn1_cc74,
                             soundfonts: &self.soundfonts,
                             instrument_tones: &self.instrument_tones,
                             lnf1_handles: if enable_live {
@@ -2897,6 +3073,15 @@ impl Studio {
                                 source => source,
                             };
                         }
+                        if !uses_live_instrument
+                            && legacy_syn1_cc74
+                            && track
+                                .instrument
+                                .as_ref()
+                                .is_some_and(|device| device.bank == daw_core::SYN1_BANK)
+                        {
+                            spec.set_legacy_syn1_cc74(true);
+                        }
                         if let Some(rack) = track
                             .instrument
                             .as_ref()
@@ -2910,8 +3095,20 @@ impl Studio {
                                     .map(|(&pad, &destination)| (id, pad, track.id, destination)),
                             );
                         }
+                        let mut channels = note_expression_channels(track);
                         if track.pitch_bend_range != daw_core::DEFAULT_PITCH_BEND_RANGE {
-                            spec.apply_pitch_bend_range(track.pitch_bend_range);
+                            channels[0] = true;
+                        }
+                        if self.midi_mpe_recording {
+                            channels[1..].fill(true);
+                        }
+                        for (channel, enabled) in channels.into_iter().enumerate() {
+                            if enabled {
+                                spec.apply_pitch_bend_range_on_channel(
+                                    channel as u8,
+                                    track.pitch_bend_range,
+                                );
+                            }
                         }
                         // A Session lane adds its clips to this key (graph build).
                         spec.state_key = if uses_live_instrument {
@@ -3164,58 +3361,68 @@ impl Studio {
                                     } else {
                                         daw_engine::WarpMode::Realtime
                                     };
-                                    let voice = compile_warp_map(
-                                        warp,
-                                        clip,
-                                        placement,
-                                        prepared.frames(),
-                                        &self.project,
-                                        self.sample_rate,
-                                    )
-                                    .and_then(|map| {
-                                        let frames = match asset {
-                                            AudioAsset::Resident(asset) => {
-                                                Arc::clone(&asset.frames)
-                                            }
-                                            AudioAsset::Streamed(asset)
-                                                if stream_live || stream_offline =>
-                                            {
-                                                return daw_engine::WarpedLaneClip::new_streamed(
+                                    let voice = if stream_live
+                                        && matches!(asset, AudioAsset::Streamed(_))
+                                    {
+                                        live_media.warped.remove(&clip.id).unwrap_or_else(|| {
+                                            Err("missing prepared streamed warp voice".into())
+                                        })
+                                    } else {
+                                        compile_warp_map(
+                                            warp,
+                                            clip,
+                                            placement,
+                                            prepared.frames(),
+                                            &self.project,
+                                            self.sample_rate,
+                                        )
+                                        .and_then(|map| {
+                                            let frames = match asset {
+                                                AudioAsset::Resident(asset) => {
+                                                    Arc::clone(&asset.frames)
+                                                }
+                                                AudioAsset::Streamed(asset)
+                                                    if stream_live || stream_offline =>
+                                                {
+                                                    return new_streamed_warped_voice(
+                                                        &audio.source,
+                                                        placement,
+                                                        asset,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    );
+                                                }
+                                                AudioAsset::Streamed(_) => {
+                                                    Arc::clone(&resident_pcm[&audio.source])
+                                                }
+                                            };
+                                            match map {
+                                                Some(map) => {
+                                                    daw_engine::WarpedLaneClip::new_mapped(
+                                                        placement,
+                                                        frames,
+                                                        self.sample_rate,
+                                                        params,
+                                                        mode,
+                                                        self.playhead_frame,
+                                                        map,
+                                                    )
+                                                }
+                                                None => daw_engine::WarpedLaneClip::new(
                                                     placement,
-                                                    asset,
+                                                    frames,
                                                     self.sample_rate,
                                                     params,
                                                     mode,
                                                     self.playhead_frame,
-                                                    map,
-                                                )
-                                                .map_err(|error| error.to_string());
+                                                ),
                                             }
-                                            AudioAsset::Streamed(_) => {
-                                                Arc::clone(&resident_pcm[&audio.source])
-                                            }
-                                        };
-                                        match map {
-                                            Some(map) => daw_engine::WarpedLaneClip::new_mapped(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                                map,
-                                            ),
-                                            None => daw_engine::WarpedLaneClip::new(
-                                                placement,
-                                                frames,
-                                                self.sample_rate,
-                                                params,
-                                                mode,
-                                                self.playhead_frame,
-                                            ),
-                                        }
-                                        .map_err(|error| error.to_string())
-                                    });
+                                            .map_err(|error| error.to_string())
+                                        })
+                                    };
                                     match (voice, plugin_mode) {
                                         (Ok(voice), _) => Some(voice),
                                         // An export must not silently render a clip
@@ -3674,7 +3881,15 @@ impl Studio {
         if self.view == View::Session {
             return Vec::new(); // Session voices own their render-thread MIDI schedules.
         }
-        let mut events = Vec::new();
+        let midi_clips: usize = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Midi && track.frozen.is_none())
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.session_capture.is_none() && matches!(clip.kind, ClipKind::Midi(_)))
+            .count();
+        let mut events = Vec::with_capacity(midi_clips.saturating_mul(16));
         for track in &self.project.tracks {
             if track.kind != TrackKind::Midi || track.frozen.is_some() {
                 continue;
@@ -3696,27 +3911,6 @@ impl Studio {
                 let ClipKind::Midi(midi) = &clip.kind else {
                     continue;
                 };
-                // Controller lanes play as they are drawn: never swung.
-                for event in
-                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
-                {
-                    if let Ok(frame) = self.project.tempo_map.sample_frame_at(
-                        MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
-                        self.sample_rate,
-                    ) {
-                        events.push((
-                            frame,
-                            EngineCommand::LiveMidi {
-                                node,
-                                channel: 0,
-                                message: daw_engine::session::controller_message(
-                                    event.target,
-                                    event.raw,
-                                ),
-                            },
-                        ));
-                    }
-                }
                 // Groove is applied here, non-destructively, on the song grid.
                 let groove = self.clip_groove_plan(clip);
                 let notes = daw_core::groove_clip_notes(
@@ -3728,7 +3922,42 @@ impl Studio {
                     &self.project.tempo_map,
                     Some(clip.id),
                 );
-                for note in notes {
+                let reset_notes: Vec<daw_core::ClipResetNote> = notes
+                    .iter()
+                    .map(|note| (note.index, note.start, note.end))
+                    .collect();
+                // Controller lanes play as they are drawn: never swung.
+                let clip_channel = midi.midi_channel.filter(|channel| *channel < 16);
+                for event in daw_core::clip_controller_events(
+                    &midi.controllers,
+                    clip.duration.ticks(),
+                    false,
+                )
+                .into_iter()
+                .chain(daw_core::clip_reset_events_for_notes(
+                    midi,
+                    clip.duration.ticks(),
+                    &reset_notes,
+                    0,
+                )) {
+                    if let Ok(frame) = self.project.tempo_map.sample_frame_at(
+                        MusicalTime::from_ticks(clip.start.ticks().saturating_add(event.tick)),
+                        self.sample_rate,
+                    ) {
+                        events.push((
+                            frame,
+                            EngineCommand::LiveMidi {
+                                node,
+                                channel: event.midi_channel.or(clip_channel).unwrap_or(0),
+                                message: daw_engine::session::controller_message(
+                                    event.target,
+                                    event.raw,
+                                ),
+                            },
+                        ));
+                    }
+                }
+                for note in &notes {
                     let frame = |ticks: i64| {
                         self.project
                             .tempo_map
@@ -3739,6 +3968,81 @@ impl Studio {
                             .ok()
                     };
                     if let (Some(on), Some(off)) = (frame(note.start), frame(note.end)) {
+                        let expression = midi.notes[note.index].expression.as_ref();
+                        let channel = match expression {
+                            Some(expression) => Some(
+                                expression
+                                    .channel
+                                    .filter(|channel| *channel < 16)
+                                    .unwrap_or(0),
+                            ),
+                            None => midi
+                                .midi_channel
+                                .filter(|channel| (1..16).contains(channel)),
+                        };
+                        if let Some(channel) = channel {
+                            let on_command = match clip
+                                .scale_override
+                                .filter(|_| !track.midi_effects.is_empty())
+                            {
+                                Some(scale) => EngineCommand::MidiFxMemberNoteOn {
+                                    node,
+                                    channel,
+                                    note: note.pitch,
+                                    velocity: note.velocity,
+                                    scale,
+                                },
+                                None => EngineCommand::LiveMidi {
+                                    node,
+                                    channel,
+                                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(
+                                        note.pitch,
+                                        note.velocity,
+                                    ),
+                                },
+                            };
+                            events.push((on, on_command));
+                            events.push((
+                                off,
+                                EngineCommand::LiveMidi {
+                                    node,
+                                    channel,
+                                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOff(
+                                        note.pitch,
+                                    ),
+                                },
+                            ));
+                            if let Some(expression) = expression {
+                                for (offset, value) in
+                                    expression.events(note.end.saturating_sub(note.start))
+                                {
+                                    use daw_core::model::NoteExpressionKind;
+                                    use daw_engine::live_plugin::LiveMidiMessage;
+                                    let message = match value {
+                                        NoteExpressionKind::Pitch(value) => {
+                                            LiveMidiMessage::PitchBend(value)
+                                        }
+                                        NoteExpressionKind::Pressure(value) => {
+                                            LiveMidiMessage::PolyPressure(note.pitch, value)
+                                        }
+                                        NoteExpressionKind::Timbre(value) => {
+                                            LiveMidiMessage::ControlChange(74, value)
+                                        }
+                                    };
+                                    if let Some(at) = frame(note.start.saturating_add(offset)) {
+                                        events.push((
+                                            at,
+                                            EngineCommand::LiveMidi {
+                                                node,
+                                                channel,
+                                                message,
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         events.push((
                             on,
                             match clip
@@ -3775,8 +4079,22 @@ impl Studio {
             (
                 *frame,
                 match command {
-                    EngineCommand::NoteOff { .. } => 0,
-                    EngineCommand::NoteOn { .. } | EngineCommand::MidiFxNoteOn { .. } => 2,
+                    EngineCommand::NoteOff { .. }
+                    | EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::NoteOff(_),
+                        ..
+                    } => 0,
+                    EngineCommand::NoteOn { .. }
+                    | EngineCommand::MidiFxNoteOn { .. }
+                    | EngineCommand::MidiFxMemberNoteOn { .. }
+                    | EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(..),
+                        ..
+                    } => 2,
+                    EngineCommand::LiveMidi {
+                        message: daw_engine::live_plugin::LiveMidiMessage::PolyPressure(..),
+                        ..
+                    } => 3,
                     _ => 1,
                 },
             )
@@ -3818,20 +4136,42 @@ impl Studio {
             return;
         }
         self.observe_clock_adoption();
+        let publication_opening_rate = self.publication_opening_rate.take();
+        if let Some(expected) = publication_opening_rate
+            && self.sample_rate != expected
+        {
+            self.publication_opening_aborted = Some(self.sample_rate);
+            self.pre_resolved_restart_origin = None;
+            self.playing = false;
+            return;
+        }
+        self.clear_publication_failure();
+        let timed_recording = recording.is_some();
+        let pre_resolved_origin = self.pre_resolved_restart_origin.take();
         if let Some(map) = self.external_clock.applied.take() {
-            let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
-            self.playhead_frame = self.tick_to_frame(tick);
+            if !timed_recording && pre_resolved_origin.is_none() {
+                let tick = tick_at_project_frame(&map, self.sample_rate, self.playhead_frame);
+                self.playhead_frame = self.tick_to_frame(tick);
+            }
+            self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
+        }
+        if let Some(origin) = pre_resolved_origin {
+            self.playhead_frame = origin;
         }
         self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.playback_view = self.view;
-        self.midi_reset_routing();
+        self.midi_reset_routing_preserving_expression();
+        self.playback_instance = self.playback_instance.wrapping_add(1);
         self.park_driver();
         // USB interfaces can share a hardware clock with an already-open
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
-        // rate before starting the next playback stream.
-        if recording.is_none()
+        // rate before starting the next playback stream. Publication applies
+        // a rate that was already validated and must not query the server a
+        // second time here.
+        if publication_opening_rate.is_none()
+            && recording.is_none()
             && capture.is_none()
             && self.follows_stream_rate()
             && self.recorder.is_none()
@@ -3874,6 +4214,26 @@ impl Studio {
             self.playing = false;
             return;
         };
+        if let Some(expected) = publication_opening_rate
+            && driver.info().sample_rate != expected
+        {
+            self.publication_opening_aborted = Some(driver.info().sample_rate);
+            self.pre_resolved_restart_origin = None;
+            drop(driver);
+            self.playing = false;
+            return;
+        }
+        // Validate any shared input-calibration offset against the actual
+        // acquired output before releasing the transport or installing the
+        // timed gate. A differing channel map with an applicable correction
+        // must fail preflight here, not apply one lane's offset to all lanes.
+        if let Some((_, Some(input))) = &recording
+            && let Err(error) = input.validate_calibration(self, &driver)
+        {
+            self.error = Some(error);
+            self.playing = false;
+            return;
+        }
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
         let loop_pass = recording.as_ref().and_then(|(plan, _)| plan.loop_pass);
@@ -3918,7 +4278,7 @@ impl Studio {
             telemetry.recording_start.store(0, Ordering::Release);
             telemetry.count_in_remaining.store(0, Ordering::Release);
             if let Some(input) = clock {
-                let offset = self.input_offset(input.source, input.channels, &driver);
+                let offset = input.gate_offset();
                 let _ = input.clock.timed_gate.set(TimedInputGate {
                     telemetry: Arc::clone(telemetry),
                     rate: self.sample_rate,
@@ -3959,6 +4319,8 @@ impl Studio {
         }
         self.sync_live_midi();
         self.playing = true;
+        self.publication_refresh_pending = None;
+        self.explicit_restart_destination = None;
         self.sync_clock_outputs(self.play_project_start);
         self.playback_upkeep();
         if !record_performance {
@@ -3974,6 +4336,18 @@ impl Studio {
 
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
+        self.publication_rebuild_needed = false;
+        if matches!(
+            self.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::FullRestart)
+        ) {
+            self.deferred_publication_refresh = None;
+        }
+        self.clear_publication_failure();
+        self.playback_instance = self.playback_instance.wrapping_add(1);
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
         }
@@ -4000,6 +4374,18 @@ impl Studio {
 
     fn stop_playback(&mut self) {
         self.pending_empty_lane_seek = None;
+        self.cancel_pending_queued_recording(None);
+        self.explicit_restart_destination = None;
+        self.publication_refresh_pending = None;
+        self.publication_rebuild_needed = false;
+        if matches!(
+            self.deferred_publication_refresh,
+            Some(DeferredPublicationRefresh::FullRestart)
+        ) {
+            self.deferred_publication_refresh = None;
+        }
+        self.clear_publication_failure();
+        self.playback_instance = self.playback_instance.wrapping_add(1);
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
@@ -4027,7 +4413,24 @@ impl Studio {
     /// Apply a project edit to the sound. While the Arrangement plays, the
     /// new graph is swapped in live (short crossfade, transport keeps
     /// running, see `studio_live_edit.rs`); otherwise the stream restarts.
+    fn publication_transaction_blocks_restart(&self) -> bool {
+        self.publication_rebuild_job.is_some()
+            || self.publication_rebuild_needed
+            || self.pending_queued_resume.is_some()
+            || self.recorder_is_finalizing()
+            || self.recorder_has_queued_intent()
+    }
+
     fn restart_for_edit(&mut self) {
+        self.clear_publication_failure();
+        if self.publication_transaction_blocks_restart() {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
         if self.playing && self.recorder.is_none() && self.live_rebuild() {
             return;
         }
@@ -4039,7 +4442,35 @@ impl Studio {
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
         if self.session_performance.is_some()
-            || self.recorder.is_some()
+            || self.audio_capture_active()
+            || self
+                .midi_take
+                .as_ref()
+                .is_some_and(|take| take.timing.is_some())
+        {
+            self.error = Some("finish recording before restarting the output clock".into());
+            return;
+        }
+        if self.publication_transaction_blocks_restart() {
+            self.deferred_publication_refresh = Some(if self.playing {
+                DeferredPublicationRefresh::FullRestart
+            } else {
+                DeferredPublicationRefresh::Monitor
+            });
+            return;
+        }
+        self.restart_stream_now();
+    }
+
+    /// Rebuild/restart with already prepared publication media or after the
+    /// publication queue is idle. Does not schedule another deferred refresh.
+    fn restart_stream_now(&mut self) {
+        self.restart_stream_now_with_origin(None);
+    }
+
+    fn restart_stream_now_with_origin(&mut self, origin: Option<u64>) {
+        if self.session_performance.is_some()
+            || self.audio_capture_active()
             || self
                 .midi_take
                 .as_ref()
@@ -4049,13 +4480,26 @@ impl Studio {
             return;
         }
         if self.playing {
+            if let Some(origin) = origin {
+                self.pre_resolved_restart_origin = Some(origin);
+                self.playhead_frame = origin;
+                self.explicit_restart_destination = None;
+            } else if let Some((frame, revision)) = self.explicit_restart_destination.take()
+                && revision == self.transport_context_revision
+            {
+                self.playhead_frame = frame;
+            }
             let visible = self.view;
             self.view = self.playback_view;
             self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
+            self.pre_resolved_restart_origin = None;
             self.view = visible;
-        } else if !self.midi_connections.is_empty()
+            if !self.playing {
+                self.publication_refresh_pending = None;
+            }
+        } else if self.midi_monitor_connections_present()
             || self.any_audio_armed()
             || !self.plugin_editors.is_empty()
         {
@@ -4241,6 +4685,8 @@ impl Studio {
                 }
             }
             if let Some((node, target_gain, pan)) = monitor {
+                #[cfg(test)]
+                TEST_MONITOR_GAINS.with(|gains| gains.borrow_mut().push((track.id, target_gain)));
                 commands.push(EngineCommand::RampGain {
                     node,
                     target_gain,
@@ -4667,6 +5113,14 @@ impl Studio {
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
         self.stop_playback();
+        // Controller values belong to the replaced performance; the session
+        // MPE opt-in itself remains as the Devices help text says.
+        self.midi_mpe_pitch = [8192; 16];
+        self.midi_mpe_pressure = [0; 16];
+        self.midi_mpe_timbre = [64; 16];
+        self.midi_mpe_route = None;
+        self.midi_mpe_snapshots.clear();
+        self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;
         self.arrange_gesture = None;
@@ -4759,7 +5213,25 @@ impl Studio {
         self.planned_live_adoptions.clear();
         self.media = media;
         self.media_other_rate = None;
-        self.media_transport = None;
+        if let Some((_, transport)) = self.media_transport.take() {
+            retire_media_transport(transport);
+        }
+        if let Some(job) = self.publication_rebuild_job.take() {
+            retire_publication_job(job);
+        }
+        self.publication_rebuild_needed = false;
+        self.deferred_publication_refresh = None;
+        self.publication_refresh_pending = None;
+        self.prepared_live_media_override = None;
+        self.publication_failure = None;
+        self.publication_opening_rate = None;
+        self.publication_opening_aborted = None;
+        self.pending_queued_resume = None;
+        self.explicit_restart_destination = None;
+        self.pre_resolved_restart_origin = None;
+        self.playback_instance = self.playback_instance.wrapping_add(1);
+        self.recording_plan_revision = self.recording_plan_revision.wrapping_add(1);
+        self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
@@ -5087,16 +5559,10 @@ impl Studio {
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
-                                if ui.button(if self.recorder.is_some() {
-                                    "■ stop recording and keep take"
-                                } else {
-                                    "arm and record this track"
-                                }).help("RECORD", "arm this track and record. click again to stop.").clicked() {
-                                    if self.recorder.is_none()
-                                        && !self.project.track_mut(id).is_some_and(|t| t.armed) {
-                                        self.toggle_arm(id);
-                                    }
-                                    self.toggle_recording();
+                                let (label, help, enabled) = self.empty_audio_track_record_control(id);
+                                if ui.add_enabled(enabled, egui::Button::new(label))
+                                    .help("RECORD", help).clicked() {
+                                    self.record_empty_audio_track_action(id);
                                 }
                             });
                         } else {
@@ -5421,6 +5887,7 @@ impl Studio {
             self.warm_output_once();
         }
         self.collect_retired_graphs();
+        flush_pending_media_retirements();
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
         self.midi_learn_shortcut(ctx);
@@ -5501,6 +5968,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
+        self.poll_publication_live_rebuild();
         self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
@@ -5524,6 +5992,7 @@ impl Studio {
             || self.track_print_job.is_some()
             || self.recorder.is_some()
             || self.session_performance.is_some()
+            || self.publication_rebuild_job.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -5589,6 +6058,15 @@ impl Studio {
                 // stop capture promptly and preserve the already written WAV.
                 self.drop_all_drivers();
                 self.playing = false;
+                self.playback_instance = self.playback_instance.wrapping_add(1);
+                self.publication_refresh_pending = None;
+                self.publication_rebuild_needed = false;
+                if matches!(
+                    self.deferred_publication_refresh,
+                    Some(DeferredPublicationRefresh::FullRestart)
+                ) {
+                    self.deferred_publication_refresh = None;
+                }
                 self.finish_recording();
                 let writer_error = self.error.take();
                 self.error = Some(format!(
@@ -5615,6 +6093,15 @@ impl Studio {
                         self.drop_all_drivers();
                     }
                     self.playing = false;
+                    self.playback_instance = self.playback_instance.wrapping_add(1);
+                    self.publication_refresh_pending = None;
+                    self.publication_rebuild_needed = false;
+                    if matches!(
+                        self.deferred_publication_refresh,
+                        Some(DeferredPublicationRefresh::FullRestart)
+                    ) {
+                        self.deferred_publication_refresh = None;
+                    }
                     let take_outcome = if had_session_take {
                         self.error.take().unwrap_or_else(|| self.status.clone())
                     } else {

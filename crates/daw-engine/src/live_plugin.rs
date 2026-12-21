@@ -18,19 +18,23 @@ use std::time::Duration;
 
 pub const LIVE_BLOCK: usize = 128;
 /// Maximum number of timestamped note messages per 128-frame callback block.
-/// The count byte on the wire limits this to 255; a full MPE lower-zone setup
-/// burst (six RPN messages on each of 16 channels) plus notes fits in one block.
-pub const LIVE_MIDI_CAPACITY: usize = 255;
+/// The wire count is a little-endian `u16`. This bounds one full-zone chase:
+/// all 16 channels x 128 controller rests, setup RPNs and note expression
+/// traffic fit without dropping required state; the VST3 input/voice budget
+/// is also 4096 events.
+pub const LIVE_MIDI_CAPACITY: usize = 4096;
+pub const LIVE_MIDI_COUNT_BYTES: usize = 2;
 pub const LIVE_MIDI_EVENT_BYTES: usize = 4;
-pub const LIVE_MIDI_PACKET_BYTES: usize = 1 + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
+pub const LIVE_MIDI_PACKET_BYTES: usize =
+    LIVE_MIDI_COUNT_BYTES + LIVE_MIDI_CAPACITY * LIVE_MIDI_EVENT_BYTES;
 const _: () = assert!(
-    LIVE_MIDI_CAPACITY > 0 && LIVE_MIDI_CAPACITY <= u8::MAX as usize,
-    "the MIDI packet count is a u8"
+    LIVE_MIDI_CAPACITY > 0 && LIVE_MIDI_CAPACITY <= u16::MAX as usize,
+    "the MIDI packet count is a u16"
 );
 /// Version of the isolated plug-in worker wire protocol. Shared-memory
 /// geometry and the startup handshake both carry this version; bump it
 /// whenever either changes incompatibly.
-pub const LIVE_WORKER_PROTOCOL_VERSION: u32 = 4;
+pub const LIVE_WORKER_PROTOCOL_VERSION: u32 = 5;
 /// Startup handshake marker. Its first byte is deliberately not the legacy
 /// unversioned readiness marker, so an old app rejects a new worker before
 /// sending any block and a new app rejects a legacy worker before reading a
@@ -316,11 +320,15 @@ impl LiveMidiEvent {
     pub fn decode_packet(
         packet: &[u8; LIVE_MIDI_PACKET_BYTES],
     ) -> Result<impl Iterator<Item = Result<Self, &'static str>> + '_, &'static str> {
-        let count = usize::from(packet[0]);
+        let count = usize::from(u16::from_le_bytes(
+            packet[..LIVE_MIDI_COUNT_BYTES]
+                .try_into()
+                .expect("fixed MIDI count"),
+        ));
         if count > LIVE_MIDI_CAPACITY {
             return Err("Invalid live MIDI event count");
         }
-        Ok(packet[1..]
+        Ok(packet[LIVE_MIDI_COUNT_BYTES..]
             .as_chunks::<LIVE_MIDI_EVENT_BYTES>()
             .0
             .iter()
@@ -335,12 +343,16 @@ impl LiveMidiEvent {
         packet: &[u8; LIVE_MIDI_PACKET_BYTES],
         out: &mut [Self; LIVE_MIDI_CAPACITY],
     ) -> Result<usize, &'static str> {
-        let count = usize::from(packet[0]);
+        let count = usize::from(u16::from_le_bytes(
+            packet[..LIVE_MIDI_COUNT_BYTES]
+                .try_into()
+                .expect("fixed MIDI count"),
+        ));
         if count > LIVE_MIDI_CAPACITY {
             return Err("Invalid live MIDI event count");
         }
         for index in 0..count {
-            let at = 1 + index * LIVE_MIDI_EVENT_BYTES;
+            let at = LIVE_MIDI_COUNT_BYTES + index * LIVE_MIDI_EVENT_BYTES;
             Self::decode_event(
                 packet[at..at + LIVE_MIDI_EVENT_BYTES]
                     .try_into()
@@ -348,7 +360,7 @@ impl LiveMidiEvent {
             )?;
         }
         for (index, slot) in out.iter_mut().enumerate().take(count) {
-            let at = 1 + index * LIVE_MIDI_EVENT_BYTES;
+            let at = LIVE_MIDI_COUNT_BYTES + index * LIVE_MIDI_EVENT_BYTES;
             *slot = Self::decode_event(
                 packet[at..at + LIVE_MIDI_EVENT_BYTES]
                     .try_into()
@@ -499,7 +511,7 @@ pub struct LiveAudioBlock {
     /// Tags the sidechain region as meaningful for this block. The region
     /// always exists in the wire layout; the flag is the primary/key tag.
     pub has_sidechain: bool,
-    pub midi_count: u8,
+    pub midi_count: u16,
     pub midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     /// Sample-stamped parameter changes for this block, in offset order.
     pub param_count: u8,
@@ -1032,8 +1044,25 @@ pub struct LivePluginEffect {
     pending_sidechain: [StereoFrame; LIVE_BLOCK],
     /// Key slot in `KeyInputs`; `usize::MAX` when this insert is unkeyed.
     sidechain_slot: usize,
-    pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
-    pending_midi_count: u8,
+    pending_midi: Box<[LiveMidiEvent]>,
+    pending_midi_reset: Box<[bool]>,
+    pending_midi_superseded: Box<[bool]>,
+    pending_midi_droppable: Box<[bool]>,
+    pending_midi_count: u16,
+    /// Known non-default controller state since construction/reset so clean
+    /// rest messages can be reclaimed when a packet reaches capacity.
+    cc_dirty: [u128; 16],
+    bend_dirty: [bool; 16],
+    pressure_dirty: [bool; 16],
+    sustain_dirty: [bool; 16],
+    /// Graph-reset controller rests at offset zero are superseded by the
+    /// Arrangement chase state emitted immediately afterwards.
+    reset_rest_window: bool,
+    /// RPN selection and configured bend range remembered across a Seek
+    /// reset so Session graphs can restore their pitch-bend sensitivity.
+    rpn_msb: [u8; 16],
+    rpn_lsb: [u8; 16],
+    bend_range_setup: [Option<u8>; 16],
     param_input: Consumer<LiveParamChange>,
     manual_params_slot: usize,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
@@ -1050,8 +1079,8 @@ pub struct LivePluginEffect {
     memory: [(u32, f64); PARAM_MEMORY],
     memory_len: usize,
     memory_next: usize,
-    selected_output: Option<LiveAudioBlock>,
-    next_output: Option<LiveAudioBlock>,
+    selected_output: Box<Option<LiveAudioBlock>>,
+    next_output: Box<Option<LiveAudioBlock>>,
     prepared_output: bool,
     audible_latency: Option<u32>,
     dry: Box<[StereoFrame]>,
@@ -1107,6 +1136,29 @@ impl LivePluginEffect {
         if channel >= 16 {
             return;
         }
+        match message {
+            LiveMidiMessage::ControlChange(101, value) => {
+                self.rpn_msb[usize::from(channel)] = value.min(127);
+            }
+            LiveMidiMessage::ControlChange(100, value) => {
+                self.rpn_lsb[usize::from(channel)] = value.min(127);
+            }
+            LiveMidiMessage::ControlChange(6, value)
+                if self.rpn_msb[usize::from(channel)] == 0
+                    && self.rpn_lsb[usize::from(channel)] == 0 =>
+            {
+                self.bend_range_setup[usize::from(channel)] = Some(value.min(127));
+            }
+            LiveMidiMessage::ControlChange(121, _) | LiveMidiMessage::ChannelPanic => {
+                self.rpn_msb[usize::from(channel)] = 127;
+                self.rpn_lsb[usize::from(channel)] = 127;
+            }
+            LiveMidiMessage::Panic => {
+                self.rpn_msb = [127; 16];
+                self.rpn_lsb = [127; 16];
+            }
+            _ => {}
+        }
         let (kind, note, velocity) = match message {
             LiveMidiMessage::NoteOn(note, velocity) if note < 128 => {
                 (u8::from(velocity != 0), note, velocity.min(127))
@@ -1133,17 +1185,163 @@ impl LivePluginEffect {
             channel,
             kind,
         };
-        let index = usize::from(self.pending_midi_count);
+        // Repeated identical controller events at the same frame (for
+        // example graph-reset rests followed by chase rests) add no state.
+        // When a chase state changes a graph-reset rest at the same offset,
+        // replace the stale rest; ordinary same-offset controller sequences
+        // (RPN selection, returning bends) remain untouched.
+        let is_reset_rest = self.reset_rest_window
+            && matches!(event.kind, 3 | 4 | 6 | 7)
+            && match event.kind {
+                3 => event.velocity == 0,
+                4 => event.note == 0 && event.velocity == 64,
+                6 => {
+                    (event.channel == 0 && event.note == 1 && event.velocity == 0)
+                        || (event.channel > 0 && event.note == 74 && event.velocity == 64)
+                }
+                7 => event.velocity == 0,
+                _ => false,
+            };
+        if self.reset_rest_window && !is_reset_rest {
+            self.reset_rest_window = false;
+        }
+        if matches!(event.kind, 3 | 4 | 6 | 7 | 8) {
+            let len = usize::from(self.pending_midi_count);
+            let mut note_between = false;
+            for index in (0..len).rev() {
+                let prior = self.pending_midi[index];
+                // State-invalidating messages end the comparison window:
+                // a bend after panic/channel panic/reset is a new state even
+                // when its value matches a pre-barrier event.
+                if prior.kind == 2
+                    || (prior.kind == 5 && prior.channel == event.channel)
+                    || (prior.kind == 6 && prior.note == 121 && prior.channel == event.channel)
+                {
+                    break;
+                }
+                if prior.kind <= 1 {
+                    note_between = true;
+                    continue;
+                }
+                let same_controller = prior.channel == event.channel
+                    && prior.kind == event.kind
+                    && (event.kind == 4 || prior.note == event.note);
+                if same_controller {
+                    // A new note lifecycle on the same channel/key creates a
+                    // fresh voice: its pressure must not be deduplicated
+                    // against the previous voice's identical pressure.
+                    if prior.offset == event.offset
+                        && prior.note == event.note
+                        && prior.velocity == event.velocity
+                        && !(event.kind == 8 && note_between)
+                    {
+                        return;
+                    }
+                    if prior.offset == event.offset
+                        && self.pending_midi_reset[index]
+                        && !note_between
+                    {
+                        // A chase value replaces this graph-reset rest. Keep
+                        // both until capacity needs the slot so ordinary
+                        // seek packets retain their historical event counts.
+                        self.pending_midi_superseded[index] = true;
+                    }
+                    break;
+                }
+            }
+        }
+        let droppable = matches!(event.kind, 3 | 4 | 6 | 7) && self.track_controller_state(&event);
+        let mut index = usize::from(self.pending_midi_count);
+        if index >= LIVE_MIDI_CAPACITY {
+            // Reclaim only superseded graph-reset rests and verified clean
+            // rest messages (in-place, bounded, no allocation).
+            let len = usize::from(self.pending_midi_count);
+            let mut write = 0;
+            for read in 0..len {
+                if self.pending_midi_superseded[read] || self.pending_midi_droppable[read] {
+                    continue;
+                }
+                if write != read {
+                    self.pending_midi[write] = self.pending_midi[read];
+                    self.pending_midi_reset[write] = self.pending_midi_reset[read];
+                    self.pending_midi_superseded[write] = self.pending_midi_superseded[read];
+                    self.pending_midi_droppable[write] = self.pending_midi_droppable[read];
+                }
+                write += 1;
+            }
+            for slot in write..len {
+                self.pending_midi_reset[slot] = false;
+                self.pending_midi_superseded[slot] = false;
+                self.pending_midi_droppable[slot] = false;
+            }
+            self.pending_midi_count = write as u16;
+            index = write;
+        }
         if index >= LIVE_MIDI_CAPACITY {
             // Drop later events and silence all channels after the retained prefix.
             self.pending_midi[LIVE_MIDI_CAPACITY - 1] = LiveMidiEvent { kind: 2, ..event };
+            self.pending_midi_reset[LIVE_MIDI_CAPACITY - 1] = false;
+            self.pending_midi_superseded[LIVE_MIDI_CAPACITY - 1] = false;
+            self.pending_midi_droppable[LIVE_MIDI_CAPACITY - 1] = false;
             self.missed_blocks.fetch_add(1, Ordering::Relaxed);
             return;
         }
         self.pending_midi[index] = event;
-        // `index < LIVE_MIDI_CAPACITY <= u8::MAX`, so the count neither
+        self.pending_midi_reset[index] = is_reset_rest;
+        self.pending_midi_superseded[index] = false;
+        self.pending_midi_droppable[index] = droppable;
+        // `index < LIVE_MIDI_CAPACITY <= u16::MAX`, so the count neither
         // wraps nor overflows in debug builds when the packet is saturated.
-        self.pending_midi_count += 1;
+        self.pending_midi_count = index as u16 + 1;
+    }
+
+    /// Track whether a controller event changes known non-default state.
+    /// Returns true when the event is a rest message equal to already-known
+    /// rest state, making it safe to reclaim under packet pressure. RPN and
+    /// mode-message controllers are never classified as droppable.
+    fn track_controller_state(&mut self, event: &LiveMidiEvent) -> bool {
+        let channel = usize::from(event.channel & 15);
+        match event.kind {
+            3 => {
+                let rest = event.velocity == 0;
+                let prior = self.sustain_dirty[channel];
+                self.sustain_dirty[channel] = !rest;
+                rest && !prior
+            }
+            4 => {
+                let rest = event.note == 0 && event.velocity == 64;
+                let prior = self.bend_dirty[channel];
+                self.bend_dirty[channel] = !rest;
+                rest && !prior
+            }
+            7 => {
+                let rest = event.velocity == 0;
+                let prior = self.pressure_dirty[channel];
+                self.pressure_dirty[channel] = !rest;
+                rest && !prior
+            }
+            6 => {
+                let cc = event.note;
+                if matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127) {
+                    return false;
+                }
+                let target = daw_core::ControllerTarget::Cc(cc);
+                let mut rest_raw = target.to_raw(target.default_value());
+                if event.channel > 0 && cc == 74 {
+                    rest_raw = 64;
+                }
+                let rest = u16::from(event.velocity) == rest_raw;
+                let bit = 1_u128 << cc;
+                let prior = self.cc_dirty[channel] & bit != 0;
+                if rest {
+                    self.cc_dirty[channel] &= !bit;
+                } else {
+                    self.cc_dirty[channel] |= bit;
+                }
+                rest && !prior
+            }
+            _ => false,
+        }
     }
 
     /// Set parameter `id` to a normalized value at the current frame. The
@@ -1455,7 +1653,7 @@ impl LivePluginEffect {
         self.prepared_output = true;
         let output_frame = self.position - self.bridge_delay as u64;
         let expected = self.sequence_base + output_frame / LIVE_BLOCK as u64;
-        self.selected_output = None;
+        *self.selected_output = None;
         // Playback performs at most 64 lock-free reads. An export may
         // wait for its fresh worker, but only to a fixed deadline.
         let deadline = self
@@ -1474,9 +1672,9 @@ impl LivePluginEffect {
                     if let Some(timing) = block.timing {
                         self.audible_latency = Some(timing.latency);
                     }
-                    self.selected_output = Some(block);
+                    *self.selected_output = Some(block);
                 } else {
-                    self.next_output = Some(block);
+                    *self.next_output = Some(block);
                 }
                 break;
             }
@@ -1577,7 +1775,11 @@ impl LivePluginEffect {
                 sidechain: self.pending_sidechain,
                 has_sidechain: self.has_sidechain(),
                 midi_count: self.pending_midi_count,
-                midi: self.pending_midi,
+                midi: self
+                    .pending_midi
+                    .as_ref()
+                    .try_into()
+                    .expect("fixed live MIDI capacity"),
                 param_count: self.pending_param_count,
                 params: self.pending_params,
             };
@@ -1599,6 +1801,9 @@ impl LivePluginEffect {
                         kind: 2,
                         ..LiveMidiEvent::default()
                     };
+                    self.pending_midi_reset[0] = false;
+                    self.pending_midi_superseded[0] = false;
+                    self.pending_midi_droppable[0] = false;
                     self.pending_midi_count = 1;
                 }
                 self.missed_blocks.fetch_add(1, Ordering::Relaxed);
@@ -1613,7 +1818,7 @@ impl LivePluginEffect {
                 self.prepare_output();
                 self.prepared_output = false;
             }
-            if let Some(block) = &self.selected_output {
+            if let Some(block) = self.selected_output.as_ref() {
                 block.frames[index]
             } else {
                 let delay = self.declared_latency_samples();
@@ -1642,6 +1847,10 @@ impl LivePluginEffect {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_midi_setup(true);
+    }
+
+    pub fn reset_with_midi_setup(&mut self, restore_midi_setup: bool) {
         // Increment the monotonic block epoch before resetting position so
         // buffered responses from the previous transport segment cannot be
         // mistaken for freshly processed plug-in audio after Seek.
@@ -1663,9 +1872,25 @@ impl LivePluginEffect {
         self.resume_at = 0;
         self.prepared_output = false;
         self.all_notes_off();
-        self.selected_output = None;
-        self.next_output = None;
+        // Session graphs have no Arrangement setup chase after their initial
+        // Seek, so the reset restores remembered RPN setup itself. Arrangement
+        // graphs replay setup through the sequencer chase and skip this path
+        // to keep one effective delivery of each setup message.
+        if restore_midi_setup {
+            for channel in 0..16u8 {
+                if let Some(semitones) = self.bend_range_setup[usize::from(channel)] {
+                    for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
+                        self.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                    }
+                }
+            }
+        }
+        *self.selected_output = None;
+        *self.next_output = None;
         self.offline_failed = false;
+        // reset_controllers() runs immediately after the reset and its rests
+        // may be superseded at offset zero by the following Arrangement chase.
+        self.reset_rest_window = true;
         // Avoid playing old effect tails after transport seek. The worker's
         // queued blocks carry old sequence numbers and will be discarded.
     }
@@ -1739,8 +1964,19 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         pending_input: [StereoFrame::ZERO; LIVE_BLOCK],
         pending_sidechain: [StereoFrame::ZERO; LIVE_BLOCK],
         sidechain_slot: usize::MAX,
-        pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
+        pending_midi: vec![LiveMidiEvent::default(); LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_reset: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_superseded: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
+        pending_midi_droppable: vec![false; LIVE_MIDI_CAPACITY].into_boxed_slice(),
         pending_midi_count: 0,
+        cc_dirty: [0; 16],
+        bend_dirty: [false; 16],
+        pressure_dirty: [false; 16],
+        sustain_dirty: [false; 16],
+        reset_rest_window: false,
+        rpn_msb: [127; 16],
+        rpn_lsb: [127; 16],
+        bend_range_setup: [None; 16],
         param_input: param_rx,
         manual_params_slot: 2,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
@@ -1751,8 +1987,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         memory: [(0, 0.0); PARAM_MEMORY],
         memory_len: 0,
         memory_next: 0,
-        selected_output: None,
-        next_output: None,
+        selected_output: Box::new(None),
+        next_output: Box::new(None),
         prepared_output: false,
         audible_latency: None,
         bridge_delay: LIVE_DELAY,
@@ -1800,14 +2036,15 @@ mod tests {
         audio.process(StereoFrame::ZERO);
         let block = worker.recv().unwrap();
         let mut packet = [0; LIVE_MIDI_PACKET_BYTES];
-        packet[0] = block.midi_count;
-        for (slot, event) in packet[1..]
-            .as_chunks_mut::<LIVE_MIDI_EVENT_BYTES>()
-            .0
-            .iter_mut()
-            .zip(block.midi)
+        packet[..LIVE_MIDI_COUNT_BYTES].copy_from_slice(&block.midi_count.to_le_bytes());
+        for (index, event) in block
+            .midi
+            .iter()
+            .take(usize::from(block.midi_count))
+            .enumerate()
         {
-            slot.copy_from_slice(&event.to_wire());
+            let at = LIVE_MIDI_COUNT_BYTES + index * LIVE_MIDI_EVENT_BYTES;
+            packet[at..at + LIVE_MIDI_EVENT_BYTES].copy_from_slice(&event.to_wire());
         }
         let events = LiveMidiEvent::decode_packet(&packet)
             .unwrap()
@@ -1827,14 +2064,9 @@ mod tests {
                 (127, 6, LiveMidiMessage::Sustain(0)),
             ]
         );
-        packet[1] = 128;
-        assert!(
-            LiveMidiEvent::decode_packet(&packet)
-                .unwrap()
-                .next()
-                .unwrap()
-                .is_err()
-        );
+        packet[..LIVE_MIDI_COUNT_BYTES]
+            .copy_from_slice(&((LIVE_MIDI_CAPACITY + 1) as u16).to_le_bytes());
+        assert!(LiveMidiEvent::decode_packet(&packet).is_err());
     }
 
     #[test]
@@ -2111,6 +2343,88 @@ mod live_instrument_event_tests {
         );
     }
     #[test]
+    fn duplicate_controller_dedup_preserves_a_returning_pitch_bend() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        for value in [8192, 8192, 8193, 8192] {
+            effect.midi(1, LiveMidiMessage::PitchBend(value));
+        }
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        let bends: Vec<_> = block.midi[..usize::from(block.midi_count)]
+            .iter()
+            .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
+            .collect();
+        assert_eq!(bends, vec![8192, 8193, 8192]);
+    }
+
+    #[test]
+    fn retriggered_voice_poly_pressure_survives_dedup() {
+        let (mut effect, mut worker) = live_plugin_pair();
+        effect.midi(1, LiveMidiMessage::NoteOn(60, 100));
+        effect.midi(1, LiveMidiMessage::PolyPressure(60, 80));
+        effect.midi(1, LiveMidiMessage::NoteOff(60));
+        effect.midi(1, LiveMidiMessage::NoteOn(60, 100));
+        effect.midi(1, LiveMidiMessage::PolyPressure(60, 80));
+        for _ in 0..LIVE_BLOCK {
+            effect.process(StereoFrame::ZERO);
+        }
+        let block = worker.recv().unwrap();
+        let events = &block.midi[..usize::from(block.midi_count)];
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| (event.kind, event.note, event.velocity))
+                .collect::<Vec<_>>(),
+            vec![
+                (1, 60, 100),
+                (8, 60, 80),
+                (0, 60, 0),
+                (1, 60, 100),
+                (8, 60, 80)
+            ],
+            "a note lifecycle must break identical poly-pressure deduplication"
+        );
+    }
+
+    #[test]
+    fn duplicate_controller_dedup_stops_at_reset_barriers() {
+        for (scene, barrier) in [
+            (0, None),
+            (1, Some(LiveMidiMessage::ChannelPanic)),
+            (2, Some(LiveMidiMessage::ControlChange(121, 0))),
+            (3, Some(LiveMidiMessage::Panic)),
+        ] {
+            let (mut effect, mut worker) = live_plugin_pair();
+            let channel = (scene as u8) + 1;
+            effect.midi(channel, LiveMidiMessage::PitchBend(12_288));
+            if let Some(barrier) = barrier {
+                effect.midi(channel, barrier);
+            }
+            effect.midi(channel, LiveMidiMessage::PitchBend(12_288));
+            for _ in 0..LIVE_BLOCK {
+                effect.process(StereoFrame::ZERO);
+            }
+            let block = worker.recv().unwrap();
+            let bends: Vec<_> = block.midi[..usize::from(block.midi_count)]
+                .iter()
+                .filter(|event| event.kind == 4)
+                .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
+                .collect();
+            let expected = if barrier.is_none() {
+                vec![12_288]
+            } else {
+                vec![12_288, 12_288]
+            };
+            assert_eq!(
+                bends, expected,
+                "dedup barrier semantics failed in scene {scene}"
+            );
+        }
+    }
+
+    #[test]
     fn full_mpe_setup_burst_and_note_survive_one_block() {
         let (mut effect, mut worker) = live_plugin_pair();
         let setup: [(u8, u8); 6] = [(101, 0), (100, 0), (6, 48), (38, 0), (101, 127), (100, 127)];
@@ -2186,8 +2500,8 @@ mod live_instrument_event_tests {
 
     #[test]
     fn midi_wire_packet_round_trips_a_full_capacity_packet() {
-        assert_eq!(LIVE_MIDI_CAPACITY, usize::from(u8::MAX));
-        assert_eq!(LIVE_MIDI_PACKET_BYTES, 1 + 255 * 4);
+        assert_eq!(LIVE_MIDI_CAPACITY, 4096);
+        assert_eq!(LIVE_MIDI_PACKET_BYTES, 2 + 4096 * 4);
         let (mut effect, mut worker) = live_plugin_pair();
         for index in 0..LIVE_MIDI_CAPACITY {
             let channel = (index % 16) as u8;
@@ -2200,14 +2514,10 @@ mod live_instrument_event_tests {
         let block = worker.recv().unwrap();
         assert_eq!(usize::from(block.midi_count), LIVE_MIDI_CAPACITY);
         let mut packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
-        packet[0] = block.midi_count;
-        for (slot, event) in packet[1..]
-            .as_chunks_mut::<LIVE_MIDI_EVENT_BYTES>()
-            .0
-            .iter_mut()
-            .zip(block.midi)
-        {
-            slot.copy_from_slice(&event.to_wire());
+        packet[..LIVE_MIDI_COUNT_BYTES].copy_from_slice(&block.midi_count.to_le_bytes());
+        for (index, event) in block.midi.iter().enumerate() {
+            let at = LIVE_MIDI_COUNT_BYTES + index * LIVE_MIDI_EVENT_BYTES;
+            packet[at..at + LIVE_MIDI_EVENT_BYTES].copy_from_slice(&event.to_wire());
         }
         let mut decoded = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
         let count = LiveMidiEvent::decode_packet_into(&packet, &mut decoded).unwrap();
@@ -2215,7 +2525,7 @@ mod live_instrument_event_tests {
         assert_eq!(&decoded[..count], &block.midi[..]);
         // A malformed trailing event rejects the packet atomically.
         let mut broken = packet;
-        broken[1 + (LIVE_MIDI_CAPACITY - 1) * LIVE_MIDI_EVENT_BYTES + 1] = 200;
+        broken[LIVE_MIDI_COUNT_BYTES + (LIVE_MIDI_CAPACITY - 1) * LIVE_MIDI_EVENT_BYTES + 1] = 200;
         let mut untouched = [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY];
         assert!(LiveMidiEvent::decode_packet_into(&broken, &mut untouched).is_err());
         assert!(
@@ -2239,7 +2549,7 @@ mod live_worker_protocol_tests {
         let ready = encode_worker_ready(timing);
         assert_eq!(decode_worker_ready(&ready), Ok(timing));
         assert_eq!(ready[..4], LIVE_WORKER_READY_MAGIC);
-        assert_eq!(LIVE_WORKER_PROTOCOL_VERSION, 4);
+        assert_eq!(LIVE_WORKER_PROTOCOL_VERSION, 5);
         assert_ne!(LIVE_WORKER_READY_MAGIC[0], b'R');
 
         // A legacy readiness prefix begins with b'R' and is not 16 bytes.
@@ -2255,7 +2565,7 @@ mod live_worker_protocol_tests {
         wrong[4..8].copy_from_slice(&3_u32.to_le_bytes());
         let error = decode_worker_ready(&wrong).unwrap_err();
         assert!(error.contains("version 3"), "{error}");
-        assert!(error.contains("version 4"), "{error}");
+        assert!(error.contains("version 5"), "{error}");
     }
 }
 

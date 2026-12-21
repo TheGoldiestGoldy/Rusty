@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "21 DEC 2026  /  LISBON",
-  "note": "Launch Queue roster; percentages are scoped engineering estimates. No legacy scores were transferred.",
+  "asof": "21 DEC 2026 22:16  /  LISBON",
+  "note": "Launch Queue engineering estimates. Main CI passed on cc8ed18. Draft repairs and installed or physical acceptance remain open. No legacy scores transferred.",
   "groups": [
     [
       "First session",
@@ -14,12 +14,19 @@
             [
               1,
               25
+            ],
+            [
+              2,
+              50
             ]
           ],
           "unscored": false,
-          "evidence": "Draft recording implementation; combined workspace and physical tests remain open.",
+          "evidence": "Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/235"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/235",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/237",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/239",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/242"
           ]
         },
         {
@@ -120,13 +127,19 @@
             [
               1,
               50
+            ],
+            [
+              3,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "Worker work merged; per-note expression is still in draft and hardware qualification is open.",
+          "evidence": "Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/223",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/232"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/232",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/240",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/243"
           ]
         },
         {
@@ -191,8 +204,17 @@
           "id": "18",
           "desc": "Verify recorded patches and factory previews",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              4,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "Draft accepted-catalogue filtering and missing preview handling. Merge, installed verification and listening remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/241"
+          ]
         },
         {
           "id": "19",
@@ -1254,14 +1276,34 @@
       "21 DEC 03:53",
       "#5d82d9",
       "2026-12-21T03:53:34+00:00"
+    ],
+    [
+      "21 DEC 20:37 • Recording",
+      "#5988ce",
+      "2026-12-21T20:37:29+00:00"
+    ],
+    [
+      "21 DEC 20:58 • Expression",
+      "#976ec5",
+      "2026-12-21T20:58:37+00:00"
+    ],
+    [
+      "21 DEC • Factory previews draft",
+      "#639db1",
+      "2026-12-21T21:54:36+00:00"
     ]
   ],
   "session_display_colors": [
     "#756b70",
-    "#ff6a32"
+    "#5d82d9",
+    "#ff6a32",
+    "#ffab68",
+    "#d94f17"
   ],
   "ember_session_indexes": [
-    1
+    2,
+    3,
+    4
   ],
-  "rendered_at": "2026-12-21T03:53:34+00:00"
+  "rendered_at": "2026-12-21T22:16:10+00:00"
 }

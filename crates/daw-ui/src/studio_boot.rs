@@ -1520,6 +1520,9 @@ impl eframe::App for RustyApp {
             studio.midi_close_outputs();
             // A New Project waiting on a save must not start while quitting.
             studio.pending_after_save = None;
+            // Finalize/join any active or draining take before releasing the
+            // window lock so no writer is stranded with an unfinished partial.
+            studio.wait_for_recording_finalization();
             studio.wait_for_save();
             // A clean exit releases this window's lock and its template media
             // copies; a crash leaves both for the next start to sweep.

@@ -487,12 +487,17 @@ fn arrangement_track_height(track: &Track) -> f32 {
     if track.kind == TrackKind::Audio { AUDIO_TRACK_ROW_H + 20.0 } else { TRACK_ROW_H + 20.0 }
 }
 
+#[derive(Clone)]
 struct InputMeterDisplay {
     track_id: u64,
     label: &'static str,
     color: Color32,
     peak: f32,
     error: Option<String>,
+}
+
+fn lane_input_meter(meters: &[InputMeterDisplay], track_id: u64) -> Option<&InputMeterDisplay> {
+    meters.iter().find(|meter| meter.track_id == track_id)
 }
 
 fn input_meter_fraction(peak: f32) -> f32 {
@@ -645,8 +650,7 @@ fn timeline_seek_frame(
 }
 
 impl Studio {
-    fn visible_input_meter(&self) -> Option<InputMeterDisplay> {
-        let track_id = self.recorder.as_ref().map(|take| take.track_id).or(self.selected_track)?;
+    fn input_meter_for_track(&self, track_id: u64) -> Option<InputMeterDisplay> {
         if !self.project.tracks.iter().any(|track| track.id == track_id && track.kind == TrackKind::Audio) {
             return None;
         }
@@ -657,6 +661,36 @@ impl Studio {
             TrackInputStatus::Unavailable(error) => ("input unavailable", RECORDING_RED, 0.0, Some(error.to_owned())),
         };
         Some(InputMeterDisplay { track_id, label, color, peak, error })
+    }
+
+    fn visible_input_meter(&self) -> Option<InputMeterDisplay> {
+        let selected_audio = self.selected_track.filter(|id| {
+            self.project
+                .tracks
+                .iter()
+                .any(|track| track.id == *id && track.kind == TrackKind::Audio)
+        });
+        let track_id = selected_audio
+            .or_else(|| self.recorder.as_ref().map(|take| take.track_id))
+            .or(self.selected_track)?;
+        self.input_meter_for_track(track_id)
+    }
+
+    fn visible_input_meters(&self) -> Vec<InputMeterDisplay> {
+        let mut track_ids = Vec::new();
+        if let Some(take) = &self.recorder {
+            track_ids.push(take.track_id);
+            track_ids.extend(take.preview.secondary_track_ids());
+        }
+        if let Some(selected) = self.selected_track {
+            track_ids.push(selected);
+        }
+        track_ids.sort_unstable();
+        track_ids.dedup();
+        track_ids
+            .into_iter()
+            .filter_map(|track_id| self.input_meter_for_track(track_id))
+            .collect()
     }
 
     fn recording_track_display(&self) -> Option<RecordingTrackDisplay> {
@@ -707,7 +741,9 @@ impl Studio {
                 help_region(ui, ui.max_rect(), "TOP BAR");
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                 ui.spacing_mut().button_padding = Vec2::new(8.0, 3.0);
-                let recording = self.recorder.is_some() || self.midi_take.is_some() || self.session_performance.is_some();
+                let recording = self.recorder.is_some()
+                    || self.midi_take.is_some()
+                    || self.session_performance.is_some();
                 let midi_track_selected = self.selected_track.is_some_and(|id| self.project.tracks.iter()
                         .any(|track| track.id == id && track.kind == TrackKind::Midi));
                 // ---- Row 1: brand · mode keys · transport keys · LCDs · meters
@@ -748,9 +784,7 @@ impl Studio {
                     let transport = Vec2::new(metrics.transport_key, 40.0);
                     if eg_key(ui, "home", transport, "|◀", false, EgKeyStyle::Toggle)
                         .help("RETURN", "back to the start of the song. key: home.").clicked() {
-                        self.playhead_frame = 0;
-                        self.oled.reset_motion();
-                        action = Some("refresh");
+                        action = self.return_to_start_action();
                     }
                     if eg_key(ui, "stop", transport, "■", false, EgKeyStyle::Toggle)
                         .help("STOP", "stop playback and recording.").clicked() { action = Some("stop"); }
@@ -764,22 +798,9 @@ impl Studio {
                         }).clicked() {
                         action = Some(if is_playing { "pause" } else { "play" });
                     }
-                    if eg_key(ui, "record", transport, if recording { "■" } else { "●" }, recording, EgKeyStyle::Record)
-                        .help("RECORD", if self.midi_take.is_some() {
-                            "finish and keep the midi take."
-                        } else if self.recorder.is_some() {
-                            "stop and keep the take as a wav clip."
-                        } else if self.session_performance.is_some() {
-                            "finish recording the session into arrangement."
-                        } else if self.playing && self.playback_view == View::Session {
-                            "record session launches into arrangement."
-                        } else if !self.playing && self.view == View::Session {
-                            "start arrangement recording, then launch session clips."
-                        } else if midi_track_selected {
-                            "record your midi keyboard. enable ovr to add to an existing clip."
-                        } else {
-                            "record the mic into the selected audio track."
-                        }).clicked() { action = Some("record"); }
+                    let record_control = self.transport_record_control();
+                    if eg_key(ui, "record", transport, record_control.icon, record_control.on, EgKeyStyle::Record)
+                        .help("RECORD", record_control.help).clicked() { action = Some("record"); }
                     // COUNT, AUTO, PUNCH and CLICK form one contiguous
                     // two-row block; Session adds Loop on the upper row.
                     let block_plan = plan_transport_block(ui, &metrics, self.view);
@@ -832,8 +853,7 @@ impl Studio {
                     let block = transport_block_ui(ui, &block_layout, &specs);
                     let count = block.count.help("COUNT-IN", "cycle off, one, two or four bars before recording.");
                     if count.clicked() {
-                        self.project.count_in_bars = if count_bars == 0 { 1 } else if count_bars == 4 { 0 } else { count_bars * 2 };
-                        self.dirty = true;
+                        self.cycle_count_in_bars();
                     }
                     let auto = block.auto.help("AUTOMATION ARM", if self.automation_armed {
                         "armed: while playing, knob moves write into their automation lanes."
@@ -845,12 +865,7 @@ impl Studio {
                     }
                     let punch = block.punch.help("PUNCH", "record only between the red ruler handles. drag the lower edge of the ruler to set the range.");
                     if punch.clicked() {
-                        let range = self.project.punch_range.filter(|range| range.is_valid()).map_or_else(
-                            || self.playhead_bar_range(1),
-                            |range| ArrangementLoop { enabled: !range.enabled, ..range },
-                        );
-                        self.project.punch_range = Some(range);
-                        self.dirty = true;
+                        self.toggle_punch_range();
                     }
                     let click = block.click.help("METRONOME", format!("click track at {:.0}%. scroll on the key for volume.",
                         self.project.metronome_volume * 100.0));
@@ -1246,6 +1261,22 @@ impl Studio {
                 }
             });
         self.menu_action(action);
+    }
+
+    fn return_to_start_action(&mut self) -> Option<&'static str> {
+        if self.transport_take_active() {
+            self.error = Some(
+                "stop the current take before returning to the start: moving the transport while armed would misalign the recording."
+                    .into(),
+            );
+            None
+        } else {
+            self.playhead_frame = 0;
+            let _ = self.note_explicit_transport_change();
+            self.explicit_restart_destination = Some((0, self.transport_context_revision));
+            self.oled.reset_motion();
+            Some("refresh")
+        }
     }
 
     /// Apply one top-bar or Edit menu action. The Edit menu's note entries go
@@ -1676,7 +1707,7 @@ impl Studio {
         ui.add_space(4.0);
         let keyboard_clip_request = self.midi_lane_keyboard_request(ui.ctx());
         let recording = self.audio_take_active();
-        if recording {
+        if self.transport_take_active() {
             ui.colored_label(RECORDING_RED,
                 "seeking is disabled during a take. stop recording before moving the playhead.");
         }
@@ -1684,7 +1715,7 @@ impl Studio {
         let tempo = self.project.tempo_map.tempo_at(MusicalTime::ZERO)
             .map_or(120.0, |t| t.bpm());
         let seconds_per_beat = 60.0 / tempo;
-        let input_meter = self.visible_input_meter();
+        let input_meters = self.visible_input_meters();
         let take = self.recording_track_display();
         let recording_end = take.as_ref().map_or(0.0, |take| {
             take.start_frame.saturating_add(take.frames) as f64 / f64::from(self.sample_rate)
@@ -1971,6 +2002,7 @@ impl Studio {
             clear_midi_lane_drag_state(ui.ctx());
         }
 
+        let mut pending_seek_transport_change = false;
         let surface = egui::ScrollArea::both();
         let surface = match pending_scroll {
             Some(x) => surface.horizontal_scroll_offset(x),
@@ -2286,6 +2318,11 @@ impl Studio {
                                         tempo_map, self.sample_rate,
                                     );
                                     if kind == TrackKind::Midi {
+                                        // A pending click is already a new transport
+                                        // intent: cancel any queued auto-take now so
+                                        // it cannot start before the double-click
+                                        // deadline resolves or a finalizer finishes.
+                                        pending_seek_transport_change = true;
                                         self.pending_empty_lane_seek = Some(PendingEmptyLaneSeek {
                                             frame,
                                             deadline: now + MIDI_LANE_DOUBLE_CLICK_DELAY,
@@ -2510,8 +2547,13 @@ impl Studio {
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
                             Vec2::new(TRACK_HEADER_W - 26.0, 17.0));
-                        paint_input_meter(ui, meter_rect, track.id, input_meter.as_ref(),
-                            active_take.map(|take| take.elapsed.as_str()));
+                        paint_input_meter(
+                            ui,
+                            meter_rect,
+                            track.id,
+                            lane_input_meter(&input_meters, track.id),
+                            active_take.map(|take| take.elapsed.as_str()),
+                        );
                     }
 
                     if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
@@ -3628,6 +3670,9 @@ impl Studio {
                         (grid_now, snap_now), !recording && self.read_only.is_none());
                 }
             });
+        if pending_seek_transport_change && self.note_explicit_transport_change() {
+            self.status = "queued recording canceled • resolving lane click".into();
+        }
         if crossfade_commit {
             self.restart_for_edit();
         }
@@ -3744,7 +3789,11 @@ impl Studio {
         }
         if self.ruler_gesture.is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             if let Some(gesture) = self.ruler_gesture.take() {
+                let before = (self.project.arrangement_loop, self.project.punch_range);
                 (self.project.arrangement_loop, self.project.punch_range) = gesture.before;
+                if before != (self.project.arrangement_loop, self.project.punch_range) {
+                    self.note_recording_plan_changed();
+                }
             }
             self.loop_drag = None;
             self.punch_drag = None;
@@ -3756,9 +3805,12 @@ impl Studio {
         if let Some(edit) = tempo_edit {
             self.apply_tempo_lane_edit(edit);
         }
-        if let Some(range) = punch_edit {
+        if let Some(range) = punch_edit
+            && self.project.punch_range != range
+        {
             self.project.punch_range = range;
             self.dirty = true;
+            self.note_recording_plan_changed();
         }
         if let Some(range) = loop_edit {
             self.set_arrangement_loop(range, loop_finished);
@@ -3946,7 +3998,8 @@ impl Studio {
         // Resolve an expired click only after this frame's other gestures
         // have had a chance to cancel it. A held press may still become a
         // competing click or drag on a later frame.
-        if self.audio_take_active()
+        if self.transport_take_active()
+            || self.session_performance.is_some()
             || (!clicked_empty_lane && ui.input(|input| input.pointer.primary_released()))
             || egui::Popup::is_any_open(ui.ctx())
             || ui.input(|input| input.pointer.secondary_pressed() || input.pointer.secondary_released())

@@ -478,6 +478,7 @@ pub fn session_graph(tracks: u32, assets: &Assets) -> AudioGraph {
             let clip_id = u64::from(track * 2 + clip_index);
             let notes: Vec<MidiNote> = (0..16)
                 .map(|step| MidiNote {
+                    expression: None,
                     step: Default::default(),
                     pitch: if track % 4 == 0 {
                         36 + ((step * 5 + clip_index as i64 * 3) % 16) as u8
