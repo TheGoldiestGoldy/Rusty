@@ -913,7 +913,18 @@ impl Studio {
             // rebuild (studio_live_params.rs).
             self.effect_chain_edited(id, &structure_before);
         }
-        if ui.ctx().input(|input| input.pointer.any_down()) {
+        let pointer_drag_active = ui.ctx().input(|input| {
+            input.pointer.any_down()
+                && !input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                ))
+        });
+        if pointer_drag_active {
             for (owner, target) in touched_controls {
                 self.history.gesture_faders.insert((owner, target));
             }
@@ -937,12 +948,24 @@ impl Studio {
         }
     }
 
-    /// Effect knobs own same-target MIDI only while the pointer is held. A TAP
+    /// Effect knobs own same-target MIDI only while their drag is held. A TAP
     /// burst, keyboard capture or LATCH hold can keep the History transaction
-    /// pending after release; release effect-pointer ownership then, while
-    /// automation ownership remains covered by `automation_gesture`.
+    /// pending after release; retire effect-pointer ownership on the actual
+    /// drag-ending release even when a new press occurs in the same frame,
+    /// while automation ownership remains covered by `automation_gesture`.
     fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
-        if ctx.input(|input| input.pointer.any_down()) {
+        let drag_ended = ctx.input(|input| {
+            !input.pointer.any_down()
+                || input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        ..
+                    }
+                ))
+        });
+        if !drag_ended {
             return;
         }
         self.history.gesture_faders.retain(|(_, target)| !matches!(

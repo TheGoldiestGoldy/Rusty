@@ -2412,7 +2412,6 @@ impl Studio {
     /// load, discard stale results after project replacement, and prune old
     /// buffers. Decoding never runs on the UI or audio thread.
     fn poll_pad_swap(&mut self, ctx: &egui::Context) {
-        self.release_effect_pointer_ownership(ctx);
         self.sync_pad_selection_navigation();
         self.retire_invalid_os_pad_gestures();
         let had_pending = self.library.pad_load.pending.is_some();
@@ -13218,10 +13217,10 @@ mod library_dnd_tests {
         assert!(studio.midi_connections.is_empty());
     }
 
-    #[test]
-    fn released_gate_knob_during_tap_burst_keeps_later_midi_writes_independent() {
+    fn run_released_gate_knob_during_tap_burst_case(repress_after_release: bool) {
         let ctx = eg_test_context();
-        let (mut studio, track, dir) = drum_rack_studio("tap-released-gate-knob");
+        let tag = format!("tap-released-gate-knob-{repress_after_release}");
+        let (mut studio, track, dir) = drum_rack_studio(&tag);
         let _scratch = ScratchDir(dir);
         suppress_history_test_midi(&mut studio);
         studio.view = View::Arrangement;
@@ -13288,9 +13287,19 @@ mod library_dnd_tests {
         assert!(threshold_now(&studio) > initial_threshold);
         let _ = step(&mut studio, &mut frame, vec![egui::Event::PointerMoved(center)]);
         assert_eq!(threshold_now(&studio), initial_threshold, "held knob returns to origin");
-        // Release while the TAP burst is still open, then send both mapped params.
-        let _ = step(&mut studio, &mut frame, vec![button(center, false)]);
+        // Release while the TAP burst is still open. The re-press case puts an
+        // unrelated press into the same input frame, leaving any_down() true.
+        let inert = Pos2::new(1590.0, 990.0);
+        let release_events = if repress_after_release {
+            vec![button(center, false), button(inert, true)]
+        } else {
+            vec![button(center, false)]
+        };
+        let _ = step(&mut studio, &mut frame, release_events);
         assert_eq!(studio.history.undo_len(), 0, "TAP burst keeps one pending History step");
+        if repress_after_release {
+            assert!(ctx.input(|input| input.pointer.any_down()), "unrelated press remains held");
+        }
         for (controller, value) in [(7, 64), (8, 127)] {
             midi_tx.send(RoutedMidi {
                 port: std::sync::Arc::from("Virtual"),
@@ -13306,6 +13315,9 @@ mod library_dnd_tests {
         assert_eq!(threshold_now(&studio), release_threshold, "post-release CC7 applies live");
         assert_eq!(lookahead_now(&studio), release_lookahead, "post-release CC8 applies live");
         let after_midi = studio.project.clone();
+        if repress_after_release {
+            let _ = step(&mut studio, &mut frame, vec![button(inert, false)]);
+        }
         // End the TAP burst and let the frame commit the pending transaction.
         studio.tap.taps.clear();
         let _ = step(&mut studio, &mut frame, Vec::new());
@@ -13327,6 +13339,12 @@ mod library_dnd_tests {
         assert_eq!(studio.project, final_project, "second redo restores the TAP tempo");
         assert!(studio.project.tracks.iter().any(|t| t.id == track));
         assert!(studio.midi_connections.is_empty());
+    }
+
+    #[test]
+    fn released_gate_knob_during_tap_burst_keeps_later_midi_writes_independent() {
+        run_released_gate_knob_during_tap_burst_case(false);
+        run_released_gate_knob_during_tap_burst_case(true);
     }
 
     #[test]
