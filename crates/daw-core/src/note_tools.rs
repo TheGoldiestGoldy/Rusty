@@ -682,6 +682,33 @@ fn merge_expression_curve(
     merged
 }
 
+fn glued_curve_mergeable(first: &[NoteExpressionPoint], second: &[NoteExpressionPoint]) -> bool {
+    if first.is_empty() {
+        // A neutral first curve adds no stored point; a second curve shifted
+        // to its onset stays unambiguous because events() synthesizes the
+        // neutral onset at tick 0.
+        return true;
+    }
+    let starts_at_onset =
+        |points: &[NoteExpressionPoint]| points.first().is_some_and(|point| point.tick == 0);
+    starts_at_onset(first) && starts_at_onset(second)
+}
+
+fn can_merge_glued_expression(first: &MidiNote, second: &MidiNote) -> bool {
+    if note_expression_channel(first) == 0 {
+        return true;
+    }
+    let Some(a) = first.expression.as_ref() else {
+        return true;
+    };
+    let Some(b) = second.expression.as_ref() else {
+        return true;
+    };
+    glued_curve_mergeable(&a.pitch, &b.pitch)
+        && glued_curve_mergeable(&a.pressure, &b.pressure)
+        && glued_curve_mergeable(&a.timbre, &b.timbre)
+}
+
 fn merge_glued_expression(first: &mut MidiNote, second: &MidiNote, offset: i64, length: i64) {
     let shifted = second.expression.as_ref().map(|expression| {
         let shift = |points: &[NoteExpressionPoint]| {
@@ -740,6 +767,14 @@ pub fn glue_adjacent(notes: &mut Vec<MidiNote>, selection: Option<&BTreeSet<usiz
                 .ticks()
                 .saturating_sub(notes[first].start.ticks());
             let second = notes[index].clone();
+            if !can_merge_glued_expression(&notes[first], &second) {
+                // Missing/delayed member curves cannot be represented by
+                // simply merging stored points without changing note state.
+                // Leave both notes independent instead of leaking a bend or
+                // introducing a cross-join ramp.
+                previous = Some(index);
+                continue;
+            }
             notes[first].duration = MusicalTime::from_ticks(length);
             notes[first].velocity = notes[first].velocity.max(second.velocity);
             merge_glued_expression(&mut notes[first], &second, offset, length);
@@ -1101,6 +1136,80 @@ mod tests {
         assert_eq!(chain.len(), 2);
         assert_eq!(chain[0], note(60, 0, 360));
         assert!(chain[1].muted);
+    }
+
+    #[test]
+    fn glue_rejects_missing_and_delayed_member_curves_that_would_leak_expression() {
+        use crate::model::{NoteExpression, NoteExpressionPoint};
+        let member =
+            |pitch: Vec<NoteExpressionPoint>, pressure: Vec<NoteExpressionPoint>| NoteExpression {
+                channel: Some(1),
+                pitch,
+                pressure,
+                ..Default::default()
+            };
+        let mut bent = note(60, 0, 240);
+        bent.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 0,
+                value: 9000,
+            }],
+            Vec::new(),
+        ));
+        let mut pressure_only = note(60, 240, 240);
+        pressure_only.expression = Some(member(
+            Vec::new(),
+            vec![NoteExpressionPoint { tick: 0, value: 60 }],
+        ));
+        let mut notes = vec![bent.clone(), pressure_only.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![bent.clone(), pressure_only],
+            "bent note + same-channel pressure-only note must not silently lose the neutral pitch onset"
+        );
+
+        let mut delayed = note(60, 0, 240);
+        delayed.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            Vec::new(),
+        ));
+        let mut notes = vec![bent.clone(), delayed.clone()];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes,
+            vec![bent, delayed],
+            "bent note + same-channel delayed pitch point must not introduce a cross-join ramp"
+        );
+
+        let neutral = note(60, 0, 240);
+        let mut neutral_with_expression = neutral;
+        neutral_with_expression.expression = Some(NoteExpression {
+            channel: Some(1),
+            ..Default::default()
+        });
+        let mut delayed_second = note(60, 240, 240);
+        delayed_second.expression = Some(member(
+            vec![NoteExpressionPoint {
+                tick: 120,
+                value: 10_000,
+            }],
+            Vec::new(),
+        ));
+        let mut notes = vec![neutral_with_expression, delayed_second];
+        glue_adjacent(&mut notes, None);
+        assert_eq!(
+            notes.len(),
+            1,
+            "neutral first note + delayed second merges safely"
+        );
+        let pitch = &notes[0].expression.as_ref().unwrap().pitch;
+        assert_eq!(pitch.len(), 1);
+        assert_eq!(pitch[0].tick, 360);
+        assert_eq!(pitch[0].value, 10_000);
     }
 
     #[test]

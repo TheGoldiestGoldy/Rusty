@@ -530,6 +530,7 @@ impl ArrangementSchedule {
     fn active_note_commands_at(&self, frame: u64) -> Vec<EngineCommand> {
         let mut active = std::collections::BTreeMap::new();
         let end = self.events.partition_point(|(at, _)| *at < frame);
+        let at_frame_end = self.events.partition_point(|(at, _)| *at <= frame);
         for &(_, action) in &self.events[..end] {
             let Some(command) = action.engine_command() else {
                 continue;
@@ -565,6 +566,28 @@ impl ArrangementSchedule {
                 _ => {}
             }
         }
+        // A note-off at the target frame ends the note before playback from
+        // `frame` starts; removing it here keeps chase from resurrecting a
+        // note that ends exactly at the seek boundary. The event itself is
+        // still dispatched below at its frame.
+        for &(_, action) in &self.events[end..at_frame_end] {
+            let Some(command) = action.engine_command() else {
+                continue;
+            };
+            match command {
+                EngineCommand::NoteOff { node, note } => {
+                    active.remove(&(node, note, 0));
+                }
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOff(note),
+                } => {
+                    active.remove(&(node, note, channel));
+                }
+                _ => {}
+            }
+        }
         active.into_values().collect()
     }
 
@@ -573,6 +596,7 @@ impl ArrangementSchedule {
         let mut active = std::collections::BTreeSet::new();
         let mut pressure = std::collections::BTreeMap::new();
         let end = self.events.partition_point(|(at, _)| *at < frame);
+        let at_frame_end = self.events.partition_point(|(at, _)| *at <= frame);
         for &(_, action) in &self.events[..end] {
             let Some(command) = action.engine_command() else {
                 continue;
@@ -614,6 +638,24 @@ impl ArrangementSchedule {
             if is_on {
                 active.insert(key);
             } else {
+                active.remove(&key);
+            }
+        }
+        for &(_, action) in &self.events[end..at_frame_end] {
+            let Some(command) = action.engine_command() else {
+                continue;
+            };
+            let key = match command {
+                EngineCommand::NoteOff { node, note } => Some((node, note, 0)),
+                EngineCommand::LiveMidi {
+                    node,
+                    channel,
+                    message: LiveMidiMessage::NoteOff(note),
+                } => Some((node, note, channel)),
+                _ => None,
+            };
+            if let Some(key) = key {
+                pressure.remove(&key);
                 active.remove(&key);
             }
         }

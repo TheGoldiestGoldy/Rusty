@@ -431,6 +431,10 @@ pub struct Studio {
     midi_mpe_pitch: [u16; 16],
     midi_mpe_pressure: [u8; 16],
     midi_mpe_timbre: [u8; 16],
+    /// Route node and input port that own the live expression snapshots.
+    midi_mpe_route: Option<(u32, Arc<str>)>,
+    /// Selected live-MIDI target node last advertised by sync_live_midi.
+    midi_routed_node: Option<u32>,
     midi_overdub: bool,
     /// Built-in SoundFont instrument rack state.
     soundfont_banks: Vec<PathBuf>,
@@ -1361,6 +1365,8 @@ impl Studio {
             midi_mpe_pitch: [8192; 16],
             midi_mpe_pressure: [0; 16],
             midi_mpe_timbre: [64; 16],
+            midi_mpe_route: None,
+            midi_routed_node: None,
             midi_overdub: false,
             soundfont_banks: Vec::new(),
             soundfonts: HashMap::new(),
@@ -4776,6 +4782,8 @@ impl Studio {
         self.midi_mpe_pitch = [8192; 16];
         self.midi_mpe_pressure = [0; 16];
         self.midi_mpe_timbre = [64; 16];
+        self.midi_mpe_route = None;
+        self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;
         self.arrange_gesture = None;

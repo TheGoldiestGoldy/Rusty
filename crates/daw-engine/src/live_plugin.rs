@@ -1034,6 +1034,11 @@ pub struct LivePluginEffect {
     sidechain_slot: usize,
     pending_midi: [LiveMidiEvent; LIVE_MIDI_CAPACITY],
     pending_midi_count: u8,
+    /// RPN selection and configured bend range remembered across a Seek
+    /// reset so Session graphs can restore their pitch-bend sensitivity.
+    rpn_msb: [u8; 16],
+    rpn_lsb: [u8; 16],
+    bend_range_setup: [Option<u8>; 16],
     param_input: Consumer<LiveParamChange>,
     manual_params_slot: usize,
     pending_params: [LiveParamEvent; LIVE_PARAM_CAPACITY],
@@ -1107,6 +1112,29 @@ impl LivePluginEffect {
         if channel >= 16 {
             return;
         }
+        match message {
+            LiveMidiMessage::ControlChange(101, value) => {
+                self.rpn_msb[usize::from(channel)] = value.min(127);
+            }
+            LiveMidiMessage::ControlChange(100, value) => {
+                self.rpn_lsb[usize::from(channel)] = value.min(127);
+            }
+            LiveMidiMessage::ControlChange(6, value)
+                if self.rpn_msb[usize::from(channel)] == 0
+                    && self.rpn_lsb[usize::from(channel)] == 0 =>
+            {
+                self.bend_range_setup[usize::from(channel)] = Some(value.min(127));
+            }
+            LiveMidiMessage::ControlChange(121, _) | LiveMidiMessage::ChannelPanic => {
+                self.rpn_msb[usize::from(channel)] = 127;
+                self.rpn_lsb[usize::from(channel)] = 127;
+            }
+            LiveMidiMessage::Panic => {
+                self.rpn_msb = [127; 16];
+                self.rpn_lsb = [127; 16];
+            }
+            _ => {}
+        }
         let (kind, note, velocity) = match message {
             LiveMidiMessage::NoteOn(note, velocity) if note < 128 => {
                 (u8::from(velocity != 0), note, velocity.min(127))
@@ -1142,6 +1170,15 @@ impl LivePluginEffect {
                 .iter()
                 .rev()
             {
+                // State-invalidating messages end the comparison window:
+                // a bend after panic/channel panic/reset is a new state even
+                // when its value matches a pre-barrier event.
+                if prior.kind == 2
+                    || (prior.kind == 5 && prior.channel == event.channel)
+                    || (prior.kind == 6 && prior.note == 121 && prior.channel == event.channel)
+                {
+                    break;
+                }
                 let same_controller = prior.channel == event.channel
                     && prior.kind == event.kind
                     && (event.kind == 4 || prior.note == event.note);
@@ -1686,6 +1723,17 @@ impl LivePluginEffect {
         self.resume_at = 0;
         self.prepared_output = false;
         self.all_notes_off();
+        // Graph construction queues RPN bend-range setup before the initial
+        // Session Seek. The Seek reset clears stale MIDI events, so queue
+        // the remembered setup again after the panic and before the graph's
+        // reset controllers, keeping Session startup sensitive as configured.
+        for channel in 0..16u8 {
+            if let Some(semitones) = self.bend_range_setup[usize::from(channel)] {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(semitones) {
+                    self.midi(channel, LiveMidiMessage::ControlChange(controller, value));
+                }
+            }
+        }
         self.selected_output = None;
         self.next_output = None;
         self.offline_failed = false;
@@ -1764,6 +1812,9 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         sidechain_slot: usize::MAX,
         pending_midi: [LiveMidiEvent::default(); LIVE_MIDI_CAPACITY],
         pending_midi_count: 0,
+        rpn_msb: [127; 16],
+        rpn_lsb: [127; 16],
+        bend_range_setup: [None; 16],
         param_input: param_rx,
         manual_params_slot: 2,
         pending_params: [LiveParamEvent::default(); LIVE_PARAM_CAPACITY],
@@ -2148,6 +2199,42 @@ mod live_instrument_event_tests {
             .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
             .collect();
         assert_eq!(bends, vec![8192, 8193, 8192]);
+    }
+
+    #[test]
+    fn duplicate_controller_dedup_stops_at_reset_barriers() {
+        for (scene, barrier) in [
+            (0, None),
+            (1, Some(LiveMidiMessage::ChannelPanic)),
+            (2, Some(LiveMidiMessage::ControlChange(121, 0))),
+            (3, Some(LiveMidiMessage::Panic)),
+        ] {
+            let (mut effect, mut worker) = live_plugin_pair();
+            let channel = (scene as u8) + 1;
+            effect.midi(channel, LiveMidiMessage::PitchBend(12_288));
+            if let Some(barrier) = barrier {
+                effect.midi(channel, barrier);
+            }
+            effect.midi(channel, LiveMidiMessage::PitchBend(12_288));
+            for _ in 0..LIVE_BLOCK {
+                effect.process(StereoFrame::ZERO);
+            }
+            let block = worker.recv().unwrap();
+            let bends: Vec<_> = block.midi[..usize::from(block.midi_count)]
+                .iter()
+                .filter(|event| event.kind == 4)
+                .map(|event| (u16::from(event.velocity) << 7) | u16::from(event.note))
+                .collect();
+            let expected = if barrier.is_none() {
+                vec![12_288]
+            } else {
+                vec![12_288, 12_288]
+            };
+            assert_eq!(
+                bends, expected,
+                "dedup barrier semantics failed in scene {scene}"
+            );
+        }
     }
 
     #[test]

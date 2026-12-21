@@ -497,6 +497,10 @@ impl Studio {
         let loop_range = self.playback_loop_frames();
         let selected_track_id = self.midi_selected_track_id();
         let selected = selected_track_id.and_then(|id| Self::track_midi_node(id).ok());
+        if self.midi_routed_node != selected {
+            self.midi_routed_node = selected;
+            self.reset_live_midi_expression();
+        }
         // Default table: the selected MIDI track on every channel. Real ports
         // use their own table below so a port/channel filter stays isolated.
         let mut default_table = [(NO_MIDI_NODE, 0u64); 16];
@@ -561,7 +565,35 @@ impl Studio {
             .map_or_else(|| self.midi_transport_frame(), |clock| clock.project_frame_at(time_ns))
     }
 
+    fn reset_live_midi_expression(&mut self) {
+        self.midi_mpe_pitch = [8192; 16];
+        self.midi_mpe_pressure = [0; 16];
+        self.midi_mpe_timbre = [64; 16];
+        self.midi_mpe_route = None;
+    }
+
+    fn midi_expression_snapshots_for(&self, track_id: u64) -> ([u16; 16], [u8; 16], [u8; 16]) {
+        let neutral = ([8192; 16], [0; 16], [64; 16]);
+        let Ok(node) = Self::track_midi_node(track_id) else {
+            return neutral;
+        };
+        if self
+            .midi_mpe_route
+            .as_ref()
+            .is_some_and(|(owner, _)| *owner == node)
+        {
+            (
+                self.midi_mpe_pitch,
+                self.midi_mpe_pressure,
+                self.midi_mpe_timbre,
+            )
+        } else {
+            neutral
+        }
+    }
+
     fn midi_reset_routing(&mut self) {
+        self.reset_live_midi_expression();
         self.midi_pending_panics.clear();
         self.midi_sustain_node.fill(None);
         self.midi_held.clear();
@@ -601,6 +633,7 @@ impl Studio {
     }
 
     fn midi_release_held_notes(&mut self) {
+        self.reset_live_midi_expression();
         self.midi_live.reset.fetch_add(1, Ordering::Release);
         self.midi_pending_panics.extend(self.midi_held.drain().map(|(_, node)| node));
         self.midi_pending_panics.extend(self.midi_sustain_node.iter_mut().filter_map(Option::take));
@@ -1511,6 +1544,20 @@ impl Studio {
     /// the recording, at the frame the message played.
     fn apply_routed_midi(&mut self, routed: RoutedMidi) {
         let session_take = self.session_record_target.is_some();
+        if routed.delivered && let Some(node) = routed.node {
+            let changed = self
+                .midi_mpe_route
+                .as_ref()
+                .is_some_and(|(old_node, old_port)| {
+                    *old_node != node || old_port.as_ref() != routed.port.as_ref()
+                });
+            if changed {
+                self.reset_live_midi_expression();
+            }
+            if self.midi_mpe_route.is_none() {
+                self.midi_mpe_route = Some((node, Arc::clone(&routed.port)));
+            }
+        }
         let slot_event = self.session_record_target.is_none_or(|slot| {
             routed.delivered && (matches!(routed.event, MidiInputEvent::AllNotesOff { .. })
                 || Self::track_midi_node(slot.track).ok().is_some_and(|node| routed.node == Some(node)))
@@ -2133,6 +2180,115 @@ mod midi_input_tests {
         assert_eq!(expression.pitch.iter().map(|point| point.value).collect::<Vec<_>>(), [9000]);
         assert_eq!(expression.pressure.last().unwrap().value, 55);
         assert_eq!(expression.timbre.last().unwrap().value, 100);
+    }
+
+    #[test]
+    fn live_expression_snapshots_reset_on_disconnect_and_route_change() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Routes", Tempo::default());
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "A", TrackKind::Midi));
+        studio
+            .project
+            .tracks
+            .push(Track::new(2, "B", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.midi_mpe_recording = true;
+        studio.next_id = 10;
+        let node_a = Studio::track_midi_node(1).unwrap();
+        let node_b = Studio::track_midi_node(2).unwrap();
+        let delivered = |port: &str, node: u32, event| RoutedMidi {
+            port: Arc::from(port),
+            event,
+            time_ns: 0,
+            node: Some(node),
+            delivered: true,
+        };
+        studio.apply_routed_midi(delivered(
+            "Port A",
+            node_a,
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 12_288,
+            },
+        ));
+        studio.apply_routed_midi(delivered(
+            "Port A",
+            node_a,
+            MidiInputEvent::ChannelPressure {
+                channel: 1,
+                value: 80,
+            },
+        ));
+        studio.apply_routed_midi(delivered(
+            "Port A",
+            node_a,
+            MidiInputEvent::ControlChange {
+                channel: 1,
+                controller: 74,
+                value: 110,
+            },
+        ));
+        assert_eq!(studio.midi_mpe_pitch[1], 12_288);
+        assert_eq!(studio.midi_mpe_pressure[1], 80);
+        assert_eq!(studio.midi_mpe_timbre[1], 110);
+
+        // A different route must start from neutral expression state, not A's.
+        studio.apply_routed_midi(delivered(
+            "Port B",
+            node_b,
+            MidiInputEvent::ControlChange {
+                channel: 1,
+                controller: 74,
+                value: 90,
+            },
+        ));
+        assert_eq!(studio.midi_mpe_pitch[1], 8192);
+        assert_eq!(studio.midi_mpe_pressure[1], 0);
+        assert_eq!(studio.midi_mpe_timbre[1], 90);
+
+        studio.apply_routed_midi(delivered(
+            "Port B",
+            node_b,
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 12_288,
+            },
+        ));
+        studio.apply_routed_midi(delivered(
+            "Port B",
+            node_b,
+            MidiInputEvent::ChannelPressure {
+                channel: 1,
+                value: 70,
+            },
+        ));
+        studio.midi_disconnect_port("Port B", true);
+        assert_eq!(studio.midi_mpe_pitch[1], 8192);
+        assert_eq!(studio.midi_mpe_pressure[1], 0);
+        assert_eq!(studio.midi_mpe_timbre[1], 64);
+
+        studio.selected_track = Some(1);
+        studio.sync_live_midi();
+        studio.apply_routed_midi(delivered(
+            "Port A",
+            node_a,
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 12_288,
+            },
+        ));
+        assert_eq!(studio.midi_mpe_pitch[1], 12_288);
+        studio.selected_track = Some(2);
+        studio.sync_live_midi();
+        assert_eq!(
+            studio.midi_mpe_pitch[1], 8192,
+            "selected-track route change must clear stale expression snapshots"
+        );
+        assert_eq!(studio.midi_mpe_pressure[1], 0);
+        assert_eq!(studio.midi_mpe_timbre[1], 64);
     }
 
     #[test]

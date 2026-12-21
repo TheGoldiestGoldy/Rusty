@@ -442,6 +442,20 @@ impl ArrangementSequencer {
                 self.pressure_event[pair as usize] = index as u32;
             }
         }
+        // Note-offs at the target frame end their notes before playback from
+        // `frame` begins; do not chase them back as sounding notes.
+        let at_frame_end = self.events.partition_point(|(at, _)| *at <= frame);
+        for index in end..at_frame_end {
+            let pair = self.event_pair[index];
+            if pair != NONE
+                && note_of(&self.events[index].1).is_some_and(|(_, velocity)| velocity == 0)
+            {
+                let pair = pair as usize;
+                self.sounding[pair] = 0;
+                self.sounding_event[pair] = NONE;
+                self.pressure_event[pair] = NONE;
+            }
+        }
         end
     }
 
@@ -620,6 +634,34 @@ mod tests {
         });
         assert!(!after_first.contains(&on_member(1)));
         assert!(after_first.contains(&on_member(2)));
+    }
+
+    #[test]
+    fn chase_does_not_restrike_notes_ending_at_the_target_frame() {
+        let schedule = ArrangementSchedule::new(
+            vec![
+                (0, on(1, 60, 100)),
+                (240, off(1, 60)),
+                (240, on(1, 67, 100)),
+                (480, off(1, 67)),
+            ],
+            Vec::new(),
+        );
+        let mut sequencer = ArrangementSequencer::new(&schedule);
+        let mut chased = Vec::new();
+        sequencer.chase(240, |action| chased.push(action.engine_command().unwrap()));
+        assert!(
+            !chased.contains(&on(1, 60, 100)),
+            "a note ending at the seek frame must not be restruck"
+        );
+        assert!(!chased.contains(&on(1, 67, 100)));
+        assert!(
+            schedule
+                .chase_at(240)
+                .iter()
+                .all(|action| action.engine_command() != Some(on(1, 60, 100))),
+            "reference chase must also exclude notes ending at the target frame"
+        );
     }
 
     #[test]

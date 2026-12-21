@@ -244,9 +244,10 @@ impl Studio {
         let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
         take.timing = timing;
         take.mpe_enabled = self.midi_mpe_recording;
-        take.mpe_pitch = self.midi_mpe_pitch;
-        take.mpe_pressure = self.midi_mpe_pressure;
-        take.mpe_timbre = self.midi_mpe_timbre;
+        let (pitch, pressure, timbre) = self.midi_expression_snapshots_for(track_id);
+        take.mpe_pitch = pitch;
+        take.mpe_pressure = pressure;
+        take.mpe_timbre = timbre;
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;

@@ -83,6 +83,10 @@ struct Builder {
     bend_seen: bool,
     timbre_seen: bool,
     pressure_seen: bool,
+    /// True once a bend/CC74/pressure gesture was attached to a held note.
+    /// Without one, nonzero-channel controller data stays ordinary channel
+    /// automation instead of becoming node-owned expression curves.
+    note_expression_used: bool,
     last_tick: i64,
 }
 
@@ -93,6 +97,7 @@ impl Builder {
 
     fn append_held_curve(&mut self, key: Option<u8>, curve: u8, tick: i64, value: u16) {
         let channel = self.expression_channel();
+        let mut used = false;
         for (&pitch, notes) in &mut self.held {
             if key.is_some_and(|wanted| wanted != pitch) {
                 continue;
@@ -111,7 +116,11 @@ impl Builder {
                     _ => &mut expression.timbre,
                 };
                 push_note_expression_point(points, point_tick, value);
+                used = true;
             }
+        }
+        if used && channel.is_some() {
+            self.note_expression_used = true;
         }
     }
 
@@ -154,6 +163,22 @@ impl Builder {
         for key in keys {
             while self.held.get(&key).is_some_and(|s| !s.is_empty()) {
                 self.close(key, end.max(self.last_tick));
+            }
+        }
+        if self.channel > 0 {
+            if self.note_expression_used {
+                // Note-owned expression replaces the channel automation for
+                // the three MPE-member controllers; other lanes remain.
+                self.lanes.remove(&ControllerTarget::PitchBend);
+                self.lanes.remove(&ControllerTarget::ChannelPressure);
+                self.lanes.remove(&ControllerTarget::Cc(74));
+            } else {
+                // No gesture was ever attached to a held member note: keep
+                // the ordinary channel automation lanes and drop the
+                // pre-note expression snapshots seeded onto notes.
+                for note in &mut self.notes {
+                    note.expression = None;
+                }
             }
         }
         if self.notes.is_empty() && self.lanes.is_empty() {
@@ -282,6 +307,7 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                                 74 if b.channel > 0 => {
                                     b.channel_timbre = value;
                                     b.timbre_seen = true;
+                                    b.controller(ControllerTarget::Cc(74), tick, u16::from(value));
                                     b.append_held_curve(None, 2, tick, u16::from(value));
                                 }
                                 _ => b.controller(ControllerTarget::Cc(cc), tick, u16::from(value)),
@@ -292,6 +318,7 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             if b.channel > 0 {
                                 b.channel_bend = value;
                                 b.bend_seen = true;
+                                b.controller(ControllerTarget::PitchBend, tick, value);
                                 b.append_held_curve(None, 0, tick, value);
                             } else {
                                 b.controller(ControllerTarget::PitchBend, tick, value);
@@ -302,6 +329,11 @@ pub fn import_midi(bytes: &[u8]) -> Result<ImportedMidi, String> {
                             if b.channel > 0 {
                                 b.channel_pressure = value;
                                 b.pressure_seen = true;
+                                b.controller(
+                                    ControllerTarget::ChannelPressure,
+                                    tick,
+                                    u16::from(value),
+                                );
                                 b.append_held_curve(None, 1, tick, u16::from(value));
                             } else {
                                 b.controller(
@@ -1097,6 +1129,125 @@ mod tests {
         assert_eq!(drums.clip.notes[0].duration.ticks(), PPQ / 4);
         assert!(piano.clip.controller(ControllerTarget::Cc(64)).is_some());
         assert!(piano.name.ends_with("ch1"));
+    }
+
+    #[test]
+    fn import_keeps_ordinary_nonzero_channel_controller_data() {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let midi = |delta: u32, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(2),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            midi(
+                10,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(10_000)),
+                },
+            ),
+            midi(10, MidiMessage::ChannelAftertouch { vel: u7::new(55) }),
+            midi(
+                10,
+                MidiMessage::Controller {
+                    controller: u7::new(74),
+                    value: u7::new(90),
+                },
+            ),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        assert_eq!(
+            imported.tracks.len(),
+            1,
+            "controller-only track was discarded"
+        );
+        let track = &imported.tracks[0];
+        assert_eq!(track.channel, 2);
+        assert!(track.clip.notes.is_empty());
+        let bend = track.clip.controller(ControllerTarget::PitchBend).unwrap();
+        assert_eq!(
+            ControllerTarget::PitchBend.to_raw(bend.value_at(10).unwrap()),
+            10_000
+        );
+        let pressure = track
+            .clip
+            .controller(ControllerTarget::ChannelPressure)
+            .unwrap();
+        assert_eq!(
+            ControllerTarget::ChannelPressure.to_raw(pressure.value_at(20).unwrap()),
+            55
+        );
+        let timbre = track.clip.controller(ControllerTarget::Cc(74)).unwrap();
+        assert_eq!(
+            ControllerTarget::Cc(74).to_raw(timbre.value_at(30).unwrap()),
+            90
+        );
+    }
+
+    #[test]
+    fn import_keeps_ordinary_pre_note_controller_lanes_without_expression() {
+        let mut smf = Smf::new(Header::new(
+            Format::SingleTrack,
+            Timing::Metrical(u15::new(PPQ as u16)),
+        ));
+        let midi = |delta: u32, channel: u8, message| TrackEvent {
+            delta: u28::new(delta),
+            kind: TrackEventKind::Midi {
+                channel: u4::new(channel),
+                message,
+            },
+        };
+        smf.tracks.push(vec![
+            midi(
+                0,
+                2,
+                MidiMessage::PitchBend {
+                    bend: PitchBend(u14::new(9_000)),
+                },
+            ),
+            midi(
+                0,
+                2,
+                MidiMessage::NoteOn {
+                    key: u7::new(60),
+                    vel: u7::new(100),
+                },
+            ),
+            midi(
+                10,
+                2,
+                MidiMessage::NoteOff {
+                    key: u7::new(60),
+                    vel: u7::new(0),
+                },
+            ),
+            TrackEvent {
+                delta: u28::new(0),
+                kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+            },
+        ]);
+        let mut bytes = Vec::new();
+        smf.write_std(&mut bytes).unwrap();
+        let imported = import_midi(&bytes).unwrap();
+        let track = &imported.tracks[0];
+        assert_eq!(track.channel, 2);
+        assert!(track.clip.notes[0].expression.is_none());
+        let bend = track.clip.controller(ControllerTarget::PitchBend).unwrap();
+        assert_eq!(
+            ControllerTarget::PitchBend.to_raw(bend.value_at(0).unwrap()),
+            9_000
+        );
     }
 
     #[test]
