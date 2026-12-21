@@ -229,6 +229,10 @@ impl Studio {
             }
         }
         let start_frame = recording.timing.map_or(recording.start_frame, |plan| plan.start);
+        let written_wav_frames = written
+            .iter()
+            .map(|(_, take)| take.frames())
+            .sum::<u64>();
         let mut published = Vec::new();
         for (path, take) in written {
             let partial = partial_path(&path);
@@ -244,22 +248,60 @@ impl Studio {
             }
         }
         let dropped = recording.dropped.load(Ordering::Relaxed);
+        let fault_metrics = recording.clock.fault_metrics();
+        let capture_fault = fault_metrics.is_some();
+        let capture_fault_message = fault_metrics.map(|metrics| {
+            let wav_extent = written_wav_frames.max(metrics.captured_frames);
+            LoopCaptureFaultPosition::from_loop(
+                metrics,
+                passes.length,
+                wav_extent,
+                start_frame as i64,
+            )
+            .message(
+                "the loop take",
+                "the contiguous prefix was saved; review the takes before using them.",
+            )
+        });
         if published.is_empty() {
-            self.error = Some(problems.pop().unwrap_or_else(|| "recording had no input samples; nothing was added".into()));
+            if let Some(message) = &capture_fault_message {
+                problems.push(message.clone());
+            }
+            self.error = Some(if problems.is_empty() {
+                "recording had no input samples; nothing was added".into()
+            } else {
+                problems.join(" ")
+            });
             self.status = "empty recording discarded".into();
             return;
         }
         if !self.arrangement_tracks_unfrozen([recording.track_id]) {
-            self.status = format!("{} loop takes saved beside {}", published.len(), passes.base.display());
+            self.status = format!(
+                "{} loop takes saved beside {}{}",
+                published.len(),
+                passes.base.display(),
+                if capture_fault { " • capture warning" } else { "" }
+            );
+            if let Some(message) = &capture_fault_message {
+                problems.push(message.clone());
+            }
+            if !problems.is_empty() {
+                self.error = Some(problems.join(" "));
+            }
             return;
         }
         let held = self.project.track_mut(recording.track_id).map_or(0, |track| track.take_lanes.len());
         if held + published.len() > daw_core::session::MAX_TAKE_LANES_PER_TRACK {
             let saved = published.first().map(|(path, _)| path.display().to_string()).unwrap_or_default();
-            self.error = Some(format!(
+            let limit = format!(
                 "this track already holds {held} take lanes (limit {}). the passes were saved as files, not added. first pass: {saved}",
                 daw_core::session::MAX_TAKE_LANES_PER_TRACK
-            ));
+            );
+            self.error = Some(if let Some(message) = &capture_fault_message {
+                format!("{limit} {message}")
+            } else {
+                limit
+            });
             self.status = "loop takes saved as files; not added to the track".into();
             return;
         }
@@ -289,6 +331,15 @@ impl Studio {
         let active = lanes.iter().rev().find(|lane| !lane.partial).unwrap_or(lanes.last().unwrap());
         let (active, start, end) = (active.id, active.take.start.ticks(), active.take.start.ticks() + active.take.duration.ticks());
         let count = lanes.len();
+        for route in recording.preview.routes() {
+            if let Some(track) = self.project.track_mut(route.track_id) {
+                track.record_input = route.input;
+                track.record_input_id = route.input_id;
+                if let Some(channels) = route.channels {
+                    track.record_input_channels = channels;
+                }
+            }
+        }
         let Some(track) = self.project.track_mut(recording.track_id) else { return };
         track.take_lanes.extend(lanes);
         if let Err(error) = self.write_comp(recording.track_id, active, start, end) {
@@ -296,8 +347,21 @@ impl Studio {
         }
         self.selected_track = Some(recording.track_id);
         self.dirty = true;
-        self.status = format!("recorded {count} loop take{} • {dropped} dropped input frames", if count == 1 { "" } else { "s" });
+        self.status = if capture_fault {
+            format!(
+                "recorded {count} common-prefix loop take{} • capture warning",
+                if count == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "recorded {count} loop take{} • {dropped} dropped input frames",
+                if count == 1 { "" } else { "s" }
+            )
+        };
         let tapped = recording.tap.as_deref();
+        if let Some(message) = capture_fault_message {
+            problems.push(message);
+        }
         if dropped > 0 {
             problems.push(format!("recording buffer overran: {dropped} frames were lost. review the takes before using them."));
         }
@@ -306,10 +370,11 @@ impl Studio {
         } else if tapped.is_some_and(TrackCaptureStatus::interrupted) {
             problems.push("track capture stopped after a transport discontinuity or busy input queue. the contiguous passes were saved.".into());
         }
-        self.error = (!problems.is_empty()).then(|| problems.join(" "));
+        let warning = (!problems.is_empty()).then(|| problems.join(" "));
         if self.playing {
-            self.restart_for_edit();
+            self.schedule_publication_live_rebuild(warning.clone());
         }
+        self.merge_publication_warning(warning);
     }
 
     /// Drag-select gesture: put `take` into the comp over `start..end` ticks

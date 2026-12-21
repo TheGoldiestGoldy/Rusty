@@ -21,6 +21,23 @@ struct LiveReplacement {
     loop_frames: Option<(u64, u64)>,
 }
 
+/// A background live-media preparation for publication while playback runs.
+/// The UI validates the project/media/transport generation before applying the
+/// prepared demotions and streamed voices.
+struct PublicationRebuildJob {
+    receiver: std::sync::mpsc::Receiver<Result<PreparedLiveMediaWork, String>>,
+    expected_project: Project,
+    expected_media: Vec<(PathBuf, AssetId)>,
+    expected_transport: Option<(u32, usize)>,
+    expected_sample_rate: u32,
+    expected_budget_mb: usize,
+    expected_streaming: bool,
+    expected_playback_view: View,
+    warning: Option<String>,
+    preserve_error: Option<String>,
+    preserve_status: Option<String>,
+}
+
 impl Studio {
     fn arrangement_convolution_workload_bound(&self) -> u64 {
         let bound = |effects: &[BuiltinEffect]| {
@@ -133,6 +150,184 @@ impl Studio {
         // The swap was accepted: its adoption promises are now verifiable.
         self.pending_live_adoptions = std::mem::take(&mut self.planned_live_adoptions);
         true
+    }
+
+    fn live_media_signature(&self) -> Vec<(PathBuf, AssetId)> {
+        let mut signature: Vec<_> = self
+            .media
+            .iter()
+            .map(|(path, media)| (path.clone(), media.asset.id()))
+            .collect();
+        signature.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        signature
+    }
+
+    fn live_media_transport_identity(&self) -> Option<(u32, usize)> {
+        self.media_transport
+            .as_ref()
+            .map(|(rate, transport)| (*rate, Arc::as_ptr(transport) as usize))
+    }
+
+    /// Publication must not demote media or prepare streamed windows on the
+    /// UI thread. Snapshot the cheap placement inputs now and let a worker do
+    /// the blocking preparation; `poll_publication_live_rebuild` applies it
+    /// only if the generation still matches.
+    fn merge_publication_warning(&mut self, warning: Option<String>) {
+        if let Some(warning) = warning {
+            self.error = Some(match self.error.take() {
+                Some(existing) if existing.contains(&warning) => existing,
+                Some(existing) => format!("{existing} {warning}"),
+                None => warning,
+            });
+        }
+    }
+
+    fn schedule_publication_live_rebuild(&mut self, warning: Option<String>) {
+        if !self.playing
+            || self.current_audio_driver().is_none()
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+        {
+            return;
+        }
+        if let Some(job) = self.publication_rebuild_job.as_mut() {
+            self.publication_rebuild_needed = true;
+            if let Some(warning) = warning {
+                job.warning = Some(match job.warning.take() {
+                    Some(existing) if existing.contains(&warning) => existing,
+                    Some(existing) => format!("{existing} {warning}"),
+                    None => warning,
+                });
+            }
+            return;
+        }
+        let session = self.playback_view == View::Session;
+        let snapshot = match self.live_media_snapshot(session) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                self.error = Some(format!("could not prepare the playback graph: {error}"));
+                return;
+            }
+        };
+        let expected_project = self.project.clone();
+        let expected_media = self.live_media_signature();
+        let expected_transport = self.live_media_transport_identity();
+        let expected_sample_rate = self.sample_rate;
+        let expected_budget_mb = self.settings.media_budget_mb;
+        let expected_streaming = self.media_loader.streaming_enabled();
+        let expected_playback_view = self.playback_view;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("rusty-publication-rebuild".into())
+            .spawn(move || {
+                let _ = sender.send(Self::prepare_live_media_work(snapshot));
+            });
+        if let Err(error) = spawned {
+            self.error = Some(format!("could not start playback media preparation: {error}"));
+            return;
+        }
+        self.publication_rebuild_job = Some(PublicationRebuildJob {
+            receiver,
+            expected_project,
+            expected_media,
+            expected_transport,
+            expected_sample_rate,
+            expected_budget_mb,
+            expected_streaming,
+            expected_playback_view,
+            warning,
+            preserve_error: None,
+            preserve_status: None,
+        });
+        self.publication_rebuild_needed = false;
+    }
+
+    fn poll_publication_live_rebuild(&mut self) {
+        if self.publication_rebuild_job.is_none() {
+            if self.publication_rebuild_needed {
+                self.publication_rebuild_needed = false;
+                self.schedule_publication_live_rebuild(None);
+            }
+            return;
+        }
+        let result = match self
+            .publication_rebuild_job
+            .as_ref()
+            .expect("job exists")
+            .receiver
+            .try_recv()
+        {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let job = self.publication_rebuild_job.take().expect("job exists");
+                self.merge_publication_warning(job.warning);
+                self.schedule_publication_live_rebuild(None);
+                return;
+            }
+        };
+        let job = self.publication_rebuild_job.take().expect("job exists");
+        let valid = self.playing
+            && self.current_audio_driver().is_some()
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.project == job.expected_project
+            && self.live_media_signature() == job.expected_media
+            && self.live_media_transport_identity() == job.expected_transport
+            && self.sample_rate == job.expected_sample_rate
+            && self.settings.media_budget_mb == job.expected_budget_mb
+            && self.media_loader.streaming_enabled() == job.expected_streaming
+            && self.playback_view == job.expected_playback_view;
+        if !valid {
+            self.merge_publication_warning(job.warning);
+            self.schedule_publication_live_rebuild(None);
+            return;
+        }
+        let work = match result {
+            Ok(work) => work,
+            Err(error) => {
+                self.error = Some(format!("could not prepare the playback graph: {error}"));
+                self.merge_publication_warning(job.warning);
+                return;
+            }
+        };
+        let warning = job.warning;
+        let preserve_error = job.preserve_error;
+        let preserve_status = job.preserve_status;
+        let prepared = self.apply_prepared_live_media(work);
+        self.prepared_live_media_override = Some(prepared);
+        self.apply_publication_live_rebuild();
+        // A fallback full restart clears self.error via apply_error and may
+        // overwrite the queued-cancel status. Restore the publication outcome
+        // presentation after the deferred graph refresh as well.
+        if let Some(error) = preserve_error {
+            if self.error.as_deref() != Some(error.as_str()) {
+                self.error = Some(match self.error.take() {
+                    Some(existing) if existing.contains(&error) => existing,
+                    Some(existing) => format!("{existing} {error}"),
+                    None => error,
+                });
+            }
+        } else {
+            self.merge_publication_warning(warning);
+        }
+        if let Some(status) = preserve_status {
+            self.status = status;
+        }
+        if self.publication_rebuild_needed {
+            self.publication_rebuild_needed = false;
+            self.schedule_publication_live_rebuild(None);
+        }
+    }
+
+    fn apply_publication_live_rebuild(&mut self) {
+        if self.playing && self.current_audio_driver().is_some() && !self.live_rebuild() {
+            // Session playback or a failed live swap uses the normal full
+            // restart, but consumes the already prepared media above so
+            // the UI thread never reopens/demotes or reads windows.
+            self.restart_stream();
+        }
+        self.prepared_live_media_override = None;
     }
 }
 

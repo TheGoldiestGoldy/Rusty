@@ -59,6 +59,13 @@ const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 const TRACK_TAP_OFFSET: u32 = 1_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, PluginScanFailure>;
 
+#[cfg(test)]
+thread_local! {
+    /// Monitor target gains computed for the live graph, for observing failed
+    /// automatic-arm rollback without a physical audio sink.
+    pub(crate) static TEST_MONITOR_GAINS: RefCell<Vec<(u64, f32)>> = const { RefCell::new(Vec::new()) };
+}
+
 #[derive(Clone)]
 struct PreparedAudio {
     asset: Arc<AudioAsset>,
@@ -72,6 +79,33 @@ struct PreparedAudio {
 impl PreparedAudio {
     fn frames(&self) -> u64 {
         self.asset.frame_count()
+    }
+
+    /// Build the control-thread media wrapper from an already loaded asset.
+    /// Recording finalizers call this off the UI thread after hashing and
+    /// decoding complete; moving the prepared value back is generation-checked.
+    fn from_asset(asset: Arc<AudioAsset>) -> Self {
+        let peaks = match asset.as_ref() {
+            AudioAsset::Resident(asset) => {
+                let step = (asset.frames.len() / 1200).max(1);
+                asset
+                    .frames
+                    .chunks(step)
+                    .map(|block| {
+                        block.iter().fold(0.0_f32, |peak, frame| {
+                            peak.max(frame.left.abs()).max(frame.right.abs())
+                        })
+                    })
+                    .collect()
+            }
+            AudioAsset::Streamed(_) => Arc::from([]),
+        };
+        Self {
+            asset,
+            peaks,
+            peak_windows: RefCell::default(),
+            resident_pcm: RefCell::default(),
+        }
     }
 
     /// Resident-only editing consumers can read from the validated asset
@@ -260,7 +294,10 @@ pub struct Studio {
     pending_after_save: Option<NewProjectTarget>,
     media: HashMap<PathBuf, PreparedAudio>,
     media_loader: MediaLoader,
-    media_transport: Option<(u32, MediaTransport)>,
+    media_transport: Option<(u32, Arc<MediaTransport>)>,
+    publication_rebuild_job: Option<PublicationRebuildJob>,
+    publication_rebuild_needed: bool,
+    prepared_live_media_override: Option<PreparedLiveMedia>,
     /// Decoded media at the previous sample rate, kept so switching back
     /// (44.1 <-> 48 kHz) does not decode and resample everything again.
     media_other_rate: Option<(u32, HashMap<PathBuf, PreparedAudio>)>,
@@ -462,6 +499,9 @@ pub struct Studio {
     playhead_frame: u64,
     seek_preview_frame: Option<u64>,
     arrangement_seek_revision: u64,
+    /// Increments only for explicit user transport moves (seek/Return), not
+    /// natural playback advancement. Queued recording compares this context.
+    transport_context_revision: u64,
     pending_arrangement_seek: Option<u64>,
     /// A MIDI lane click waits for egui's double-click window before sending
     /// its single-click seek. A second click creates a clip without transport
@@ -992,7 +1032,7 @@ impl Studio {
 
     fn seek_to_frame(&mut self, frame: u64) {
         self.pending_empty_lane_seek = None;
-        if self.recorder.is_some() || self.midi_take.is_some() {
+        if self.transport_take_active() {
             self.error = Some(
                 "stop the current take before seeking: moving the transport while armed would misalign the recording."
                     .into(),
@@ -1000,14 +1040,16 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
-        if self.playing && self.playback_view == View::Arrangement {
+        if self.playing
+            && self.playback_view == View::Arrangement
+            && let Some(driver) = self.driver.as_mut()
+        {
             let revision = self.arrangement_seek_revision.wrapping_add(1);
-            if self.driver.as_mut().is_none_or(|driver| {
-                driver
-                    .controller()
-                    .seek_arrangement(frame, revision)
-                    .is_err()
-            }) {
+            if driver
+                .controller()
+                .seek_arrangement(frame, revision)
+                .is_err()
+            {
                 self.error =
                     Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
@@ -1019,10 +1061,20 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
-            self.restart_for_edit();
+            // A draining take has already handed its writers to the
+            // background finalizer; update the cursor without rebuilding the
+            // output/monitor stream on the UI thread.
+            if !self.recorder_is_finalizing() {
+                self.restart_for_edit();
+            }
         }
+        let queued_canceled = self.note_explicit_transport_change();
         self.oled.reset_motion();
-        self.status = format!("seek: {}", self.time_display());
+        self.status = if queued_canceled {
+            format!("seek: {} • queued recording canceled", self.time_display())
+        } else {
+            format!("seek: {}", self.time_display())
+        };
     }
 
     /// The engine rebased its timeline at `frame` (play, seek, live swap).
@@ -1247,6 +1299,9 @@ impl Studio {
             media: HashMap::new(),
             media_loader: Self::new_media_loader(settings.media_streaming),
             media_transport: None,
+            publication_rebuild_job: None,
+            publication_rebuild_needed: false,
+            prepared_live_media_override: None,
             media_other_rate: None,
             missing_media: Vec::new(),
             show_missing_media: false,
@@ -1381,6 +1436,7 @@ impl Studio {
             playhead_frame: 0,
             seek_preview_frame: None,
             arrangement_seek_revision: 0,
+            transport_context_revision: 0,
             pending_arrangement_seek: None,
             pending_empty_lane_seek: None,
             live_swap_pending: false,
@@ -1630,27 +1686,7 @@ impl Studio {
     }
 
     fn prepare_audio_asset(asset: Arc<AudioAsset>) -> PreparedAudio {
-        let peaks = match asset.as_ref() {
-            AudioAsset::Resident(asset) => {
-                let step = (asset.frames.len() / 1200).max(1);
-                asset
-                    .frames
-                    .chunks(step)
-                    .map(|block| {
-                        block.iter().fold(0.0_f32, |peak, frame| {
-                            peak.max(frame.left.abs()).max(frame.right.abs())
-                        })
-                    })
-                    .collect()
-            }
-            AudioAsset::Streamed(_) => Arc::from([]),
-        };
-        PreparedAudio {
-            asset,
-            peaks,
-            peak_windows: RefCell::default(),
-            resident_pcm: RefCell::default(),
-        }
+        PreparedAudio::from_asset(asset)
     }
 
     fn decode_cached(&mut self, path: &Path) -> Result<(), String> {
@@ -1692,12 +1728,17 @@ impl Studio {
                 path.display()
             ));
         }
-        // The path now holds different audio: drop its old tempo analysis.
+        self.commit_prepared_media(path, prepared);
+        Ok(())
+    }
+
+    /// Insert an asset prepared off the UI thread after generation and project
+    /// checks pass. The path may have held different audio before.
+    fn commit_prepared_media(&mut self, path: &Path, prepared: PreparedAudio) {
         if let Some(replaced) = self.media.get(path) {
             self.tempo_analyses.forget(replaced.asset.id());
         }
         self.media.insert(path.to_path_buf(), prepared);
-        Ok(())
     }
 
     /// Imports into the selected AUDIO lane, if any. A user-created empty
@@ -2211,7 +2252,10 @@ impl Studio {
             return Err("too many clips".into());
         }
         let mut live_media = if stream_live {
-            self.prepare_live_media(session)?
+            match self.prepared_live_media_override.take() {
+                Some(prepared) => prepared,
+                None => self.prepare_live_media(session)?,
+            }
         } else {
             PreparedLiveMedia::default()
         };
@@ -3874,6 +3918,17 @@ impl Studio {
             self.playing = false;
             return;
         };
+        // Validate any shared input-calibration offset against the actual
+        // acquired output before releasing the transport or installing the
+        // timed gate. A differing channel map with an applicable correction
+        // must fail preflight here, not apply one lane's offset to all lanes.
+        if let Some((_, Some(input))) = &recording
+            && let Err(error) = input.validate_calibration(self, &driver)
+        {
+            self.error = Some(error);
+            self.playing = false;
+            return;
+        }
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
         let loop_pass = recording.as_ref().and_then(|(plan, _)| plan.loop_pass);
@@ -3918,7 +3973,7 @@ impl Studio {
             telemetry.recording_start.store(0, Ordering::Release);
             telemetry.count_in_remaining.store(0, Ordering::Release);
             if let Some(input) = clock {
-                let offset = self.input_offset(input.source, input.channels, &driver);
+                let offset = input.gate_offset();
                 let _ = input.clock.timed_gate.set(TimedInputGate {
                     telemetry: Arc::clone(telemetry),
                     rate: self.sample_rate,
@@ -4039,7 +4094,7 @@ impl Studio {
     /// where the take's clock must not be rebased.
     fn restart_stream(&mut self) {
         if self.session_performance.is_some()
-            || self.recorder.is_some()
+            || self.audio_capture_active()
             || self
                 .midi_take
                 .as_ref()
@@ -4241,6 +4296,8 @@ impl Studio {
                 }
             }
             if let Some((node, target_gain, pan)) = monitor {
+                #[cfg(test)]
+                TEST_MONITOR_GAINS.with(|gains| gains.borrow_mut().push((track.id, target_gain)));
                 commands.push(EngineCommand::RampGain {
                     node,
                     target_gain,
@@ -4760,6 +4817,9 @@ impl Studio {
         self.media = media;
         self.media_other_rate = None;
         self.media_transport = None;
+        self.publication_rebuild_job = None;
+        self.publication_rebuild_needed = false;
+        self.prepared_live_media_override = None;
         self.session_active.clear();
         self.session_meters.clear();
         self.session_uncompiled_clips.clear();
@@ -5087,16 +5147,10 @@ impl Studio {
                                     && let Some(path) = Self::pick_path(false, true) {
                                     self.session_append_audio(id, path);
                                 }
-                                if ui.button(if self.recorder.is_some() {
-                                    "■ stop recording and keep take"
-                                } else {
-                                    "arm and record this track"
-                                }).help("RECORD", "arm this track and record. click again to stop.").clicked() {
-                                    if self.recorder.is_none()
-                                        && !self.project.track_mut(id).is_some_and(|t| t.armed) {
-                                        self.toggle_arm(id);
-                                    }
-                                    self.toggle_recording();
+                                let (label, help, enabled) = self.empty_audio_track_record_control();
+                                if ui.add_enabled(enabled, egui::Button::new(label))
+                                    .help("RECORD", help).clicked() {
+                                    self.record_empty_audio_track_action();
                                 }
                             });
                         } else {
@@ -5501,6 +5555,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.poll_recording_input();
         }
+        self.poll_publication_live_rebuild();
         self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()
@@ -5524,6 +5579,7 @@ impl Studio {
             || self.track_print_job.is_some()
             || self.recorder.is_some()
             || self.session_performance.is_some()
+            || self.publication_rebuild_job.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

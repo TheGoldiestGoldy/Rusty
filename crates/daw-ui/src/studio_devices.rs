@@ -411,7 +411,7 @@ impl Studio {
                 .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
                 .map(|input| &input.stream);
             if let Some(stream) = active.or(meter) {
-                let path = stream.jack_route().map(daw_engine::driver::JackRoute::peer_label);
+                let path = stream.jack_route().map(|route| route.peer_label());
                 let name = match path.as_deref() {
                     Some("") => Some("awaiting manual jack connections"),
                     Some(ports) => Some(ports),

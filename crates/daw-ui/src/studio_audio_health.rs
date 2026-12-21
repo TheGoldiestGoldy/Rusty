@@ -959,13 +959,28 @@ impl Studio {
                 self.audio_health.jack_capture_to_restore.insert(track_id, route.clone());
             }
         }
-        if let Some(recording) = self.recorder.as_ref()
-            && let Some(route) = recording.input_stream.as_ref().and_then(PinnedCaptureStream::jack_route)
-        {
-            if recording.clock.failed.load(Ordering::Acquire) {
+        let active_jack_route = self
+            .recorder
+            .as_ref()
+            .and_then(|recording| {
+                recording
+                    .input_stream
+                    .as_ref()
+                    .and_then(PinnedCaptureStream::jack_route)
+            });
+        if let Some(route) = active_jack_route {
+            if self.recorder.as_ref().is_some_and(|recording| {
+                recording.clock.failed.load(Ordering::Acquire)
+                    || recording.clock.fault_kind() == Some(CaptureFaultKind::DeviceFailure)
+            }) {
                 self.audio_health.missing_jack_capture = Some(route.clone());
             }
-            self.audio_health.jack_capture_to_restore.insert(recording.track_id, route.clone());
+            let lane_tracks = self.recording_lane_track_ids();
+            for track_id in lane_tracks {
+                self.audio_health
+                    .jack_capture_to_restore
+                    .insert(track_id, route.clone());
+            }
         }
         self.drop_all_drivers();
         self.input_probes.clear();
@@ -1050,7 +1065,7 @@ impl Studio {
             let output_loss = graph.as_ref().and_then(|graph| {
                 for (clock, route) in jack_inputs {
                     if !route.connected(graph) {
-                        clock.failed.store(true, Ordering::Release);
+                        clock.note_device_failure();
                     }
                 }
                 jack_output.as_ref().and_then(|(telemetry, route)| {
