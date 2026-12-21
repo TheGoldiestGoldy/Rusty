@@ -875,8 +875,8 @@ impl Studio {
             return None;
         }
         let range = self.project.arrangement_loop.filter(|r| r.active())?;
-        let start = self.tick_to_frame(range.start.ticks());
-        let end = self.tick_to_frame(range.end.ticks());
+        let start = self.playback_frame_at(range.start.ticks());
+        let end = self.playback_frame_at(range.end.ticks());
         (end > start).then_some((start, end))
     }
 
@@ -1133,7 +1133,7 @@ impl Studio {
         }
         let visible = self.view;
         self.view = self.playback_view;
-        let schedule = self.compiled_arrangement_schedule();
+        let schedule = self.with_playback_tempo_map(|studio| studio.compiled_arrangement_schedule());
         self.view = visible;
         if schedule != self.schedule {
             let sequencer = self.arrangement_sequencer(&schedule);

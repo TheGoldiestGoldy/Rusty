@@ -17,6 +17,20 @@ impl Studio {
             .unwrap_or(&self.project.tempo_map)
     }
 
+    /// Compile live playback state against the adopted followed map without
+    /// mutating the saved project or export map. Exports call the export
+    /// routing directly and keep the saved project tempo map.
+    fn with_playback_tempo_map<R>(&mut self, run: impl FnOnce(&mut Self) -> R) -> R {
+        let Some(mut followed) = self.external_clock.applied.take() else {
+            return run(self);
+        };
+        std::mem::swap(&mut self.project.tempo_map, &mut followed);
+        let result = run(self);
+        std::mem::swap(&mut self.project.tempo_map, &mut followed);
+        self.external_clock.applied = Some(followed);
+        result
+    }
+
     fn playback_tick_at(&self, frame: u64) -> i64 {
         tick_at_project_frame(self.playback_tempo_map(), self.sample_rate, frame)
     }

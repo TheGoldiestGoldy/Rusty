@@ -2920,6 +2920,163 @@ mod beat_fx_panel_tests {
     }
 
     #[test]
+    fn studio_live_rebuild_keeps_followed_tempo_and_export_keeps_saved_tempo() {
+        use daw_core::time::{Tempo, TempoMap};
+        use daw_core::{LfoSync, MusicalTime, TimeSignature};
+        use daw_engine::session::{SessionLaunch, SessionSceneClockUpdate};
+
+        let rate = 48_000;
+        let saved_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let followed = daw_engine::midi_clock::followed_map(
+            &saved_map,
+            MusicalTime::from_ticks(960),
+            Tempo::from_bpm(60.0).unwrap(),
+        )
+        .unwrap();
+        let mut studio = tempo_synced_studio(saved_map.clone(), &[], LfoSync::Bar);
+        {
+            let track = &mut studio.project.tracks[0];
+            let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+                unreachable!()
+            };
+            midi.notes.push(MidiNote {
+                step: Default::default(),
+                pitch: 72,
+                start: MusicalTime::from_ticks(1200),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        let initial_schedule = studio.compiled_arrangement_schedule();
+        let mut graph = studio.compiled_graph_with_live(false).unwrap();
+        graph.set_sequencer(daw_engine::ArrangementSequencer::new(&initial_schedule));
+        let (mut controller, mut engine) = daw_engine::create_engine(graph);
+        controller
+            .immediate(daw_engine::EngineCommand::Play)
+            .unwrap();
+        let mut samples = vec![0.0_f32; 60_100];
+        let mut buffer = [0.0_f32; 128 * 2];
+        let mut rendered = 0usize;
+        while rendered < 24_000 {
+            let take = (24_000 - rendered).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            for (dst, frame) in samples[rendered..rendered + take]
+                .iter_mut()
+                .zip(buffer[..take * 2].chunks_exact(2))
+            {
+                *dst = frame[0];
+            }
+            rendered += take;
+        }
+        assert_eq!(
+            controller.telemetry().project_frame.load(Ordering::Acquire),
+            24_000
+        );
+        let update = SessionSceneClockUpdate::new(
+            11,
+            24_000,
+            960,
+            SessionLaunch::new(0),
+            &followed,
+            rate,
+            TimeSignature::default(),
+            &[],
+        )
+        .unwrap()
+        .external(None);
+        controller.schedule_session_scene(update).unwrap();
+        engine.process_interleaved(&mut buffer[..128 * 2], 2);
+        for (dst, frame) in samples[rendered..rendered + 128]
+            .iter_mut()
+            .zip(buffer[..128 * 2].chunks_exact(2))
+        {
+            *dst = frame[0];
+        }
+        rendered += 128;
+        assert_eq!(
+            controller
+                .telemetry()
+                .external_clock_applied
+                .load(Ordering::Acquire),
+            11
+        );
+        studio.adopt_followed_map(followed.clone());
+
+        // Insert an unrelated effect and compile/swap a live replacement.
+        studio.project.tracks[0]
+            .effects
+            .push(BuiltinEffect::new(BuiltinEffectKind::Eq3));
+        let LiveReplacement {
+            graph: mut replacement,
+            schedule,
+            loop_frames,
+        } = studio.compile_live_replacement().unwrap();
+        let followed_note = followed
+            .sample_frame_at(MusicalTime::from_ticks(1200), rate)
+            .unwrap();
+        let saved_note = saved_map
+            .sample_frame_at(MusicalTime::from_ticks(1200), rate)
+            .unwrap();
+        assert_ne!(followed_note, saved_note);
+        assert!(
+            schedule.events().iter().any(|(frame, action)| {
+                *frame == followed_note
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            }),
+            "replacement schedule must place tick 1200 at followed frame {followed_note}, not saved {saved_note}"
+        );
+        replacement.set_sequencer(daw_engine::ArrangementSequencer::new(&schedule));
+        replacement.set_live_arrangement_loop(loop_frames);
+        assert!(controller.replace_graph_live(replacement, 1).is_ok());
+        while rendered < samples.len() {
+            let take = (samples.len() - rendered).min(128);
+            engine.process_interleaved(&mut buffer[..take * 2], 2);
+            for (dst, frame) in samples[rendered..rendered + take]
+                .iter_mut()
+                .zip(buffer[..take * 2].chunks_exact(2))
+            {
+                *dst = frame[0];
+            }
+            rendered += take;
+        }
+        controller.collect_retired();
+        let level = studio_timeline_rms(&samples, 60_000, 96);
+        assert!(
+            level > 0.02,
+            "live replacement must keep followed 60 BPM phase .438 audible, got rms {level:.4}"
+        );
+
+        // Export still compiles against the saved project map, not the followed map.
+        let export_schedule = studio.compiled_arrangement_schedule();
+        assert!(
+            export_schedule.events().iter().any(|(frame, action)| {
+                *frame == saved_note
+                    && matches!(
+                        action.engine_command(),
+                        Some(daw_engine::EngineCommand::NoteOn { note: 72, .. })
+                    )
+            }),
+            "export schedule must keep saved 120 BPM frame {saved_note}"
+        );
+        let mut compiled_export = studio.compiled_plugin_export_graph().unwrap();
+        compiled_export
+            .graph
+            .set_sequencer(daw_engine::ArrangementSequencer::new(&export_schedule));
+        let exported = render_export_graph(compiled_export.graph, 60_100);
+        let export_level = studio_timeline_rms(&exported, 60_000, 96);
+        assert!(
+            export_level < 0.01,
+            "export must keep saved 120 BPM phase .625 muted, got rms {export_level:.4}"
+        );
+    }
+
+    #[test]
     fn disabled_stepped_knob_ignores_wheel_and_drag_until_reenabled() {
         let ctx = eg_test_context();
         let mut studio = single_effect_studio(BuiltinEffectKind::AutoPan);

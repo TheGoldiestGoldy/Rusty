@@ -97,7 +97,11 @@ impl RackTimeline {
 
     #[inline]
     fn lfo_phase(&self, position: u64, sync: LfoSync) -> Option<f64> {
-        let tick = self.tempo.position_at_frame(position as f64).0;
+        let mut tick = self.tempo.position_at_frame(position as f64).0;
+        let rounded = tick.round() as i64;
+        if self.tempo.frame_at_tick(rounded) == position {
+            tick = rounded as f64;
+        }
         match sync {
             LfoSync::Free => None,
             LfoSync::L16 | LfoSync::L8 | LfoSync::L4 | LfoSync::L2 => {
@@ -105,11 +109,8 @@ impl RackTimeline {
                 Some((tick / PPQ as f64 / quarters).rem_euclid(1.0))
             }
             LfoSync::Bar | LfoSync::Bars2 | LfoSync::Bars4 => {
-                let rounded = tick.round() as i64;
-                let exact_boundary = self.tempo.frame_at_tick(rounded) == position;
-                let meter_tick = if exact_boundary { rounded } else { tick as i64 };
+                let meter_tick = tick.floor() as i64;
                 let (bar, bar_start, meter) = self.meters.bar_at_tick(meter_tick);
-                let tick = if exact_boundary { rounded as f64 } else { tick };
                 let bar_len = bar_ticks(meter).max(1) as f64;
                 let bars = match sync {
                     LfoSync::Bar => 1.0,
@@ -3484,14 +3485,8 @@ mod rack_timeline_tests {
                         "position {position} {sync:?}: expected {expected}, got {actual}"
                     );
                 }
-                let rounded_tick = tick.round() as i64;
-                let bar_tick = if tempo.frame_at_tick(rounded_tick) == position {
-                    rounded_tick as f64
-                } else {
-                    tick
-                };
                 for sync in [LfoSync::Bar, LfoSync::Bars2, LfoSync::Bars4] {
-                    let expected = expected_bar_phase(bar_tick, changes, sync);
+                    let expected = expected_bar_phase(tick, changes, sync);
                     let actual = timeline.lfo_phase(position, sync).unwrap();
                     assert!(
                         (actual - expected).abs() < 1e-9,
@@ -3499,6 +3494,61 @@ mod rack_timeline_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn equivalent_bar_and_quarter_syncs_agree_at_non_integral_frame_boundaries() {
+        const RATE: u32 = 48_000;
+        let map = TempoMap::new(daw_core::Tempo::from_bpm(110.0).unwrap());
+        let meter = TimeSignature::new(1, 4).unwrap();
+        let timeline = RackTimeline::new(&map, RATE, meter, &[]).unwrap();
+        // 4 quarters at 110 BPM last 104727.27... frames; frame_at_tick maps
+        // tick 3840 to frame 104727. The snapped tick must be shared by all
+        // sync divisions, not only Bar/Bars.
+        let boundary = (4.0 * 60.0 / 110.0 * RATE as f64).floor() as u64;
+        assert_eq!(boundary, 104_727);
+        let ticks_per_frame = 110.0 * PPQ as f64 / (60.0 * RATE as f64);
+        let continuous_phase = |frame: u64, ticks_per_cycle: f64| {
+            (frame as f64 * ticks_per_frame / ticks_per_cycle).rem_euclid(1.0)
+        };
+        for (frame, snapped) in [
+            (boundary - 1, false),
+            (boundary, true),
+            (boundary + 1, false),
+        ] {
+            for (sync, ticks_per_cycle) in [
+                (LfoSync::L16, 240.0),
+                (LfoSync::L8, 480.0),
+                (LfoSync::L4, 960.0),
+                (LfoSync::L2, 1920.0),
+                (LfoSync::Bar, 960.0),
+                (LfoSync::Bars2, 1920.0),
+                (LfoSync::Bars4, 3840.0),
+            ] {
+                let expected = if snapped {
+                    0.0
+                } else {
+                    continuous_phase(frame, ticks_per_cycle)
+                };
+                let actual = timeline.lfo_phase(frame, sync).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "frame {frame} {sync:?}: expected {expected}, got {actual}"
+                );
+            }
+            let bar = timeline.lfo_phase(frame, LfoSync::Bar).unwrap();
+            let quarter = timeline.lfo_phase(frame, LfoSync::L4).unwrap();
+            assert!(
+                (bar - quarter).abs() < 1e-12,
+                "frame {frame}: Bar {bar} != L4 {quarter}"
+            );
+            let bars2 = timeline.lfo_phase(frame, LfoSync::Bars2).unwrap();
+            let half = timeline.lfo_phase(frame, LfoSync::L2).unwrap();
+            assert!(
+                (bars2 - half).abs() < 1e-12,
+                "frame {frame}: Bars2 {bars2} != L2 {half}"
+            );
         }
     }
 

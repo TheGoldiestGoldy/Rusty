@@ -2108,7 +2108,9 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.compiled_export_routing(plugin_mode, allow_adoption, None)
+        self.with_playback_tempo_map(|studio| {
+            studio.compiled_export_routing(plugin_mode, allow_adoption, None)
+        })
     }
 
     fn compiled_export_routing(
