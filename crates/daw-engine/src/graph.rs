@@ -6193,9 +6193,10 @@ mod soundfont_graph_routing_tests {
     #[test]
     fn reset_controllers_rests_member_channels_without_changing_channel_zero_cutoff() {
         use std::sync::{Arc, Mutex};
+        type MidiLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
         #[derive(Debug, Default)]
         struct MidiRecorder {
-            messages: Arc<Mutex<Vec<(u8, u8, u8, u8)>>>,
+            messages: MidiLog,
         }
         impl Instrument for MidiRecorder {
             fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}

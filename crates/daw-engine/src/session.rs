@@ -1280,8 +1280,10 @@ impl SessionLane {
                         source,
                         effects,
                         rate,
-                        self.voices[index].scale_override,
-                        0,
+                        MidiDelivery {
+                            scale: self.voices[index].scale_override,
+                            channel: 0,
+                        },
                     );
                 }
                 VoiceMessage::NoteOff(pitch) => {
@@ -1305,8 +1307,10 @@ impl SessionLane {
                         source,
                         effects,
                         rate,
-                        self.voices[index].scale_override,
-                        channel,
+                        MidiDelivery {
+                            scale: self.voices[index].scale_override,
+                            channel,
+                        },
                     );
                 }
             }
@@ -1554,6 +1558,12 @@ impl SessionLane {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MidiDelivery {
+    scale: Option<daw_core::ScaleDefinition>,
+    channel: u8,
+}
+
 /// Route a Session event through the track's MIDI-FX chain before it reaches
 /// the instrument and live plug-ins. The fixed-capacity buffer stays on the
 /// stack, so Session playback remains allocation-free on the render thread.
@@ -1565,7 +1575,18 @@ fn emit_midi(
     effects: &mut crate::effects::EffectRack,
     rate: u32,
 ) {
-    emit_midi_scaled(midi_fx, frame, message, source, effects, rate, None, 0);
+    emit_midi_scaled(
+        midi_fx,
+        frame,
+        message,
+        source,
+        effects,
+        rate,
+        MidiDelivery {
+            scale: None,
+            channel: 0,
+        },
+    );
 }
 
 fn emit_midi_scaled(
@@ -1575,15 +1596,20 @@ fn emit_midi_scaled(
     source: &mut Source,
     effects: &mut crate::effects::EffectRack,
     rate: u32,
-    scale: Option<daw_core::ScaleDefinition>,
-    channel: u8,
+    delivery: MidiDelivery,
 ) {
     let Some(chain) = midi_fx else {
-        deliver_live_midi(source, effects, channel, message, rate);
+        deliver_live_midi(source, effects, delivery.channel, message, rate);
         return;
     };
     let mut output = MidiFxEventBuffer::default();
-    chain.input_with_scale(frame, channel, message, scale, &mut output);
+    chain.input_with_scale(
+        frame,
+        delivery.channel,
+        message,
+        delivery.scale,
+        &mut output,
+    );
     for event in output.as_slice() {
         if let Some(message) = event.message {
             deliver_live_midi(source, effects, event.channel, message, rate);
