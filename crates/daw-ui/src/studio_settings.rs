@@ -332,8 +332,7 @@ impl Studio {
             self.error = Some("finish the take before changing the audio driver".into());
             return;
         }
-        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
-        self.cancel_queued_recording_for_audio_reconfiguration("the audio driver changed.");
+        self.note_output_clock_reconfiguration("the audio driver changed.");
         self.capture_devices = None;
         self.capture_refresh = None;
         self.input_probes.clear();
@@ -363,10 +362,7 @@ impl Studio {
             self.error = Some("finish the take before changing the sample rate".into());
             return;
         }
-        self.audio_reconfig_generation = self.audio_reconfig_generation.wrapping_add(1);
-        self.cancel_queued_recording_for_audio_reconfiguration(
-            "the audio sample rate preference changed.",
-        );
+        self.note_output_clock_reconfiguration("the audio sample rate preference changed.");
         self.settings.preferred_sample_rate = rate;
         let text = rate.map_or("auto".to_string(), |rate| rate.to_string());
         if let Err(error) = self.settings.save("sample-rate", &format!("{text}\n")) {

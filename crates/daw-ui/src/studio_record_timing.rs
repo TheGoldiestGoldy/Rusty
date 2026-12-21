@@ -31,6 +31,36 @@ impl Studio {
         }
     }
 
+    fn cycle_count_in_bars(&mut self) {
+        let count = self.count_in_bars();
+        self.project.count_in_bars = if count == 0 {
+            1
+        } else if count == 4 {
+            0
+        } else {
+            count * 2
+        };
+        self.dirty = true;
+        self.note_recording_plan_changed();
+    }
+
+    fn toggle_punch_range(&mut self) {
+        let range = self
+            .project
+            .punch_range
+            .filter(|range| range.is_valid())
+            .map_or_else(
+                || self.playhead_bar_range(1),
+                |range| ArrangementLoop {
+                    enabled: !range.enabled,
+                    ..range
+                },
+            );
+        self.project.punch_range = Some(range);
+        self.dirty = true;
+        self.note_recording_plan_changed();
+    }
+
     /// Playback restarts compile the saved project map. Resolve a transport
     /// cursor from any adopted followed map into that same coordinate system
     /// so worker priming, seek, capture gating and publication agree.

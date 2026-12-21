@@ -875,6 +875,12 @@ impl MediaTransport {
     /// slack; the raw byte capacity is reported separately so memory can be
     /// audited.
     pub fn new(sample_rate: u32) -> Self {
+        Self::try_new(sample_rate).expect("reader thread spawns")
+    }
+
+    /// Start the transport for one session rate, returning the thread-spawn
+    /// failure to callers that must keep it bounded and off the UI thread.
+    pub fn try_new(sample_rate: u32) -> io::Result<Self> {
         let rate = sample_rate.max(1) as f64;
         let fill = (RING_SECONDS * rate).ceil() as u64;
         let headers = fill.div_ceil(SEGMENT_FRAMES as u64) as usize * SEGMENT_HEADER_BYTES;
@@ -889,13 +895,12 @@ impl MediaTransport {
         let worker = Arc::clone(&inner);
         let handle = thread::Builder::new()
             .name("media-read-ahead".into())
-            .spawn(move || reader_loop(worker))
-            .expect("reader thread spawns");
-        Self {
+            .spawn(move || reader_loop(worker))?;
+        Ok(Self {
             inner,
             handle: Some(handle),
             underruns: Arc::new(AtomicU64::new(0)),
-        }
+        })
     }
 
     /// Shared episode count, including voices retired from the current graph.

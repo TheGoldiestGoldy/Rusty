@@ -793,6 +793,9 @@ impl Studio {
         if self.midi_take.is_some() || self.recorder.is_some() {
             return;
         }
+        if !self.recording_output_clock_available() {
+            return;
+        }
         if !self
             .project
             .tracks
@@ -862,7 +865,7 @@ impl Studio {
                 return;
             };
             let duration = if slot.bars.is_some() {
-                self.session_take_duration(slot, plan, 0).max(duration)
+                self.session_take_duration(slot, plan, 0, self.sample_rate).max(duration)
             } else {
                 duration
             };

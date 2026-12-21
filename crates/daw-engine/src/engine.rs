@@ -387,6 +387,9 @@ pub struct EngineTelemetry {
     pub output_peak_right_bits: AtomicU32,
     /// Recent master output (mono sum, decimated) for the UI scope.
     pub scope: ScopeRing,
+    #[cfg(feature = "test-gates")]
+    #[doc(hidden)]
+    pub test_output_capture: std::sync::Mutex<Option<Arc<crate::media::test_gates::OutputState>>>,
     /// Device-backend prediction of callback-to-output delay. Not round-trip latency.
     pub predicted_playback_delay_us: AtomicU64,
     /// Engine frame of the planned take plus one. Zero until armed.

@@ -951,6 +951,7 @@ mod first_song_tests {
             cursor_frame: 0,
             resolved_cursor_frame: 0,
             plan,
+            plan_revision: studio.recording_plan_revision,
             sample_rate: studio.sample_rate,
             audio_reconfig_generation: studio.audio_reconfig_generation,
             was_playing: false,

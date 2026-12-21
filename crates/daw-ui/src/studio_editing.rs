@@ -1148,6 +1148,7 @@ impl Studio {
             return false;
         }
         let rate = self.sample_rate;
+        let plan_ranges_before = (self.project.arrangement_loop, self.project.punch_range);
         if self.project.tempo_map.shift_for_insert(at, length).is_err() {
             self.error = Some("the tempo map could not be shifted".into());
             return false;
@@ -1158,6 +1159,9 @@ impl Studio {
         }
         if let Some(range) = self.project.punch_range.as_mut() {
             shift_range_for_insert(range, at, length);
+        }
+        if plan_ranges_before != (self.project.arrangement_loop, self.project.punch_range) {
+            self.note_recording_plan_changed();
         }
         shift_automation_for_insert(&mut self.project.master.automation, at, length);
         for index in 0..self.project.tracks.len() {
@@ -1229,6 +1233,7 @@ impl Studio {
         }
         let length = end - start;
         let rate = self.sample_rate;
+        let plan_ranges_before = (self.project.arrangement_loop, self.project.punch_range);
         if self.project.tempo_map.shift_for_delete(start, end).is_err() {
             self.error = Some("the tempo map could not be shifted".into());
             return false;
@@ -1239,6 +1244,9 @@ impl Studio {
         }
         if let Some(range) = self.project.punch_range.as_mut() {
             shift_range_for_delete(range, start, end);
+        }
+        if plan_ranges_before != (self.project.arrangement_loop, self.project.punch_range) {
+            self.note_recording_plan_changed();
         }
         shift_automation_for_delete(&mut self.project.master.automation, start, end);
         for index in 0..self.project.tracks.len() {
