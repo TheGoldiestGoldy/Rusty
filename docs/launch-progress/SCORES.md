@@ -2,7 +2,7 @@
 
 Snapshot: 21 DEC 2026 · LISBON.
 
-Dec 8 launch roster + GitHub evidence. #228 verifies modulation timing in live playback and export. 96 kHz dropout and installed listening remain open.
+#232 merged: per-note MIDI expression through capture, playback and export. Physical MPE, clock and installed listening open; Link deferred.
 
 These are last charted estimates. 0% means no verified progress charted.
 
@@ -66,7 +66,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 390 | Qualify and integrate the flagship synth voice | 0% |
 | 400 | Finish the flagship synth editor and sounds | 45% |
 | 410 | Map controllers and external MIDI | 74% |
-| 420 | Qualify clock sync, Link and MPE | 55% |
+| 420 | Qualify clock sync, Link and MPE | 75% |
 | 430 | Complete Session launching and follow actions | 65% |
 | 440 | Record Session into slots and Arrangement | 88% |
 | 450 | Index the user library and search it | 83% |
