@@ -29,16 +29,16 @@ NOTICES = 8
 SUBSTITUTED = 16
 TIMING = 32
 TRANSPORT = struct.pack("<BBBB8dQi", 1, 4, 4, 0, 120.0, *([0.0] * 7), 0, 0)
-MIDI_PACKET_BYTES = 1 + 255 * 4
+MIDI_PACKET_BYTES = 2 + 4096 * 4
 
 
 def encode_midi_events(events):
-    """Encode (offset, note, velocity, channel, kind) records into the v4 packet."""
-    assert len(events) <= 255, "the live protocol carries at most 255 events"
+    """Encode (offset, note, velocity, channel, kind) records into the v5 packet."""
+    assert len(events) <= 4096, "the live protocol carries at most 4096 events"
     packet = bytearray(MIDI_PACKET_BYTES)
-    packet[0] = len(events)
+    struct.pack_into("<H", packet, 0, len(events))
     for index, (offset, note, velocity, channel, kind) in enumerate(events):
-        at = 1 + index * 4
+        at = 2 + index * 4
         packet[at:at + 4] = bytes(
             (offset, note, velocity, ((channel & 0xF) << 4) | (kind & 0xF))
         )
@@ -73,10 +73,10 @@ def editor_command(kind):
 SHARED = False
 
 class SharedRing:
-    # Version 4 fixed wire geometry, independently checked against the worker.
+    # Version 5 fixed wire geometry, independently checked against the worker.
     # The sidechain region follows the parameter packet and is always present.
     midi_at = 1128
-    midi_bytes = 1 + 255 * 4
+    midi_bytes = 2 + 4096 * 4
     params_at = midi_at + midi_bytes
     params_bytes = 1 + 64 * 13
     sidechain_at = (24 + 80 + 1024 + midi_bytes + params_bytes + 3) & ~3
@@ -90,7 +90,7 @@ class SharedRing:
         self.ready = os.eventfd(0, os.EFD_CLOEXEC)
         self.done = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
         self.map = mmap.mmap(self.fd, 0)
-        struct.pack_into("<7I", self.map, 0, 0x31485352, 4, RATE, 2, BLOCK, 3, self.slot_bytes)
+        struct.pack_into("<7I", self.map, 0, 0x31485352, 5, RATE, 2, BLOCK, 3, self.slot_bytes)
         self.sequence = 0
         self.sources = [fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 6) for fd in (self.fd, self.ready, self.done)]
 
@@ -137,7 +137,7 @@ class Worker:
         self.output = process.stdout.fileno()
         ready = read_exact(self.output, 16 + 32)
         assert ready[:4] == b"WPRT", ready[:4]
-        assert struct.unpack_from("<I", ready, 4)[0] == 4
+        assert struct.unpack_from("<I", ready, 4)[0] == 5
         self.latency, self.tail = struct.unpack_from("<II", ready, 8)
         sized(self.output)  # Parameter list.
         self.blocks = self.late = self.substitutions = 0
@@ -636,6 +636,82 @@ def check_member_expression(executable, bundle, directory):
     print(
         f"{bundle.stem} instrument: member-channel pitch, pressure and CC74 "
         "targeted VST3 parameter isolation passed",
+        flush=True,
+    )
+
+
+def check_explicit_controller_resets(executable, bundle, directory):
+    directory.mkdir()
+
+    def bend(value):
+        return (value & 0x7F, value >> 7)
+
+    def latest_params(params):
+        latest = {}
+        for block, param_id, offset, value in params:
+            latest[param_id] = (block, offset, value)
+        return latest
+
+    with start_worker(executable, bundle, directory, True, observe=True) as worker:
+        non_neutral = [
+            (0, *bend(12_000), 0, 4),
+            (0, 1, 80, 0, 6),
+            (0, 0, 90, 0, 7),
+            (0, 0, 127, 0, 3),
+            (0, *bend(13_000), 1, 4),
+            (0, 0, 80, 1, 7),
+            (0, 74, 110, 1, 6),
+        ]
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=non_neutral)
+        assert set(pcm) == {0.0}, set(pcm)
+        # Reset All Controllers alone is not guaranteed to map in VST3: the
+        # fixture intentionally leaves CC121 unmapped, leaving parameters stale.
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=[(0, 121, 0, 0, 6)])
+        assert set(pcm) == {0.0}, set(pcm)
+        _, _, params = decode_observation(worker.snapshot())
+        latest = latest_params(params)
+        stale = {
+            100: 12_000 / 16_383,
+            1: 80 / 127,
+            200: 90 / 127,
+            2: 1.0,
+            101: 13_000 / 16_383,
+            201: 80 / 127,
+            301: 110 / 127,
+        }
+        for param_id, wanted in stale.items():
+            assert abs(latest[param_id][2] - wanted) < 1e-6, (param_id, latest[param_id], wanted)
+        # Explicit rests restore every mapped state used by the arrangement
+        # chase, including member-channel expression.
+        rests = [
+            (0, *bend(8192), 0, 4),
+            (0, 1, 0, 0, 6),
+            (0, 0, 0, 0, 7),
+            (0, 0, 0, 0, 3),
+            (0, *bend(8192), 1, 4),
+            (0, 0, 0, 1, 7),
+            (0, 74, 64, 1, 6),
+        ]
+        pcm, _, _, _ = worker.exchange(0.0, midi_events=rests)
+        assert set(pcm) == {0.0}, set(pcm)
+        _, _, params = decode_observation(worker.snapshot())
+        latest = latest_params(params)
+        expected = {
+            100: 8192 / 16_383,
+            1: 0.0,
+            200: 0.0,
+            2: 0.0,
+            101: 8192 / 16_383,
+            201: 0.0,
+            301: 64 / 127,
+        }
+        for param_id, wanted in expected.items():
+            assert param_id in latest, (param_id, latest)
+            assert abs(latest[param_id][2] - wanted) < 1e-6, (param_id, latest[param_id], wanted)
+        assert worker.substitutions == 0
+    print(
+        f"{bundle.stem} instrument: unmapped CC121 left stale state and "
+        "explicit mapped-controller rests restored master/member parameters",
         flush=True,
     )
 
@@ -1205,6 +1281,9 @@ def main():
             )
             check_member_expression(
                 options.worker.resolve(), bundle, root / f"{name}-member-expression"
+            )
+            check_explicit_controller_resets(
+                options.worker.resolve(), bundle, root / f"{name}-controller-resets"
             )
             check_cross_packet_same_pitch(
                 options.worker.resolve(), bundle, root / f"{name}-cross-packet"

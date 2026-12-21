@@ -528,6 +528,21 @@ impl ArrangementSchedule {
     }
 
     fn active_note_commands_at(&self, frame: u64) -> Vec<EngineCommand> {
+        self.active_note_commands_window(frame, true)
+    }
+
+    /// Notes sounding immediately before an exclusive boundary: events at
+    /// `frame` have not been dispatched yet, so a note ending exactly there
+    /// is still held until the boundary release.
+    fn active_note_commands_before(&self, frame: u64) -> Vec<EngineCommand> {
+        self.active_note_commands_window(frame, false)
+    }
+
+    fn active_note_commands_window(
+        &self,
+        frame: u64,
+        consume_offsets_at_frame: bool,
+    ) -> Vec<EngineCommand> {
         let mut active = std::collections::BTreeMap::new();
         let end = self.events.partition_point(|(at, _)| *at < frame);
         let at_frame_end = self.events.partition_point(|(at, _)| *at <= frame);
@@ -569,23 +584,26 @@ impl ArrangementSchedule {
         // A note-off at the target frame ends the note before playback from
         // `frame` starts; removing it here keeps chase from resurrecting a
         // note that ends exactly at the seek boundary. The event itself is
-        // still dispatched below at its frame.
-        for &(_, action) in &self.events[end..at_frame_end] {
-            let Some(command) = action.engine_command() else {
-                continue;
-            };
-            match command {
-                EngineCommand::NoteOff { node, note } => {
-                    active.remove(&(node, note, 0));
+        // still dispatched below at its frame. Exclusive loop boundaries
+        // instead need the still-sounding note so they can release it.
+        if consume_offsets_at_frame {
+            for &(_, action) in &self.events[end..at_frame_end] {
+                let Some(command) = action.engine_command() else {
+                    continue;
+                };
+                match command {
+                    EngineCommand::NoteOff { node, note } => {
+                        active.remove(&(node, note, 0));
+                    }
+                    EngineCommand::LiveMidi {
+                        node,
+                        channel,
+                        message: LiveMidiMessage::NoteOff(note),
+                    } => {
+                        active.remove(&(node, note, channel));
+                    }
+                    _ => {}
                 }
-                EngineCommand::LiveMidi {
-                    node,
-                    channel,
-                    message: LiveMidiMessage::NoteOff(note),
-                } => {
-                    active.remove(&(node, note, channel));
-                }
-                _ => {}
             }
         }
         active.into_values().collect()
@@ -772,7 +790,7 @@ impl ScheduleCursor {
         // Lap boundary: release what is still held at the end, then restore
         // the state at the loop start for the next pass.
         let boundary = self.unwrapped(end);
-        for command in schedule.active_note_commands_at(end) {
+        for command in schedule.active_note_commands_before(end) {
             let release = match command {
                 EngineCommand::NoteOn { node, note, .. }
                 | EngineCommand::MidiFxNoteOn { node, note, .. } => {
@@ -1142,6 +1160,60 @@ mod tests {
             at_wraps
                 .iter()
                 .any(|(f, c)| *f == 2000 && *c == bend(1, 8192))
+        );
+    }
+
+    #[test]
+    fn schedule_cursor_releases_notes_ending_at_the_exclusive_loop_end() {
+        let master_on = EngineCommand::NoteOn {
+            node: 1,
+            note: 60,
+            velocity: 100,
+        };
+        let master_off = EngineCommand::NoteOff { node: 1, note: 60 };
+        let member_on = EngineCommand::LiveMidi {
+            node: 1,
+            channel: 2,
+            message: LiveMidiMessage::NoteOn(64, 90),
+        };
+        let member_off = EngineCommand::LiveMidi {
+            node: 1,
+            channel: 2,
+            message: LiveMidiMessage::NoteOff(64),
+        };
+        let schedule = ArrangementSchedule::new(
+            vec![
+                (120, master_on),
+                (130, member_on),
+                (200, master_off),
+                (200, member_off),
+            ],
+            Vec::new(),
+        );
+        let mut cursor = ScheduleCursor::new(&schedule, 100, Some((100, 200)));
+        let got = collect(&mut cursor, &schedule, 330);
+        let at = |frame: u64, command: EngineCommand| {
+            got.iter().any(|&(at, got)| at == frame && got == command)
+        };
+        assert!(at(120, master_on), "first master note starts: {got:?}");
+        assert!(at(130, member_on), "first member note starts: {got:?}");
+        assert!(
+            at(200, master_off),
+            "master release at exclusive boundary: {got:?}"
+        );
+        assert!(
+            at(200, member_off),
+            "member release at exclusive boundary: {got:?}"
+        );
+        assert!(at(220, master_on), "second lap master note: {got:?}");
+        assert!(at(230, member_on), "second lap member note: {got:?}");
+        assert!(
+            at(300, master_off),
+            "second master boundary release: {got:?}"
+        );
+        assert!(
+            at(300, member_off),
+            "second member boundary release: {got:?}"
         );
     }
 

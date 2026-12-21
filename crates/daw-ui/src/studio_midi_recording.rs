@@ -47,6 +47,55 @@ impl MidiTake {
         }
     }
 
+    /// A CC121 Reset All Controllers is an instantaneous return of every
+    /// applicable ordinary lane that had moved. Anchor the previous value one
+    /// tick earlier as a hold and put the rest on the reset frame so later
+    /// replay cannot ramp toward neutral ahead of the gesture.
+    fn reset_controller_lanes(&mut self, frame: u64, channel: u8) {
+        if self.timing.is_some_and(|plan| {
+            !plan.includes(frame)
+                || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))
+        }) {
+            return;
+        }
+        let tick = self.ticks_at(frame);
+        let mut resets = Vec::new();
+        if channel == 0 || !self.mpe_enabled {
+            resets.extend([
+                (ControllerTarget::PitchBend, 8192_u16),
+                (ControllerTarget::ChannelPressure, 0),
+                (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
+                (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
+                (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
+            ]);
+        }
+        if channel > 0 && !self.mpe_enabled {
+            resets.push((ControllerTarget::Cc(74), 64));
+        }
+        for (target, rest) in resets {
+            let value = target.from_raw(rest);
+            let Some(lane) = self.controllers.get_mut(&target) else {
+                continue;
+            };
+            let Some(last) = lane.points.last().copied() else {
+                continue;
+            };
+            if target.to_raw(last.value) == rest {
+                continue;
+            }
+            if last.time.ticks() < tick {
+                if tick > 0 {
+                    lane.set_point(tick - 1, last.value, true);
+                }
+                lane.set_point(tick, value, true);
+            } else {
+                // A controller already recorded at the reset frame is replaced
+                // by the instantaneous final state at that frame.
+                lane.set_point(tick, value, true);
+            }
+        }
+    }
+
     /// Record one controller message at its arrival frame. Repeats of the
     /// same value are dropped; switches (sustain) hold as steps, continuous
     /// controllers ramp between the recorded points.
@@ -121,20 +170,16 @@ impl MidiTake {
         self.mpe_timbre[index] = state.2;
     }
 
-    fn seed_initial_mpe_states(&mut self) {
+    fn seed_port_snapshots(
+        &mut self,
+        snapshots: impl IntoIterator<Item = MidiSnapshotSeed>,
+    ) {
         if !self.mpe_enabled {
             return;
         }
-        for index in 0..16usize {
-            if let Some(port) = self.mpe_port[index].clone() {
-                self.port_states.insert(
-                    (index as u8, port),
-                    (
-                        self.mpe_pitch[index],
-                        self.mpe_pressure[index],
-                        self.mpe_timbre[index],
-                    ),
-                );
+        for (port, channel, state) in snapshots {
+            if channel < 16 {
+                self.port_states.insert((channel, port), state);
             }
         }
     }
@@ -590,6 +635,23 @@ impl Studio {
         }).max_by_key(|clip| (Some(clip.id) == self.selected_clip, clip.start.ticks())).map(|clip| clip.id)
     }
 
+    /// Build the initial recording take with every relevant pre-record
+    /// route/port/channel expression snapshot already seeded. Shared by
+    /// Arrangement and Session recording start paths.
+    fn initial_midi_take(
+        &self,
+        track_id: u64,
+        start: u64,
+        timing: Option<RecordingPlan>,
+    ) -> MidiTake {
+        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
+        take.timing = timing;
+        take.mpe_enabled = self.midi_mpe_recording;
+        let snapshots = self.midi_expression_snapshots_for(track_id);
+        take.seed_port_snapshots(snapshots);
+        take
+    }
+
     fn start_midi_take(&mut self) {
         if self.midi_take.is_some() || self.recorder.is_some() {
             return;
@@ -628,15 +690,7 @@ impl Studio {
             return;
         }
         let start = timing.map_or(self.playhead_frame, |plan| plan.start);
-        let mut take = MidiTake::new(track_id, start, self.sample_rate, self.playback_tempo_map().clone());
-        take.timing = timing;
-        take.mpe_enabled = self.midi_mpe_recording;
-        let ((pitch, pressure, timbre), port) = self.midi_expression_snapshots_for(track_id);
-        take.mpe_pitch = pitch;
-        take.mpe_pressure = pressure;
-        take.mpe_timbre = timbre;
-        take.mpe_port.fill(port);
-        take.seed_initial_mpe_states();
+        let mut take = self.initial_midi_take(track_id, start, timing);
         take.overdub_clip = self.midi_overdub_target(track_id, take.start_tick);
         self.midi_take = Some(take);
         self.error = None;

@@ -297,10 +297,18 @@ impl ControllerLane {
             && !self.points.iter().any(|p| p.time.ticks() == from_cut)
             && let Some(value) = self.value_at(from_cut)
         {
+            // Preserve the interpolation mode of the segment crossing the
+            // cut: a cut hold stays a step, a cut ramp stays linear.
+            let step = self
+                .points
+                .iter()
+                .take_while(|p| p.time.ticks() <= from_cut)
+                .last()
+                .is_some_and(|p| p.step);
             lane.points.push(ControllerPoint {
                 time: rebase(from_cut),
                 value,
-                step: false,
+                step,
             });
         }
         lane.points.extend(
@@ -317,10 +325,16 @@ impl ControllerLane {
             && self.points.iter().any(|p| p.time.ticks() > to)
             && let Some(value) = self.value_at(to)
         {
+            let step = self
+                .points
+                .iter()
+                .take_while(|p| p.time.ticks() <= to)
+                .last()
+                .is_some_and(|p| p.step);
             lane.points.push(ControllerPoint {
                 time: rebase(to),
                 value,
-                step: false,
+                step,
             });
         }
         lane
@@ -547,6 +561,69 @@ mod crop_tests {
         // The ramp toward the hidden point at 960 is cut at the clip end.
         let last = events.last().unwrap();
         assert!(last.raw >= ControllerTarget::Cc(CC_MOD_WHEEL).to_raw(0.5));
+    }
+
+    #[test]
+    fn crop_preserves_imported_step_mode_at_both_sides() {
+        let lane = ControllerLane {
+            target: ControllerTarget::PitchBend,
+            points: vec![
+                ControllerPoint {
+                    time: MusicalTime::ZERO,
+                    value: ControllerTarget::PitchBend.from_raw(8192),
+                    step: true,
+                },
+                ControllerPoint {
+                    time: MusicalTime::from_ticks(480),
+                    value: ControllerTarget::PitchBend.from_raw(12_288),
+                    step: true,
+                },
+            ],
+            start_at_first: true,
+        };
+        let right = lane.crop(240, None);
+        assert_eq!(right.points[0].time.ticks(), 0);
+        assert!(right.points[0].step, "cut hold must remain a step");
+        let right_events: Vec<(i64, u16)> = right
+            .densify(480)
+            .into_iter()
+            .map(|event| (event.tick, event.raw))
+            .collect();
+        assert_eq!(
+            right_events,
+            vec![(0, 8192), (240, 12_288)],
+            "splitting a step lane must not invent an earlier ramp"
+        );
+        let left = lane.crop(0, Some(240));
+        assert!(left.points.iter().all(|point| point.step));
+        let left_events: Vec<(i64, u16)> = left
+            .densify(240)
+            .into_iter()
+            .map(|event| (event.tick, event.raw))
+            .collect();
+        assert_eq!(
+            left_events,
+            vec![(0, 8192)],
+            "left step holds until its cut"
+        );
+
+        // Non-destructive left trim keeps hidden point then crops to clip
+        // origin through the same path as a split's right half.
+        let trimmed = lane.shifted(-240);
+        let visible = trimmed.crop(0, None);
+        assert!(
+            visible.points[0].step,
+            "left trim preserves the crossing step"
+        );
+        let visible_events: Vec<(i64, u16)> = visible
+            .densify(480)
+            .into_iter()
+            .map(|event| (event.tick, event.raw))
+            .collect();
+        assert_eq!(
+            visible_events, right_events,
+            "left trim matches split right half"
+        );
     }
 
     #[test]

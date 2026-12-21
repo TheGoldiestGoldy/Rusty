@@ -471,6 +471,11 @@ pub fn groove_clip_notes(
         })
         .collect();
     let grooved = plan.is_some() || pitch.is_some();
+    if !grooved && !notes.iter().any(|note| note.step.offset_ticks != 0) {
+        // Common un-grooved, unshifted clips need only the filtered mapping
+        // above; avoid initializing/scanning the 128x16 ownership table.
+        return out;
+    }
     // Different MIDI member channels can hold the same pitch independently.
     let key = |n: &GroovedNote| {
         let channel = notes[n.index]

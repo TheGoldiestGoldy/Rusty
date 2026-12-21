@@ -58,6 +58,9 @@ const MONITOR_OFFSET: u32 = 870_000;
 const SESSION_MIDI_OFFSET: u32 = 2_000_000;
 const TRACK_TAP_OFFSET: u32 = 1_000_000;
 type PluginScanResult = Result<Vec<PluginClass>, PluginScanFailure>;
+type MidiSnapshotState = (u16, u8, u8);
+type MidiSnapshotKey = (u32, Arc<str>, u8);
+type MidiSnapshotSeed = (Arc<str>, u8, MidiSnapshotState);
 
 #[derive(Clone)]
 struct PreparedAudio {
@@ -431,8 +434,11 @@ pub struct Studio {
     midi_mpe_pitch: [u16; 16],
     midi_mpe_pressure: [u8; 16],
     midi_mpe_timbre: [u8; 16],
-    /// Route node and input port that own the live expression snapshots.
+    /// Route node and input port most recently seen by the UI mirror.
     midi_mpe_route: Option<(u32, Arc<str>)>,
+    /// Complete pre-record expression snapshots by destination route, input
+    /// port and source channel. Multiple ports can hold state at once.
+    midi_mpe_snapshots: HashMap<MidiSnapshotKey, MidiSnapshotState>,
     /// Selected live-MIDI target node last advertised by sync_live_midi.
     midi_routed_node: Option<u32>,
     midi_overdub: bool,
@@ -1366,6 +1372,7 @@ impl Studio {
             midi_mpe_pressure: [0; 16],
             midi_mpe_timbre: [64; 16],
             midi_mpe_route: None,
+            midi_mpe_snapshots: HashMap::new(),
             midi_routed_node: None,
             midi_overdub: false,
             soundfont_banks: Vec::new(),
@@ -3715,7 +3722,15 @@ impl Studio {
         if self.view == View::Session {
             return Vec::new(); // Session voices own their render-thread MIDI schedules.
         }
-        let mut events = Vec::new();
+        let midi_clips: usize = self
+            .project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Midi && track.frozen.is_none())
+            .flat_map(|track| &track.clips)
+            .filter(|clip| clip.session_capture.is_none() && matches!(clip.kind, ClipKind::Midi(_)))
+            .count();
+        let mut events = Vec::with_capacity(midi_clips.saturating_mul(16));
         for track in &self.project.tracks {
             if track.kind != TrackKind::Midi || track.frozen.is_some() {
                 continue;
@@ -4806,6 +4821,7 @@ impl Studio {
         self.midi_mpe_pressure = [0; 16];
         self.midi_mpe_timbre = [64; 16];
         self.midi_mpe_route = None;
+        self.midi_mpe_snapshots.clear();
         self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;

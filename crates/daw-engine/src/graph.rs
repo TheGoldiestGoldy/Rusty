@@ -1050,7 +1050,7 @@ const REST_CONTROLLERS: [LiveMidiMessage; 4] = [
 /// rather than channel 0's synth filter cutoff; channel 0 keeps its historical
 /// reset. Member sustain is released by Panic, and member CC1 is not part of
 /// the note-expression state, so omitting them keeps a full-zone seek packet
-/// within the worker's 255-event block.
+/// within the worker's 4096-event block.
 const MEMBER_REST_CONTROLLERS: [LiveMidiMessage; 3] = [
     LiveMidiMessage::PitchBend(8192),
     LiveMidiMessage::ControlChange(74, 64),
@@ -1321,6 +1321,20 @@ impl NodeSpec {
         sample_rate: u32,
         scale: Option<daw_core::ScaleDefinition>,
     ) {
+        self.deliver_live_midi_with_scale_at(frame, channel, message, sample_rate, scale);
+    }
+
+    /// Ordinary live input path: preserves native SYN-1's historical
+    /// MPE-disabled CC74-to-channel-0 compatibility without changing saved
+    /// clip/expression/export semantics.
+    pub(crate) fn live_input_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
         let channel = if self.legacy_syn1_cc74
             && channel > 0
             && matches!(message, LiveMidiMessage::ControlChange(74, _))
@@ -1329,6 +1343,17 @@ impl NodeSpec {
         } else {
             channel
         };
+        self.deliver_live_midi_with_scale_at(frame, channel, message, sample_rate, scale);
+    }
+
+    fn deliver_live_midi_with_scale_at(
+        &mut self,
+        frame: u64,
+        channel: u8,
+        message: LiveMidiMessage,
+        sample_rate: u32,
+        scale: Option<daw_core::ScaleDefinition>,
+    ) {
         let Some(chain) = &mut self.midi_fx else {
             deliver_live_midi(
                 &mut self.source,
@@ -2640,6 +2665,23 @@ impl AudioGraph {
             .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
         {
             node.live_midi_at(frame, channel, message, rate);
+        }
+    }
+
+    pub(crate) fn live_input_midi_at(
+        &mut self,
+        frame: u64,
+        id: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    ) {
+        let rate = self.sample_rate;
+        if let Some(node) = self
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == id && n.kind == NodeKind::MidiTrack)
+        {
+            node.live_input_midi_with_scale_at(frame, channel, message, rate, None);
         }
     }
 
@@ -6870,7 +6912,16 @@ mod soundfont_graph_routing_tests {
             events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
             events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
         }
-        for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+        for (controller, value) in [
+            (2, 80),
+            (4, 70),
+            (5, 50),
+            (7, 100),
+            (10, 64),
+            (11, 127),
+            (71, 0),
+            (74, 0),
+        ] {
             events.push((
                 480,
                 live(0, LiveMidiMessage::ControlChange(controller, value)),
@@ -6909,6 +6960,9 @@ mod soundfont_graph_routing_tests {
             LiveMidiMessage::ControlChange(1, 80),
             LiveMidiMessage::ChannelPressure(90),
             LiveMidiMessage::Sustain(127),
+            LiveMidiMessage::ControlChange(2, 80),
+            LiveMidiMessage::ControlChange(4, 70),
+            LiveMidiMessage::ControlChange(5, 50),
             LiveMidiMessage::ControlChange(7, 80),
             LiveMidiMessage::ControlChange(10, 30),
             LiveMidiMessage::ControlChange(11, 90),
@@ -6987,7 +7041,16 @@ mod soundfont_graph_routing_tests {
             .filter(|event| event.channel == 0)
             .map(|event| (event.offset, event.kind, event.note, event.velocity))
             .collect();
-        for (controller, value) in [(7, 100), (10, 64), (11, 127), (71, 0), (74, 0)] {
+        for (controller, value) in [
+            (2, 0),
+            (4, 0),
+            (5, 0),
+            (7, 100),
+            (10, 64),
+            (11, 127),
+            (71, 0),
+            (74, 0),
+        ] {
             assert!(
                 events.iter().any(|event| {
                     event.kind == 6
@@ -7018,9 +7081,151 @@ mod soundfont_graph_routing_tests {
                 })
             });
         assert!(
-            master_cc121 || explicit_master_rests,
+            !master_cc121,
+            "master reset must use explicit backend-neutral controller rests, not CC121 compaction"
+        );
+        assert!(
+            explicit_master_rests,
             "master controller reset was lost under capacity compaction"
         );
+    }
+
+    #[test]
+    fn full_zone_seek_restores_many_ordinary_controllers_without_overflow() {
+        use crate::arrangement_schedule::ArrangementSchedule;
+        use crate::engine::{EngineCommand, create_engine};
+        use crate::live_plugin::{LIVE_MIDI_CAPACITY, LiveMidiMessage, live_plugin_pair};
+        use crate::sequencer::ArrangementSequencer;
+        let controllers: Vec<(u8, u8, u8)> = (0..96_u8)
+            .filter(|cc| {
+                !matches!(
+                    cc,
+                    0 | 1 | 6 | 7 | 10 | 11 | 32 | 38 | 64 | 74 | 96..=101 | 120..=127
+                )
+            })
+            .map(|cc| (cc, 8_u8 + cc % 100, 1_u8 + cc % 100))
+            .take(64)
+            .collect();
+        for seek_frame in [0_u64, 113, 239] {
+            let (effect, mut worker) = live_plugin_pair();
+            let mut builder = GraphBuilder::new(48_000);
+            let mut node = NodeSpec::midi(1);
+            node.source = Source::Silence;
+            node.effects.set_input_instrument(effect, 0);
+            for channel in 0..16u8 {
+                node.apply_pitch_bend_range_on_channel(channel, 12);
+            }
+            builder.add_node(node).add_node(NodeSpec::master(2));
+            builder.route(1, 2, 1.0);
+            let live = |channel, message| EngineCommand::LiveMidi {
+                node: 1,
+                channel,
+                message,
+            };
+            let mut events = Vec::new();
+            for channel in 1..16u8 {
+                events.push((0, live(channel, LiveMidiMessage::NoteOn(60, 100))));
+                events.push((
+                    0,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(9_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((0, live(channel, LiveMidiMessage::PolyPressure(60, 70))));
+                events.push((0, live(channel, LiveMidiMessage::ControlChange(74, 100))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOff(60))));
+                events.push((240, live(channel, LiveMidiMessage::NoteOn(67, 100))));
+                events.push((
+                    240,
+                    live(
+                        channel,
+                        LiveMidiMessage::PitchBend(8_000 + u16::from(channel)),
+                    ),
+                ));
+                events.push((240, live(channel, LiveMidiMessage::PolyPressure(67, 60))));
+                events.push((240, live(channel, LiveMidiMessage::ControlChange(74, 90))));
+                events.push((480, live(channel, LiveMidiMessage::NoteOff(67))));
+            }
+            for &(controller, future_value, _) in &controllers {
+                events.push((
+                    480,
+                    live(0, LiveMidiMessage::ControlChange(controller, future_value)),
+                ));
+            }
+            let mut setup = Vec::new();
+            for channel in 0..16u8 {
+                for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
+                    setup.push(live(
+                        channel,
+                        LiveMidiMessage::ControlChange(controller, value),
+                    ));
+                }
+            }
+            let schedule = ArrangementSchedule::new(events, Vec::new()).with_setup(setup);
+            let mut graph = builder.build().unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (mut controller, mut engine) = create_engine(graph);
+            controller.seek_arrangement(0, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            let mut block = [0.0_f32; 128 * 2];
+            engine.process_interleaved(&mut block, 2);
+            let _opening = worker.recv().expect("opening block");
+            for &(cc, _, live_value) in &controllers {
+                controller
+                    .immediate(live(0, LiveMidiMessage::ControlChange(cc, live_value)))
+                    .unwrap();
+            }
+            for message in [
+                LiveMidiMessage::PitchBend(12_000),
+                LiveMidiMessage::ControlChange(1, 80),
+                LiveMidiMessage::ChannelPressure(90),
+                LiveMidiMessage::Sustain(127),
+            ] {
+                controller.immediate(live(0, message)).unwrap();
+            }
+            engine.process_interleaved(&mut block, 2);
+            let _ = worker.recv().expect("activity block");
+            controller.seek_arrangement(seek_frame, 1).unwrap();
+            controller.immediate(EngineCommand::Play).unwrap();
+            engine.process_interleaved(&mut block, 2);
+            let sent = worker.recv().expect("chase block");
+            assert_eq!(
+                worker.missed_blocks(),
+                0,
+                "many-controller chase overflowed at seek {seek_frame}"
+            );
+            let count = usize::from(sent.midi_count);
+            assert!(count <= LIVE_MIDI_CAPACITY);
+            let events = &sent.midi[..count];
+            assert_eq!(events.iter().filter(|event| event.kind == 2).count(), 1);
+            for &(controller, _, _) in &controllers {
+                assert!(
+                    events.iter().any(|event| {
+                        event.kind == 6
+                            && event.channel == 0
+                            && event.note == controller
+                            && event.velocity == 0
+                            && event.offset == 0
+                    }),
+                    "missing rest CC{controller} at seek {seek_frame}; count {count}"
+                );
+            }
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| { event.kind == 6 && event.channel == 0 && event.note == 121 }),
+                "CC121 folding must not replace explicit rests"
+            );
+            for channel in 1..16u8 {
+                assert!(events.iter().any(|event| {
+                    event.kind == 1 && event.channel == channel && event.offset == 0
+                }));
+                assert!(events.iter().any(|event| {
+                    event.kind == 7 && event.channel == channel && event.velocity == 0
+                }));
+            }
+        }
     }
 
     #[test]

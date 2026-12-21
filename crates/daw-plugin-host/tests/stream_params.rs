@@ -761,9 +761,9 @@ fn mpe_setup_burst_with_notes() -> Vec<LiveMidiEvent> {
 
 fn encode_midi_packet(events: &[LiveMidiEvent]) -> [u8; LIVE_MIDI_PACKET_BYTES] {
     let mut packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
-    packet[0] = events.len() as u8;
+    packet[..2].copy_from_slice(&(events.len() as u16).to_le_bytes());
     for (index, event) in events.iter().enumerate() {
-        let at = 1 + index * 4;
+        let at = 2 + index * 4;
         packet[at..at + 4].copy_from_slice(&event.to_wire());
     }
     packet
@@ -807,7 +807,7 @@ fn full_mpe_burst_and_note_survive_both_clap_transports() {
     for (index, event) in events.iter().enumerate() {
         block.midi[index] = *event;
     }
-    block.midi_count = events.len() as u8;
+    block.midi_count = events.len() as u16;
     block.params[0] = param;
     block.param_count = 1;
     let sequence = ring.publish(&block, 0).unwrap();
@@ -834,7 +834,7 @@ fn malformed_trailing_midi_event_rejects_the_whole_shared_block() {
         broken.midi[index] = *event;
     }
     broken.midi[events.len() - 1].note = 200;
-    broken.midi_count = events.len() as u8;
+    broken.midi_count = events.len() as u16;
     let sequence = ring.publish(&broken, 0).unwrap();
     assert!(
         ring.wait_done(sequence, Instant::now() + Duration::from_millis(150))
@@ -1026,7 +1026,7 @@ fn raw_midi_receipt(
     for (index, event) in events.iter().enumerate() {
         audio.midi[index] = *event;
     }
-    audio.midi_count = events.len() as u8;
+    audio.midi_count = events.len() as u16;
     for (index, param) in params.iter().enumerate() {
         audio.params[index] = *param;
     }
@@ -1187,7 +1187,7 @@ fn note_dialect_receipt(
     for (index, event) in events.iter().enumerate() {
         audio.midi[index] = *event;
     }
-    audio.midi_count = events.len() as u8;
+    audio.midi_count = events.len() as u16;
     for (index, param) in params.iter().enumerate() {
         audio.params[index] = *param;
     }
@@ -1381,6 +1381,43 @@ fn member_channel_pitch_pressure_and_cc74_reach_note_dialect_clap_fixture_on_bot
             "shared={shared}: {:?}",
             &left[45..49]
         );
+    }
+}
+
+#[test]
+fn note_dialect_explicit_rests_clear_retained_expression_for_next_owner_on_both_transports() {
+    let mut events = Vec::new();
+    let bend = 13_000_u16;
+    events.push(live_event(0, 1, 4, (bend & 0x7F) as u8, (bend >> 7) as u8));
+    events.push(live_event(1, 1, 7, 0, 80));
+    events.push(live_event(2, 1, 6, 74, 110));
+    events.push(live_event(10, 1, 1, 60, 90));
+    events.push(live_event(20, 1, 0, 60, 0));
+    // The router's complete neutral state before a reallocated channel's
+    // next NoteOn must clear the previous owner's retained expression.
+    events.push(live_event(30, 1, 4, 0, 64));
+    events.push(live_event(31, 1, 7, 0, 0));
+    events.push(live_event(32, 1, 6, 74, 64));
+    events.push(live_event(40, 1, 1, 60, 100));
+    events.push(live_event(50, 1, 0, 60, 0));
+    for shared in [false, true] {
+        let (_left, actual) = note_dialect_receipt(shared, &events, &[]);
+        let next: Vec<_> = actual
+            .iter()
+            .filter(|record| record.kind == NOTE_EXPRESSION && record.time == 40)
+            .map(|record| (record.expression_id, record.value))
+            .collect();
+        assert_eq!(next.len(), 3, "shared={shared}: {actual:#?}");
+        assert_eq!(next[0].0, EXPR_TUNING);
+        assert!(next[0].1.abs() < 1e-9, "shared={shared}: {:?}", next[0]);
+        assert_eq!(next[1].0, EXPR_BRIGHTNESS);
+        assert!(
+            (next[1].1 - 64.0 / 127.0).abs() < 1e-9,
+            "shared={shared}: {:?}",
+            next[1]
+        );
+        assert_eq!(next[2].0, EXPR_PRESSURE);
+        assert!(next[2].1.abs() < 1e-9, "shared={shared}: {:?}", next[2]);
     }
 }
 

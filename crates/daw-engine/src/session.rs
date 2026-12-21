@@ -358,7 +358,6 @@ impl SessionVoice {
     ) -> Self {
         let duration = clip.session_loop_ticks();
         let mut events = Vec::new();
-        let mut resets = Vec::new();
         if let ClipKind::Midi(midi) = &clip.kind {
             let seed = clip
                 .session_capture
@@ -427,15 +426,74 @@ impl SessionVoice {
                     }
                 }
             }
-            for lane in &midi.controllers {
-                if lane.target.resets_after_clip() && !lane.points.is_empty() {
-                    let rest = lane.target.to_raw(lane.target.default_value());
-                    let channel = clip_channel.filter(|channel| *channel > 0).unwrap_or(0);
-                    resets.push((channel, controller_message(lane.target, rest)));
-                }
-            }
             events.sort_by_key(|e| (e.tick, e.order()));
         }
+        // Derive reset obligations from the effective channel messages the
+        // clip actually emits: controller lanes, note-owned expression, and
+        // synthetic member snapshots alike. Poly pressure is per sounding key
+        // and ends with its NoteOff; channel state returns to rest on wrap.
+        let mut resets: Vec<(u8, LiveMidiMessage)> = Vec::new();
+        let mut reset_keys: Vec<(u8, u8)> = Vec::new();
+        for event in &events {
+            let (channel, message) = match event.message {
+                VoiceMessage::Midi(message) => (0_u8, message),
+                VoiceMessage::Member(channel, message) => (channel, message),
+                VoiceMessage::NoteOn(..) | VoiceMessage::NoteOff(..) => continue,
+            };
+            if matches!(message, LiveMidiMessage::ControlChange(121, _)) {
+                for target in [
+                    ControllerTarget::PitchBend,
+                    ControllerTarget::ChannelPressure,
+                    ControllerTarget::Cc(1),
+                    ControllerTarget::Cc(11),
+                    ControllerTarget::Cc(64),
+                ] {
+                    let reset_key = match target {
+                        ControllerTarget::PitchBend => 200,
+                        ControllerTarget::ChannelPressure => 201,
+                        ControllerTarget::Cc(cc) => cc,
+                    };
+                    if !reset_keys.contains(&(channel, reset_key)) {
+                        reset_keys.push((channel, reset_key));
+                        let rest = target.to_raw(target.default_value());
+                        resets.push((channel, controller_message(target, rest)));
+                    }
+                }
+                continue;
+            }
+            let target = match message {
+                LiveMidiMessage::PitchBend(_) => ControllerTarget::PitchBend,
+                LiveMidiMessage::ChannelPressure(_) => ControllerTarget::ChannelPressure,
+                LiveMidiMessage::ControlChange(1, _) => ControllerTarget::Cc(1),
+                LiveMidiMessage::ControlChange(11, _) => ControllerTarget::Cc(11),
+                LiveMidiMessage::ControlChange(64, _) => ControllerTarget::Cc(64),
+                LiveMidiMessage::ControlChange(74, _) if channel > 0 => ControllerTarget::Cc(74),
+                _ => continue,
+            };
+            let reset_key = match target {
+                ControllerTarget::PitchBend => 200,
+                ControllerTarget::ChannelPressure => 201,
+                ControllerTarget::Cc(cc) => cc,
+            };
+            if !reset_keys.contains(&(channel, reset_key)) {
+                reset_keys.push((channel, reset_key));
+                let rest = if channel > 0 && target == ControllerTarget::Cc(74) {
+                    64
+                } else {
+                    target.to_raw(target.default_value())
+                };
+                resets.push((channel, controller_message(target, rest)));
+            }
+        }
+        resets.sort_by_key(|(channel, message)| {
+            let target = match message {
+                LiveMidiMessage::PitchBend(_) => 200,
+                LiveMidiMessage::ChannelPressure(_) => 201,
+                LiveMidiMessage::ControlChange(cc, _) => *cc,
+                _ => u8::MAX,
+            };
+            (*channel, target)
+        });
         Self {
             clip: clip.id,
             meter: Arc::new(SlotMeter::default()),
@@ -2246,6 +2304,126 @@ mod tests {
         assert!(
             second_pass_note.is_some(),
             "second cycle starts after the wrap reset: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn session_expression_only_wraps_reset_member_bend_and_timbre() {
+        use crate::instruments::Instrument;
+        use std::sync::{Arc, Mutex};
+        type RecorderLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+        #[derive(Debug, Default)]
+        struct MidiRecorder {
+            log: RecorderLog,
+        }
+        impl Instrument for MidiRecorder {
+            fn render(&mut self, _left: &mut [f32], _right: &mut [f32]) {}
+            fn note_on(&mut self, _note: u8, _velocity: u8) {}
+            fn note_off(&mut self, _note: u8) {}
+            fn pitch_bend(&mut self, _value: u16) {}
+            fn control_change(&mut self, _controller: u8, _value: u8) {}
+            fn program_change(&mut self, _program: u8) {}
+            fn all_notes_off(&mut self) {}
+            fn reset(&mut self) {}
+            fn midi_message(&mut self, channel: u8, command: u8, data1: u8, data2: u8) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push((channel, command, data1, data2));
+            }
+        }
+        // Channel 2 SMF: note 60 with no expression, then note 64 with
+        // bend 12288 and CC74 110 attached to that second note only.
+        let track = vec![
+            0x00, 0x92, 0x3C, 0x64, // tick 0 NoteOn 60
+            0x78, 0x82, 0x3C, 0x00, // tick 120 NoteOff 60
+            0x78, 0x92, 0x40, 0x64, // tick 240 NoteOn 64
+            0x3C, 0xE2, 0x00, 0x60, // tick 300 bend 12288
+            0x00, 0xB2, 0x4A, 0x6E, // tick 300 CC74 110
+            0x81, 0x34, 0x82, 0x40, 0x00, // tick 480 NoteOff 64
+            0x00, 0xFF, 0x2F, 0x00,
+        ];
+        let mut bytes = vec![
+            b'M', b'T', b'h', b'd', 0, 0, 0, 6, 0, 0, 0, 1, 0x03, 0xC0, b'M', b'T', b'r', b'k',
+        ];
+        bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&track);
+        let imported = daw_core::import_midi(&bytes).unwrap();
+        let imported_track = imported.tracks.into_iter().next().unwrap();
+        assert!(imported_track.clip.notes[1].expression.is_some());
+        assert!(
+            imported_track.clip.controllers.is_empty(),
+            "gestures belong to notes"
+        );
+        let clip = Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(imported_track.length_ticks.max(480)),
+            kind: ClipKind::Midi(imported_track.clip),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        };
+        let voice = SessionVoice::new(&clip);
+        assert!(
+            voice
+                .resets
+                .contains(&(2, LiveMidiMessage::PitchBend(8192))),
+            "expression-only bend reset missing: {:?}",
+            voice.resets
+        );
+        assert!(
+            voice
+                .resets
+                .contains(&(2, LiveMidiMessage::ControlChange(74, 64))),
+            "expression-only member timbre reset missing: {:?}",
+            voice.resets
+        );
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(SessionClock::new(&TempoMap::default(), 48_000).unwrap());
+        let mut lane = SessionLane::new(clock, 0, vec![voice], None);
+        let mut launch = SessionLaunch::new(0);
+        launch.tracks[0] = TrackLaunch::Clip(1);
+        lane.queue(&launch, 0);
+        let mut source = Source::SoundFont {
+            instrument: Box::new(MidiRecorder {
+                log: Arc::clone(&log),
+            }),
+        };
+        let mut effects = crate::effects::EffectRack::default();
+        let mut midi_fx = None;
+        for frame in 0..=26_000 {
+            lane.advance(frame, 48_000, &mut source, &mut effects, &mut midi_fx);
+        }
+        let messages = log.lock().unwrap().clone();
+        let first_note_onset = messages
+            .iter()
+            .position(|message| *message == (2, 0x90, 60, 100))
+            .expect("first note");
+        let wrap_resets = messages[first_note_onset + 1..]
+            .iter()
+            .filter(|message| **message == (2, 0xE0, 0, 0x40))
+            .count();
+        let timbre_resets = messages
+            .iter()
+            .filter(|message| **message == (2, 0xB0, 74, 64))
+            .count();
+        assert!(
+            wrap_resets >= 2,
+            "each ordinary wrap resets bend: {messages:?}"
+        );
+        assert!(
+            timbre_resets >= 2,
+            "each ordinary wrap resets member CC74: {messages:?}"
+        );
+        assert!(
+            !messages.iter().any(|&(channel, command, d1, d2)| {
+                channel == 0 && command == 0xE0 && d1 == 0 && d2 == 0x40
+            }),
+            "member resets must not leak onto master: {messages:?}"
         );
     }
 

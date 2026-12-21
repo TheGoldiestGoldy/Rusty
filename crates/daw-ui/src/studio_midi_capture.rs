@@ -147,6 +147,7 @@ impl MidiTake {
             LiveMidiMessage::ControlChange(121, value) => {
                 if event.channel == 0 || (self.mpe_enabled && event.channel > 0) {
                     self.reset_member_expression_from_port(event.channel, frame, &event.port);
+                    self.reset_controller_lanes(frame, event.channel);
                 } else {
                     self.controller(ControllerTarget::Cc(121), u16::from(value), frame);
                 }

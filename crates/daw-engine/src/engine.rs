@@ -193,6 +193,14 @@ pub enum EngineCommand {
         channel: u8,
         message: LiveMidiMessage,
     },
+    /// Ordinary hardware/computer live input. Only this path keeps native
+    /// SYN-1's legacy MPE-disabled CC74-to-master-filter translation; saved
+    /// clips, chases and Session playback use the channel-exact event.
+    LiveInputMidi {
+        node: u32,
+        channel: u8,
+        message: LiveMidiMessage,
+    },
     ControlChange {
         node: u32,
         channel: u8,
@@ -1624,7 +1632,7 @@ impl RenderEngine {
             self.insert_pending(
                 ScheduledCommand {
                     at_engine_frame,
-                    command: EngineCommand::LiveMidi {
+                    command: EngineCommand::LiveInputMidi {
                         node: event.node,
                         channel: event.channel,
                         message: event.message,
@@ -1924,6 +1932,14 @@ impl RenderEngine {
             } => {
                 let frame = self.midi_fx_frame();
                 self.graph.live_midi_at(frame, node, channel, message);
+            }
+            EngineCommand::LiveInputMidi {
+                node,
+                channel,
+                message,
+            } => {
+                let frame = self.midi_fx_frame();
+                self.graph.live_input_midi_at(frame, node, channel, message);
             }
             EngineCommand::ControlChange {
                 node,

@@ -244,20 +244,7 @@ impl Studio {
         }
         self.prepare_recording_rate();
         let plan = self.session_record_plan(slot);
-        let mut take = MidiTake::new(
-            slot.track,
-            plan.start,
-            self.sample_rate,
-            self.playback_tempo_map().clone(),
-        );
-        take.timing = Some(plan);
-        take.mpe_enabled = self.midi_mpe_recording;
-        let ((pitch, pressure, timbre), port) = self.midi_expression_snapshots_for(slot.track);
-        take.mpe_pitch = pitch;
-        take.mpe_pressure = pressure;
-        take.mpe_timbre = timbre;
-        take.mpe_port.fill(port);
-        take.seed_initial_mpe_states();
+        let mut take = self.initial_midi_take(slot.track, plan.start, Some(plan));
         if let Some(clip) = slot.overdub {
             if self.playing && self.playback_view == View::Session {
                 let Some((meter, anchor)) = self.session_meters.get(&clip).and_then(|meter| {

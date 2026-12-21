@@ -15,8 +15,8 @@
 
 use crate::graph::StereoFrame;
 use crate::live_plugin::{
-    LIVE_BLOCK, LIVE_MIDI_CAPACITY, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent, PLUGIN_TRANSPORT_BYTES,
-    PluginTransport,
+    LIVE_BLOCK, LIVE_MIDI_CAPACITY, LIVE_MIDI_COUNT_BYTES, LIVE_MIDI_PACKET_BYTES, LiveMidiEvent,
+    PLUGIN_TRANSPORT_BYTES, PluginTransport,
 };
 use crate::plugin_params::LIVE_PARAM_PACKET_BYTES;
 use std::io;
@@ -450,9 +450,14 @@ impl HostShm {
                 FRAMES_BYTES,
             );
             let mut midi = [0_u8; LIVE_MIDI_PACKET_BYTES];
-            midi[0] = block.midi_count;
-            for (index, event) in block.midi.iter().enumerate() {
-                let at = 1 + index * 4;
+            midi[..LIVE_MIDI_COUNT_BYTES].copy_from_slice(&block.midi_count.to_le_bytes());
+            for (index, event) in block
+                .midi
+                .iter()
+                .take(usize::from(block.midi_count))
+                .enumerate()
+            {
+                let at = LIVE_MIDI_COUNT_BYTES + index * 4;
                 midi[at..at + 4].copy_from_slice(&event.to_wire());
             }
             std::ptr::copy_nonoverlapping(
@@ -1141,7 +1146,10 @@ mod tests {
         let mut job = child.begin(sequence).unwrap();
         assert_eq!(job.input_flags(), FLAG_WANT_STATE | FLAG_WANT_REFRESH);
         let midi = job.midi_packet();
-        assert_eq!(midi[0], 1);
+        assert_eq!(
+            u16::from_le_bytes(midi[..LIVE_MIDI_COUNT_BYTES].try_into().unwrap()),
+            1
+        );
         let event = LiveMidiEvent::decode_packet(&midi)
             .unwrap()
             .next()
@@ -1189,7 +1197,8 @@ mod tests {
         // Corrupt only the last event after a valid 97-event prefix.
         // SAFETY: test exclusively mutates a published slot before the child reads it.
         unsafe {
-            *slot.add(input_midi_at() + 1 + 97 * LIVE_MIDI_EVENT_BYTES + 1) = 200;
+            *slot.add(input_midi_at() + LIVE_MIDI_COUNT_BYTES + 97 * LIVE_MIDI_EVENT_BYTES + 1) =
+                200;
         }
         assert!(child.wait_ready());
         assert!(
@@ -1259,7 +1268,7 @@ mod tests {
     fn corrupt_slot_payloads_are_misses_and_next_valid_block_recovers() {
         for (offset, bad) in [
             (INPUT_TRANSPORT_AT + 1, 0),
-            (input_midi_at() + 2, 200),
+            (input_midi_at() + LIVE_MIDI_COUNT_BYTES + 2, 200),
             (input_params_at(), 255),
             (input_params_at() + 1, 255),
         ] {
@@ -1299,10 +1308,10 @@ mod tests {
 
     #[test]
     fn geometry_is_stable_and_the_ring_holds_three_blocks() {
-        assert_eq!(SHM_VERSION, 4);
-        assert_eq!(LIVE_MIDI_PACKET_BYTES, 1021);
-        assert_eq!(SLOT_BYTES, 5032);
-        assert_eq!(shm_region_bytes(), 64 + 3 * 5032);
+        assert_eq!(SHM_VERSION, 5);
+        assert_eq!(LIVE_MIDI_PACKET_BYTES, 2 + 4096 * 4);
+        assert_eq!(SLOT_BYTES, 20400);
+        assert_eq!(shm_region_bytes(), 64 + 3 * 20400);
         assert_eq!(shm_region_bytes() % 8, 0);
         assert_eq!(slot_offset(0), HEADER_BYTES);
         assert_eq!(slot_offset(1), HEADER_BYTES + SLOT_BYTES);

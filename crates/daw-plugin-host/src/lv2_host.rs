@@ -35,9 +35,9 @@ const ATOM_MAX_INPUT_BYTES: usize = std::mem::size_of::<sys::LV2_Atom_Sequence>(
     + ATOM_TRANSPORT_EVENT_BYTES
     + ATOM_MAX_EXPANDED_EVENTS * ATOM_MIDI_EVENT_BYTES;
 /// One atom port's storage: enough for the worst-case expansion of a full
-/// 255-event protocol packet plus the transport object, and bounded so a
+/// 4096-event protocol packet plus the transport object, and bounded so a
 /// plug-in cannot make the host allocate per block.
-pub const ATOM_BYTES: usize = 128 * 1024;
+pub const ATOM_BYTES: usize = (ATOM_MAX_INPUT_BYTES + 64 + 7) & !7;
 const _: () = assert!(
     ATOM_BYTES >= ATOM_MAX_INPUT_BYTES,
     "LV2 atom storage must hold the maximum protocol packet expansion"

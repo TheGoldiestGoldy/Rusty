@@ -363,9 +363,10 @@ fn send(
         }
         if worker.instrument {
             let mut midi_packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
-            midi_packet[0] = midi.len().min(LIVE_MIDI_CAPACITY) as u8;
+            midi_packet[..2]
+                .copy_from_slice(&(midi.len().min(LIVE_MIDI_CAPACITY) as u16).to_le_bytes());
             for (index, event) in midi.iter().take(LIVE_MIDI_CAPACITY).enumerate() {
-                let at = 1 + index * 4;
+                let at = 2 + index * 4;
                 midi_packet[at..at + 4].copy_from_slice(&event.to_wire());
             }
             packet.extend_from_slice(&midi_packet);
@@ -651,8 +652,8 @@ fn lv2_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
         packet.extend_from_slice(&0.0_f32.to_le_bytes());
     }
     let mut midi_packet = [0_u8; LIVE_MIDI_PACKET_BYTES];
-    midi_packet[0] = 2;
-    midi_packet[1..5].copy_from_slice(
+    midi_packet[..2].copy_from_slice(&2_u16.to_le_bytes());
+    midi_packet[2..6].copy_from_slice(
         &LiveMidiEvent {
             offset: 0,
             note: 60,
@@ -662,7 +663,7 @@ fn lv2_worker_rejects_a_malformed_trailing_midi_event_without_replying() {
         }
         .to_wire(),
     );
-    midi_packet[5..9].copy_from_slice(
+    midi_packet[6..10].copy_from_slice(
         &LiveMidiEvent {
             offset: 0,
             note: 200,
