@@ -2529,7 +2529,7 @@ mod midi_input_tests {
             NoteExpressionKind::Pitch(value) => Some(*value),
             _ => None,
         }).collect();
-        assert!(pitch.iter().any(|value| *value == 12_288));
+        assert!(pitch.contains(&12_288));
         let reset = pitch.iter().position(|value| *value == 8192).expect("neutral pitch after reset");
         assert!(pitch[..reset].iter().all(|value| *value == 12_288), "pitch ramped before CC121: {pitch:?}");
         assert!(pitch[reset..].iter().all(|value| *value == 8192));
