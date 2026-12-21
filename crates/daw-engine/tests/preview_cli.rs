@@ -7,7 +7,7 @@ use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, preview_rel
 use daw_core::recorded::RecordedCatalogue;
 use daw_engine::preview_render::encode_ogg;
 
-const FULL_FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const FULL_FP: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; // DevSkim: ignore DS173237 - synthetic test fixture data, not a secret
 
 fn preview_root(label: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -444,7 +444,7 @@ fn replacing_a_candidate_removes_only_owned_old_paths() {
         .item("octal-house-core:kit:Octal House 1")
         .expect("kit item")
         .clone();
-    let old_fp = "1111111111111111111111111111111111111111111111111111111111111111";
+    let old_fp = "1111111111111111111111111111111111111111111111111111111111111111"; // DevSkim: ignore DS173237 - synthetic test fixture data, not a secret
     let old = owned_item(
         "ganjo:instrument:ganjo.sfz",
         "ganjo",
