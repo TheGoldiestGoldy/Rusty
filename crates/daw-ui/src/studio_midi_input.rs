@@ -3661,9 +3661,11 @@ mod virtual_midi_input_tests {
 mod live_midi_router_tests {
     use super::*;
 
+    type MidiLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
+
     #[derive(Debug, Default)]
     struct MidiRecorder {
-        messages: Arc<Mutex<Vec<(u8, u8, u8, u8)>>>,
+        messages: MidiLog,
     }
 
     impl daw_engine::instruments::Instrument for MidiRecorder {

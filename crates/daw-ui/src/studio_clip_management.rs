@@ -1181,8 +1181,10 @@ impl Studio {
                 Some(_) => {}
             }
         }
-        let mut merged = MidiClip::default();
-        merged.midi_channel = channel_combo.flatten();
+        let mut merged = MidiClip {
+            midi_channel: channel_combo.flatten(),
+            ..Default::default()
+        };
         let mut color = None;
         for clip in &clips {
             let ClipKind::Midi(midi) = &clip.kind else { continue };
