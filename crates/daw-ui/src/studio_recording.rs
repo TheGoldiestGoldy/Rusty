@@ -7509,7 +7509,9 @@ impl Studio {
 
     /// Pause without starting a MIDI monitor graph that would consume the
     /// prepared media override before the queued take's transport compiles.
-    fn pause_playback_for_queued_recording(&mut self) {
+    /// Returns false when the renderer could not be stopped; the queued take
+    /// must then be canceled rather than started against a closed stream.
+    fn pause_playback_for_queued_recording(&mut self) -> bool {
         self.pending_empty_lane_seek = None;
         if self.playing && self.playback_view == View::Session {
             self.sync_session_active();
@@ -7517,11 +7519,12 @@ impl Studio {
         self.finish_midi_take();
         self.finish_automation_writes();
         self.playing = false;
-        self.park_driver();
+        let parked = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
         self.schedule = ArrangementSchedule::default();
         self.status = "paused".into();
+        parked
     }
 
     /// Revalidate and start a queued take. Media preparation must already be
@@ -7541,7 +7544,18 @@ impl Studio {
         } else {
             // Restart from the explicit queued cursor, never the later live
             // transport position that advanced while the previous take drained.
-            self.pause_playback_for_queued_recording();
+            if !self.pause_playback_for_queued_recording() {
+                // A rejected stop closed the output. Never open capture or
+                // writers after that failure: the take would run on no clock.
+                if self.error.is_none() {
+                    self.error = Some(
+                        "queued recording could not stop playback; nothing was recorded."
+                            .into(),
+                    );
+                }
+                self.status = "queued recording canceled".into();
+                return false;
+            }
             self.playhead_frame = intent.resolved_cursor_frame;
             self.playing = false;
         }
@@ -9512,6 +9526,23 @@ mod recorder_tests {
     impl Drop for ForcedDriverRateGuard {
         fn drop(&mut self) {
             TEST_FORCED_DRIVER_RATE.with(|slot| slot.set(self.previous));
+        }
+    }
+
+    struct RejectParkStopGuard {
+        previous: bool,
+    }
+
+    impl RejectParkStopGuard {
+        fn enable() -> Self {
+            let previous = TEST_REJECT_PARK_STOP.with(|reject| reject.replace(true));
+            Self { previous }
+        }
+    }
+
+    impl Drop for RejectParkStopGuard {
+        fn drop(&mut self) {
+            TEST_REJECT_PARK_STOP.with(|reject| reject.set(self.previous));
         }
     }
 
@@ -22291,10 +22322,183 @@ mod recorder_tests {
     }
 
     #[test]
+    fn handover_uses_the_renderers_tempo_map_before_submission() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "handover-before-submit");
+        let source = add_streamed_test_clip(
+            &mut studio,
+            &dir.dir,
+            rate,
+            "handover-before-submit.wav",
+            160_000,
+            0,
+            8 * PPQ,
+            None,
+        );
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.playhead_frame = 48_000;
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry.project_frame.load(Ordering::Relaxed) < 4_096 {
+            assert!(Instant::now() < deadline, "initial playback did not advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let renderer_map = studio.project.tempo_map.clone();
+        // Block a live refresh, edit the saved tempo while the old graph still
+        // plays, and defer the replacement.
+        let gate = PrepGateGuard::media(&source, 1);
+        studio.schedule_publication_live_rebuild(None);
+        assert!(studio.publication_rebuild_job.is_some());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "live refresh worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut slower = renderer_map.clone();
+        let _ = slower.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        studio.project.tempo_map = slower.clone();
+        studio.restart_for_edit();
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+            || studio.pending_driver_handover.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                Instant::now() < deadline,
+                "handover after a pre-submission tempo edit timed out: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let acknowledged = telemetry.stop_ack_frame.load(Ordering::Relaxed);
+        assert!(acknowledged > 0, "handover acknowledged frame zero");
+        let expected = RestartOrigin::new(acknowledged, rate, &renderer_map)
+            .resolve(&slower, rate);
+        assert!(expected > acknowledged, "half tempo must move the position later");
+        assert_eq!(
+            studio.playhead_frame, expected,
+            "pre-submission tempo edit was captured as the renderer's map"
+        );
+        assert_ne!(studio.playhead_frame, acknowledged);
+        studio.stop_playback();
+        drop(studio);
+    }
+
+    #[test]
+    fn rejected_parking_stop_cancels_queued_take_before_capture() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices, _source, held) =
+            resident_publication_studio(rate, "park-reject");
+        let fanout = prepare_blocked_queued_publication(&mut studio, rate, false);
+        assert!(studio.pending_queued_resume.is_some());
+        let clips_before: usize =
+            studio.project.tracks.iter().map(|track| track.clips.len()).sum();
+        let reject = RejectParkStopGuard::enable();
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.pending_queued_resume.is_some() {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                Instant::now() < deadline,
+                "queued take was never reconciled after rejected parking: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(reject);
+        assert!(
+            studio.recorder.is_none(),
+            "queued take started automatically after a rejected parking stop"
+        );
+        assert!(studio.driver.is_none() && studio.parked_driver.is_none());
+        let error = studio.error.clone().expect("parking failure must be reported");
+        assert!(error.contains("could not queue the stop command"), "{error}");
+        assert!(studio.status.contains("queued recording canceled"), "{}", studio.status);
+        assert_eq!(
+            studio.project.tracks.iter().map(|track| track.clips.len()).sum::<usize>(),
+            clips_before,
+            "canceled queued take created a clip"
+        );
+        drop(studio);
+        drop(fanout);
+    }
+
+    #[test]
+    fn project_replacement_does_not_rebuild_the_outgoing_monitor() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "replacement-monitor");
+        install_private_alsa_driver(&mut studio);
+        let _midi = ForceMidiConnectionGuard::enable();
+        assert!(studio.midi_monitor_connections_present());
+        let before = studio.graph_compiles;
+        studio.stop_playback_inner(false);
+        assert_eq!(
+            studio.graph_compiles, before,
+            "project replacement rebuilt the outgoing monitor graph"
+        );
+        assert!(studio.parked_driver.is_some());
+        let before = studio.graph_compiles;
+        studio.stop_playback();
+        assert!(
+            studio.graph_compiles > before,
+            "control: an ordinary stop should rebuild the monitor graph"
+        );
+        drop(studio);
+    }
+
+    #[test]
+    fn rejected_handover_ticket_fails_explicitly() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "handover-ticket-reject");
+        install_private_alsa_driver(&mut studio);
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        telemetry.stop_ack_rejected.store(777, Ordering::Release);
+        studio.pending_driver_handover = Some(PendingDriverHandover {
+            ticket: 777,
+            telemetry,
+            playback_instance: studio.playback_instance,
+            transport_revision: studio.transport_context_revision,
+            sample_rate: rate,
+            source_tempo_map: studio.project.tempo_map.clone(),
+            started_at: Instant::now(),
+            warning: None,
+            preserve_error: None,
+            preserve_status: None,
+        });
+        studio.poll_publication_live_rebuild();
+        assert!(!studio.playing, "rejected handover ticket kept playback alive");
+        assert!(studio.pending_driver_handover.is_none());
+        let error = studio.error.clone().expect("rejection must be reported");
+        assert!(error.contains("did not acknowledge the handover stop"), "{error}");
+        drop(studio);
+    }
+
+    #[test]
     fn saturated_reacquisition_stays_requested_until_a_worker_owns_it() {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let rate = 48_000_u32;
-        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "saturated-reacquire");
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "saturated-reacquire");
+        studio.settings.config_dir = Some(dir.dir.join("config"));
         install_private_alsa_driver(&mut studio);
         studio.start_playback();
         assert!(studio.playing, "{:?}", studio.error);
@@ -22308,9 +22512,6 @@ mod recorder_tests {
             .filter_map(|_| studio.media_ownership.try_acquire())
             .collect();
         assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
-        // The destination rate changes before admission succeeds. The
-        // converted restart coordinate must survive the deferred admission.
-        studio.settings.preferred_sample_rate = Some(96_000);
         assert!(studio.schedule_publication_full_restart(None, None, None));
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.pending_driver_handover.is_some() {
@@ -22320,13 +22521,6 @@ mod recorder_tests {
         }
         let acknowledged = telemetry.stop_ack_frame.load(Ordering::Relaxed);
         assert!(acknowledged > 0, "handover acknowledged frame zero");
-        let expected = RestartOrigin::new(acknowledged, rate, &studio.project.tempo_map)
-            .resolve(&studio.project.tempo_map, 96_000);
-        assert_eq!(
-            studio.playhead_frame, expected,
-            "deferred admission discarded the converted restart destination"
-        );
-        assert_ne!(studio.playhead_frame, acknowledged);
         for _ in 0..3 {
             studio.poll_publication_live_rebuild();
             assert!(studio.publication_rebuild_job.is_none());
@@ -22339,6 +22533,17 @@ mod recorder_tests {
                 Some(DeferredPublicationRefresh::FullRestart)
             );
         }
+        // A rate change after deferred admission goes through the actual
+        // Settings setter; the retained bound origin converts the cursor.
+        let expected = RestartOrigin::new(acknowledged, rate, &studio.project.tempo_map)
+            .resolve(&studio.project.tempo_map, 96_000);
+        studio.set_preferred_sample_rate(Some(96_000));
+        assert_eq!(studio.sample_rate, 96_000);
+        assert_eq!(
+            studio.playhead_frame, expected,
+            "deferred admission discarded the converted restart destination"
+        );
+        assert_ne!(studio.playhead_frame, acknowledged);
         drop(permits);
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.publication_rebuild_job.is_some()

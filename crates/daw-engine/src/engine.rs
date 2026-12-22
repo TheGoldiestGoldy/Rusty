@@ -16,7 +16,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::{AudioGraph, StereoFrame};
 use crate::live_midi::{
-    LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
+    LIVE_MIDI_CAPACITY, LIVE_REJECTION_CAPACITY, LiveClock, LiveClockSnapshot,
+    LiveDeliveryRejections, LiveMidiSender, TimedLiveMidi, live_clock_ns,
 };
 use crate::sequencer::ArrangementSequencer;
 use crate::track_capture::TrackCapture;
@@ -383,6 +384,9 @@ pub struct EngineTelemetry {
     pub stop_ack: AtomicU32,
     /// Next unrendered project frame when the acknowledged stop took effect.
     pub stop_ack_frame: AtomicU64,
+    /// A StopWithAck ticket that could not be admitted to the pending store.
+    /// The waiting handover must fail explicitly instead of timing out.
+    pub stop_ack_rejected: AtomicU32,
     pub queue_overflows: AtomicU64,
     pub pending_overflows: AtomicU64,
     pub gain_ramp_overflows: AtomicU64,
@@ -1143,6 +1147,8 @@ pub struct RenderEngine {
     capture: Option<TrackCapture>,
     recovery: Consumer<RecoveryItem>,
     live_midi: Consumer<TimedLiveMidi>,
+    live_midi_rejections: Producer<u64>,
+    live_rejection_overflow: Arc<std::sync::atomic::AtomicBool>,
     live_midi_fence: u64,
     live_clock: LiveClock,
     telemetry: Arc<EngineTelemetry>,
@@ -1225,6 +1231,9 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let (retired_sequencer_queue, retired_sequencers) =
         RingBuffer::new(SEQUENCER_SWAP_CAPACITY + 1);
     let (live_midi_queue, live_midi) = RingBuffer::new(LIVE_MIDI_CAPACITY);
+    let (rejection_queue, rejection_consumer) = RingBuffer::new(LIVE_REJECTION_CAPACITY);
+    let rejections = Arc::new(LiveDeliveryRejections::new(rejection_consumer));
+    let rejection_overflow = rejections.overflow_flag();
     let (capture_queue, captures) = RingBuffer::new(1);
     let (retired_capture_queue, retired_captures) = RingBuffer::new(2);
     let (recovery_queue, recovery) = RingBuffer::new(RECOVERY_CAPACITY);
@@ -1236,7 +1245,11 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let controller = Controller {
         last_nodes,
         master_output_pair: graph.master_output_pair(),
-        live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
+        live_midi: LiveMidiSender::new(
+            live_midi_queue,
+            Arc::clone(&telemetry),
+            Arc::clone(&rejections),
+        ),
         queue,
         sessions: session_queue,
         scene_clocks: scene_clock_queue,
@@ -1275,6 +1288,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         capture: None,
         recovery,
         live_midi,
+        live_midi_rejections: rejection_queue,
+        live_rejection_overflow: rejection_overflow,
         live_midi_fence: 0,
         live_clock,
         epoch: 0,
@@ -1797,9 +1812,15 @@ impl RenderEngine {
         true
     }
 
-    /// Preserve the live-input safety rule for rejected and evicted commands.
+    /// Preserve the live-input safety rule for rejected and evicted commands,
+    /// and report an acknowledged stop that could not be admitted.
     fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
         match command {
+            EngineCommand::StopWithAck { ticket } => {
+                self.telemetry
+                    .stop_ack_rejected
+                    .store(ticket, Ordering::Release);
+            }
             EngineCommand::LiveInputMidi { node, .. }
             | EngineCommand::NoteOn { node, .. }
             | EngineCommand::NoteOff { node, .. }
@@ -1809,8 +1830,10 @@ impl RenderEngine {
     }
 
     /// Pending-store admission failed for accepted live voice input. Drop all
-    /// queued live messages for that destination so no earlier onset can run
-    /// after the lost release, then silence the destination immediately.
+    /// queued voice commands for that destination (timestamped live input,
+    /// ordinary note commands and scheduled live messages) so no earlier onset
+    /// can run after the lost release, then silence the destination
+    /// immediately.
     fn fail_closed_live_node(&mut self, node: u32) {
         let mut keep = 0;
         for index in 0..self.pending_len {
@@ -1818,6 +1841,23 @@ impl RenderEngine {
                 matches!(
                     pending.event.command,
                     EngineCommand::LiveInputMidi {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::NoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::MidiFxNoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::MidiFxMemberNoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::NoteOff {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::AllNotesOff {
+                        node: pending_node,
+                    } | EngineCommand::LiveMidi {
                         node: pending_node,
                         ..
                     } if pending_node == node
@@ -1864,7 +1904,17 @@ impl RenderEngine {
                 // A lost release must not execute ahead of an earlier pending
                 // onset; drop that node's pending live work and fail closed.
                 self.fail_closed_live_node(event.node);
+                self.report_live_rejection(event.delivery_id);
             }
+        }
+    }
+
+    fn report_live_rejection(&mut self, delivery_id: u64) {
+        if delivery_id == 0 {
+            return;
+        }
+        if self.live_midi_rejections.push(delivery_id).is_err() {
+            self.live_rejection_overflow.store(true, Ordering::Release);
         }
     }
 
@@ -1918,6 +1968,9 @@ impl RenderEngine {
         self.clear_count_in();
         self.telemetry.recording_start.store(0, Ordering::Release);
         self.playing = false;
+        // One applied stop also ends live audition/monitoring, so parking
+        // never depends on a separate droppable SetMonitoring command.
+        self.monitoring = false;
         self.graph.clear_native_effect_automation();
         self.graph.retain_plugin_automation(None);
         self.graph.release_session_mixer();
@@ -2012,7 +2065,6 @@ impl RenderEngine {
             EngineCommand::Stop => self.stop_transport(),
             EngineCommand::StopWithAck { ticket } => {
                 self.stop_transport();
-                self.monitoring = false;
                 self.telemetry
                     .stop_ack_frame
                     .store(self.project_frame, Ordering::Relaxed);
@@ -3917,6 +3969,58 @@ mod tests {
     }
 
     #[test]
+    fn applied_stop_ends_monitoring_without_a_pending_slot() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.monitoring);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        ui.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            !engine.monitoring,
+            "stop left monitoring enabled under pending saturation"
+        );
+        assert!(!engine.playing());
+    }
+
+    #[test]
+    fn unadmittable_acknowledged_stop_is_reported() {
+        let (mut ui, mut engine) = fixture();
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::Stop,
+            })
+            .unwrap();
+        }
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 77 },
+        })
+        .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(
+            ui.telemetry().stop_ack_rejected.load(Ordering::Acquire),
+            77,
+            "unadmittable acknowledged stop was dropped silently"
+        );
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
     fn immediate_stop_keeps_ring_order_with_later_commands() {
         let (mut ui, mut engine) = fixture();
         ui.immediate(EngineCommand::Stop).unwrap();
@@ -5153,6 +5257,7 @@ mod ownership_recovery_regression_tests {
             channel: 0,
             message: LiveMidiMessage::NoteOn(64, 110),
             generation: 0,
+            delivery_id: 0,
         }));
         let mut filled = 0usize;
         while ui.immediate(EngineCommand::ResetClipMeters).is_ok() {
@@ -5278,6 +5383,7 @@ mod followup_review2_engine_tests {
             channel: 0,
             message: LiveMidiMessage::NoteOff(60),
             generation: 0,
+            delivery_id: 0,
         }));
         let mut released = [0.0_f32; 256];
         engine.process_interleaved_at(&mut released, 2, start + 3_000_000);
@@ -5311,6 +5417,7 @@ mod followup_review2_engine_tests {
                 channel: 0,
                 message: LiveMidiMessage::NoteOn(60, 110),
                 generation: 0,
+                delivery_id: 0,
             }));
             assert!(sender.send(TimedLiveMidi {
                 time_ns: start + 10_000_000,
@@ -5318,6 +5425,7 @@ mod followup_review2_engine_tests {
                 channel: 0,
                 message: LiveMidiMessage::NoteOff(60),
                 generation: 0,
+                delivery_id: 0,
             }));
             let mut sounded = false;
             let mut final_out = [0.0_f32; 256];
@@ -5395,6 +5503,57 @@ mod followup_review2_engine_tests {
     }
 
     #[test]
+    fn ordinary_immediate_note_pair_fails_closed_at_pending_boundary() {
+        for occupied in [MAX_PENDING_COMMANDS - 2, MAX_PENDING_COMMANDS - 1] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            let mut warm = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut warm, 2, start);
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut filled = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut filled, 2, start + 100_000);
+            assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            ui.immediate(EngineCommand::NoteOn {
+                node: 2,
+                note: 60,
+                velocity: 110,
+            })
+            .unwrap();
+            ui.immediate(EngineCommand::NoteOff { node: 2, note: 60 })
+                .unwrap();
+            let mut now = start + 5_300_000;
+            let mut sounded = false;
+            for _ in 0..8 {
+                let mut out = [0.0_f32; 256];
+                engine.process_interleaved_at(&mut out, 2, now);
+                if out.iter().any(|sample| sample.abs() > 0.01) {
+                    sounded = true;
+                }
+                now += 5_300_000;
+            }
+            assert!(
+                !sounded,
+                "occupied={occupied}: a lost ordinary release must not leave its onset sounding"
+            );
+            assert_eq!(
+                ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+                if occupied == MAX_PENDING_COMMANDS - 1 {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+    }
+
+    #[test]
     fn immediate_live_release_lost_to_full_pending_store_fails_closed() {
         for occupied in [MAX_PENDING_COMMANDS - 1, MAX_PENDING_COMMANDS] {
             let (mut ui, mut engine) = engine_fixture();
@@ -5442,5 +5601,59 @@ mod followup_review2_engine_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn joint_stop_ack_rejection_fails_closed_live_release() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut audio = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut audio, 2, start);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::Stop,
+            })
+            .unwrap();
+        }
+        engine.process_interleaved_at(&mut audio, 2, start + 100_000);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        let sender = ui.live_midi_sender();
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: start + 200_000,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOff(60),
+            generation: 0,
+            delivery_id: 0,
+        }));
+        engine.process_interleaved_at(&mut audio, 2, start + 5_300_000);
+        assert!(
+            audio.iter().all(|sample| *sample == 0.0),
+            "a live release rejected by the full pending store must fail closed: {audio:?}"
+        );
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 77 },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 10_600_000);
+        assert_eq!(
+            ui.telemetry().stop_ack_rejected.load(Ordering::Acquire),
+            77,
+            "an unadmittable acknowledged stop must be reported"
+        );
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 2);
     }
 }

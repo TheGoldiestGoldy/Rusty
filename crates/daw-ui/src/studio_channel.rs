@@ -380,7 +380,7 @@ impl Studio {
         self.dirty = true;
         if !self.playing && self.driver.is_some() {
             self.capture_live_plugin_states(Some(track_id));
-            self.park_driver();
+            let _ = self.park_driver();
             self.start_monitor_driver();
         } else {
             self.restart_for_edit();

@@ -220,6 +220,7 @@ fn churn(threads: usize, seconds: u64, options: &Options, assets: &Assets) -> St
                         channel: 0,
                         message: LiveMidiMessage::NoteOn(pitch, 90),
                         generation: 0,
+                        delivery_id: 0,
                     });
                 }
                 pending_offs.push_back((next_note + note_length, node, pitch));
@@ -238,6 +239,7 @@ fn churn(threads: usize, seconds: u64, options: &Options, assets: &Assets) -> St
                         channel: 0,
                         message: LiveMidiMessage::NoteOff(pitch),
                         generation: 0,
+                        delivery_id: 0,
                     });
                 }
             }

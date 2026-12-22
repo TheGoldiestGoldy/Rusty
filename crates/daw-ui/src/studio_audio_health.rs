@@ -597,6 +597,18 @@ impl Studio {
             _ => HashMap::new(),
         };
         self.media_other_rate = Some((old, current));
+        // A restart that is still waiting for admission or a worker carries
+        // the only trustworthy position across this rate change. Convert it
+        // exactly once and rebind it to the new clock.
+        if let Some(origin) = self.pending_restart_origin.take() {
+            // A rate-only change keeps the origin's coordinate system and
+            // scales elapsed time; converting through another tempo map here
+            // would move the position even when only the clock changed.
+            let map = origin.tempo_map.clone();
+            let frame = origin.resolve(&map, rate);
+            self.playhead_frame = frame;
+            self.pending_restart_origin = Some(RestartOrigin::new(frame, rate, &map));
+        }
     }
 
     /// Finalize a Session capture on the dead stream before probing the Pulse

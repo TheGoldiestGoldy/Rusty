@@ -30,14 +30,24 @@ impl MidiPortSetting {
 #[derive(Clone)]
 enum MidiEditRow {
     Unique(MidiMapping),
-    Duplicate { index: usize, snapshot: std::sync::Arc<[MidiMapping]> },
+    Duplicate {
+        index: usize,
+        snapshot: std::sync::Arc<[MidiMapping]>,
+    },
 }
 
 impl MidiEditRow {
     fn capture(rows: &[MidiMapping], index: usize) -> Self {
         let original = &rows[index];
-        if rows.iter().enumerate().any(|(i, m)| i != index && m == original) {
-            Self::Duplicate { index, snapshot: rows.into() }
+        if rows
+            .iter()
+            .enumerate()
+            .any(|(i, m)| i != index && m == original)
+        {
+            Self::Duplicate {
+                index,
+                snapshot: rows.into(),
+            }
         } else {
             Self::Unique(original.clone())
         }
@@ -106,7 +116,8 @@ fn load_midi_ports(dir: Option<&Path>) -> BTreeMap<String, MidiPortSetting> {
         return merged;
     };
     for (port, setting) in text.lines().filter_map(parse_midi_port_line) {
-        merged.entry(port)
+        merged
+            .entry(port)
             .and_modify(|current| {
                 current.track &= setting.track;
                 current.remote &= setting.remote;
@@ -134,13 +145,22 @@ fn project_mapped_control(
     target: AutomationTarget,
 ) {
     fn effect_param(
-        start: &mut [BuiltinEffect], previous: &[BuiltinEffect], live: &[BuiltinEffect],
-        uid: u64, param: u16,
+        start: &mut [BuiltinEffect],
+        previous: &[BuiltinEffect],
+        live: &[BuiltinEffect],
+        uid: u64,
+        param: u16,
     ) {
-        let Some(base) = start.iter_mut().find(|e| e.uid == uid) else { return };
+        let Some(base) = start.iter_mut().find(|e| e.uid == uid) else {
+            return;
+        };
         let matching = |e: &&BuiltinEffect| e.uid == uid && e.kind == base.kind;
-        let Some(old) = previous.iter().find(matching) else { return };
-        let Some(new) = live.iter().find(matching) else { return };
+        let Some(old) = previous.iter().find(matching) else {
+            return;
+        };
+        let Some(new) = live.iter().find(matching) else {
+            return;
+        };
         let index = usize::from(param);
         if daw_core::params::effect_param_info(base.kind, param).is_some()
             && base.param_values()[index] == old.param_values()[index]
@@ -158,25 +178,44 @@ fn project_mapped_control(
             return;
         }
         AutomationTarget::MasterDevice { device_uid, param } => {
-            effect_param(&mut start.master_mut().effects, &previous.master().effects,
-                &live.master.effects, device_uid, param);
+            effect_param(
+                &mut start.master_mut().effects,
+                &previous.master().effects,
+                &live.master.effects,
+                device_uid,
+                param,
+            );
             return;
         }
         _ => {}
     }
-    let Some(old) = previous.tracks().find(|t| t.id == owner) else { return };
-    let Some(new) = live.tracks.iter().find(|t| t.id == owner) else { return };
-    let Some(base) = start.track_mut(owner) else { return };
+    let Some(old) = previous.tracks().find(|t| t.id == owner) else {
+        return;
+    };
+    let Some(new) = live.tracks.iter().find(|t| t.id == owner) else {
+        return;
+    };
+    let Some(base) = start.track_mut(owner) else {
+        return;
+    };
     match target {
         AutomationTarget::Volume if base.volume == old.volume => base.volume = new.volume,
         AutomationTarget::Pan if base.pan == old.pan => base.pan = new.pan,
         AutomationTarget::Send { return_id } => {
-            let level = |t: &Track| t.sends.iter().find(|s| s.return_id == return_id).map(|s| s.level);
-            if level(base) == level(old) && let Some(value) = level(new) {
+            let level = |t: &Track| {
+                t.sends
+                    .iter()
+                    .find(|s| s.return_id == return_id)
+                    .map(|s| s.level)
+            };
+            if level(base) == level(old)
+                && let Some(value) = level(new)
+            {
                 if let Some(send) = base.sends.iter_mut().find(|s| s.return_id == return_id) {
                     send.level = value;
                 } else {
-                    base.sends.push(daw_core::TrackSend::post_fader(return_id, value));
+                    base.sends
+                        .push(daw_core::TrackSend::post_fader(return_id, value));
                 }
             }
         }
@@ -187,20 +226,43 @@ fn project_mapped_control(
                 {
                     rack.set_control_value(param, value);
                 }
-            } else if let Some(instrument) = base.instrument.as_mut().filter(|i| i.uid == device_uid) {
-                let Some(old) = old.instrument.as_ref().filter(|i| i.uid == device_uid && i.bank == instrument.bank) else { return };
-                let Some(new) = new.instrument.as_ref().filter(|i| i.uid == device_uid && i.bank == instrument.bank) else { return };
+            } else if let Some(instrument) =
+                base.instrument.as_mut().filter(|i| i.uid == device_uid)
+            {
+                let Some(old) = old
+                    .instrument
+                    .as_ref()
+                    .filter(|i| i.uid == device_uid && i.bank == instrument.bank)
+                else {
+                    return;
+                };
+                let Some(new) = new
+                    .instrument
+                    .as_ref()
+                    .filter(|i| i.uid == device_uid && i.bank == instrument.bank)
+                else {
+                    return;
+                };
                 let n = usize::from(param);
-                let Some(values) = new.native_params.as_ref().filter(|v| v.len() > n) else { return };
+                let Some(values) = new.native_params.as_ref().filter(|v| v.len() > n) else {
+                    return;
+                };
                 if instrument.native_params == old.native_params {
                     instrument.native_params = Some(values.clone());
-                } else if let Some(dst) = instrument.native_params.as_mut().and_then(|v| v.get_mut(n))
+                } else if let Some(dst) =
+                    instrument.native_params.as_mut().and_then(|v| v.get_mut(n))
                     && Some(&*dst) == old.native_params.as_ref().and_then(|v| v.get(n))
                 {
                     *dst = values[n];
                 }
             } else {
-                effect_param(&mut base.effects, &old.effects, &new.effects, device_uid, param);
+                effect_param(
+                    &mut base.effects,
+                    &old.effects,
+                    &new.effects,
+                    device_uid,
+                    param,
+                );
             }
         }
         _ => {}
@@ -253,7 +315,8 @@ impl Studio {
         for (port, setting) in &self.midi_ports {
             text.push_str(&setting.line(port));
         }
-        if let Err(error) = write_pref(self.settings.config_dir.as_deref(), MIDI_PORTS_FILE, &text) {
+        if let Err(error) = write_pref(self.settings.config_dir.as_deref(), MIDI_PORTS_FILE, &text)
+        {
             self.error = Some(format!("save midi port settings: {error}"));
         }
     }
@@ -262,9 +325,11 @@ impl Studio {
         let Ok(text) = serde_json::to_string_pretty(&self.midi_global_mappings) else {
             return;
         };
-        if let Err(error) =
-            write_pref(self.settings.config_dir.as_deref(), MIDI_GLOBAL_MAPPINGS_FILE, &text)
-        {
+        if let Err(error) = write_pref(
+            self.settings.config_dir.as_deref(),
+            MIDI_GLOBAL_MAPPINGS_FILE,
+            &text,
+        ) {
             self.error = Some(format!("save global midi mappings: {error}"));
         }
     }
@@ -279,18 +344,30 @@ impl Studio {
         let source_changed = self.midi_port_setting(&port).sync != sync;
         if source_changed {
             if sync {
-                for setting in self.midi_ports.values_mut() { setting.sync = false; }
+                for setting in self.midi_ports.values_mut() {
+                    setting.sync = false;
+                }
             }
             self.reset_incoming_clock();
             for (live, flag) in &self.clock_flags {
-                flag.store(sync && daw_core::midi_map::stable_midi_port_name(live) == port, Ordering::Release);
+                flag.store(
+                    sync && daw_core::midi_map::stable_midi_port_name(live) == port,
+                    Ordering::Release,
+                );
             }
             for receiver in self.clock_receivers.values() {
                 for _ in receiver.try_iter().take(256) {}
             }
             self.midi_last_scan = None;
         }
-        self.midi_ports.insert(port.clone(), MidiPortSetting { track, remote, sync });
+        self.midi_ports.insert(
+            port.clone(),
+            MidiPortSetting {
+                track,
+                remote,
+                sync,
+            },
+        );
         self.save_midi_ports();
         // Live connections carry the transient address; update and close the
         // ones whose stable identity is this port.
@@ -300,7 +377,9 @@ impl Studio {
             }
         }
         if !track && !remote && !sync {
-            let matching: Vec<String> = self.midi_connections.keys()
+            let matching: Vec<String> = self
+                .midi_connections
+                .keys()
                 .filter(|live| daw_core::midi_map::stable_midi_port_name(live) == port)
                 .cloned()
                 .collect();
@@ -348,8 +427,8 @@ impl Studio {
         let now = std::time::Instant::now();
         let deadline = now + std::time::Duration::from_millis(50);
         self.midi_output_panic_retry_at = Some(match self.midi_output_panic_retry_at {
-            Some(existing) if existing > now => existing.min(deadline),
-            _ => deadline,
+            Some(existing) => existing.min(deadline),
+            None => deadline,
         });
     }
 
@@ -390,9 +469,11 @@ impl Studio {
                 let port = match matches.as_slice() {
                     [only] => only,
                     [] => return Err(format!("midi output port not found: {stable}")),
-                    _ => return Err(format!(
-                        "several midi output ports are named {stable}; cannot choose safely"
-                    )),
+                    _ => {
+                        return Err(format!(
+                            "several midi output ports are named {stable}; cannot choose safely"
+                        ));
+                    }
                 };
                 output
                     .connect(port, "Rusty external instrument")
@@ -417,11 +498,17 @@ impl Studio {
                 vec![0x90 | channel, note & 127, velocity & 127]
             }
             MidiInputEvent::NoteOff { note, .. } => vec![0x80 | channel, note & 127, 0],
-            MidiInputEvent::ControlChange { controller, value, .. } => {
+            MidiInputEvent::ControlChange {
+                controller, value, ..
+            } => {
                 vec![0xb0 | channel, controller & 127, value & 127]
             }
             MidiInputEvent::PitchBend { value, .. } => {
-                vec![0xe0 | channel, (value & 127) as u8, ((value >> 7) & 127) as u8]
+                vec![
+                    0xe0 | channel,
+                    (value & 127) as u8,
+                    ((value >> 7) & 127) as u8,
+                ]
             }
             MidiInputEvent::PolyPressure { note, value, .. } => vec![0xa0 | channel, note, value],
             MidiInputEvent::ChannelPressure { value, .. } => vec![0xd0 | channel, value & 127],
@@ -532,7 +619,8 @@ impl Studio {
 
     /// Stop every note on every external instrument, on project close.
     fn midi_close_outputs(&mut self) {
-        let mut ports: std::collections::BTreeSet<String> = self.midi_outputs.keys().cloned().collect();
+        let mut ports: std::collections::BTreeSet<String> =
+            self.midi_outputs.keys().cloned().collect();
         for (output, _) in self.midi_external_held.values() {
             ports.insert(daw_core::midi_map::stable_midi_port_name(output).to_owned());
         }
@@ -593,7 +681,10 @@ impl Studio {
                 let info = daw_core::params::effect_param_info(effect.kind, param)?;
                 Some(info.normalize(effect.param_values()[usize::from(param)]))
             }
-            AutomationTarget::PluginParam { insert_uid, param_id } => {
+            AutomationTarget::PluginParam {
+                insert_uid,
+                param_id,
+            } => {
                 let track_id = self.selected_track?;
                 self.plugin_param_now(track_id, insert_uid, param_id)
                     .map(|param| param.value as f32)
@@ -605,26 +696,44 @@ impl Studio {
         let value = normalized.clamp(0.0, 1.0);
         match target {
             AutomationTarget::Volume => {
-                let Some(id) = self.selected_track else { return };
-                let Some(track) = self.project.track_mut(id) else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
+                let Some(track) = self.project.track_mut(id) else {
+                    return;
+                };
                 track.volume = value * 2.0;
                 self.dirty = true;
                 self.volume_changed(id);
             }
             AutomationTarget::Pan => {
-                let Some(id) = self.selected_track else { return };
-                let Some(track) = self.project.track_mut(id) else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
+                let Some(track) = self.project.track_mut(id) else {
+                    return;
+                };
                 track.pan = value * 2.0 - 1.0;
                 self.dirty = true;
                 self.volume_changed(id);
             }
             AutomationTarget::Send { return_id } => {
-                let Some(id) = self.selected_track else { return };
-                let Some(track) = self.project.track_mut(id) else { return };
-                if let Some(send) = track.sends.iter_mut().find(|send| send.return_id == return_id) {
+                let Some(id) = self.selected_track else {
+                    return;
+                };
+                let Some(track) = self.project.track_mut(id) else {
+                    return;
+                };
+                if let Some(send) = track
+                    .sends
+                    .iter_mut()
+                    .find(|send| send.return_id == return_id)
+                {
                     send.level = value;
                 } else {
-                    track.sends.push(daw_core::TrackSend::post_fader(return_id, value));
+                    track
+                        .sends
+                        .push(daw_core::TrackSend::post_fader(return_id, value));
                 }
                 self.dirty = true;
                 self.push_mixer_routes();
@@ -639,13 +748,21 @@ impl Studio {
                     self.set_rack_control(owner, device_uid, param, value);
                     return;
                 }
-                let Some(id) = self.selected_track else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
                 let mut native_update: Option<(u64, u16, f32)> = None;
-                let Some(track) = self.project.track_mut(id) else { return };
+                let Some(track) = self.project.track_mut(id) else {
+                    return;
+                };
                 // Before the edit, so a structural value (GATE lookahead)
                 // takes the rebuild path instead of only the live banks.
                 let before = effect_chain_structure(&track.effects);
-                if let Some(effect) = track.effects.iter_mut().find(|effect| effect.uid == device_uid) {
+                if let Some(effect) = track
+                    .effects
+                    .iter_mut()
+                    .find(|effect| effect.uid == device_uid)
+                {
                     let Some(info) = daw_core::params::effect_param_info(effect.kind, param) else {
                         return;
                     };
@@ -660,7 +777,9 @@ impl Studio {
                 }
                 if let Some((device_uid, param, stored)) = native_update {
                     let track = self.project.track_mut(id).unwrap();
-                    let Some(instrument) = track.instrument.as_mut() else { return };
+                    let Some(instrument) = track.instrument.as_mut() else {
+                        return;
+                    };
                     if instrument.uid != device_uid {
                         return;
                     }
@@ -678,8 +797,12 @@ impl Studio {
             }
             AutomationTarget::MasterDevice { device_uid, param } => {
                 let before = effect_chain_structure(&self.project.master.effects);
-                if let Some(effect) =
-                    self.project.master.effects.iter_mut().find(|effect| effect.uid == device_uid)
+                if let Some(effect) = self
+                    .project
+                    .master
+                    .effects
+                    .iter_mut()
+                    .find(|effect| effect.uid == device_uid)
                 {
                     let Some(info) = daw_core::params::effect_param_info(effect.kind, param) else {
                         return;
@@ -688,13 +811,20 @@ impl Studio {
                 }
                 self.effect_chain_edited(MASTER_CHANNEL_KEY, &before);
             }
-            AutomationTarget::PluginParam { insert_uid, param_id } => {
-                let Some(id) = self.selected_track else { return };
+            AutomationTarget::PluginParam {
+                insert_uid,
+                param_id,
+            } => {
+                let Some(id) = self.selected_track else {
+                    return;
+                };
                 let Some(track) = self.project.tracks.iter().find(|track| track.id == id) else {
                     return;
                 };
-                let Some(index) =
-                    track.live_inserts.iter().position(|insert| insert.uid == insert_uid)
+                let Some(index) = track
+                    .live_inserts
+                    .iter()
+                    .position(|insert| insert.uid == insert_uid)
                 else {
                     return;
                 };
@@ -714,15 +844,19 @@ impl Studio {
             return;
         }
         let (control, raw, channel) = match event {
-            MidiInputEvent::ControlChange { channel, controller, value } => {
-                (MidiControl::Cc(controller), value, channel)
-            }
+            MidiInputEvent::ControlChange {
+                channel,
+                controller,
+                value,
+            } => (MidiControl::Cc(controller), value, channel),
             // Sustain is decoded separately for the note router, and is still
             // CC64 for mappings: a pedal can be learned and drive a parameter.
             MidiInputEvent::Sustain { channel, value } => (MidiControl::Cc(64), value, channel),
-            MidiInputEvent::NoteOn { channel, note, velocity } => {
-                (MidiControl::Note(note), velocity, channel)
-            }
+            MidiInputEvent::NoteOn {
+                channel,
+                note,
+                velocity,
+            } => (MidiControl::Note(note), velocity, channel),
             MidiInputEvent::NoteOff { channel, note } => (MidiControl::Note(note), 0, channel),
             _ => return,
         };
@@ -749,9 +883,13 @@ impl Studio {
             match action {
                 MidiMappingAction::Param(target, value) => {
                     let owner = match target {
-                        AutomationTarget::MasterVolume | AutomationTarget::MasterDevice { .. } => Some(MASTER_CHANNEL_KEY),
-                        AutomationTarget::DeviceParam { device_uid, .. } =>
-                            self.rack_control_owner(device_uid).map(|t| t.id).or(self.selected_track),
+                        AutomationTarget::MasterVolume | AutomationTarget::MasterDevice { .. } => {
+                            Some(MASTER_CHANNEL_KEY)
+                        }
+                        AutomationTarget::DeviceParam { device_uid, .. } => self
+                            .rack_control_owner(device_uid)
+                            .map(|t| t.id)
+                            .or(self.selected_track),
                         // A live plugin message doesn't write a project field here.
                         AutomationTarget::PluginParam { .. } => None,
                         _ => self.selected_track,
@@ -774,7 +912,11 @@ impl Studio {
         raw: u8,
     ) -> Option<MidiMappingAction> {
         let key = (global, index);
-        let mut state = self.midi_mapping_states.get(&key).copied().unwrap_or_default();
+        let mut state = self
+            .midi_mapping_states
+            .get(&key)
+            .copied()
+            .unwrap_or_default();
         let outcome = match mapping.target {
             MidiTarget::Transport(action) => mapping
                 .pressed(raw, &mut state)
@@ -808,7 +950,10 @@ impl Studio {
             TransportAction::ClipSlotLaunch(slot) => {
                 let scene = u64::from(slot);
                 if let Some(track_id) = self.selected_track
-                    && let Some(clip) = self.project.tracks.iter()
+                    && let Some(clip) = self
+                        .project
+                        .tracks
+                        .iter()
                         .find(|track| track.id == track_id)
                         .and_then(|track| track.session_slots.get(&scene))
                         .map(|clip| clip.id)
@@ -819,7 +964,8 @@ impl Studio {
             TransportAction::TrackArm(id) => self.toggle_arm(id),
             TransportAction::TrackMute(id) => {
                 if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
-                    self.status = "end arrangement recording before changing a routed drum mix".into();
+                    self.status =
+                        "end arrangement recording before changing a routed drum mix".into();
                     return;
                 }
                 if let Some(track) = self.project.track_mut(id) {
@@ -830,7 +976,8 @@ impl Studio {
             }
             TransportAction::TrackSolo(id) => {
                 if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
-                    self.status = "end arrangement recording before changing a routed drum mix".into();
+                    self.status =
+                        "end arrangement recording before changing a routed drum mix".into();
                     return;
                 }
                 if let Some(track) = self.project.track_mut(id) {
@@ -854,11 +1001,15 @@ impl Studio {
         let rows = &self.project.midi_mappings;
         match &arm.edit {
             None => Ok(None),
-            Some(MidiEditRow::Duplicate { index, snapshot }) => {
-                (rows.as_slice() == snapshot.as_ref()).then_some(Some(*index)).ok_or(())
-            }
+            Some(MidiEditRow::Duplicate { index, snapshot }) => (rows.as_slice()
+                == snapshot.as_ref())
+            .then_some(Some(*index))
+            .ok_or(()),
             Some(MidiEditRow::Unique(original)) => {
-                let mut matches = rows.iter().enumerate().filter(|(_, mapping)| *mapping == original);
+                let mut matches = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mapping)| *mapping == original);
                 let (index, _) = matches.next().ok_or(())?;
                 matches.next().is_none().then_some(Some(index)).ok_or(())
             }
@@ -903,7 +1054,8 @@ impl Studio {
         let edit_row = match self.midi_edit_row_index(&arm) {
             Ok(row) => row,
             Err(()) => {
-                self.status = "midi learn canceled: the mapping being changed is no longer there".into();
+                self.status =
+                    "midi learn canceled: the mapping being changed is no longer there".into();
                 return;
             }
         };
@@ -911,11 +1063,7 @@ impl Studio {
         // remap or double-trigger the user's existing choice.
         let existing = self.midi_source_matches(&port, channel, control, edit_row);
         if !existing.is_empty() {
-            let source = format!(
-                "{port} · CH {} · {}",
-                channel + 1,
-                control.label()
-            );
+            let source = format!("{port} · CH {} · {}", channel + 1, control.label());
             self.midi_learn_conflict = Some(MidiLearnConflict {
                 arm,
                 port,
@@ -923,7 +1071,8 @@ impl Studio {
                 control,
                 existing,
             });
-            self.status = format!("midi learn conflict on {source}: replace, add alongside or cancel");
+            self.status =
+                format!("midi learn conflict on {source}: replace, add alongside or cancel");
             return;
         }
         self.midi_apply_learn(arm, port, channel, control, false, edit_row);
@@ -992,10 +1141,7 @@ impl Studio {
             control.label(),
             target
         ));
-        self.status = format!(
-            "midi learned {} on {port} → {target}",
-            control.label()
-        );
+        self.status = format!("midi learned {} on {port} → {target}", control.label());
     }
 
     /// Resolve a pending learn conflict explicitly. Existing mappings never
@@ -1003,7 +1149,9 @@ impl Studio {
     /// against the current mapping lists, so deleting, adding or reordering
     /// rows while the conflict is shown can never remove an unrelated row.
     fn midi_resolve_conflict(&mut self, choice: MidiConflictChoice) {
-        let Some(conflict) = self.midi_learn_conflict.take() else { return };
+        let Some(conflict) = self.midi_learn_conflict.take() else {
+            return;
+        };
         if choice == MidiConflictChoice::Cancel {
             self.status = "midi learn canceled; existing mappings unchanged".into();
             return;
@@ -1014,7 +1162,10 @@ impl Studio {
         };
         let mut destination = edit_row;
         if choice == MidiConflictChoice::Replace {
-            let mut project_rows: Vec<usize> = self.project.midi_mappings.iter()
+            let mut project_rows: Vec<usize> = self
+                .project
+                .midi_mappings
+                .iter()
                 .enumerate()
                 .filter(|(index, mapping)| {
                     Some(*index) != edit_row
@@ -1022,7 +1173,9 @@ impl Studio {
                 })
                 .map(|(index, _)| index)
                 .collect();
-            let mut global_rows: Vec<usize> = self.midi_global_mappings.iter()
+            let mut global_rows: Vec<usize> = self
+                .midi_global_mappings
+                .iter()
                 .enumerate()
                 .filter(|(_, mapping)| {
                     mapping.matches(&conflict.port, conflict.channel, conflict.control)
@@ -1046,7 +1199,8 @@ impl Studio {
             if !global_rows.is_empty() {
                 self.save_global_midi_mappings();
             }
-            destination = edit_row.map(|index| index - project_rows.partition_point(|&i| i < index));
+            destination =
+                edit_row.map(|index| index - project_rows.partition_point(|&i| i < index));
         }
         self.midi_apply_learn(
             conflict.arm,
@@ -1116,24 +1270,44 @@ impl Studio {
                 conflict.channel + 1,
                 conflict.control.label()
             );
-            let existing: Vec<String> = conflict.existing.iter().map(|(global, mapping)| {
-                format!("{} ({})", mapping.target_label(), if *global { "global" } else { "project" })
-            }).collect();
-            (source, existing)
-        });
-        let rows: Vec<(usize, String, MidiLearnMode, MidiTakeover, Option<AutomationTarget>)> =
-            self.project
-                .midi_mappings
+            let existing: Vec<String> = conflict
+                .existing
                 .iter()
-                .enumerate()
-                .map(|(index, mapping)| {
-                    let param = match mapping.target {
-                        MidiTarget::Param(target) => Some(target),
-                        MidiTarget::Transport(_) => None,
-                    };
-                    (index, mapping.describe(), mapping.mode, mapping.takeover, param)
+                .map(|(global, mapping)| {
+                    format!(
+                        "{} ({})",
+                        mapping.target_label(),
+                        if *global { "global" } else { "project" }
+                    )
                 })
                 .collect();
+            (source, existing)
+        });
+        let rows: Vec<(
+            usize,
+            String,
+            MidiLearnMode,
+            MidiTakeover,
+            Option<AutomationTarget>,
+        )> = self
+            .project
+            .midi_mappings
+            .iter()
+            .enumerate()
+            .map(|(index, mapping)| {
+                let param = match mapping.target {
+                    MidiTarget::Param(target) => Some(target),
+                    MidiTarget::Transport(_) => None,
+                };
+                (
+                    index,
+                    mapping.describe(),
+                    mapping.mode,
+                    mapping.takeover,
+                    param,
+                )
+            })
+            .collect();
         let global_rows: Vec<(usize, String)> = self
             .midi_global_mappings
             .iter()
@@ -1333,7 +1507,8 @@ impl Studio {
                 edit: None,
                 global: false,
             });
-            self.status = "move a control on a remote port to map the selected track's volume".into();
+            self.status =
+                "move a control on a remote port to map the selected track's volume".into();
         }
         if arm_device {
             if let Some(target) = selected.and_then(|id| self.midi_first_device_target(id)) {
@@ -1409,7 +1584,11 @@ impl Studio {
 
     /// First exposed parameter of the selected track's first device.
     fn midi_first_device_target(&self, track_id: u64) -> Option<AutomationTarget> {
-        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)?;
         if let Some(effect) = track.effects.iter().find(|effect| effect.enabled)
             && let Some(info) = daw_core::params::effect_param_infos(effect.kind).next()
         {
@@ -1440,7 +1619,11 @@ impl Studio {
             .find(|(_, setting)| setting.remote)
             .map(|(port, _)| port.clone())
             .unwrap_or_default();
-        let track = self.project.tracks.iter().find(|track| track.id == track_id);
+        let track = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id);
         let mut device_params = Vec::new();
         if let Some(track) = track {
             if let Some(effect) = track.effects.iter().find(|effect| effect.enabled) {
@@ -1476,9 +1659,8 @@ impl Studio {
     }
 
     fn midi_learn_shortcut(&mut self, ctx: &egui::Context) {
-        let toggle = ctx.input_mut(|input| {
-            input.consume_key(egui::Modifiers::COMMAND, egui::Key::M)
-        });
+        let toggle =
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::M));
         if toggle {
             self.midi_mappings_panel = !self.midi_mappings_panel;
         }
@@ -1494,7 +1676,10 @@ mod midi_map_ui_tests {
     }
 
     fn selected_midi_track(studio: &Studio) -> u64 {
-        studio.project.tracks.iter()
+        studio
+            .project
+            .tracks
+            .iter()
             .find(|track| track.kind == TrackKind::Midi)
             .expect("demo has a MIDI track")
             .id
@@ -1514,7 +1699,11 @@ mod midi_map_ui_tests {
     }
 
     fn cc(channel: u8, value: u8) -> MidiInputEvent {
-        MidiInputEvent::ControlChange { channel, controller: 7, value }
+        MidiInputEvent::ControlChange {
+            channel,
+            controller: 7,
+            value,
+        }
     }
 
     #[test]
@@ -1522,13 +1711,32 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
-        studio.project.midi_mappings.push(volume_mapping("Keys", None));
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
+        studio
+            .project
+            .midi_mappings
+            .push(volume_mapping("Keys", None));
         studio.midi_remote_event("Keys", cc(3, 127));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.volume, 2.0);
         studio.midi_remote_event("Keys", cc(3, 0));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.volume, 0.0);
     }
 
@@ -1537,24 +1745,81 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
-        studio.project.midi_mappings.push(volume_mapping("Keys", Some(2)));
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
+        studio
+            .project
+            .midi_mappings
+            .push(volume_mapping("Keys", Some(2)));
         studio.midi_remote_event("Keys", cc(3, 127));
-        assert_eq!(studio.project.tracks.iter().find(|track| track.id == id).unwrap().volume, 1.0);
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .unwrap()
+                .volume,
+            1.0
+        );
         studio.midi_remote_event("Other", cc(2, 127));
-        assert_eq!(studio.project.tracks.iter().find(|track| track.id == id).unwrap().volume, 1.0);
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .unwrap()
+                .volume,
+            1.0
+        );
         studio.midi_remote_event("Keys", cc(2, 127));
-        assert_eq!(studio.project.tracks.iter().find(|track| track.id == id).unwrap().volume, 2.0);
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .unwrap()
+                .volume,
+            2.0
+        );
         // A port without REMOTE is ignored even with a matching mapping.
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { track: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                track: true,
+                ..Default::default()
+            },
+        );
         studio.midi_remote_event("Keys", cc(2, 0));
-        assert_eq!(studio.project.tracks.iter().find(|track| track.id == id).unwrap().volume, 2.0);
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .unwrap()
+                .volume,
+            2.0
+        );
     }
 
     #[test]
     fn learning_captures_the_next_remote_control_on_its_port_and_channel() {
         let mut studio = studio();
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         studio.midi_learn = Some(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Pan),
             edit: None,
@@ -1569,14 +1834,28 @@ mod midi_map_ui_tests {
         assert_eq!(mapping.target, MidiTarget::Param(AutomationTarget::Pan));
         assert!(studio.midi_learn.is_none());
         // The learned control does not also write its target on the same message.
-        assert_eq!(studio.project.tracks.iter()
-            .find(|track| track.kind == TrackKind::Midi).unwrap().pan, 0.0);
+        assert_eq!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.kind == TrackKind::Midi)
+                .unwrap()
+                .pan,
+            0.0
+        );
     }
 
     #[test]
     fn a_transport_mapping_presses_once_per_button_edge() {
         let mut studio = studio();
-        studio.midi_ports.insert("Pads".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Pads".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         studio.midi_global_mappings.push(MidiMapping {
             port: "Pads".into(),
             channel: None,
@@ -1588,12 +1867,22 @@ mod midi_map_ui_tests {
             target: MidiTarget::Transport(TransportAction::Metronome),
         });
         let enabled = studio.project.metronome_enabled;
-        let on = MidiInputEvent::NoteOn { channel: 0, note: 36, velocity: 100 };
-        let off = MidiInputEvent::NoteOff { channel: 0, note: 36 };
+        let on = MidiInputEvent::NoteOn {
+            channel: 0,
+            note: 36,
+            velocity: 100,
+        };
+        let off = MidiInputEvent::NoteOff {
+            channel: 0,
+            note: 36,
+        };
         studio.midi_remote_event("Pads", on);
         assert_ne!(studio.project.metronome_enabled, enabled);
         studio.midi_remote_event("Pads", on);
-        assert_ne!(studio.project.metronome_enabled, enabled, "held pad does not repeat");
+        assert_ne!(
+            studio.project.metronome_enabled, enabled,
+            "held pad does not repeat"
+        );
         studio.midi_remote_event("Pads", off);
         studio.midi_remote_event("Pads", on);
         assert_eq!(studio.project.metronome_enabled, enabled);
@@ -1601,8 +1890,14 @@ mod midi_map_ui_tests {
 
     /// Latency of the graph a rebuild would publish and of the export graph.
     fn compiled_latency(studio: &mut Studio) -> (Option<u64>, u64) {
-        let live = studio.compiled_graph_with_live(true).unwrap().node_output_latency(MASTER_ID);
-        let export = studio.compiled_plugin_export_graph().unwrap().latency_frames;
+        let live = studio
+            .compiled_graph_with_live(true)
+            .unwrap()
+            .node_output_latency(MASTER_ID);
+        let export = studio
+            .compiled_plugin_export_graph()
+            .unwrap()
+            .latency_frames;
         (live, export)
     }
 
@@ -1625,7 +1920,11 @@ mod midi_map_ui_tests {
     }
 
     fn mapped(cc: u8, value: u8) -> MidiInputEvent {
-        MidiInputEvent::ControlChange { channel: 0, controller: cc, value }
+        MidiInputEvent::ControlChange {
+            channel: 0,
+            controller: cc,
+            value,
+        }
     }
 
     #[test]
@@ -1634,18 +1933,34 @@ mod midi_map_ui_tests {
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
         studio.midi_global_mappings.clear();
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         let return_id = 90_000;
-        studio.project.tracks.push(Track::new(return_id, "A Return", TrackKind::Return));
+        studio
+            .project
+            .tracks
+            .push(Track::new(return_id, "A Return", TrackKind::Return));
         let threshold = daw_core::EffectParam::Threshold as u16;
         let gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
         let master_gate = BuiltinEffect::new(BuiltinEffectKind::Gate);
         let preset = &BuiltinKind::Fm.presets()[0];
-        let instrument = BuiltinInstrument::native(BuiltinKind::Fm.bank(), preset.name, preset.values.to_vec());
+        let instrument =
+            BuiltinInstrument::native(BuiltinKind::Fm.bank(), preset.name, preset.values.to_vec());
         studio.project.midi_mappings.extend([
-            MidiMapping { target: MidiTarget::Param(AutomationTarget::Pan), ..volume_mapping("Keys", None) },
-            MidiMapping { target: MidiTarget::Param(AutomationTarget::Send { return_id }),
-                control: MidiControl::Cc(8), ..volume_mapping("Keys", None) },
+            MidiMapping {
+                target: MidiTarget::Param(AutomationTarget::Pan),
+                ..volume_mapping("Keys", None)
+            },
+            MidiMapping {
+                target: MidiTarget::Param(AutomationTarget::Send { return_id }),
+                control: MidiControl::Cc(8),
+                ..volume_mapping("Keys", None)
+            },
             gate_mapping(gate.uid, false, threshold, 9),
             gate_mapping(master_gate.uid, true, threshold, 10),
             gate_mapping(instrument.uid, false, 0, 11),
@@ -1660,7 +1975,9 @@ mod midi_map_ui_tests {
         let selection = studio.editor_selection();
         studio.project.master.volume = 1.53;
         studio.project.track_mut(id).unwrap().volume = 0.39;
-        studio.history.observe(&mut studio.project, selection.clone(), true);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
         let in_flight = studio.history.snapshot(&mut studio.project);
         let saved = studio.project.clone();
         for raw in [17, 91] {
@@ -1673,21 +1990,46 @@ mod midi_map_ui_tests {
             midi_only.master.volume = initial.master.volume;
             let track = midi_only.track_mut(id).unwrap();
             track.volume = initial.tracks.iter().find(|t| t.id == id).unwrap().volume;
-            assert_eq!(track.sends.iter().find(|s| s.return_id == return_id).unwrap().level, f32::from(raw) / 127.0);
-            let native = track.instrument.as_ref().unwrap().native_params.as_ref().unwrap();
+            assert_eq!(
+                track
+                    .sends
+                    .iter()
+                    .find(|s| s.return_id == return_id)
+                    .unwrap()
+                    .level,
+                f32::from(raw) / 127.0
+            );
+            let native = track
+                .instrument
+                .as_ref()
+                .unwrap()
+                .native_params
+                .as_ref()
+                .unwrap();
             assert_eq!(&native[1..], &preset.values[1..]);
-            assert_ne!(midi_only.master.effects, expected.last().unwrap().master.effects);
+            assert_ne!(
+                midi_only.master.effects,
+                expected.last().unwrap().master.effects
+            );
             expected.push(midi_only);
         }
-        studio.history.observe(&mut studio.project, selection.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
         assert_eq!(studio.history.position(), 3);
         expected.push(studio.project.clone());
         for project in expected[..3].iter().rev() {
-            studio.history.undo(&mut studio.project, selection.clone()).unwrap();
+            studio
+                .history
+                .undo(&mut studio.project, selection.clone())
+                .unwrap();
             assert_eq!(&studio.project, project);
         }
         for project in &expected[1..] {
-            studio.history.redo(&mut studio.project, selection.clone()).unwrap();
+            studio
+                .history
+                .redo(&mut studio.project, selection.clone())
+                .unwrap();
             assert_eq!(&studio.project, project);
         }
         assert_eq!(in_flight.to_project(), saved);
@@ -1697,21 +2039,32 @@ mod midi_map_ui_tests {
     fn held_fader_still_owns_its_midi_mapping_after_crossing_the_start() {
         let mut studio = studio();
         studio.midi_global_mappings.clear();
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         studio.project.midi_mappings.push(MidiMapping {
-            target: MidiTarget::Param(AutomationTarget::MasterVolume), ..volume_mapping("Keys", None)
+            target: MidiTarget::Param(AutomationTarget::MasterVolume),
+            ..volume_mapping("Keys", None)
         });
         let initial = studio.project.clone();
         studio.history = ProjectHistory::new(&initial);
         let selection = studio.editor_selection();
         for value in [1.73, initial.master.volume] {
             studio.project.master.volume = value;
-            studio.history.observe(&mut studio.project, selection.clone(), true);
+            studio
+                .history
+                .observe(&mut studio.project, selection.clone(), true);
         }
         studio.midi_remote_event("Keys", mapped(7, 127));
         studio.finish_mapped_controls();
         assert_eq!(studio.history.position(), 0);
-        studio.history.observe(&mut studio.project, selection.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
         assert_eq!(studio.project.master.volume, 4.0);
         assert_eq!(studio.history.position(), 1);
         studio.history.undo(&mut studio.project, selection).unwrap();
@@ -1743,34 +2096,64 @@ mod midi_map_ui_tests {
                 }
                 studio.midi_ports.insert(
                     "Keys".into(),
-                    MidiPortSetting { remote: true, ..Default::default() },
+                    MidiPortSetting {
+                        remote: true,
+                        ..Default::default()
+                    },
                 );
-                studio.project.midi_mappings.push(gate_mapping(uid, master, lookahead, 20));
-                studio.project.midi_mappings.push(gate_mapping(uid, master, threshold, 21));
+                studio
+                    .project
+                    .midi_mappings
+                    .push(gate_mapping(uid, master, lookahead, 20));
+                studio
+                    .project
+                    .midi_mappings
+                    .push(gate_mapping(uid, master, threshold, 21));
                 studio.compiled_graph().unwrap();
                 studio.fx_rebuild_pending = false;
                 let gate = |studio: &Studio| {
                     let effects = if master {
                         &studio.project.master.effects
                     } else {
-                        &studio.project.tracks.iter().find(|t| t.id == id).unwrap().effects
+                        &studio
+                            .project
+                            .tracks
+                            .iter()
+                            .find(|t| t.id == id)
+                            .unwrap()
+                            .effects
                     };
-                    effects.iter().find(|effect| effect.uid == uid).unwrap().clone()
+                    effects
+                        .iter()
+                        .find(|effect| effect.uid == uid)
+                        .unwrap()
+                        .clone()
                 };
-                let expected = |ms: f32| if enabled { (48_000.0 * ms / 1000.0) as u64 } else { 0 };
+                let expected = |ms: f32| {
+                    if enabled {
+                        (48_000.0 * ms / 1000.0) as u64
+                    } else {
+                        0
+                    }
+                };
                 assert_eq!(compiled_latency(&mut studio), (Some(0), 0), "{case}");
                 // 0 -> 5 -> 5 (repeated) -> 0 ms; 5 ms is 240 frames at 48 kHz.
                 for (value, ms, rebuild) in [(127, 5.0, true), (127, 5.0, false), (0, 0.0, true)] {
                     studio.midi_remote_event("Keys", mapped(20, value));
                     assert_eq!(gate(&studio).dynamics.gate_lookahead, ms, "{case}: stored");
                     assert_eq!(
-                        studio.fx_rebuild_pending, rebuild,
+                        studio.fx_rebuild_pending,
+                        rebuild,
                         "{case}: {ms} ms must {}request the rebuild",
                         if rebuild { "" } else { "not " }
                     );
                     studio.fx_rebuild_pending = false;
                     let latency = expected(ms);
-                    assert_eq!(compiled_latency(&mut studio), (Some(latency), latency), "{case}");
+                    assert_eq!(
+                        compiled_latency(&mut studio),
+                        (Some(latency), latency),
+                        "{case}"
+                    );
                 }
                 // An ordinary mapped knob stays live: bank updated, no rebuild.
                 studio.midi_remote_event("Keys", mapped(21, 64));
@@ -1783,14 +2166,19 @@ mod midi_map_ui_tests {
                         "{case}: threshold reached the live bank"
                     );
                 }
-                assert_eq!(studio.project.midi_mappings.len(), 2, "{case}: mappings kept");
+                assert_eq!(
+                    studio.project.midi_mappings.len(),
+                    2,
+                    "{case}: mappings kept"
+                );
             }
         }
     }
 
     #[test]
     fn legacy_port_file_loads_by_stable_identity_and_preserves_opt_outs() {
-        let dir = std::env::temp_dir().join(format!("rusty-midi-ports-legacy-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rusty-midi-ports-legacy-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -1799,11 +2187,16 @@ mod midi_map_ui_tests {
              UX18 virtual A:Keys 129:0\t1\t0\t0\n\
              UX18 virtual B:Keys 128:0\t1\t1\t1\n\
              UX18 virtual B:Keys 130:0\t0\t0\t0\n",
-        ).unwrap();
+        )
+        .unwrap();
         let loaded = load_midi_ports(Some(&dir));
         assert_eq!(
             loaded.get("UX18 virtual A:Keys"),
-            Some(&MidiPortSetting { track: true, remote: false, sync: false }),
+            Some(&MidiPortSetting {
+                track: true,
+                remote: false,
+                sync: false
+            }),
             "both lines enabled track: the user policy follows the renumbered device"
         );
         assert_eq!(
@@ -1817,7 +2210,8 @@ mod midi_map_ui_tests {
 
     #[test]
     fn toggling_writes_the_stable_port_and_applies_after_renumbering() {
-        let dir = std::env::temp_dir().join(format!("rusty-midi-ports-toggle-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("rusty-midi-ports-toggle-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
@@ -1842,7 +2236,10 @@ mod midi_map_ui_tests {
         studio.selected_track = Some(id);
         studio.midi_ports.insert(
             "UX18 virtual A:Keys".into(),
-            MidiPortSetting { remote: true, ..Default::default() },
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
         );
         studio.midi_learn = Some(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Pan),
@@ -1856,20 +2253,44 @@ mod midi_map_ui_tests {
         // The newly learned mapping takes over by pickup: a move away from the
         // current pan is ignored until the control crosses it.
         studio.midi_remote_event("UX18 virtual A:Keys 133:1", cc(3, 127));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.pan, 0.0, "pickup does not jump");
         studio.midi_remote_event("UX18 virtual A:Keys 133:1", cc(3, 0));
         studio.midi_remote_event("UX18 virtual A:Keys 133:1", cc(3, 64));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
-        assert!(track.pan > 0.0, "crossing the current value tracks, pan={}", track.pan);
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
+        assert!(
+            track.pan > 0.0,
+            "crossing the current value tracks, pan={}",
+            track.pan
+        );
         // A project saved by older code carried the live address; it still matches.
         studio.project.midi_mappings[0].port = "UX18 virtual A:Keys 127:0".into();
         studio.midi_remote_event("UX18 virtual A:Keys 133:1", cc(3, 0));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.pan, -1.0);
         // A different controller with a similar name does not reach the mapping.
         studio.midi_remote_event("UX18 virtual B:Keys 133:1", cc(3, 127));
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.pan, -1.0);
     }
 
@@ -1878,31 +2299,93 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Pedals".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Pedals".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Volume),
             edit: None,
             global: false,
         });
-        studio.midi_remote_event("Pedals 12:0", MidiInputEvent::Sustain { channel: 4, value: 127 });
+        studio.midi_remote_event(
+            "Pedals 12:0",
+            MidiInputEvent::Sustain {
+                channel: 4,
+                value: 127,
+            },
+        );
         assert_eq!(studio.project.midi_mappings.len(), 1);
         let mapping = &studio.project.midi_mappings[0];
         assert_eq!(mapping.control, MidiControl::Cc(64));
         assert_eq!(mapping.port, "Pedals");
         assert_eq!(mapping.channel, Some(4));
-        assert!(studio.midi_learn_confirmed.as_ref().unwrap().contains("CC64"));
+        assert!(
+            studio
+                .midi_learn_confirmed
+                .as_ref()
+                .unwrap()
+                .contains("CC64")
+        );
         // Newly learned project mappings take over by pickup.
-        studio.midi_remote_event("Pedals 12:0", MidiInputEvent::Sustain { channel: 4, value: 0 });
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        studio.midi_remote_event(
+            "Pedals 12:0",
+            MidiInputEvent::Sustain {
+                channel: 4,
+                value: 0,
+            },
+        );
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.volume, 1.0, "pickup waits for a crossing");
-        studio.midi_remote_event("Pedals 12:0", MidiInputEvent::Sustain { channel: 4, value: 64 });
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        studio.midi_remote_event(
+            "Pedals 12:0",
+            MidiInputEvent::Sustain {
+                channel: 4,
+                value: 64,
+            },
+        );
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert!(track.volume > 1.0, "crossing starts tracking the pedal");
-        studio.midi_remote_event("Pedals 12:0", MidiInputEvent::Sustain { channel: 4, value: 127 });
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        studio.midi_remote_event(
+            "Pedals 12:0",
+            MidiInputEvent::Sustain {
+                channel: 4,
+                value: 127,
+            },
+        );
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.volume, 2.0);
-        studio.midi_remote_event("Pedals 12:0", MidiInputEvent::Sustain { channel: 4, value: 0 });
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
+        studio.midi_remote_event(
+            "Pedals 12:0",
+            MidiInputEvent::Sustain {
+                channel: 4,
+                value: 0,
+            },
+        );
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == id)
+            .unwrap();
         assert_eq!(track.volume, 0.0);
     }
 
@@ -1911,20 +2394,42 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
-        studio.project.midi_mappings.push(volume_mapping("Keys", None));
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
+        studio
+            .project
+            .midi_mappings
+            .push(volume_mapping("Keys", None));
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Pan),
             edit: None,
             global: false,
         });
         studio.midi_remote_event("Keys", cc(3, 64));
-        assert_eq!(studio.project.midi_mappings.len(), 1, "existing mapping is untouched");
-        assert_eq!(studio.project.midi_mappings[0].target, MidiTarget::Param(AutomationTarget::Volume));
-        let conflict = studio.midi_learn_conflict.clone().expect("conflict surfaced");
+        assert_eq!(
+            studio.project.midi_mappings.len(),
+            1,
+            "existing mapping is untouched"
+        );
+        assert_eq!(
+            studio.project.midi_mappings[0].target,
+            MidiTarget::Param(AutomationTarget::Volume)
+        );
+        let conflict = studio
+            .midi_learn_conflict
+            .clone()
+            .expect("conflict surfaced");
         assert_eq!(conflict.existing.len(), 1);
         assert!(!conflict.existing[0].0, "project mapping");
-        assert_eq!(conflict.existing[0].1.target, MidiTarget::Param(AutomationTarget::Volume));
+        assert_eq!(
+            conflict.existing[0].1.target,
+            MidiTarget::Param(AutomationTarget::Volume)
+        );
         studio.midi_resolve_conflict(MidiConflictChoice::Cancel);
         assert!(studio.midi_learn_conflict.is_none());
         assert_eq!(studio.project.midi_mappings.len(), 1);
@@ -1937,8 +2442,20 @@ mod midi_map_ui_tests {
         studio.midi_remote_event("Keys", cc(3, 64));
         studio.midi_resolve_conflict(MidiConflictChoice::AddAlongside);
         assert_eq!(studio.project.midi_mappings.len(), 2);
-        assert!(studio.project.midi_mappings.iter().any(|m| m.target == MidiTarget::Param(AutomationTarget::Volume)));
-        assert!(studio.project.midi_mappings.iter().any(|m| m.target == MidiTarget::Param(AutomationTarget::Pan)));
+        assert!(
+            studio
+                .project
+                .midi_mappings
+                .iter()
+                .any(|m| m.target == MidiTarget::Param(AutomationTarget::Volume))
+        );
+        assert!(
+            studio
+                .project
+                .midi_mappings
+                .iter()
+                .any(|m| m.target == MidiTarget::Param(AutomationTarget::Pan))
+        );
 
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::MasterVolume),
@@ -1946,10 +2463,16 @@ mod midi_map_ui_tests {
             global: false,
         });
         studio.midi_remote_event("Keys", cc(3, 64));
-        assert_eq!(studio.midi_learn_conflict.as_ref().unwrap().existing.len(), 2);
+        assert_eq!(
+            studio.midi_learn_conflict.as_ref().unwrap().existing.len(),
+            2
+        );
         studio.midi_resolve_conflict(MidiConflictChoice::Replace);
         assert_eq!(studio.project.midi_mappings.len(), 1);
-        assert_eq!(studio.project.midi_mappings[0].target, MidiTarget::Param(AutomationTarget::MasterVolume));
+        assert_eq!(
+            studio.project.midi_mappings[0].target,
+            MidiTarget::Param(AutomationTarget::MasterVolume)
+        );
     }
 
     #[test]
@@ -1957,7 +2480,13 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         let make = |controller: u8, target: AutomationTarget| MidiMapping {
             port: "Keys".into(),
             channel: None,
@@ -1968,9 +2497,18 @@ mod midi_map_ui_tests {
             takeover: MidiTakeover::Jump,
             target: MidiTarget::Param(target),
         };
-        studio.project.midi_mappings.push(make(1, AutomationTarget::Volume));
-        studio.project.midi_mappings.push(make(7, AutomationTarget::Pan));
-        studio.project.midi_mappings.push(make(8, AutomationTarget::MasterVolume));
+        studio
+            .project
+            .midi_mappings
+            .push(make(1, AutomationTarget::Volume));
+        studio
+            .project
+            .midi_mappings
+            .push(make(7, AutomationTarget::Pan));
+        studio
+            .project
+            .midi_mappings
+            .push(make(8, AutomationTarget::MasterVolume));
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Volume),
             edit: None,
@@ -1984,15 +2522,30 @@ mod midi_map_ui_tests {
         assert_eq!(studio.project.midi_mappings.len(), 2);
         studio.midi_resolve_conflict(MidiConflictChoice::Replace);
         assert_eq!(studio.project.midi_mappings.len(), 2);
-        let controls: Vec<(u8, MidiTarget)> = studio.project.midi_mappings.iter()
-            .map(|m| (match m.control { MidiControl::Cc(n) => n, _ => 99 }, m.target))
+        let controls: Vec<(u8, MidiTarget)> = studio
+            .project
+            .midi_mappings
+            .iter()
+            .map(|m| {
+                (
+                    match m.control {
+                        MidiControl::Cc(n) => n,
+                        _ => 99,
+                    },
+                    m.target,
+                )
+            })
             .collect();
         assert!(
             controls.contains(&(8, MidiTarget::Param(AutomationTarget::MasterVolume))),
             "the unrelated mapping survives: {controls:?}"
         );
         assert_eq!(
-            controls.iter().filter(|(cc, target)| *cc == 7 && *target == MidiTarget::Param(AutomationTarget::Volume)).count(),
+            controls
+                .iter()
+                .filter(|(cc, target)| *cc == 7
+                    && *target == MidiTarget::Param(AutomationTarget::Volume))
+                .count(),
             1,
             "the new mapping is added: {controls:?}"
         );
@@ -2019,13 +2572,17 @@ mod midi_map_ui_tests {
 
     #[test]
     fn duplicate_relearn_resolves_before_removing_conflicts_or_cancels_on_list_changes() {
-        for choice in [MidiConflictChoice::Replace, MidiConflictChoice::AddAlongside] {
+        for choice in [
+            MidiConflictChoice::Replace,
+            MidiConflictChoice::AddAlongside,
+        ] {
             for changed in [false, true] {
                 let mut studio = studio();
                 let original = volume_mapping("Keys", None);
                 let mut other = original.clone();
                 other.control = MidiControl::Cc(9);
-                studio.project.midi_mappings = vec![other.clone(), original.clone(), original.clone()];
+                studio.project.midi_mappings =
+                    vec![other.clone(), original.clone(), original.clone()];
                 let arm = MidiLearnArm {
                     target: original.target,
                     edit: Some(MidiEditRow::capture(&studio.project.midi_mappings, 2)),
@@ -2057,7 +2614,13 @@ mod midi_map_ui_tests {
         let mut studio = studio();
         let id = selected_midi_track(&studio);
         studio.selected_track = Some(id);
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         let first = volume_mapping("Keys", None);
         let mut second = volume_mapping("Keys", None);
         second.control = MidiControl::Cc(9);
@@ -2088,44 +2651,93 @@ mod midi_map_ui_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut studio = studio();
         studio.settings.config_dir = Some(dir.clone());
-        studio.midi_ports.insert("Pads".into(), MidiPortSetting { remote: true, ..Default::default() });
+        studio.midi_ports.insert(
+            "Pads".into(),
+            MidiPortSetting {
+                remote: true,
+                ..Default::default()
+            },
+        );
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Transport(TransportAction::Play),
             edit: None,
             global: true,
         });
-        studio.midi_remote_event("Pads 12:0", MidiInputEvent::NoteOn { channel: 0, note: 36, velocity: 100 });
+        studio.midi_remote_event(
+            "Pads 12:0",
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 36,
+                velocity: 100,
+            },
+        );
         assert!(studio.project.midi_mappings.is_empty());
         assert_eq!(studio.midi_global_mappings.len(), 1);
         assert_eq!(studio.midi_global_mappings[0].port, "Pads");
-        assert_eq!(studio.midi_global_mappings[0].target, MidiTarget::Transport(TransportAction::Play));
-        assert_eq!(load_global_midi_mappings(Some(&dir)), studio.midi_global_mappings);
+        assert_eq!(
+            studio.midi_global_mappings[0].target,
+            MidiTarget::Transport(TransportAction::Play)
+        );
+        assert_eq!(
+            load_global_midi_mappings(Some(&dir)),
+            studio.midi_global_mappings
+        );
 
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Param(AutomationTarget::Volume),
             edit: None,
             global: false,
         });
-        studio.midi_remote_event("Pads 12:0", MidiInputEvent::NoteOn { channel: 0, note: 36, velocity: 100 });
-        assert_eq!(studio.midi_learn_conflict.as_ref().unwrap().existing.len(), 1);
-        assert!(studio.midi_learn_conflict.as_ref().unwrap().existing[0].0, "global mapping");
+        studio.midi_remote_event(
+            "Pads 12:0",
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 36,
+                velocity: 100,
+            },
+        );
+        assert_eq!(
+            studio.midi_learn_conflict.as_ref().unwrap().existing.len(),
+            1
+        );
+        assert!(
+            studio.midi_learn_conflict.as_ref().unwrap().existing[0].0,
+            "global mapping"
+        );
         studio.midi_resolve_conflict(MidiConflictChoice::Replace);
         assert!(studio.midi_global_mappings.is_empty());
         assert_eq!(load_global_midi_mappings(Some(&dir)), Vec::new());
         assert_eq!(studio.project.midi_mappings.len(), 1);
-        assert_eq!(studio.project.midi_mappings[0].target, MidiTarget::Param(AutomationTarget::Volume));
+        assert_eq!(
+            studio.project.midi_mappings[0].target,
+            MidiTarget::Param(AutomationTarget::Volume)
+        );
 
         studio.midi_arm_target(MidiLearnArm {
             target: MidiTarget::Transport(TransportAction::Stop),
             edit: None,
             global: true,
         });
-        studio.midi_remote_event("Pads 12:0", MidiInputEvent::NoteOn { channel: 0, note: 37, velocity: 100 });
+        studio.midi_remote_event(
+            "Pads 12:0",
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 37,
+                velocity: 100,
+            },
+        );
         assert_eq!(studio.midi_global_mappings.len(), 1);
-        assert_eq!(load_global_midi_mappings(Some(&dir)), studio.midi_global_mappings);
+        assert_eq!(
+            load_global_midi_mappings(Some(&dir)),
+            studio.midi_global_mappings
+        );
         studio.midi_unlearn_all(true);
         assert!(studio.midi_global_mappings.is_empty());
-        assert_eq!(studio.project.midi_mappings.len(), 1, "project scope untouched");
+        assert_eq!(
+            studio.project.midi_mappings.len(),
+            1,
+            "project scope untouched"
+        );
         studio.midi_unlearn_all(false);
         assert!(studio.project.midi_mappings.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
@@ -2136,8 +2748,22 @@ mod midi_map_ui_tests {
         let dir = std::env::temp_dir().join(format!("rusty-midi-ports-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let mut ports = BTreeMap::new();
-        ports.insert("Keys with spaces".to_owned(), MidiPortSetting { track: true, remote: true, sync: false });
-        ports.insert("Pads".to_owned(), MidiPortSetting { track: false, remote: true, sync: true });
+        ports.insert(
+            "Keys with spaces".to_owned(),
+            MidiPortSetting {
+                track: true,
+                remote: true,
+                sync: false,
+            },
+        );
+        ports.insert(
+            "Pads".to_owned(),
+            MidiPortSetting {
+                track: false,
+                remote: true,
+                sync: true,
+            },
+        );
         let mut text = String::new();
         for (port, setting) in &ports {
             text.push_str(&setting.line(port));
@@ -2150,8 +2776,16 @@ mod midi_map_ui_tests {
     #[test]
     fn disconnect_detaches_without_leaving_held_notes() {
         let mut studio = studio();
-        studio.midi_ports.insert("Keys".into(), MidiPortSetting { track: true, ..Default::default() });
-        studio.midi_port_targets.insert("Keys".into(), Arc::new(Mutex::new([(88, 8); 16])));
+        studio.midi_ports.insert(
+            "Keys".into(),
+            MidiPortSetting {
+                track: true,
+                ..Default::default()
+            },
+        );
+        studio
+            .midi_port_targets
+            .insert("Keys".into(), Arc::new(Mutex::new([(88, 8); 16])));
         studio.midi_held.insert((Arc::from("Keys"), 0, 60), 88);
         studio.midi_disconnect_port("Keys", true);
         assert!(studio.midi_held.is_empty());
@@ -2163,10 +2797,9 @@ mod midi_map_ui_tests {
     fn closing_outputs_clears_external_note_ownership() {
         let mut studio = studio();
         test_hardware_begin();
-        studio.midi_external_held.insert(
-            (Arc::from("Keys"), 0, 60),
-            ("Synth".into(), 2),
-        );
+        studio
+            .midi_external_held
+            .insert((Arc::from("Keys"), 0, 60), ("Synth".into(), 2));
         studio.midi_close_outputs();
         assert!(studio.midi_external_held.is_empty());
         assert!(studio.midi_pending_output_panics.is_empty());

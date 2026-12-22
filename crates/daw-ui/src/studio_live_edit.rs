@@ -331,6 +331,7 @@ impl Studio {
         self.arrangement_seek_revision = revision;
         self.pending_arrangement_seek = None;
         self.schedule = schedule;
+        self.rendered_tempo_map = Some(self.playback_tempo_map().clone());
         self.live_swap_pending = true;
         // The swap was accepted: its adoption promises are now verifiable.
         self.pending_live_adoptions = std::mem::take(&mut self.planned_live_adoptions);
@@ -580,6 +581,10 @@ impl Studio {
                     &self.project.tempo_map,
                 )
             });
+            // Retain the clock-bound origin until a worker owns it: a later
+            // Settings rate change must convert this coordinate, not the raw
+            // cursor.
+            self.pending_restart_origin = raw_restart_origin.clone();
         }
         // Driver-opening publication purposes must prepare at the effective
         // clock the driver will actually open. switch_sample_rate only
@@ -741,6 +746,7 @@ impl Studio {
             ownership,
         });
         self.publication_rebuild_needed = false;
+        self.pending_restart_origin = None;
         PublicationSpawnOutcome::Prepared
     }
 
@@ -752,9 +758,12 @@ impl Studio {
         preserve_status: Option<String>,
     ) -> bool {
         let ticket = self.handover_ticket.wrapping_add(1).max(1);
-        // The renderer's acknowledged frame belongs to this tempo map. A later
-        // map edit must convert from it, not reinterpret the frame.
-        let source_tempo_map = self.playback_tempo_map().clone();
+        // The renderer's acknowledged frame belongs to the tempo map the
+        // running graph was compiled with, not a later edited project map.
+        let source_tempo_map = self
+            .rendered_tempo_map
+            .clone()
+            .unwrap_or_else(|| self.playback_tempo_map().clone());
         let (sample_rate, telemetry, delivered) = {
             let Some(driver) = self.driver.as_mut() else {
                 return false;
@@ -834,7 +843,9 @@ impl Studio {
                 self.schedule_deferred_publication_refresh();
                 return true;
             }
-            if pending.started_at.elapsed() >= handover_ack_timeout() {
+            if pending.telemetry.stop_ack_rejected.load(Ordering::Acquire) == pending.ticket
+                || pending.started_at.elapsed() >= handover_ack_timeout()
+            {
                 let pending = self.pending_driver_handover.take().expect("handover exists");
                 self.drop_all_drivers();
                 self.note_publication_failure(
@@ -1342,15 +1353,22 @@ impl Studio {
         if let Some(aborted) = self.publication_opening_aborted.take() {
             self.publication_opening_rate = None;
             self.pre_resolved_restart_origin = None;
+            self.pending_restart_origin = None;
             if let Some(origin) = bound_origin {
                 // The resolved frame was in the expected rate's coordinates.
                 // Rebind it to the rate that actually opened before the
                 // deferred retry reads the raw playhead.
-                self.playhead_frame = origin.resolve(&self.project.tempo_map, aborted);
+                let map = origin.tempo_map.clone();
+                self.playhead_frame = origin.resolve(&map, aborted);
             }
             if aborted != self.sample_rate {
                 self.switch_sample_rate(aborted);
             }
+            self.pending_restart_origin = Some(RestartOrigin::new(
+                self.playhead_frame,
+                self.sample_rate,
+                &self.project.tempo_map,
+            ));
             self.playing = true;
             self.publication_rebuild_needed = true;
             self.deferred_publication_refresh = Some(DeferredPublicationRefresh::FullRestart);
@@ -1364,7 +1382,7 @@ impl Studio {
     fn apply_monitor_refresh_with_rate(&mut self, expected_rate: u32) -> bool {
         self.publication_opening_rate = Some(expected_rate);
         self.publication_opening_aborted = None;
-        self.park_driver();
+        let _ = self.park_driver();
         self.start_monitor_driver();
         if let Some(aborted) = self.publication_opening_aborted.take() {
             self.publication_opening_rate = None;
@@ -1669,31 +1687,45 @@ impl Studio {
         if !valid {
             let transport_replaced = !playback_instance_valid;
             let purpose = job.purpose;
-            // A replacement clock or saved tempo map changes the coordinate
-            // system of a bound restart origin. Convert it once from its own
-            // source clock/map before the deferred retry reads the raw playhead.
-            // Only a job that still owns the transport may move the cursor:
-            // a newer Stop, seek or destination supersedes it.
+            // The restart coordinate is the only trustworthy position across
+            // a rate or tempo-map change. Convert it once, and only while this
+            // job still owns the transport: a newer Stop or seek wins.
             let origin_owned = playback_instance_valid
                 && transport_valid
                 && destination_valid
                 && view_valid;
-            let coordinate_changed = self.sample_rate != job.expected_sample_rate
-                || effective_clock_changed
-                || (!tempo_valid && !job.tempo_map_is_playback);
-            let rebased_restart_origin = if matches!(purpose, PublicationRebuildPurpose::FullRestart)
-                && origin_owned
-                && coordinate_changed
-            {
-                job.expected_restart_origin.as_ref().map(|origin| {
-                    let frame = origin.resolve(&self.project.tempo_map, self.sample_rate);
-                    RestartOrigin::new(frame, self.sample_rate, &self.project.tempo_map)
-                })
-            } else {
-                None
-            };
-            if let Some(origin) = rebased_restart_origin {
-                self.playhead_frame = origin.frame;
+            if transport_replaced {
+                self.pending_restart_origin = None;
+            } else if origin_owned {
+                let source = job.expected_restart_origin.clone().unwrap_or_else(|| {
+                    RestartOrigin::new(
+                        job.expected_playhead,
+                        job.expected_sample_rate,
+                        &job.expected_tempo_map,
+                    )
+                });
+                let rebased = if self.sample_rate != job.expected_sample_rate {
+                    // Rate-only change: keep the coordinate system, scale time.
+                    let map = source.tempo_map.clone();
+                    Some(RestartOrigin::new(
+                        source.resolve(&map, self.sample_rate),
+                        self.sample_rate,
+                        &map,
+                    ))
+                } else if !tempo_valid && !job.tempo_map_is_playback {
+                    // The saved map changed: same musical position, new map.
+                    Some(RestartOrigin::new(
+                        source.resolve(&self.project.tempo_map, self.sample_rate),
+                        self.sample_rate,
+                        &self.project.tempo_map,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(rebased) = rebased {
+                    self.playhead_frame = rebased.frame;
+                    self.pending_restart_origin = Some(rebased);
+                }
             }
             self.restore_publication_presentation(
                 job.preserve_error.clone(),

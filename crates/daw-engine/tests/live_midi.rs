@@ -63,6 +63,7 @@ fn stamped_notes_play_one_buffer_after_their_time_on_the_exact_frame() {
                     channel: 0,
                     message,
                     generation: 0,
+                    delivery_id: 0,
                 }));
             }
         }
@@ -187,6 +188,7 @@ fn generation_barrier_drops_queued_stale_live_note_and_keeps_new_generation() {
         channel: 0,
         message: LiveMidiMessage::NoteOn(60, 100),
         generation: 0,
+        delivery_id: 0,
     }));
     controller
         .immediate(EngineCommand::LiveMidiBarrier { generation: 1 })
@@ -203,6 +205,7 @@ fn generation_barrier_drops_queued_stale_live_note_and_keeps_new_generation() {
         channel: 0,
         message: LiveMidiMessage::NoteOn(60, 100),
         generation: 1,
+        delivery_id: 0,
     }));
     process_callback(&mut engine, &mut block, BUFFER as f64);
     assert!(
@@ -229,6 +232,7 @@ fn generation_barrier_compacts_pending_future_live_note() {
         channel: 0,
         message: LiveMidiMessage::NoteOn(60, 100),
         generation: 0,
+        delivery_id: 0,
     }));
     process_callback(&mut engine, &mut block, BUFFER as f64);
     assert!(block.iter().all(|sample| *sample == 0.0));
@@ -260,6 +264,7 @@ fn generation_barrier_with_panic_silences_already_sounding_note() {
         channel: 0,
         message: LiveMidiMessage::NoteOn(60, 100),
         generation: 0,
+        delivery_id: 0,
     }));
     process_callback(&mut engine, &mut block, 0.0);
     assert!(

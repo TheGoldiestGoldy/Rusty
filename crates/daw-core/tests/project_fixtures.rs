@@ -156,6 +156,7 @@ fn full_project() -> Project {
         time: ticks(0),
         value: 0.5,
         step: true,
+        discontinuity: false,
     });
     notes.controllers.push(bend);
     let mut channel_lane = ControllerLane::new(ControllerTarget::Cc(1));

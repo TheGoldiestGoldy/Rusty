@@ -345,6 +345,12 @@ pub struct Studio {
     /// job, bound to its source clock/map. start_playback_inner resolves it
     /// once for the destination clock without re-translating a followed map.
     pre_resolved_restart_origin: Option<RestartOrigin>,
+    /// Clock-bound origin of a restart that has not been admitted yet. It
+    /// survives deferred admission and converts when the output rate changes.
+    pending_restart_origin: Option<RestartOrigin>,
+    /// Tempo map the running renderer actually plays. A project edit while a
+    /// replacement is deferred does not change what the stream is rendering.
+    rendered_tempo_map: Option<daw_core::TempoMap>,
     /// Renderer stop acknowledgement in flight for a FullRestart handover.
     pending_driver_handover: Option<PendingDriverHandover>,
     /// Monotonic ticket for checked renderer stop acknowledgements.
@@ -1416,6 +1422,8 @@ impl Studio {
             pending_queued_resume: None,
             explicit_restart_destination: None,
             pre_resolved_restart_origin: None,
+            pending_restart_origin: None,
+            rendered_tempo_map: None,
             pending_driver_handover: None,
             handover_ticket: 0,
             playback_instance: 0,
@@ -4189,10 +4197,11 @@ impl Studio {
         self.external_clock.pending = None;
         self.live_swap_pending = false;
         self.pending_driver_handover = None;
+        self.pending_restart_origin = None;
         self.playback_view = self.view;
         self.midi_reset_routing_preserving_expression();
         self.playback_instance = self.playback_instance.wrapping_add(1);
-        self.park_driver();
+        let _ = self.park_driver();
         // USB interfaces can share a hardware clock with an already-open
         // microphone. If the input was switched between 44.1/48 kHz while
         // Rusty was open, recompile and resample all cached media at the new
@@ -4271,6 +4280,7 @@ impl Studio {
         }
         self.rebase_display(self.playhead_frame);
         self.pending_arrangement_seek = None;
+        self.rendered_tempo_map = Some(self.playback_tempo_map().clone());
         let loop_pass = recording.as_ref().and_then(|(plan, _)| plan.loop_pass);
         let loop_command = if let Some((start, end)) = loop_pass {
             self.display_loop = Some((start, end));
@@ -4372,6 +4382,7 @@ impl Studio {
     fn pause_playback(&mut self) {
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
+        self.pending_restart_origin = None;
         self.cancel_pending_queued_recording(None);
         self.explicit_restart_destination = None;
         self.publication_refresh_pending = None;
@@ -4394,7 +4405,7 @@ impl Studio {
         if self.recorder.is_some() {
             self.finish_recording();
         }
-        self.park_driver();
+        let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
         self.schedule = ArrangementSchedule::default();
@@ -4409,8 +4420,16 @@ impl Studio {
     }
 
     fn stop_playback(&mut self) {
+        self.stop_playback_inner(true);
+    }
+
+    /// `restart_monitor` is false while a project is being replaced: rebuilding
+    /// the outgoing monitor graph could create a media transport that the
+    /// replacement then retires without ownership.
+    fn stop_playback_inner(&mut self, restart_monitor: bool) {
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
+        self.pending_restart_origin = None;
         self.cancel_pending_queued_recording(None);
         self.explicit_restart_destination = None;
         self.publication_refresh_pending = None;
@@ -4426,7 +4445,7 @@ impl Studio {
         let finishing_audio_take = self.recorder.is_some();
         self.finish_midi_take();
         self.finish_automation_writes();
-        self.park_driver();
+        let _ = self.park_driver();
         self.midi_reset_routing();
         self.playing = false;
         if self.recorder.is_some() {
@@ -4442,7 +4461,7 @@ impl Studio {
         } else {
             "stopped".into()
         };
-        if self.session_performance.is_none() {
+        if restart_monitor && self.session_performance.is_none() {
             self.start_midi_monitor();
         }
     }
@@ -4529,7 +4548,7 @@ impl Studio {
             }
             let visible = self.view;
             self.view = self.playback_view;
-            self.park_driver();
+            let _ = self.park_driver();
             self.playing = false;
             self.start_playback_with_sources(false);
             self.pre_resolved_restart_origin = None;
@@ -4543,7 +4562,7 @@ impl Studio {
         {
             // Stopped with an active monitor or editor: rebuild its graph so
             // insert changes cannot leave windows attached to stale workers.
-            self.park_driver();
+            let _ = self.park_driver();
             self.start_monitor_driver();
         }
     }
@@ -5168,7 +5187,7 @@ impl Studio {
         }
         self.plugin_editors.clear();
         self.last_plugin_touch.clear();
-        self.stop_playback();
+        self.stop_playback_inner(false);
         // Controller values belong to the replaced performance; the session
         // MPE opt-in itself remains as the Devices help text says.
         self.midi_mpe_pitch = [8192; 16];
@@ -5287,6 +5306,8 @@ impl Studio {
         self.pending_queued_resume = None;
         self.explicit_restart_destination = None;
         self.pre_resolved_restart_origin = None;
+        self.pending_restart_origin = None;
+        self.rendered_tempo_map = None;
         self.pending_driver_handover = None;
         self.playback_instance = self.playback_instance.wrapping_add(1);
         self.recording_plan_revision = self.recording_plan_revision.wrapping_add(1);
@@ -6037,7 +6058,7 @@ impl Studio {
         {
             self.soundfont_rebuild_pending = false;
             if !self.playing && self.driver.is_some() {
-                self.park_driver();
+                let _ = self.park_driver();
                 self.start_monitor_driver();
             } else {
                 self.restart_for_edit();

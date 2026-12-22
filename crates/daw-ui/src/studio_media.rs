@@ -548,8 +548,11 @@ impl Drop for Studio {
             for job in jobs {
                 if orphaned.len() >= MAX_RETIREMENT_JOBS {
                     // Last resort: never block the UI on a blocking owner and
-                    // never grow retention without bound. A later flush drains
-                    // the bounded orphan queue.
+                    // never grow retention without bound. Both bounded queues
+                    // and a detached cleanup thread are already unavailable
+                    // (extreme resource exhaustion); the owner is leaked by
+                    // design instead of blocking or growing unboundedly. A
+                    // later flush drains the bounded orphan queue.
                     std::mem::forget(job);
                 } else {
                     orphaned.push_back(job);

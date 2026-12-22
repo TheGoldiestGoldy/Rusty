@@ -62,14 +62,18 @@ impl Studio {
     fn poll_native_plugin_edits(&mut self) {
         let mut touches = Vec::new();
         for (&(track, index), key) in &self.live_clap_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
+                continue;
+            };
             self.dirty |= runtime.control.take_dirty_notice();
             if let Some((sequence, id)) = runtime.control.take_touched_notice() {
                 touches.push((sequence, track, index, id));
             }
         }
         for (&(track, uid), key) in &self.live_rack_plugin_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else { continue; };
+            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
+                continue;
+            };
             if !runtime.control.take_dirty_notice() {
                 continue;
             }
@@ -79,7 +83,13 @@ impl Studio {
                     let mut contains = false;
                     rack.visit_plugins(&mut |insert, _instrument| contains |= insert.uid == uid);
                     if contains {
-                        self.presets.current.remove(&PresetTarget::Rack { track, uid: rack.uid }.key());
+                        self.presets.current.remove(
+                            &PresetTarget::Rack {
+                                track,
+                                uid: rack.uid,
+                            }
+                            .key(),
+                        );
                     }
                 }
             }
@@ -91,11 +101,12 @@ impl Studio {
 
     fn record_plugin_touch(&mut self, track: u64, index: usize, sequence: u64, id: u32) {
         self.dirty |= self.project.ensure_insert_uids();
-        self.presets.current.remove(&(
-            track,
-            (1_u64 << 63) | index as u64,
-        ));
-        if let Some(insert) = self.project.track_mut(track)
+        self.presets
+            .current
+            .remove(&(track, (1_u64 << 63) | index as u64));
+        if let Some(insert) = self
+            .project
+            .track_mut(track)
             .and_then(|track| track.live_inserts.get_mut(index))
         {
             if let Some(&(previous, uid, _)) = self.last_plugin_touch.get(&track)
@@ -105,7 +116,8 @@ impl Studio {
                     return;
                 }
             } else {
-                self.last_plugin_touch.insert(track, (sequence, insert.uid, id));
+                self.last_plugin_touch
+                    .insert(track, (sequence, insert.uid, id));
             }
             if insert.last_touched != Some(id) {
                 insert.last_touched = Some(id);
@@ -141,7 +153,13 @@ impl Studio {
     }
 
     /// Parameter section of a plug-in card: search, list, knobs.
-    fn plugin_param_section(&mut self, ui: &mut egui::Ui, track_id: u64, index: usize, enabled: bool) {
+    fn plugin_param_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        index: usize,
+        enabled: bool,
+    ) {
         let ctx = ui.ctx().clone();
         self.flush_wheel_gesture(&ctx, false);
         let Some(control) = self.plugin_control(track_id, index) else {
@@ -162,7 +180,10 @@ impl Studio {
                 false,
                 EgKeyStyle::Toggle,
             )
-            .help("LOAD PARAMETERS", "start the plug-in so its parameters show here.")
+            .help(
+                "LOAD PARAMETERS",
+                "start the plug-in so its parameters show here.",
+            )
             .clicked()
             {
                 self.start_monitor_driver();
@@ -199,11 +220,15 @@ impl Studio {
         }
         ui.horizontal(|ui| {
             ui.add(
-                egui::TextEdit::singleline(&mut self.param_search).text_color(EG_BONE)
+                egui::TextEdit::singleline(&mut self.param_search)
+                    .text_color(EG_BONE)
                     .hint_text("search parameters")
                     .desired_width(170.0),
             )
-            .help("SEARCH", "show only parameters whose name contains this text.");
+            .help(
+                "SEARCH",
+                "show only parameters whose name contains this text.",
+            );
             if eg_key(
                 ui,
                 ("plugin-automated-only", track_id, index),
@@ -212,7 +237,10 @@ impl Studio {
                 self.param_automated_only,
                 EgKeyStyle::Toggle,
             )
-            .help("AUTOMATED ONLY", "list only parameters that have an automation lane on this track.")
+            .help(
+                "AUTOMATED ONLY",
+                "list only parameters that have an automation lane on this track.",
+            )
             .clicked()
             {
                 self.param_automated_only = !self.param_automated_only;
@@ -265,7 +293,10 @@ impl Studio {
             return;
         }
         ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
-        if self.plugin_control(pending.track_id, pending.index).is_none() {
+        if self
+            .plugin_control(pending.track_id, pending.index)
+            .is_none()
+        {
             return;
         }
         self.record_plugin_touch(
@@ -301,13 +332,13 @@ impl Studio {
         gesture: ParamGesture,
     ) {
         let same_wheel = matches!(gesture, ParamGesture::Wheel(param_id, _)
-            if ctx
-                .data(|data| data.get_temp::<WheelParamGesture>(wheel_param_gesture_id()))
-                .is_some_and(|pending| {
-                    pending.track_id == track_id
-                        && pending.index == index
-                        && pending.param_id == param_id
-                }));
+        if ctx
+            .data(|data| data.get_temp::<WheelParamGesture>(wheel_param_gesture_id()))
+            .is_some_and(|pending| {
+                pending.track_id == track_id
+                    && pending.index == index
+                    && pending.param_id == param_id
+            }));
         if !same_wheel {
             self.flush_wheel_gesture(ctx, true);
         }
@@ -331,7 +362,12 @@ impl Studio {
             self.arm_wheel_gesture(ctx, track_id, index, id);
             return;
         }
-        self.record_plugin_touch(track_id, index, LivePluginControl::next_touch_sequence(), id);
+        self.record_plugin_touch(
+            track_id,
+            index,
+            LivePluginControl::next_touch_sequence(),
+            id,
+        );
         // An explicit move in Rusty's own plug-in card is a confirmed user
         // gesture (worker feedback never is): record it for automation.
         self.automation_param_move(track_id, index, id, value);
@@ -450,7 +486,10 @@ impl Studio {
     /// The name an automation lane shows: VOLUME, PAN or the parameter.
     fn automation_lane_label(&self, track_id: u64, target: AutomationTarget) -> String {
         match target {
-            AutomationTarget::PluginParam { insert_uid, param_id } => self
+            AutomationTarget::PluginParam {
+                insert_uid,
+                param_id,
+            } => self
                 .plugin_param_now(track_id, insert_uid, param_id)
                 .map_or_else(
                     || format!("PARAM {param_id}"),
@@ -461,21 +500,35 @@ impl Studio {
                 let Some(info) = self.device_automation_info(track_id, target) else {
                     return "MISSING DEVICE PARAMETER".to_owned();
                 };
-                let name = self.effect_chain(track_id).and_then(|chain| {
-                    chain.iter().find(|effect| effect.uid == device_uid)
-                }).map_or_else(|| info.name.to_owned(), |effect| format!("{} {}", effect.kind.label(), info.name));
+                let name = self
+                    .effect_chain(track_id)
+                    .and_then(|chain| chain.iter().find(|effect| effect.uid == device_uid))
+                    .map_or_else(
+                        || info.name.to_owned(),
+                        |effect| format!("{} {}", effect.kind.label(), info.name),
+                    );
                 name.to_uppercase()
             }
-            AutomationTarget::Send { return_id } => self.project.returns()
+            AutomationTarget::Send { return_id } => self
+                .project
+                .returns()
                 .find(|track| track.id == return_id)
-                .map_or_else(|| "MISSING RETURN".to_owned(), |track| format!("SEND {}", track.name.to_uppercase())),
+                .map_or_else(
+                    || "MISSING RETURN".to_owned(),
+                    |track| format!("SEND {}", track.name.to_uppercase()),
+                ),
             other => other.label().to_owned(),
         }
     }
 
     /// Parameter ids of insert `index` that have a lane on the track.
     fn automated_params(&self, track_id: u64, index: usize) -> Vec<u32> {
-        let Some(track) = self.project.tracks.iter().find(|track| track.id == track_id) else {
+        let Some(track) = self
+            .project
+            .tracks
+            .iter()
+            .find(|track| track.id == track_id)
+        else {
             return Vec::new();
         };
         let Some(uid) = track.live_inserts.get(index).map(|insert| insert.uid) else {
@@ -485,9 +538,10 @@ impl Studio {
             .automation
             .iter()
             .filter_map(|lane| match lane.target {
-                AutomationTarget::PluginParam { insert_uid, param_id } if insert_uid == uid => {
-                    Some(param_id)
-                }
+                AutomationTarget::PluginParam {
+                    insert_uid,
+                    param_id,
+                } if insert_uid == uid => Some(param_id),
                 _ => None,
             })
             .collect()
@@ -522,11 +576,17 @@ impl Studio {
             .find(|track| track.id == track_id)
             .and_then(|track| {
                 if let Some(&(_, uid, id)) = self.last_plugin_touch.get(&track_id)
-                    && let Some(index) = track.live_inserts.iter().position(|insert| insert.uid == uid)
+                    && let Some(index) = track
+                        .live_inserts
+                        .iter()
+                        .position(|insert| insert.uid == uid)
                 {
                     return Some((index, id));
                 }
-                let mut saved = track.live_inserts.iter().enumerate()
+                let mut saved = track
+                    .live_inserts
+                    .iter()
+                    .enumerate()
                     .filter_map(|(index, insert)| insert.last_touched.map(|id| (index, id)));
                 let first = saved.next()?;
                 saved.next().is_none().then_some(first)
@@ -561,11 +621,19 @@ fn plugin_param_row(
             let steps = info.steps as f32;
             let old_step = (value * steps).round();
             let mut level = old_step;
-            let response = eg_fader(ui, &mut level, steps, old_step, Vec2::new(64.0, 18.0), false, EG_COBALT)
-                .help(
-                    "PLUG-IN PARAMETER",
-                    format!("{}: drag or wheel to pick a step.", info.name),
-                );
+            let response = eg_fader(
+                ui,
+                &mut level,
+                steps,
+                old_step,
+                Vec2::new(64.0, 18.0),
+                false,
+                EG_COBALT,
+            )
+            .help(
+                "PLUG-IN PARAMETER",
+                format!("{}: drag or wheel to pick a step.", info.name),
+            );
             let mut step = level.round();
             if response.changed() && step == old_step && level != old_step {
                 step = (old_step + (level - old_step).signum()).clamp(0.0, steps);
@@ -602,11 +670,15 @@ fn plugin_param_row(
             } else if response.drag_stopped() {
                 gesture = Some(ParamGesture::End(info.id));
             }
-            response.context_menu(|ui| { eg_menu_body(ui);
+            response.context_menu(|ui| {
+                eg_menu_body(ui);
                 if info.automatable()
                     && ui
                         .button("show automation")
-                        .help("SHOW AUTOMATION", "add a lane for this parameter under the track.")
+                        .help(
+                            "SHOW AUTOMATION",
+                            "add a lane for this parameter under the track.",
+                        )
                         .clicked()
                 {
                     gesture = Some(ParamGesture::ShowAutomation(info.id));
@@ -682,10 +754,22 @@ mod plugin_param_tests {
         Some((worker?, clap))
     }
 
-    pub(super) fn with_fixture(test: impl FnOnce(PathBuf)) {
-        let Some((worker, clap)) = fixture_paths() else {
-            eprintln!("skipped: run `cargo test --workspace` to build the test CLAP and worker");
-            return;
+    /// Returns true only when the real test CLAP and worker fixture were
+    /// discovered and the test body ran. Qualification tests assert this so
+    /// a missing fixture cannot pass as a successful measurement.
+    pub(super) fn with_fixture(test: impl FnOnce(PathBuf)) -> bool {
+        let Some(paths) = fixture_paths() else {
+            eprintln!(
+                "plugin fixture unavailable: run `cargo test --workspace` to build the test CLAP and worker"
+            );
+            return false;
+        };
+        with_fixture_paths(Some(paths), test)
+    }
+
+    fn with_fixture_paths(paths: Option<(PathBuf, PathBuf)>, test: impl FnOnce(PathBuf)) -> bool {
+        let Some((worker, clap)) = paths else {
+            return false;
         };
         // SAFETY: tests that set this variable all point it at the same file.
         unsafe { std::env::set_var("RUSTY_PLUGIN_WORKER", worker) };
@@ -700,6 +784,18 @@ mod plugin_param_tests {
         std::os::unix::fs::symlink(&clap, &bundle).unwrap();
         test(bundle.clone());
         let _ = fs::remove_file(&bundle);
+        true
+    }
+
+    #[test]
+    fn fixture_wrapper_reports_missing_dependencies_explicitly() {
+        let mut ran = false;
+        let executed = with_fixture_paths(None, |_| ran = true);
+        assert!(
+            !executed,
+            "missing fixture must report that the body did not execute"
+        );
+        assert!(!ran, "missing fixture must not run a qualification body");
     }
 
     pub(super) fn fixture_insert(clap: PathBuf) -> ClapLiveInsert {
@@ -712,10 +808,14 @@ mod plugin_param_tests {
             last_touched: None,
             sidechain: None,
         }
-}
+    }
 
     /// Run `frames` frames of a one-node graph around `effect`.
-    fn render(effect: LivePluginEffect, frames: usize, mut at: impl FnMut(usize, &mut daw_engine::AudioGraph)) -> Vec<f32> {
+    fn render(
+        effect: LivePluginEffect,
+        frames: usize,
+        mut at: impl FnMut(usize, &mut daw_engine::AudioGraph),
+    ) -> Vec<f32> {
         let mut builder = GraphBuilder::new(48_000);
         let mut spec = NodeSpec::audio(9, Source::Silence);
         spec.effects.add_live(effect);
@@ -734,22 +834,36 @@ mod plugin_param_tests {
 
     #[test]
     fn knob_values_round_trip_through_the_real_worker_and_plugin_changes_come_back() {
-        with_fixture(|clap| {
+        let executed = with_fixture(|clap| {
             let insert = fixture_insert(clap);
-            let (effect, control, runtime) = prepare_offline_plugin(&insert, 48_000, false).unwrap();
+            let (effect, control, runtime) =
+                prepare_offline_plugin(&insert, 48_000, false).unwrap();
             // The list arrived with readiness.
             let names = control
-                .with_params(|t| t.params.iter().map(|p| p.info.name.clone()).collect::<Vec<_>>())
+                .with_params(|t| {
+                    t.params
+                        .iter()
+                        .map(|p| p.info.name.clone())
+                        .collect::<Vec<_>>()
+                })
                 .unwrap();
             assert_eq!(names, ["Level", "Follower", "Hidden", "Mode"]);
             let set_at = 2_000;
             let mut echoed_at = None;
             let missed_counter = std::sync::Arc::clone(&runtime.missed_blocks);
+            let schedule_counter = effect.schedule_miss_counter();
+            let substituted_counter = effect.substituted_counter();
             let mut missed_before = 0u64;
             let mut missed_at_echo = 0u64;
+            let mut schedule_before = 0u64;
+            let mut schedule_at_echo = 0u64;
+            let mut substituted_before = 0u64;
+            let mut substituted_at_echo = 0u64;
             let out = render(effect, 6_000, |frame, _| {
                 if frame == set_at {
                     missed_before = missed_counter.load(Ordering::Relaxed);
+                    schedule_before = schedule_counter.load(Ordering::Relaxed);
+                    substituted_before = substituted_counter.load(Ordering::Relaxed);
                     assert!(control.set_param(7, 0.75));
                 }
                 if frame > set_at
@@ -759,11 +873,15 @@ mod plugin_param_tests {
                         .unwrap()
                 {
                     missed_at_echo = missed_counter.load(Ordering::Relaxed);
+                    schedule_at_echo = schedule_counter.load(Ordering::Relaxed);
+                    substituted_at_echo = substituted_counter.load(Ordering::Relaxed);
                     echoed_at = Some(frame);
                 }
             });
             let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
             let missed = runtime.missed_blocks.load(Ordering::Relaxed);
+            let schedule_misses = schedule_counter.load(Ordering::Relaxed);
+            let substituted = substituted_counter.load(Ordering::Relaxed);
             drop(runtime);
             // The UI value lands at a block start plus the selected bridge delay.
             let block_start = set_at.div_ceil(LIVE_BLOCK) * LIVE_BLOCK;
@@ -772,22 +890,28 @@ mod plugin_param_tests {
             assert!(out[heard..].iter().all(|s| (*s - 0.5).abs() < 1e-6));
             // The plug-in's own change (Follower) must return through the real
             // isolated worker within 1,600 frames over a 6,000-frame render
-            // horizon. If replica scheduling delays the reply past the bound,
-            // require an observed offline-wait fallback (missed blocks) so
-            // runner scheduling variability is not mistaken for application
-            // latency, and the 1,600-frame guard cannot be a tautology.
+            // horizon. If scheduling delays the reply past the bound, require
+            // an observed scheduling-deadline miss (distinct from an unrelated
+            // substituted worker block) so runner jitter is not mistaken for
+            // application latency and the 1,600-frame guard is not a tautology.
             let echoed_at = echoed_at.expect("plug-in change reached the table");
             let elapsed = echoed_at - set_at;
             if elapsed >= 1_600 {
                 let round_trip_misses = missed_at_echo.saturating_sub(missed_before);
+                let round_trip_schedule = schedule_at_echo.saturating_sub(schedule_before);
+                let round_trip_substituted = substituted_at_echo.saturating_sub(substituted_before);
                 assert!(
-                    round_trip_misses > 0,
-                    "plug-in change took {elapsed} frames without a worker-scheduling fallback during the round trip (total misses {missed}, interval misses {round_trip_misses})"
+                    round_trip_schedule > 0,
+                    "plug-in change took {elapsed} frames without a sequencing deadline miss during the round trip (total misses {missed}, total schedule {schedule_misses}, total substituted {substituted}, interval misses {round_trip_misses}, interval schedule {round_trip_schedule}, interval substituted {round_trip_substituted})"
                 );
             }
             let level = control.with_params(|t| t.get(7).cloned()).unwrap().unwrap();
             assert_eq!((level.value, level.text.as_str()), (0.75, "0.50 V"));
         });
+        assert!(
+            executed,
+            "real worker timing qualification did not execute: test CLAP/worker fixture unavailable"
+        );
     }
 
     #[test]
@@ -799,7 +923,10 @@ mod plugin_param_tests {
             // waiting during this synthetic render to remove scheduler jitter.
             effect.enable_offline_wait();
             let delay = runtime.bridge_delay_blocks * LIVE_BLOCK;
-            assert_eq!(delay, 256, "normal shared playback selects the measured padding");
+            assert_eq!(
+                delay, 256,
+                "normal shared playback selects the measured padding"
+            );
             let out = render(effect, delay + 4 * LIVE_BLOCK, |frame, _| {
                 if frame == 0 {
                     assert!(control.set_param(7, 0.75));
@@ -807,7 +934,11 @@ mod plugin_param_tests {
             });
             runtime.bridge.join().unwrap();
             assert!(out[..delay].iter().all(|sample| *sample == 0.0));
-            assert!(out[delay..].iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
+            assert!(
+                out[delay..]
+                    .iter()
+                    .all(|sample| (*sample - 0.5).abs() < 1e-6)
+            );
             assert_eq!(runtime.missed_blocks.load(Ordering::Relaxed), 0);
         });
     }
@@ -818,80 +949,83 @@ mod plugin_param_tests {
     /// the way playback does it. The child's process id is the proof — a
     /// respawn gets a new one.
     fn assert_twenty_edits_retain_worker(insert: ClapLiveInsert) {
-            let mut studio = Studio::with_sample_rate(48_000);
-            studio.view = View::Arrangement;
-            studio.project = Project::new("worker adoption", Tempo::default());
-            studio.project.tracks.clear();
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        studio.project = Project::new("worker adoption", Tempo::default());
+        studio.project.tracks.clear();
+        studio
+            .project
+            .tracks
+            .push(Track::new(1, "Limited", TrackKind::Audio));
+        studio.project.tracks[0].live_inserts = vec![insert];
+        let first = studio
+            .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
+            .unwrap();
+        let key = *studio
+            .live_clap_controls
+            .get(&(1, 0))
+            .expect("the insert registered a worker");
+        let pid = |studio: &Studio| {
             studio
-                .project
-                .tracks
-                .push(Track::new(1, "Limited", TrackKind::Audio));
-            studio.project.tracks[0].live_inserts = vec![insert];
-            let first = studio
+                .live_plugin_runtimes
+                .get(&key)
+                .expect("worker kept its registry entry")
+                .pid
+                .load(Ordering::Relaxed)
+        };
+        let (mut controller, mut engine) = daw_engine::create_engine(first);
+        controller.immediate(EngineCommand::Play).unwrap();
+        let first_pid = pid(&studio);
+        assert_ne!(first_pid, 0, "the worker reported its child process");
+        let maps = fs::read_to_string(format!("/proc/{first_pid}/maps")).unwrap();
+        assert!(
+            maps.contains("memfd:rusty-live-shm"),
+            "normal entry must select shared memory"
+        );
+        let mut revision = 0_u64;
+        for edit in 0..20 {
+            match edit % 3 {
+                // Rename the track.
+                0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
+                // Add a native device to the SAME track's rack.
+                1 => studio.project.tracks[0]
+                    .effects
+                    .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
+                // Add a clip (a new source) to the track.
+                _ => studio.project.tracks[0].clips.push(Clip {
+                    id: 100 + edit,
+                    start: MusicalTime::ZERO,
+                    duration: MusicalTime::from_ticks(PPQ),
+                    kind: ClipKind::Midi(MidiClip::new(Vec::new())),
+                    scale_override: None,
+                    envelopes: Vec::new(),
+                    session_capture: None,
+                    take_id: None,
+                    groove: None,
+                    color: None,
+                }),
+            }
+            let graph = studio
                 .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
                 .unwrap();
-            let key = *studio
-                .live_clap_controls
-                .get(&(1, 0))
-                .expect("the insert registered a worker");
-            let pid = |studio: &Studio| {
-                studio
-                    .live_plugin_runtimes
-                    .get(&key)
-                    .expect("worker kept its registry entry")
-                    .pid
-                    .load(Ordering::Relaxed)
-            };
-            let (mut controller, mut engine) = daw_engine::create_engine(first);
-            controller.immediate(EngineCommand::Play).unwrap();
-            let first_pid = pid(&studio);
-            assert_ne!(first_pid, 0, "the worker reported its child process");
-            let maps = fs::read_to_string(format!("/proc/{first_pid}/maps")).unwrap();
-            assert!(maps.contains("memfd:rusty-live-shm"), "normal entry must select shared memory");
-            let mut revision = 0_u64;
-            for edit in 0..20 {
-                match edit % 3 {
-                    // Rename the track.
-                    0 => studio.project.tracks[0].name = format!("Renamed {edit}"),
-                    // Add a native device to the SAME track's rack.
-                    1 => studio.project.tracks[0]
-                        .effects
-                        .push(BuiltinEffect::new(BuiltinEffectKind::Eq3)),
-                    // Add a clip (a new source) to the track.
-                    _ => studio.project.tracks[0].clips.push(Clip {
-                        id: 100 + edit,
-                        start: MusicalTime::ZERO,
-                        duration: MusicalTime::from_ticks(PPQ),
-                        kind: ClipKind::Midi(MidiClip::new(Vec::new())),
-                        scale_override: None,
-                        envelopes: Vec::new(),
-                        session_capture: None,
-                        take_id: None,
-                        groove: None,
-                        color: None,
-                    }),
-                }
-                let graph = studio
-                    .compiled_graph_with_plugins(PluginGraphMode::Realtime, true)
-                    .unwrap();
-                revision += 1;
-                if controller.replace_graph_live(graph, revision).is_err() {
-                    panic!("the swap was rejected at edit {edit}");
-                }
-                // Adoption and the crossfade happen inside these callbacks.
-                let mut output = [0.0_f32; 256];
-                for _ in 0..4 {
-                    engine.process_interleaved(&mut output, 2);
-                }
-                assert_eq!(
-                    pid(&studio),
-                    first_pid,
-                    "structural edit {edit} respawned the worker"
-                );
-                // SAFETY: signal zero only checks the child created by this test.
-                assert_eq!(unsafe { libc::kill(first_pid as i32, 0) }, 0);
-                eprintln!("edit {edit}: shared worker PID {first_pid} retained");
+            revision += 1;
+            if controller.replace_graph_live(graph, revision).is_err() {
+                panic!("the swap was rejected at edit {edit}");
             }
+            // Adoption and the crossfade happen inside these callbacks.
+            let mut output = [0.0_f32; 256];
+            for _ in 0..4 {
+                engine.process_interleaved(&mut output, 2);
+            }
+            assert_eq!(
+                pid(&studio),
+                first_pid,
+                "structural edit {edit} respawned the worker"
+            );
+            // SAFETY: signal zero only checks the child created by this test.
+            assert_eq!(unsafe { libc::kill(first_pid as i32, 0) }, 0);
+            eprintln!("edit {edit}: shared worker PID {first_pid} retained");
+        }
     }
 
     #[test]
@@ -903,7 +1037,9 @@ mod plugin_param_tests {
     #[ignore = "requires RUSTY_TEST_VST3_BUNDLE built by the VST3 fixture harness"]
     fn vst3_twenty_structural_edits_retain_the_real_pid() {
         with_fixture(|_| {
-            let mut insert = fixture_insert(PathBuf::from(std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle")));
+            let mut insert = fixture_insert(PathBuf::from(
+                std::env::var_os("RUSTY_TEST_VST3_BUNDLE").expect("VST3 fixture bundle"),
+            ));
             insert.class_id.clear();
             assert_twenty_edits_retain_worker(insert);
         });
@@ -925,7 +1061,12 @@ mod plugin_param_tests {
                 });
             let mut insert = fixture_insert(clap);
             insert.last_touched = Some(7);
-            studio.project.track_mut(track).unwrap().live_inserts.push(insert);
+            studio
+                .project
+                .track_mut(track)
+                .unwrap()
+                .live_inserts
+                .push(insert);
             let (_effect, _control, runtime) = prepare_offline_plugin(
                 &studio.project.track_mut(track).unwrap().live_inserts[0],
                 48_000,
@@ -963,7 +1104,10 @@ mod plugin_param_tests {
             let json = serde_json::to_string(&studio.project).unwrap();
             assert!(json.contains("\"last_touched\":7"));
             let mut back: Project = serde_json::from_str(&json).unwrap();
-            assert_eq!(back.track_mut(track).unwrap().live_inserts[0].last_touched, Some(7));
+            assert_eq!(
+                back.track_mut(track).unwrap().live_inserts[0].last_touched,
+                Some(7)
+            );
         });
     }
 }
@@ -985,8 +1129,8 @@ mod real_plugin_param_tests {
             enabled: true,
             state: None,
             last_touched: None,
-                    sidechain: None,
-};
+            sidechain: None,
+        };
         let (effect, control, runtime) =
             prepare_offline_plugin(&insert, 48_000, instrument).unwrap();
         let (count, target) = control
@@ -1011,10 +1155,19 @@ mod real_plugin_param_tests {
             spec.source = Source::Silence;
             spec
         } else {
-            NodeSpec::audio(9, Source::Tone { frequency_hz: 220.0, phase: 0.0 })
+            NodeSpec::audio(
+                9,
+                Source::Tone {
+                    frequency_hz: 220.0,
+                    phase: 0.0,
+                },
+            )
         };
         spec.effects.add_live(effect);
-        builder.add_node(spec).add_node(NodeSpec::master(MASTER_ID)).route(9, MASTER_ID, 1.0);
+        builder
+            .add_node(spec)
+            .add_node(NodeSpec::master(MASTER_ID))
+            .route(9, MASTER_ID, 1.0);
         let mut graph = builder.build().unwrap();
         for frame in 0..8_192_u64 {
             if frame == 1_000 {
@@ -1022,9 +1175,15 @@ mod real_plugin_param_tests {
             }
             graph.render_frame(frame);
         }
-        let after = control.with_params(|t| t.get(target.info.id).cloned()).unwrap().unwrap();
+        let after = control
+            .with_params(|t| t.get(target.info.id).cloned())
+            .unwrap()
+            .unwrap();
         println!("now {:.3} ({})", after.value, after.text);
-        assert!((after.value - next).abs() < 0.02, "plug-in reports the new value");
+        assert!(
+            (after.value - next).abs() < 0.02,
+            "plug-in reports the new value"
+        );
         assert_ne!(after.text, target.text, "plug-in text follows the value");
         drop(graph);
         runtime.bridge.join().unwrap();
@@ -1043,14 +1202,18 @@ mod real_plugin_param_tests {
     #[test]
     #[ignore = "requires RUSTIE_SURGE_CLAP (official Surge XT.clap); run with --ignored"]
     fn real_surge_xt_clap_lists_and_moves_parameters() {
-        let bundle = std::env::var_os("RUSTIE_SURGE_CLAP").map(PathBuf::from).unwrap();
+        let bundle = std::env::var_os("RUSTIE_SURGE_CLAP")
+            .map(PathBuf::from)
+            .unwrap();
         exercise(bundle, "org.surge-synth-team.surge-xt".into(), true);
     }
 
     #[test]
     #[ignore = "requires RUSTIE_SURGE_VST3 (official Surge XT.vst3); run with --ignored"]
     fn real_surge_xt_vst3_lists_and_moves_parameters() {
-        let bundle = std::env::var_os("RUSTIE_SURGE_VST3").map(PathBuf::from).unwrap();
+        let bundle = std::env::var_os("RUSTIE_SURGE_VST3")
+            .map(PathBuf::from)
+            .unwrap();
         exercise(bundle, "ABCDEF019182FAEB566D624153675854".into(), true);
     }
 }
@@ -1076,7 +1239,12 @@ mod plugin_automation_tests {
             .unwrap();
         let mut insert = fixture_insert(PathBuf::from("/nowhere/plugin.clap"));
         insert.last_touched = Some(7);
-        studio.project.track_mut(midi).unwrap().live_inserts.push(insert);
+        studio
+            .project
+            .track_mut(midi)
+            .unwrap()
+            .live_inserts
+            .push(insert);
         // "+ automation" for the last-moved parameter: uid assigned, lane added.
         studio.add_last_touched_automation(midi);
         let track = studio.project.track_mut(midi).unwrap();
@@ -1116,14 +1284,22 @@ mod plugin_automation_tests {
     fn track_automation_targets_the_latest_touch_after_reordering_inserts() {
         let mut studio = Studio::with_sample_rate(48_000);
         let track_id = studio.project.tracks[0].id;
-        studio.project.track_mut(track_id).unwrap().live_inserts.extend([
-            fixture_insert(PathBuf::from("/nowhere/first.clap")),
-            fixture_insert(PathBuf::from("/nowhere/second.clap")),
-        ]);
+        studio
+            .project
+            .track_mut(track_id)
+            .unwrap()
+            .live_inserts
+            .extend([
+                fixture_insert(PathBuf::from("/nowhere/first.clap")),
+                fixture_insert(PathBuf::from("/nowhere/second.clap")),
+            ]);
         studio.record_plugin_touch(track_id, 1, 2, 13);
         studio.record_plugin_touch(track_id, 0, 1, 7);
         let latest_uid = studio.project.track_mut(track_id).unwrap().live_inserts[1].uid;
-        let target = AutomationTarget::PluginParam { insert_uid: latest_uid, param_id: 13 };
+        let target = AutomationTarget::PluginParam {
+            insert_uid: latest_uid,
+            param_id: 13,
+        };
         studio.add_last_touched_automation(track_id);
         {
             let track = studio.project.track_mut(track_id).unwrap();
@@ -1170,9 +1346,14 @@ mod plugin_automation_tests {
             let schedule = studio.compiled_arrangement_schedule();
 
             let export = studio.compiled_plugin_export_graph().unwrap();
-            assert_eq!(export.latency_frames, daw_engine::live_plugin::LIVE_DELAY as u64);
-            let file = std::env::temp_dir()
-                .join(format!("rusty-plugin-automation-{}.wav", std::process::id()));
+            assert_eq!(
+                export.latency_frames,
+                daw_engine::live_plugin::LIVE_DELAY as u64
+            );
+            let file = std::env::temp_dir().join(format!(
+                "rusty-plugin-automation-{}.wav",
+                std::process::id()
+            ));
             render_mix_to_wav_compensated(
                 export.graph,
                 &schedule,
@@ -1191,9 +1372,20 @@ mod plugin_automation_tests {
             let _ = fs::remove_file(&file);
             let left: Vec<f32> = exported.iter().step_by(2).copied().collect();
             let first_nonzero = left.iter().position(|s| s.abs() > 1e-6);
-            assert!(left[..step_frame].iter().all(|s| s.abs() < 1e-6), "level 0 before: step {step_frame}, first {first_nonzero:?}, {:?}", &left[first_nonzero.unwrap_or(0)..first_nonzero.unwrap_or(0) + 4]);
-            assert!(left[step_frame] > 0.5, "the step is in the WAV on its frame");
-            assert!(left[step_frame..].iter().all(|s| (*s - left[step_frame]).abs() < 1e-6));
+            assert!(
+                left[..step_frame].iter().all(|s| s.abs() < 1e-6),
+                "level 0 before: step {step_frame}, first {first_nonzero:?}, {:?}",
+                &left[first_nonzero.unwrap_or(0)..first_nonzero.unwrap_or(0) + 4]
+            );
+            assert!(
+                left[step_frame] > 0.5,
+                "the step is in the WAV on its frame"
+            );
+            assert!(
+                left[step_frame..]
+                    .iter()
+                    .all(|s| (*s - left[step_frame]).abs() < 1e-6)
+            );
 
             // Playback: a second fresh graph driven by device-sized callbacks.
             let playback = studio.compiled_plugin_export_graph().unwrap();
@@ -1202,7 +1394,10 @@ mod plugin_automation_tests {
             graph.set_sequencer(ArrangementSequencer::new(&schedule));
             let (mut controller, mut engine) = daw_engine::create_engine(graph);
             controller
-                .immediate(EngineCommand::SetGain { node: METRONOME_ID, gain: 0.0 })
+                .immediate(EngineCommand::SetGain {
+                    node: METRONOME_ID,
+                    gain: 0.0,
+                })
                 .unwrap();
             controller.seek_arrangement(0, 1).unwrap();
             controller.immediate(EngineCommand::Play).unwrap();
