@@ -641,6 +641,9 @@ struct RouteTransaction {
     incomplete: bool,
     /// UI notices held back until their messages are really in the queue.
     restores: Vec<SyntheticRestoreNotice>,
+    /// Independent of UI mirroring, which is optional. A route acquires
+    /// at most one new member binding.
+    restored_member: Option<(u32, u8)>,
 }
 
 impl LiveMidiShared {
@@ -650,6 +653,7 @@ impl LiveMidiShared {
             generation,
             incomplete: false,
             restores: Vec::new(),
+            restored_member: None,
         };
         *self
             .route_transaction
@@ -670,14 +674,43 @@ impl LiveMidiShared {
             group: Some(group),
             incomplete,
             restores,
-            ..
+            restored_member,
+            generation,
         }) = transaction
         else {
             // Nothing was staged: every send already reported its failure.
             return true;
         };
         let nodes: Vec<u32> = group.nodes().collect();
+        let releases: Vec<_> = if self.mpe_recording.load(Ordering::Acquire) {
+            group.release_nodes().collect()
+        } else {
+            Vec::new()
+        };
         if !incomplete && group.publish() {
+            if (restored_member.is_some() || !releases.is_empty())
+                && let Some(registry) = self
+                    .delivery_rejections
+                    .lock()
+                    .ok()
+                    .and_then(|slot| slot.clone())
+                && let Ok(mut book) = self.member_channels.lock()
+                && book.generation == generation
+            {
+                if book.pending.len() < TAKE_EDIT_LIMIT {
+                    book.pending.push_back(MemberDelivery {
+                        status: registry.track_take(delivery_id),
+                        restored_member,
+                        releases,
+                    });
+                } else {
+                    // A stalled callback must not create an unbounded journal.
+                    // Fence the affected destinations through existing recovery.
+                    for node in &nodes {
+                        self.record_failed_destination(*node);
+                    }
+                }
+            }
             for restore in restores {
                 self.push_ordered_restore(restore);
             }
@@ -1121,6 +1154,14 @@ struct MemberChannelEntry {
     restore_pending: bool,
 }
 
+/// Control-side receipt for a restore or a possible node-wide silence.
+/// The status remains valid even when another reader drains the notices.
+struct MemberDelivery {
+    status: daw_engine::live_midi::TakeDeliveryStatus,
+    restored_member: Option<(u32, u8)>,
+    releases: Vec<u32>,
+}
+
 /// Per-destination live member-channel ownership. Strong entries have at
 /// least one held note or sustain obligation; ephemeral entries retain only
 /// controller state and can be reclaimed when another group needs a channel.
@@ -1128,6 +1169,9 @@ struct MemberChannelEntry {
 struct MemberChannelBook {
     generation: u64,
     entries: Vec<MemberChannelEntry>,
+    pending: std::collections::VecDeque<MemberDelivery>,
+    rejection_serial: u64,
+    registry: std::sync::Weak<daw_engine::live_midi::LiveDeliveryRejections>,
 }
 
 impl MemberChannelBook {
@@ -1135,7 +1179,55 @@ impl MemberChannelBook {
         if self.generation != generation {
             self.generation = generation;
             self.entries.clear();
+            self.pending.clear();
         }
+    }
+
+    // Before sizing the next route, account for any restores or releases
+    // dropped by the callback. A new engine cannot inherit the last one's
+    // controller values. Keep known CC keys so even rests are sent explicitly.
+    fn reconcile(&mut self, generation: u64, sender: &LiveMidiSender) {
+        self.sync(generation);
+        let registry = sender.delivery_rejections();
+        if self.registry.as_ptr() != Arc::as_ptr(&registry) {
+            self.registry = Arc::downgrade(&registry);
+            self.pending.clear();
+            for entry in &mut self.entries {
+                entry.restore_pending = true;
+            }
+        }
+        if self.pending.is_empty() {
+            return;
+        }
+        // Usually retire just the settled prefix. Only scan past an
+        // unresolved future event when a rejection has actually arrived.
+        while self
+            .pending
+            .front()
+            .is_some_and(|entry| entry.status.outcome() == Some(true))
+        {
+            self.pending.pop_front();
+        }
+        let serial = registry.rejection_serial();
+        if serial == self.rejection_serial && !registry.overflowed() {
+            return;
+        }
+        self.rejection_serial = serial;
+        self.pending
+            .retain(|delivery| match delivery.status.outcome() {
+                Some(false) => {
+                    for entry in &mut self.entries {
+                        if delivery.restored_member == Some((entry.node, entry.effective))
+                            || delivery.releases.contains(&entry.node)
+                        {
+                            entry.restore_pending = true;
+                        }
+                    }
+                    false
+                }
+                Some(true) => false,
+                None => true,
+            });
     }
 
     fn acquire(
@@ -1672,6 +1764,11 @@ impl LiveMidiRouter {
         if let Ok(mut book) = self.shared.member_channels.lock() {
             book.clear_restore_pending(generation, self.token, node, source);
         }
+        if let Ok(mut slot) = self.shared.route_transaction.lock()
+            && let Some(transaction) = slot.as_mut()
+        {
+            transaction.restored_member = Some((node, effective));
+        }
         true
     }
 
@@ -2000,6 +2097,9 @@ impl LiveMidiRouter {
         let sender = self.shared.sender.lock().ok().and_then(|slot| slot.clone());
         self.last_effective = None;
         if let Some(sender) = &sender {
+            if let Ok(mut book) = self.shared.member_channels.lock() {
+                book.reconcile(generation, sender);
+            }
             // All-or-nothing: a retrigger or restoration that does not fit
             // must not leave its first messages in the engine queue.
             self.shared
@@ -16508,6 +16608,111 @@ mod followup_review_regression_tests {
             controller: 11,
             value,
         }
+    }
+
+    // Check the next accepted attack before the UI has had a chance to poll
+    // the callback's rejection queue. The retired port must not leak its
+    // expression, and a node silence must restore the other member as well.
+    fn check_next_member_after_rejection(lost_release: bool) {
+        let mut fixture = local_fixture();
+        let base = live_clock_ns();
+        let note = |channel, note| MidiInputEvent::NoteOn {
+            channel,
+            note,
+            velocity: 100,
+        };
+        let off = |channel, note| MidiInputEvent::NoteOff { channel, note };
+        let take = fixture.studio.initial_midi_take(1, 0, None);
+        fixture.studio.midi_take = Some(take);
+        for event in [
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 13_000,
+            },
+            MidiInputEvent::ChannelPressure {
+                channel: 1,
+                value: 80,
+            },
+            MidiInputEvent::ControlChange {
+                channel: 1,
+                controller: 74,
+                value: 111,
+            },
+            test_control(55),
+            note(1, 60),
+            if lost_release {
+                note(2, 61)
+            } else {
+                off(1, 60)
+            },
+        ] {
+            route_take_test_event(&mut fixture, event, base, 0);
+        }
+        process_local_at(&mut fixture, base + 20_000_000);
+        saturate_next_take_callback(&mut fixture);
+        let dropped = if lost_release {
+            fixture.port_a.route(off(2, 61), base + 30_000_000)
+        } else {
+            fixture.port_b.route(note(1, 62), base + 30_000_000)
+        };
+        assert!(dropped.delivered);
+        let rejected_id = dropped.delivery_id;
+        fixture.studio.playhead_frame = 960;
+        fixture.studio.apply_routed_midi(dropped);
+        process_local_at(&mut fixture, base + 50_000_000);
+        fixture.messages.lock().unwrap().clear();
+        let (port, expected) = if lost_release {
+            (&mut fixture.port_a, (13_000u16, 80, 111, 55))
+        } else {
+            (&mut fixture.port_b, (8_192u16, 0, 64, 127))
+        };
+        let accepted = port.route(note(1, 64), base + 60_000_000);
+        let owner = Arc::clone(&accepted.port);
+        assert!(accepted.delivered);
+        let accepted_id = accepted.delivery_id;
+        fixture.studio.playhead_frame = 1_440;
+        fixture.studio.apply_routed_midi(accepted);
+        process_local_at(&mut fixture, base + 80_000_000);
+        let registry = fixture._controller.live_midi_sender().delivery_rejections();
+        assert!(registry.is_rejected(rejected_id));
+        assert!(!registry.is_rejected(accepted_id));
+        let log = fixture.messages.lock().unwrap().clone();
+        let attack = log
+            .iter()
+            .position(|event| *event == (1, 0x90, 64, 100))
+            .unwrap_or_else(|| panic!("no accepted note: {log:?}"));
+        let (pitch, pressure, timbre, cc) = expected;
+        for event in [
+            (1, 0xE0, (pitch & 127) as u8, (pitch >> 7) as u8),
+            (1, 0xD0, pressure, 0),
+            (1, 0xB0, 74, timbre),
+            (1, 0xB0, 11, cc),
+        ] {
+            assert!(
+                log[..attack].contains(&event),
+                "missing {event:?} before attack: {log:?}"
+            );
+        }
+        fixture.studio.rollback_rejected_deliveries();
+        let _ = fixture.studio.midi_take.take().unwrap().finish(2400);
+        let next = fixture.studio.initial_midi_take(1, 2400, None);
+        assert_eq!(
+            next.port_states
+                .get(&(1, owner))
+                .copied()
+                .unwrap_or((8192, 0, 64)),
+            (pitch, pressure, timbre)
+        );
+    }
+
+    #[test]
+    fn rejected_member_restore_is_replayed_before_next_accepted_note() {
+        check_next_member_after_rejection(false);
+    }
+
+    #[test]
+    fn rejected_release_restores_other_member_before_next_accepted_note() {
+        check_next_member_after_rejection(true);
     }
 
     #[test]

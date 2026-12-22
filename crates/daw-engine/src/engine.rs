@@ -689,7 +689,7 @@ fn live_voice_node(command: EngineCommand) -> Option<u32> {
 /// Node that must be silenced when `command` is lost. Losing expression is
 /// audible but cannot strand a voice; losing a release or reset can. Every
 /// node returned here is also reported by [`live_voice_node`].
-fn lost_release_node(command: EngineCommand) -> Option<u32> {
+pub(crate) fn lost_release_node(command: EngineCommand) -> Option<u32> {
     match command {
         EngineCommand::LiveInputMidi {
             node,

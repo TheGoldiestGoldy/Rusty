@@ -78,6 +78,7 @@ struct RejectionState {
     set: HashSet<u64>,
     capture: HashMap<u64, Weak<AtomicBool>>,
     registrations_since_prune: usize,
+    rejection_serial: u64,
 }
 
 /// One retrospective entry's rejection status, retained independently of the
@@ -190,6 +191,7 @@ impl LiveDeliveryRejections {
 
     fn record(&self, fresh: Vec<u64>) {
         if let Ok(mut state) = self.state.lock() {
+            state.rejection_serial = state.rejection_serial.wrapping_add(1);
             for id in &fresh {
                 if let Some(flag) = state.capture.get(id).and_then(Weak::upgrade) {
                     flag.store(true, Ordering::Release);
@@ -245,6 +247,16 @@ impl LiveDeliveryRejections {
         self.state
             .lock()
             .is_ok_and(|state| state.set.contains(&delivery_id))
+    }
+
+    /// Non-consuming change marker for control-side delivery journals.
+    /// Even a different reader draining the callback ring advances it.
+    pub fn rejection_serial(&self) -> u64 {
+        self.drain();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rejection_serial
     }
 
     /// Consume a bounded batch of rejected IDs. A nonempty batch prompts the
@@ -313,6 +325,19 @@ impl LiveMidiGroup {
     /// Destination nodes of the staged messages, with repeats.
     pub fn nodes(&self) -> impl Iterator<Item = u32> + '_ {
         self.events.iter().map(|event| event.node)
+    }
+
+    /// Destinations the callback will silence if admission fails. Reuse
+    /// the engine's exact release policy, including synthetic releases.
+    pub fn release_nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.events.iter().filter_map(|event| {
+            crate::engine::lost_release_node(crate::engine::EngineCommand::LiveInputMidi {
+                node: event.node,
+                channel: event.channel,
+                message: event.message,
+                generation: event.generation,
+            })
+        })
     }
 
     /// Publish every staged message with one ring update, or none of them.
