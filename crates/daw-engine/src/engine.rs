@@ -1649,7 +1649,9 @@ impl RenderEngine {
                     _ => {}
                 }
             }
-            self.insert_pending(event, arrangement);
+            if !self.insert_pending(event, arrangement) {
+                self.fail_closed_dropped_command(event.command);
+            }
         }
     }
 
@@ -1736,10 +1738,9 @@ impl RenderEngine {
     }
 
     /// Add a command to the time-ordered pending store (stable for equal
-    /// frames). A full store counts an overflow; an ordinary command is
-    /// dropped, while a transport stop evicts the farthest-future command so a
-    /// stop that already entered the ring can never be lost.
-    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) {
+    /// frames). A full store counts an overflow and reports failed admission.
+    /// A transport stop can evict an ordinary command, but never another stop.
+    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) -> bool {
         if self.pending_len == MAX_PENDING_COMMANDS {
             let emergency = matches!(
                 event.command,
@@ -1749,7 +1750,7 @@ impl RenderEngine {
                 self.telemetry
                     .pending_overflows
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             // Never evict another accepted stop: its acknowledgement may be
             // the only boundary a handover is waiting for. Drop the farthest
@@ -1768,8 +1769,9 @@ impl RenderEngine {
                 self.telemetry
                     .pending_overflows
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             };
+            let dropped = self.pending[victim].map(|entry| entry.event.command);
             for index in victim + 1..self.pending_len {
                 self.pending[index - 1] = self.pending[index];
             }
@@ -1778,6 +1780,9 @@ impl RenderEngine {
             self.telemetry
                 .pending_overflows
                 .fetch_add(1, Ordering::Relaxed);
+            if let Some(command) = dropped {
+                self.fail_closed_dropped_command(command);
+            }
         }
         let mut index = self.pending_len;
         while index > 0
@@ -1789,6 +1794,43 @@ impl RenderEngine {
         }
         self.pending[index] = Some(PendingCommand { event, arrangement });
         self.pending_len += 1;
+        true
+    }
+
+    /// Preserve the live-input safety rule for rejected and evicted commands.
+    fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::LiveInputMidi { node, .. }
+            | EngineCommand::NoteOn { node, .. }
+            | EngineCommand::NoteOff { node, .. }
+            | EngineCommand::AllNotesOff { node } => self.fail_closed_live_node(node),
+            _ => {}
+        }
+    }
+
+    /// Pending-store admission failed for accepted live voice input. Drop all
+    /// queued live messages for that destination so no earlier onset can run
+    /// after the lost release, then silence the destination immediately.
+    fn fail_closed_live_node(&mut self, node: u32) {
+        let mut keep = 0;
+        for index in 0..self.pending_len {
+            let drop = self.pending[index].is_some_and(|pending| {
+                matches!(
+                    pending.event.command,
+                    EngineCommand::LiveInputMidi {
+                        node: pending_node,
+                        ..
+                    } if pending_node == node
+                )
+            });
+            if !drop {
+                self.pending[keep] = self.pending[index];
+                keep += 1;
+            }
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+        self.apply_command(EngineCommand::AllNotesOff { node });
     }
 
     /// Move timestamped live MIDI into the pending store at the frame its
@@ -1806,18 +1848,23 @@ impl RenderEngine {
                 .live_clock
                 .frame_at(event.time_ns, latency)
                 .max(self.engine_frame);
-            self.insert_pending(
+            let command = EngineCommand::LiveInputMidi {
+                node: event.node,
+                channel: event.channel,
+                message: event.message,
+                generation: event.generation,
+            };
+            if !self.insert_pending(
                 ScheduledCommand {
                     at_engine_frame,
-                    command: EngineCommand::LiveInputMidi {
-                        node: event.node,
-                        channel: event.channel,
-                        message: event.message,
-                        generation: event.generation,
-                    },
+                    command,
                 },
                 false,
-            );
+            ) {
+                // A lost release must not execute ahead of an earlier pending
+                // onset; drop that node's pending live work and fail closed.
+                self.fail_closed_live_node(event.node);
+            }
         }
     }
 
@@ -5178,5 +5225,222 @@ mod ownership_recovery_regression_tests {
             "recovery All Notes Off must silence the held voice: {out:?}"
         );
         assert!(ui.recovery_applied() >= silence && barrier < silence);
+    }
+}
+
+#[cfg(test)]
+mod followup_review2_engine_tests {
+    use super::*;
+    use crate::graph::{GraphBuilder, NodeSpec};
+    use crate::live_plugin::LiveMidiMessage;
+
+    fn engine_fixture() -> (Controller, RenderEngine) {
+        let mut builder = GraphBuilder::new(48_000);
+        builder
+            .add_node(NodeSpec::midi(2))
+            .add_node(NodeSpec::master(9))
+            .route(2, 9, 1.0);
+        create_engine(builder.build().unwrap())
+    }
+
+    #[test]
+    fn accepted_live_release_lost_to_full_pending_store_fails_closed() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut sounding = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut sounding, 2, start);
+        assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
+        // Fill the 1,024-entry pending store with future non-live commands.
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut drain, 2, start + 1_000_000);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        // A normal timestamped release accepted by the live ring must not be
+        // silently discarded by insert_pending when the store is full.
+        let sender = ui.live_midi_sender();
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: start + 2_000_000,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOff(60),
+            generation: 0,
+        }));
+        let mut released = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut released, 2, start + 3_000_000);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert!(
+            released.iter().all(|sample| *sample == 0.0),
+            "callback pending-store loss must fail closed and release the voice"
+        );
+    }
+
+    #[test]
+    fn pending_capacity_boundary_keeps_live_note_pair_ordered() {
+        for occupied in [MAX_PENDING_COMMANDS - 2, MAX_PENDING_COMMANDS - 1] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut warm = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut warm, 2, start);
+            assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            let sender = ui.live_midi_sender();
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 1_000_000,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOn(60, 110),
+                generation: 0,
+            }));
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 10_000_000,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            }));
+            let mut sounded = false;
+            let mut final_out = [0.0_f32; 256];
+            let mut now = start;
+            for _ in 0..24 {
+                now += 5_300_000;
+                let mut out = [0.0_f32; 256];
+                engine.process_interleaved_at(&mut out, 2, now);
+                if out.iter().any(|sample| sample.abs() > 0.01) {
+                    sounded = true;
+                }
+                final_out = out;
+            }
+            assert!(
+                final_out.iter().all(|sample| *sample == 0.0),
+                "occupied={occupied}: ordered pair must end silent, got {final_out:?}"
+            );
+            if occupied == MAX_PENDING_COMMANDS - 2 {
+                assert!(
+                    sounded,
+                    "control pair with both slots free must sound before release"
+                );
+                assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_stop_cannot_leave_an_evicted_live_release_hanging() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut audio = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut audio, 2, start);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+
+        for _ in 0..MAX_PENDING_COMMANDS - 1 {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1_000_001,
+            command: EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 5_300_000);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 500_000,
+            command: EngineCommand::StopWithAck { ticket: 37 },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 10_600_000);
+        assert!(audio.iter().all(|sample| *sample == 0.0));
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn immediate_live_release_lost_to_full_pending_store_fails_closed() {
+        for occupied in [MAX_PENDING_COMMANDS - 1, MAX_PENDING_COMMANDS] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            ui.immediate(EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOn(60, 110),
+                generation: 0,
+            })
+            .unwrap();
+            let mut sounding = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut sounding, 2, start);
+            assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut filled = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut filled, 2, start + 5_300_000);
+            assert!(filled.iter().any(|sample| sample.abs() > 0.01));
+            ui.immediate(EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            })
+            .unwrap();
+            let mut released = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut released, 2, start + 10_600_000);
+            assert!(
+                released.iter().all(|sample| *sample == 0.0),
+                "occupied={occupied}: immediate lost release must silence the voice"
+            );
+            assert_eq!(
+                ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+                if occupied == MAX_PENDING_COMMANDS {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
     }
 }
