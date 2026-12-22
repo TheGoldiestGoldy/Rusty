@@ -41,16 +41,37 @@ fingerprint; unrecognised or inconsistent legacy records are refused/preserved.
 In an exact accepted package, a preserved legacy file that would remain
 unreferenced is refused instead of reporting success.
 
-Rendering writes new previews into a private transaction staging directory and
-uses a durable journal (`<content root>/.rusty-preview-transaction.json`).
-Same-path replacements keep the currently published file available until an
-atomic rename replaces it, with a backup for rollback. The replacement manifest
-is saved while all previously published files remain in place; old paths are
-removed only after publication succeeds. A failed render/validation/manifest
-save restores replaced files, removes newly installed/unreferenced files and
-leaves the previous manifest byte-identical. An interrupted transaction is
-recovered on the next run from the journal and its staging directory; orphan
-staging directories without a journal are cleaned conservatively.
+Rendering writes new previews into an exclusively owned, transaction-specific
+directory (`<content root>/.rusty-preview-txn-<id>`) described by a versioned
+durable journal (`<content root>/.rusty-preview-transaction.json`). The journal
+records the transaction identity, old manifest identity, prospective manifest
+digest/temporary file, independently validated generated/previous records,
+every staged/backup artifact with its exact byte length and SHA-256, created
+directories and pending removals. Preview files are copied into a fresh
+temporary file in the destination directory and atomically renamed, so staging
+can be on another filesystem and a previously published path stays available
+until replacement; old paths are removed only after publication succeeds.
+
+Authorized renders hold an exclusive flock on the content-root directory
+descriptor across recovery, staging, installation, validation, publication and
+cleanup. `--check` takes a nonblocking shared lock and reports a busy active
+writer; `--check`, `--dry-run` and refused renders never recover, create
+directories, create lock files or delete transaction artifacts. They report
+pending journals and unexpected `.rusty-preview-txn-*` entries without
+repairing or sweeping them by prefix. Legacy or unverifiable journals are
+preserved for manual resolution.
+
+Recovery preflights the entire journal, exact artifact membership, manifest
+replacement identity, parent/leaf containment and every target/pending-removal
+state through descriptor-relative no-follow operations before any mutation.
+Already-restored targets are idempotent, backups are copied rather than
+consumed, and rollback or committed cleanup keeps its journal/backups until
+every step and directory sync succeeds, so interruption or a partial restore
+can be retried safely. Changed targets, forged records, foreign backups,
+redirected parents and retained-file removals fail closed without touching any
+file. Equal old/new manifest bytes are classified by the manifest file's
+replacement identity, not bytes alone; journal acquisition failure never
+triggers rollback or removes another writer's artifacts.
 
 ## Generate
 
@@ -85,7 +106,8 @@ cargo run -p daw-engine --bin render-previews -- --root /tmp/rusty-content --set
 A full `--set factory`, `--set accepted` or `--set all` without `--pack` or
 `--limit` is refused unless `--yes` is supplied. That is deliberate: the
 installed library is about 15 GB, while all previews together are roughly
-100 MB. `--check` and `--dry-run` write nothing and do not require `--yes`.
+100 MB. `--check` and `--dry-run` write nothing and do not require `--yes`; they
+report pending transactions or an active writer instead of recovering them.
 
 ## What is rendered
 
@@ -111,8 +133,13 @@ presented as an instrument.
   Vorbis.
 - Non-silent previews are normalized to approximately −6 dBFS before
   encoding. Codec overshoot measured on the fixture set is −5.5 to −6.8 dBFS.
-  Unusable or silent renders fail the build. `--check` also decodes the saved
-  Ogg files and rejects silent, invalid or legacy silence-flagged previews.
+  Unusable or silent renders fail the build. Retained/checked previews are
+  verified strictly against the manifest record: exact byte size, complete Ogg
+  page sequence with CRCs and an end-of-stream page, Vorbis identification,
+  48 kHz stereo, duration within 0.05 s, strict per-packet decoding, finite
+  samples and non-silence. Completely invalid or decodable-but-short,
+  corrupted or truncated Ogg files are regenerated or refused rather than
+  accepted solely because they decode to some non-silent audio.
   The manifest retains the `silent` field for reading legacy installs.
 - SFZ previews use loaded zones in the default articulation. The renderer
   keeps the original register when possible, shifts the phrase by octaves
@@ -148,22 +175,25 @@ native preset values. If an input changes, the old manifest entry is invalid,
 the renderer writes and validates the new fingerprinted file before publishing
 the new manifest; old paths are removed only after publication succeeds. Exact
 accepted rendering aborts before publication and rolls back on any candidate
-failure, and validates retained/skipped members (including audio decoding) so
-same-length corruption is regenerated or refused. If a same-path replacement
-or manifest replacement fails or is interrupted, backups and the durable
-transaction journal restore the previous package; post-publication cleanup is
-retryable from the journal.
+failure, and validates retained/skipped members with the strict size, codec,
+duration and stream-completeness verifier so same-length, short or truncated
+damage is regenerated or refused. If a same-path replacement or manifest
+replacement fails or is interrupted, backups and the durable transaction
+journal restore the previous package; failed rollback or post-publication
+cleanup retains its evidence for an idempotent retry.
 
 Exact accepted checking requires every record path to equal its independently
 identified generated `preview_rel_path`, every referenced member to be a
 regular non-symlink file inside the real `previews/` directory, and every
 physical preview inode to be used by one record only.
 
-Preview files are written through a fresh temporary file and rename. The
-manifest is also written through a fresh exclusive temporary file and renamed;
-pre-existing temporary hard links or symlinks are never opened or truncated. A
-crash cannot expose a partial Ogg or a half-written manifest; an in-flight
-transaction is rolled forward or back on restart from its durable journal.
+Each preview is installed through a fresh temporary file in the target
+directory and an atomic rename. The manifest is written to an exclusively
+created fresh temporary file, synced and renamed, with the previews directory
+synced before the transaction is treated as committed. Pre-existing temporary
+hard links or symlinks are never opened or truncated. A crash cannot expose a
+partial Ogg or a half-written manifest; an in-flight transaction is rolled
+forward or back on restart from its durable journal after full preflight.
 
 ## Storage
 
@@ -216,27 +246,38 @@ cancellable worker with latest-request-wins stale protection. Raw mapping and
 kit pad paths are resolved against the canonical content-pack boundary,
 including includes, and validated audio results are delivered as canonical
 paths without UI-side re-probing; missing-source outcomes stay terminal until a
-new request even if the file later appears. Raw mapping/include reads require
-regular files, are size-bounded with cancellation checks, and SFZ expansion has
-aggregate include/output budgets, so a named pipe or oversized mapping cannot
-block the sole fallback worker. WAV variants rejected by the Symphonia parser
-but known in the installed catalogue (such as VCSL's 20-byte PCM `fmt ` chunk)
-are decoded by the same bounded, cancellable preview path; both decoder attempts
-use the same opened file descriptor, so pathname replacement between attempts
-cannot redirect audio. The fallback validates supported channel counts/sample
-formats before allocating, uses the shared resampler workspace guard, and
-checks cancellation during streaming conversion. Raw fallback sources remember
-their canonical pack boundary and the decode worker verifies the actually
-opened descriptor remains inside that boundary for initial playback and replay.
-Audition status distinguishes loading from successful playback and propagates
-terminal factory decode failures while retaining generated-preview diagnostics.
-Unreadable or missing mappings report source errors rather than becoming
-decoder input. A manifest whose Ogg is missing reports a broken preview install
-(`preview file missing`), a missing raw fallback reports the missing source
-file, and an unreadable existing manifest stays reported (also when raw
-fallback still plays) and is combined with later raw mapping failures instead
-of being lost. A missing manifest with no fallback keeps the honest "no preview
-yet" state.
+new request even if the file later appears. Raw mapping/include readers use one
+pack-bound nonblocking regular-file opener, verify the actually opened
+descriptor resolves inside the canonical content pack before consuming bytes,
+enforce per-file and cumulative read budgets and cancellation checkpoints, and
+propagate include errors immediately. SFZ expansion is a bounded, cancellable
+parser: cumulative input (16 MiB), definitions, tokens, substitution
+intermediates (checked before allocation), expansion/output (8 MiB), includes
+(2,048), regions (8,192), inherited/opcode work and retained sample-path bytes
+(4 MiB) all have limits, so a named pipe, substitution amplification or
+oversized includes cannot monopolize the sole fallback worker. WAV variants
+rejected by the Symphonia parser but known in the installed catalogue (such as
+VCSL's 20-byte PCM `fmt ` chunk) are decoded by the same bounded, cancellable
+preview path; both decoder attempts use the same opened file descriptor, so
+pathname replacement between attempts cannot redirect audio. The fallback
+rejects premature EOF of declared audio data and partial frames while
+preserving intentional 60-second prefix completion, validates supported
+channel counts/sample formats before allocating, uses the shared resampler
+workspace guard, and checks cancellation during streaming conversion. Raw
+fallback sources remember their canonical pack boundary and the decode worker
+verifies the actually opened descriptor remains inside that boundary for
+initial playback and replay. Every factory audition path (generated preview,
+native preset, instrument/kit raw fallback and ordinary raw one-shot/loop)
+starts in a loading state, promotes to playing only after successful worker
+completion, and reports terminal decode or output-stream failures in
+`Studio.status` while retaining generated-preview diagnostics; superseding a
+request clears obsolete completion state. Unreadable or missing mappings
+report source errors rather than becoming decoder input. A manifest whose Ogg
+is missing reports a broken preview install (`preview file missing`), a
+missing raw fallback reports the missing source file, and an unreadable
+existing manifest stays reported (also when raw fallback still plays) and is
+combined with later raw mapping failures instead of being lost. A missing
+manifest with no fallback keeps the honest "no preview yet" state.
 
 The player has its own small output stream. It does not mutate the project,
 push undo, recompile the project graph or feed the master/export path.

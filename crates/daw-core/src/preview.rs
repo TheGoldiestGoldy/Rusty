@@ -351,7 +351,12 @@ impl PreviewManifest {
                 .map_err(|error| format!("Sync {}: {error}", temporary.display()))?;
             drop(file);
             fs::rename(&temporary, &path)
-                .map_err(|error| format!("Replace {}: {error}", path.display()))
+                .map_err(|error| format!("Replace {}: {error}", path.display()))?;
+            let directory_handle = fs::File::open(&directory)
+                .map_err(|error| format!("Open {}: {error}", directory.display()))?;
+            directory_handle
+                .sync_all()
+                .map_err(|error| format!("Sync {}: {error}", directory.display()))
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
