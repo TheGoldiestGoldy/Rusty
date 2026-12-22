@@ -12,8 +12,9 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -291,26 +292,76 @@ impl PreviewManifest {
         Ok(manifest)
     }
 
-    /// Atomically replace the manifest. The temporary file lives in the same
-    /// directory, so a crash cannot leave a half-written manifest visible.
-    pub fn save(&self, root: &Path) -> Result<(), String> {
-        let directory = root.join(PREVIEW_DIR);
-        fs::create_dir_all(&directory)
-            .map_err(|error| format!("Create {}: {error}", directory.display()))?;
-        let path = directory.join("manifest.json");
-        let temporary = directory.join("manifest.json.tmp");
+    /// Canonical on-disk JSON used by `save` and transaction journals.
+    pub fn serialized(&self) -> Result<String, String> {
         let mut copy = self.clone();
         copy.format = 1;
         copy.renderer = RENDERER_VERSION.into();
         copy.phrase = PHRASE_VERSION.into();
         copy.codec = CODEC_ID.into();
         copy.items.sort_by(|a, b| a.id.cmp(&b.id));
-        let json = serde_json::to_string_pretty(&copy)
-            .map_err(|error| format!("Serialise manifest: {error}"))?;
-        fs::write(&temporary, json)
-            .map_err(|error| format!("Write {}: {error}", temporary.display()))?;
-        fs::rename(&temporary, &path)
-            .map_err(|error| format!("Replace {}: {error}", path.display()))
+        serde_json::to_string_pretty(&copy).map_err(|error| format!("Serialise manifest: {error}"))
+    }
+
+    /// Atomically replace the manifest through an exclusively created fresh
+    /// temporary file in the same directory. A pre-existing temporary path,
+    /// symlink or hard link is never opened or truncated.
+    pub fn save(&self, root: &Path) -> Result<(), String> {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let directory = root.join(PREVIEW_DIR);
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("Create {}: {error}", directory.display()))?;
+        let path = directory.join("manifest.json");
+        let json = self.serialized()?;
+        let (temporary, mut file) = {
+            let mut created = None;
+            for _ in 0..1024 {
+                let sequence = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let candidate = directory.join(format!(
+                    "manifest.json.tmp-{}-{sequence}",
+                    std::process::id()
+                ));
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => {
+                        created = Some((candidate, file));
+                        break;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(format!("Create {}: {error}", candidate.display()));
+                    }
+                }
+            }
+            created.ok_or_else(|| {
+                format!(
+                    "Create temporary manifest in {}: no free temporary name",
+                    directory.display()
+                )
+            })?
+        };
+        let result = (|| -> Result<(), String> {
+            file.write_all(json.as_bytes())
+                .map_err(|error| format!("Write {}: {error}", temporary.display()))?;
+            file.sync_all()
+                .map_err(|error| format!("Sync {}: {error}", temporary.display()))?;
+            drop(file);
+            fs::rename(&temporary, &path)
+                .map_err(|error| format!("Replace {}: {error}", path.display()))?;
+            let directory_handle = fs::File::open(&directory)
+                .map_err(|error| format!("Open {}: {error}", directory.display()))?;
+            directory_handle
+                .sync_all()
+                .map_err(|error| format!("Sync {}: {error}", directory.display()))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temporary);
+        }
+        result
     }
 }
 
@@ -626,6 +677,33 @@ mod tests {
         assert_eq!(safe_component(""), "item");
         let path = preview_rel_path("lead", "pack", "My Sound", "0123456789abcdef");
         assert_eq!(path, "previews/pack/lead-my-sound-0123456789ab.ogg");
+    }
+
+    #[test]
+    fn manifest_save_uses_exclusive_fresh_temporary_file() {
+        let directory =
+            std::env::temp_dir().join(format!("rusty-preview-save-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(directory.join(PREVIEW_DIR)).unwrap();
+        let sentinel = directory.join("outside-sentinel.json");
+        fs::write(&sentinel, b"do not truncate").unwrap();
+        let legacy_temp = directory.join(PREVIEW_DIR).join("manifest.json.tmp");
+        fs::hard_link(&sentinel, &legacy_temp).unwrap();
+        let manifest = PreviewManifest {
+            items: vec![PreviewItem {
+                id: "a".into(),
+                path: "previews/a.ogg".into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        manifest.save(&directory).unwrap();
+        assert_eq!(fs::read(&sentinel).unwrap(), b"do not truncate");
+        assert_eq!(fs::read(&legacy_temp).unwrap(), b"do not truncate");
+        assert!(manifest_path(&directory).is_file());
+        assert_eq!(PreviewManifest::load(&directory).unwrap().items.len(), 1);
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]

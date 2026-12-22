@@ -21,6 +21,7 @@ use daw_core::preview::{
     kit_id, native_kit_id, native_preset_id, parse_role, preview_rel_path, role_for_asset,
     role_for_family, role_for_native_preset, sha256_file,
 };
+use daw_core::recorded::RecordedCatalogue;
 use daw_core::sfz::Trigger;
 
 use crate::arrangement_schedule::ArrangementSchedule;
@@ -385,13 +386,73 @@ pub fn native_candidates() -> Vec<PreviewCandidate> {
     out
 }
 
+/// An installed instrument the recorded catalogue does not accept. It is
+/// reported so callers can name what was skipped; no preview is rendered or
+/// written for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludedPreview {
+    pub pack: String,
+    pub id: String,
+    pub reason: String,
+}
+
 /// Every factory instrument, kit, one-shot and loop. Duplicate assets are
-/// skipped; their canonical copy gets the preview.
-pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
+/// skipped; their canonical copy gets the preview. Instruments that the
+/// embedded recorded catalogue does not accept are excluded explicitly:
+/// rejected or needs-review mappings never get invented or silent previews.
+pub fn content_candidates_report(
+    library: &ContentLibrary,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    content_candidates_inner(library, true)
+}
+
+/// The accepted instrument/kit packaging scope: accepted recorded-catalogue
+/// instruments plus every installed drum kit. One-shot, loop and native
+/// previews are outside this selection.
+pub fn accepted_scope_candidates_report(
+    library: &ContentLibrary,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    content_candidates_inner(library, false)
+}
+
+fn content_candidates_inner(
+    library: &ContentLibrary,
+    include_assets: bool,
+) -> (Vec<PreviewCandidate>, Vec<ExcludedPreview>) {
+    let catalogue = RecordedCatalogue::embedded();
     let mut out = Vec::new();
+    let mut excluded = Vec::new();
     for pack in &library.packs {
         let pack_hash = pack_content_hash(pack);
         for instrument in &pack.manifest.instruments {
+            let id = instrument_id(&pack.manifest.id, &instrument.sfz);
+            match catalogue.get(&pack.manifest.id, &instrument.sfz) {
+                Some(patch) if patch.accepted => {}
+                Some(patch) => {
+                    let reason = if patch.reasons.is_empty() {
+                        "not accepted by the recorded catalogue".to_string()
+                    } else {
+                        format!(
+                            "not accepted by the recorded catalogue: {}",
+                            patch.reasons.join("; ")
+                        )
+                    };
+                    excluded.push(ExcludedPreview {
+                        pack: pack.manifest.id.clone(),
+                        id,
+                        reason,
+                    });
+                    continue;
+                }
+                None => {
+                    excluded.push(ExcludedPreview {
+                        pack: pack.manifest.id.clone(),
+                        id,
+                        reason: "not in the recorded catalogue".into(),
+                    });
+                    continue;
+                }
+            }
             let role = parse_role(&instrument.preview_role)
                 .unwrap_or_else(|| role_for_family(&instrument.family));
             let Some(sfz_path) = pack.file(&instrument.sfz) else {
@@ -400,7 +461,7 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
             let sfz_hash = sha256_file(&sfz_path).unwrap_or_else(|_| "missing".into());
             out.push(PreviewCandidate {
                 item: PreviewItem {
-                    id: instrument_id(&pack.manifest.id, &instrument.sfz),
+                    id,
                     name: format!("{} · {}", pack.manifest.name, instrument.name),
                     role,
                     kind: "instrument".into(),
@@ -462,6 +523,9 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
                 ]),
             });
         }
+        if !include_assets {
+            continue;
+        }
         for asset in &pack.assets {
             let Some(default_role) = role_for_asset(&asset.kind) else {
                 continue;
@@ -487,7 +551,13 @@ pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
             });
         }
     }
-    out
+    (out, excluded)
+}
+
+/// Every factory instrument, kit, one-shot and loop, excluding instruments
+/// that are not accepted recorded-catalogue patches.
+pub fn content_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
+    content_candidates_report(library).0
 }
 
 pub fn all_candidates(library: &ContentLibrary) -> Vec<PreviewCandidate> {
@@ -964,26 +1034,265 @@ fn finish(mut pcm: Vec<f32>, rate: u32, phrase_id: String) -> Result<RenderedPre
     })
 }
 
-/// Verify that the file on disk actually decodes to non-silent audio.
-pub fn verify_preview_audio(path: &Path) -> Result<(), String> {
-    let Source::Samples { frames, .. } =
-        crate::decode_to_source(path, 48_000, 0).map_err(|error| error.to_string())?
-    else {
-        return Err("preview did not decode to samples".into());
+/// Strict verification of a manifest preview member. Checks the encoded byte
+/// size, complete Ogg container with valid CRC and end-of-stream page,
+/// Vorbis/48 kHz/stereo codec identity, decoded duration within codec
+/// tolerance, finite samples and non-silence. Populated decoders treat
+/// unexpected EOF and per-packet decode errors permissively, so retained
+/// preview validation cannot rely on that path alone.
+pub fn verify_preview_audio(
+    path: &Path,
+    expected_bytes: u64,
+    expected_duration_s: f32,
+) -> Result<(), String> {
+    use symphonia::core::{
+        audio::SampleBuffer,
+        codecs::{CODEC_TYPE_VORBIS, DecoderOptions},
+        errors::Error as SymphoniaError,
+        formats::FormatOptions,
+        io::MediaSourceStream,
+        meta::MetadataOptions,
+        probe::Hint,
     };
-    if frames
-        .iter()
-        .any(|frame| !frame.left.is_finite() || !frame.right.is_finite())
-    {
-        return Err("preview contains non-finite samples".into());
+    use symphonia::default::{get_codecs, get_probe};
+
+    const SAMPLE_RATE: u32 = 48_000;
+    const DURATION_TOLERANCE_SECONDS: f64 = 0.05;
+
+    if !expected_duration_s.is_finite() || expected_duration_s <= 0.0 {
+        return Err(format!(
+            "manifest duration {expected_duration_s} is not a positive finite value"
+        ));
     }
-    if !frames
-        .iter()
-        .any(|frame| frame.left.abs().max(frame.right.abs()) > SILENCE_PEAK)
-    {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|error| format!("{}: {error}", path.display()))?;
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
+    if !metadata.is_file() {
+        return Err("preview member is not a regular file".into());
+    }
+    if metadata.len() != expected_bytes {
+        return Err(format!(
+            "encoded size {} does not match manifest size {expected_bytes}",
+            metadata.len()
+        ));
+    }
+
+    // Parse every Ogg page: capture/version/serial/sequence, CRC, no trailing
+    // data, first packet Vorbis identification, and an EOS page carrying the
+    // final granule duration. Both passes use descriptors from the same open.
+    let mut reader = std::io::BufReader::new(file.try_clone().map_err(|error| error.to_string())?);
+    let mut serial: Option<u32> = None;
+    let mut next_sequence = 0_u32;
+    let mut page_count = 0_u64;
+    let mut saw_eos = false;
+    let mut final_granule = None;
+    loop {
+        let mut header = [0_u8; 27];
+        let mut filled = 0_usize;
+        while filled < header.len() {
+            let read = std::io::Read::read(&mut reader, &mut header[filled..])
+                .map_err(|error| error.to_string())?;
+            if read == 0 {
+                if filled == 0 {
+                    break;
+                }
+                return Err("truncated Ogg page header".into());
+            }
+            filled += read;
+        }
+        if filled == 0 {
+            break;
+        }
+        if saw_eos {
+            return Err("trailing data after Ogg end-of-stream page".into());
+        }
+        if &header[..4] != b"OggS" {
+            return Err("missing OggS page capture pattern".into());
+        }
+        if header[4] != 0 {
+            return Err(format!("unsupported Ogg stream version {}", header[4]));
+        }
+        let flags = header[5];
+        let granule = u64::from_le_bytes(header[6..14].try_into().unwrap());
+        let page_serial = u32::from_le_bytes(header[14..18].try_into().unwrap());
+        let sequence = u32::from_le_bytes(header[18..22].try_into().unwrap());
+        let checksum = u32::from_le_bytes(header[22..26].try_into().unwrap());
+        let segment_count = usize::from(header[26]);
+        if page_count == 0 {
+            if flags & 0x02 == 0 {
+                return Err("first Ogg page lacks beginning-of-stream flag".into());
+            }
+            if sequence != 0 {
+                return Err("first Ogg page sequence is not zero".into());
+            }
+            serial = Some(page_serial);
+        } else {
+            if serial != Some(page_serial) {
+                return Err("Ogg stream serial changed mid-stream".into());
+            }
+            if flags & 0x02 != 0 {
+                return Err("unexpected beginning-of-stream flag mid-stream".into());
+            }
+            if sequence != next_sequence {
+                return Err(format!(
+                    "Ogg page sequence gap: expected {next_sequence}, got {sequence}"
+                ));
+            }
+        }
+        let mut segments = vec![0_u8; segment_count];
+        std::io::Read::read_exact(&mut reader, &mut segments)
+            .map_err(|_| "truncated Ogg segment table".to_string())?;
+        let body_len: usize = segments.iter().map(|&value| usize::from(value)).sum();
+        let mut body = vec![0_u8; body_len];
+        std::io::Read::read_exact(&mut reader, &mut body)
+            .map_err(|_| "truncated Ogg page body".to_string())?;
+        let mut crc_input = Vec::with_capacity(header.len() + segments.len() + body.len());
+        crc_input.extend_from_slice(&header);
+        crc_input[22..26].fill(0);
+        crc_input.extend_from_slice(&segments);
+        crc_input.extend_from_slice(&body);
+        if ogg_crc32(&crc_input) != checksum {
+            return Err("Ogg page checksum mismatch".into());
+        }
+        if page_count == 0 && (body.len() < 7 || body[0] != 1 || &body[1..7] != b"vorbis") {
+            return Err("first Ogg packet is not a Vorbis identification header".into());
+        }
+        if flags & 0x04 != 0 {
+            if granule == u64::MAX {
+                return Err("Ogg end-of-stream page has no granule duration".into());
+            }
+            saw_eos = true;
+            final_granule = Some(granule);
+        }
+        page_count += 1;
+        next_sequence = sequence.wrapping_add(1);
+    }
+    if !saw_eos {
+        return Err("incomplete Ogg stream: missing end-of-stream page".into());
+    }
+    let granule = final_granule.ok_or("Ogg stream has no final granule")?;
+    let container_duration = granule as f64 / f64::from(SAMPLE_RATE);
+    let expected = f64::from(expected_duration_s);
+    if (container_duration - expected).abs() > DURATION_TOLERANCE_SECONDS {
+        return Err(format!(
+            "Ogg duration {container_duration:.3}s does not match manifest {expected:.3}s"
+        ));
+    }
+
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::Start(0))
+        .map_err(|error| error.to_string())?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("ogg");
+    let mut format = get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|error| format!("preview probe failed: {error}"))?
+        .format;
+    let track = format
+        .default_track()
+        .ok_or("preview container has no audio track")?;
+    let track_id = track.id;
+    if track.codec_params.codec != CODEC_TYPE_VORBIS {
+        return Err("preview is not Ogg Vorbis".into());
+    }
+    if track.codec_params.sample_rate != Some(SAMPLE_RATE) {
+        return Err(format!(
+            "preview sample rate {:?} is not {SAMPLE_RATE}",
+            track.codec_params.sample_rate
+        ));
+    }
+    if track.codec_params.channels.map(|channels| channels.count()) != Some(2) {
+        return Err("preview is not stereo".into());
+    }
+    let mut decoder = get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|error| format!("preview decoder unavailable: {error}"))?;
+    let mut decoded_frames = 0_u64;
+    let mut non_silent = false;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(SymphoniaError::IoError(error))
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(error) => return Err(format!("preview container decode error: {error}")),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(decoded) => decoded,
+            Err(SymphoniaError::DecodeError(error)) => {
+                return Err(format!("preview audio packet decode error: {error}"));
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                return Err("preview stream changed codec parameters".into());
+            }
+            Err(error) => return Err(format!("preview audio decode error: {error}")),
+        };
+        let channels = decoded.spec().channels.count();
+        if channels != 2 {
+            return Err(format!(
+                "preview audio packet has {channels} channels, expected stereo"
+            ));
+        }
+        let mut samples = SampleBuffer::<f32>::new(decoded.capacity() as u64, *decoded.spec());
+        samples.copy_interleaved_ref(decoded);
+        let count = samples.samples().len() / channels;
+        if count == 0 {
+            continue;
+        }
+        decoded_frames = decoded_frames
+            .checked_add(u64::try_from(count).map_err(|_| "preview too long")?)
+            .ok_or("preview too long")?;
+        for frame in samples.samples().chunks_exact(channels) {
+            if !frame[0].is_finite() || !frame[1].is_finite() {
+                return Err("preview contains non-finite samples".into());
+            }
+            if frame[0].abs().max(frame[1].abs()) > SILENCE_PEAK {
+                non_silent = true;
+            }
+        }
+    }
+    if decoded_frames == 0 {
+        return Err("preview decoded no audio frames".into());
+    }
+    if !non_silent {
         return Err("preview decodes to silence".into());
     }
+    let decoded_duration = decoded_frames as f64 / f64::from(SAMPLE_RATE);
+    if (decoded_duration - expected).abs() > DURATION_TOLERANCE_SECONDS {
+        return Err(format!(
+            "decoded duration {decoded_duration:.3}s does not match manifest {expected:.3}s"
+        ));
+    }
     Ok(())
+}
+
+fn ogg_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 {
+                (crc << 1) ^ 0x04c1_1db7
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
 }
 
 fn hash_samples(pcm: &[f32]) -> String {
@@ -1045,9 +1354,12 @@ pub fn write_preview_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     };
     std::fs::create_dir_all(parent)
         .map_err(|error| format!("Create {}: {error}", parent.display()))?;
-    let temporary = path.with_extension("ogg.tmp");
+    let temporary = path.with_extension(format!("ogg.tmp-{}", std::process::id()));
     {
-        let mut file = std::fs::File::create(&temporary)
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
             .map_err(|error| format!("Create {}: {error}", temporary.display()))?;
         file.write_all(bytes)
             .map_err(|error| format!("Write {}: {error}", temporary.display()))?;
@@ -1061,6 +1373,94 @@ pub fn write_preview_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_candidates_exclude_unaccepted_catalogue_instruments_with_reasons() {
+        let catalogue = RecordedCatalogue::embedded();
+        let rejected = catalogue
+            .patches()
+            .iter()
+            .find(|patch| {
+                !patch.accepted
+                    && patch
+                        .reasons
+                        .iter()
+                        .any(|reason| reason.starts_with("sfz_check"))
+            })
+            .expect("a non-accepted catalogue row");
+        let library = ContentLibrary {
+            root: PathBuf::from("/content"),
+            packs: vec![
+                InstalledPack {
+                    dir: PathBuf::from("/content/ganjo"),
+                    manifest: daw_core::content::PackManifest {
+                        id: "ganjo".into(),
+                        name: "Ganjo".into(),
+                        instruments: vec![
+                            daw_core::content::InstrumentDef {
+                                name: "ganjo".into(),
+                                sfz: "ganjo.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                            daw_core::content::InstrumentDef {
+                                name: "not catalogued".into(),
+                                sfz: "other.sfz".into(),
+                                family: "Guitar".into(),
+                                preview_role: String::new(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+                InstalledPack {
+                    dir: PathBuf::from("/content/rejected"),
+                    manifest: daw_core::content::PackManifest {
+                        id: rejected.pack_id.clone(),
+                        name: "Rejected".into(),
+                        instruments: vec![daw_core::content::InstrumentDef {
+                            name: "rejected".into(),
+                            sfz: rejected.sfz_path.clone(),
+                            family: "Keys".into(),
+                            preview_role: String::new(),
+                        }],
+                        ..Default::default()
+                    },
+                    assets: Vec::new(),
+                },
+            ],
+            errors: Vec::new(),
+        };
+        let (candidates, excluded) = content_candidates_report(&library);
+        assert_eq!(
+            candidates.len(),
+            1,
+            "{:?}",
+            candidates.iter().map(|c| &c.item.id).collect::<Vec<_>>()
+        );
+        assert_eq!(candidates[0].item.id, "ganjo:instrument:ganjo.sfz");
+        assert_eq!(excluded.len(), 2, "{excluded:?}");
+        let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+        assert!(
+            excluded
+                .iter()
+                .any(|item| item.id == rejected_id && item.reason.contains("not accepted"))
+        );
+        assert!(
+            excluded
+                .iter()
+                .any(|item| item.id == "ganjo:instrument:other.sfz"
+                    && item.reason.contains("not in the recorded catalogue"))
+        );
+        let (accepted, accepted_excluded) = accepted_scope_candidates_report(&library);
+        assert_eq!(
+            accepted.len(),
+            1,
+            "accepted scope keeps only accepted instruments and kits"
+        );
+        assert_eq!(accepted_excluded, excluded);
+    }
 
     #[test]
     fn narrow_sfz_ranges_and_velocity_layers_render_audible_previews() {
@@ -1259,6 +1659,60 @@ mod tests {
                 .unwrap_err()
                 .contains("silence")
         );
+    }
+
+    #[test]
+    fn strict_preview_verification_rejects_short_and_truncated_members() {
+        let directory = std::env::temp_dir().join(format!(
+            "rusty-preview-verify-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let tone = |frames: usize| -> Vec<f32> {
+            (0..frames)
+                .flat_map(|index| {
+                    let sample = (index as f32 * 0.05).sin() * 0.4;
+                    [sample, sample]
+                })
+                .collect()
+        };
+        let full_frames = 48_000 * 48 / 10;
+        let full_bytes = encode_ogg(&tone(full_frames), 48_000).unwrap();
+        let full_path = directory.join("full.ogg");
+        std::fs::write(&full_path, &full_bytes).unwrap();
+        verify_preview_audio(&full_path, full_bytes.len() as u64, 4.8)
+            .expect("valid deterministic preview passes strict verification");
+
+        let short_frames = 24_000;
+        let short_bytes = encode_ogg(&tone(short_frames), 48_000).unwrap();
+        let short_path = directory.join("short.ogg");
+        std::fs::write(&short_path, &short_bytes).unwrap();
+        let error = verify_preview_audio(&short_path, full_bytes.len() as u64, 4.8).unwrap_err();
+        assert!(error.contains("encoded size"), "{error}");
+        let error = verify_preview_audio(&short_path, short_bytes.len() as u64, 4.8).unwrap_err();
+        assert!(error.contains("duration"), "{error}");
+
+        let truncated = &full_bytes[..full_bytes.len() - 20];
+        let truncated_path = directory.join("truncated.ogg");
+        std::fs::write(&truncated_path, truncated).unwrap();
+        let error = verify_preview_audio(&truncated_path, truncated.len() as u64, 4.8).unwrap_err();
+        assert!(
+            error.contains("truncated")
+                || error.contains("incomplete")
+                || error.contains("checksum"),
+            "{error}"
+        );
+
+        let not_ogg = b"not an Ogg Vorbis preview or a valid Ogg page";
+        let bad_path = directory.join("bad.ogg");
+        std::fs::write(&bad_path, not_ogg).unwrap();
+        let error = verify_preview_audio(&bad_path, not_ogg.len() as u64, 4.8).unwrap_err();
+        assert!(error.contains("OggS"), "{error}");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     #[test]

@@ -11,6 +11,76 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Bounds for SFZ expansion supplied by `#include` callbacks.
+const MAX_SFZ_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SFZ_INPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SFZ_INCLUDES: usize = 2_048;
+const MAX_SFZ_DEFINES: usize = 16_384;
+const MAX_SFZ_DEFINE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_SFZ_TOKENS: usize = 262_144;
+const MAX_SFZ_REGIONS: usize = 8_192;
+const MAX_SFZ_RETAINED_SAMPLE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SFZ_WORK_UNITS: usize = 64 * 1024 * 1024;
+
+struct ExpansionBudget {
+    includes: usize,
+    input_bytes: usize,
+    define_count: usize,
+    define_bytes: usize,
+    tokens: usize,
+    regions: usize,
+    retained_sample_bytes: usize,
+    work: usize,
+}
+
+impl ExpansionBudget {
+    fn new(input_bytes: usize) -> Result<Self, SfzError> {
+        if input_bytes > MAX_SFZ_EXPANSION_BYTES {
+            return Err(SfzError(format!(
+                "SFZ input exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+            )));
+        }
+        Ok(Self {
+            includes: 0,
+            input_bytes,
+            define_count: 0,
+            define_bytes: 0,
+            tokens: 0,
+            regions: 0,
+            retained_sample_bytes: 0,
+            work: 0,
+        })
+    }
+
+    fn check_cancel(&self, cancelled: &dyn Fn() -> bool) -> Result<(), SfzError> {
+        if cancelled() {
+            Err(SfzError("SFZ parsing cancelled".into()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn charge_input(&mut self, bytes: usize) -> Result<(), SfzError> {
+        self.input_bytes = self.input_bytes.saturating_add(bytes);
+        if self.input_bytes > MAX_SFZ_INPUT_BYTES {
+            return Err(SfzError(format!(
+                "SFZ cumulative input exceeds {MAX_SFZ_INPUT_BYTES} byte limit"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_work(&mut self, units: usize) -> Result<(), SfzError> {
+        self.work = self.work.saturating_add(units);
+        if self.work > MAX_SFZ_WORK_UNITS {
+            return Err(SfzError(format!(
+                "SFZ parsing work exceeds {MAX_SFZ_WORK_UNITS} unit limit"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Opcodes the multisampler plays. Anything else is reported as unsupported.
 pub const SUPPORTED_OPCODES: &[&str] = &[
     "sample",
@@ -347,16 +417,43 @@ pub fn parse_sfz(
     text: &str,
     include: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<SfzInstrument, SfzError> {
-    let mut defines = HashMap::new();
-    let mut expanded = String::new();
-    expand(text, include, &mut defines, &mut expanded, 0)?;
-    Ok(parse_expanded(&expanded))
+    let mut include = |name: &str| Ok(include(name));
+    parse_sfz_cancellable(text, &mut include, &|| false)
 }
 
-fn strip_comments(text: &str) -> String {
+/// Bounded, cancellable SFZ parser used by asynchronous preview resolution.
+/// Include callbacks return an error immediately on a missing/unsafe/unreadable
+/// include instead of allowing expansion to continue.
+pub fn parse_sfz_cancellable(
+    text: &str,
+    include: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SfzInstrument, SfzError> {
+    let mut budget = ExpansionBudget::new(text.len())?;
+    let mut defines = HashMap::new();
+    let mut expanded = String::new();
+    expand(
+        text,
+        include,
+        &mut defines,
+        &mut expanded,
+        0,
+        &mut budget,
+        cancelled,
+    )?;
+    parse_expanded(&expanded, &mut budget, cancelled)
+}
+
+fn strip_comments(
+    text: &str,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, SfzError> {
+    budget.charge_work(text.len())?;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while !rest.is_empty() {
+        budget.check_cancel(cancelled)?;
         if let Some(after) = rest.strip_prefix("/*") {
             rest = after.find("*/").map_or("", |end| &after[end + 2..]);
             out.push(' ');
@@ -368,36 +465,78 @@ fn strip_comments(text: &str) -> String {
             rest = &rest[ch.len_utf8()..];
         }
     }
-    out
+    Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand(
     text: &str,
-    include: &mut dyn FnMut(&str) -> Option<String>,
+    include: &mut dyn FnMut(&str) -> Result<Option<String>, String>,
     defines: &mut HashMap<String, String>,
     out: &mut String,
     depth: usize,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(), SfzError> {
+    budget.check_cancel(cancelled)?;
     if depth > 16 {
         return Err(SfzError("#include nested too deeply".into()));
     }
-    for line in strip_comments(text).lines() {
+    let cleaned = strip_comments(text, budget, cancelled)?;
+    for line in cleaned.lines() {
+        budget.check_cancel(cancelled)?;
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#define") {
+            budget.define_count = budget.define_count.saturating_add(1);
+            if budget.define_count > MAX_SFZ_DEFINES {
+                return Err(SfzError(format!(
+                    "SFZ define count exceeds {MAX_SFZ_DEFINES} limit"
+                )));
+            }
             let mut parts = rest.split_whitespace();
             if let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+                budget.define_bytes = budget
+                    .define_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                if budget.define_bytes > MAX_SFZ_DEFINE_BYTES {
+                    return Err(SfzError(format!(
+                        "SFZ definitions exceed {MAX_SFZ_DEFINE_BYTES} byte limit"
+                    )));
+                }
                 defines.insert(name.to_string(), value.to_string());
             }
             continue;
         }
-        let line = substitute(line, defines);
+        let remaining = MAX_SFZ_EXPANSION_BYTES
+            .saturating_sub(out.len())
+            .saturating_sub(1);
+        let line = substitute(line, defines, remaining, budget, cancelled)?;
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#include") {
+            budget.includes = budget.includes.saturating_add(1);
+            if budget.includes > MAX_SFZ_INCLUDES {
+                return Err(SfzError(format!(
+                    "#include expansion exceeds {MAX_SFZ_INCLUDES} include limit"
+                )));
+            }
             let name = rest.trim().trim_matches('"');
-            if let Some(body) = include(name) {
-                expand(&body, include, defines, out, depth + 1)?;
+            match include(name) {
+                Ok(Some(body)) => {
+                    budget.charge_input(body.len())?;
+                    expand(&body, include, defines, out, depth + 1, budget, cancelled)?;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(SfzError(format!("include is unavailable: {error}")));
+                }
             }
             continue;
+        }
+        if out.len().saturating_add(line.len()).saturating_add(1) > MAX_SFZ_EXPANSION_BYTES {
+            return Err(SfzError(format!(
+                "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+            )));
         }
         out.push_str(&line);
         out.push('\n');
@@ -405,17 +544,59 @@ fn expand(
     Ok(())
 }
 
-fn substitute(line: &str, defines: &HashMap<String, String>) -> String {
+fn substitute(
+    line: &str,
+    defines: &HashMap<String, String>,
+    max_len: usize,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, SfzError> {
+    if line.len() > max_len {
+        return Err(SfzError(format!(
+            "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+        )));
+    }
     if !line.contains('$') {
-        return line.to_string();
+        return Ok(line.to_string());
     }
     let mut names: Vec<&String> = defines.keys().collect();
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
-    let mut out = line.to_string();
+    let mut current = line.to_string();
     for name in names {
-        out = out.replace(name.as_str(), &defines[name]);
+        budget.check_cancel(cancelled)?;
+        budget.charge_work(current.len())?;
+        if !current.contains(name.as_str()) {
+            continue;
+        }
+        let replacement = &defines[name];
+        let mut new_len = current.len();
+        for (index, (_, matched)) in current.match_indices(name.as_str()).enumerate() {
+            if index % 1024 == 0 {
+                budget.check_cancel(cancelled)?;
+            }
+            new_len = new_len
+                .saturating_sub(matched.len())
+                .saturating_add(replacement.len());
+            if new_len > max_len {
+                return Err(SfzError(format!(
+                    "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+                )));
+            }
+        }
+        let mut next = String::with_capacity(new_len);
+        let mut last = 0;
+        for (index, (start, matched)) in current.match_indices(name.as_str()).enumerate() {
+            if index % 1024 == 0 {
+                budget.check_cancel(cancelled)?;
+            }
+            next.push_str(&current[last..start]);
+            next.push_str(replacement);
+            last = start + matched.len();
+        }
+        next.push_str(&current[last..]);
+        current = next;
     }
-    out
+    Ok(current)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -427,23 +608,38 @@ enum Level {
     Region,
 }
 
+type SfzToken<'a> = (Option<&'a str>, &'a str, &'a str);
+
 /// Split one line into `<header>` tokens and `opcode=value` pairs. A value
 /// runs to the next opcode, so sample paths may contain spaces.
-fn tokens(line: &str) -> Vec<(Option<&str>, &str, &str)> {
+fn tokens<'a>(
+    line: &'a str,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<SfzToken<'a>>, SfzError> {
     let mut out = Vec::new();
     let mut rest = line;
     loop {
+        budget.check_cancel(cancelled)?;
         rest = rest.trim_start();
         if rest.is_empty() {
             break;
         }
+        budget.tokens = budget.tokens.saturating_add(1);
+        if budget.tokens > MAX_SFZ_TOKENS {
+            return Err(SfzError(format!(
+                "SFZ token count exceeds {MAX_SFZ_TOKENS} limit"
+            )));
+        }
         if rest.starts_with('<') {
             let Some(end) = rest.find('>') else { break };
+            budget.charge_work(end + 1)?;
             out.push((Some(&rest[1..end]), "", ""));
             rest = &rest[end + 1..];
             continue;
         }
         let Some(eq) = rest.find('=') else { break };
+        budget.charge_work(eq + 1)?;
         let name = rest[..eq].trim();
         let after = &rest[eq + 1..];
         // The value ends where the next `name=` or `<header>` begins.
@@ -451,6 +647,10 @@ fn tokens(line: &str) -> Vec<(Option<&str>, &str, &str)> {
         let bytes = after.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            if i % 4096 == 0 {
+                budget.check_cancel(cancelled)?;
+                budget.charge_work(1)?;
+            }
             if bytes[i] == b'<' {
                 end = i;
                 break;
@@ -471,7 +671,7 @@ fn tokens(line: &str) -> Vec<(Option<&str>, &str, &str)> {
         out.push((None, name, after[..end].trim()));
         rest = &after[end..];
     }
-    out
+    Ok(out)
 }
 
 /// MIDI note from a number or a name like `c4`, `f#3`, `eb2` (c4 = 60).
@@ -506,7 +706,71 @@ pub fn parse_note(value: &str) -> Option<u8> {
         .filter(|n| *n <= 127)
 }
 
-fn parse_expanded(text: &str) -> SfzInstrument {
+fn finish_region(
+    region: Option<Vec<(String, String)>>,
+    levels: &[Vec<(String, String)>; 4],
+    default_path: &str,
+    offsets: (i32, i32),
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+    inst: &mut SfzInstrument,
+) -> Result<(), SfzError> {
+    let Some(own) = region else {
+        return Ok(());
+    };
+    budget.check_cancel(cancelled)?;
+    if budget.regions >= MAX_SFZ_REGIONS {
+        return Err(SfzError(format!(
+            "SFZ region count exceeds {MAX_SFZ_REGIONS} limit"
+        )));
+    }
+    let mut r = SfzRegion::default();
+    let mut key_set = false;
+    let mut center_set = false;
+    for (name, value) in levels.iter().flatten().chain(own.iter()) {
+        budget.check_cancel(cancelled)?;
+        budget.charge_work(name.len().saturating_add(value.len()).saturating_add(1))?;
+        if name == "sample" && value.len() > MAX_SFZ_RETAINED_SAMPLE_BYTES {
+            return Err(SfzError(format!(
+                "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
+            )));
+        }
+        apply(&mut r, name, value, &mut key_set, &mut center_set, offsets);
+    }
+    if r.sample.is_empty() || r.sample.starts_with('*') {
+        return Ok(()); // generators (*sine, *noise) are not supported
+    }
+    if !key_set && !center_set {
+        r.pitch_keycenter = 60;
+    }
+    let joined_len = default_path.len().saturating_add(r.sample.len());
+    if joined_len > MAX_SFZ_RETAINED_SAMPLE_BYTES.saturating_sub(budget.retained_sample_bytes) {
+        return Err(SfzError(format!(
+            "SFZ retained sample paths exceed {MAX_SFZ_RETAINED_SAMPLE_BYTES} byte limit"
+        )));
+    }
+    let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
+    r.sample = joined;
+    // A reversed range can never match a key or velocity, so the region
+    // would silently never play. Drop it and say so instead.
+    if r.lokey > r.hikey || r.lovel > r.hivel {
+        inst.approximations.push(format!(
+            "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
+            r.sample, r.lokey, r.hikey, r.lovel, r.hivel
+        ));
+        return Ok(());
+    }
+    budget.regions += 1;
+    budget.retained_sample_bytes += joined_len;
+    inst.regions.push(r);
+    Ok(())
+}
+
+fn parse_expanded(
+    text: &str,
+    budget: &mut ExpansionBudget,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<SfzInstrument, SfzError> {
     let mut inst = SfzInstrument::default();
     let mut default_path = String::new();
     let mut octave_offset = 0_i32;
@@ -516,50 +780,23 @@ fn parse_expanded(text: &str) -> SfzInstrument {
     let mut region: Option<Vec<(String, String)>> = None;
     let mut used_opcodes: HashMap<String, usize> = HashMap::new();
 
-    let finish = |region: Option<Vec<(String, String)>>,
-                  levels: &[Vec<(String, String)>; 4],
-                  default_path: &str,
-                  offsets: (i32, i32),
-                  inst: &mut SfzInstrument| {
-        let Some(own) = region else { return };
-        let mut r = SfzRegion::default();
-        let mut key_set = false;
-        let mut center_set = false;
-        let all = levels.iter().flatten().chain(own.iter());
-        for (name, value) in all {
-            apply(&mut r, name, value, &mut key_set, &mut center_set, offsets);
-        }
-        if r.sample.is_empty() || r.sample.starts_with('*') {
-            return; // generators (*sine, *noise) are not supported
-        }
-        if !key_set && !center_set {
-            r.pitch_keycenter = 60;
-        }
-        let joined = format!("{default_path}{}", r.sample).replace('\\', "/");
-        r.sample = joined;
-        // A reversed range can never match a key or velocity, so the region
-        // would silently never play. Drop it and say so instead.
-        if r.lokey > r.hikey || r.lovel > r.hivel {
-            inst.approximations.push(format!(
-                "{}: invalid zone range key {}-{}, velocity {}-{}; region skipped",
-                r.sample, r.lokey, r.hikey, r.lovel, r.hivel
-            ));
-            return;
-        }
-        inst.regions.push(r);
-    };
-
     for line in text.lines() {
-        for (header, name, value) in tokens(line) {
+        budget.check_cancel(cancelled)?;
+        budget.charge_work(line.len())?;
+        let line_tokens = tokens(line, budget, cancelled)?;
+        for (header, name, value) in line_tokens {
+            budget.check_cancel(cancelled)?;
             if let Some(header) = header {
                 if current == Level::Region {
-                    finish(
+                    finish_region(
                         region.take(),
                         &levels,
                         &default_path,
                         (octave_offset, note_offset),
+                        budget,
+                        cancelled,
                         &mut inst,
-                    );
+                    )?;
                 }
                 current = match header.trim() {
                     "control" => Level::Control,
@@ -588,6 +825,7 @@ fn parse_expanded(text: &str) -> SfzInstrument {
                 }
                 continue;
             }
+            budget.charge_work(name.len().saturating_add(value.len()).saturating_add(1))?;
             *used_opcodes.entry(name.to_string()).or_default() += 1;
             // `set_ccN` is an instrument setting wherever it appears: it gives
             // a controller its value when the instrument loads.
@@ -631,20 +869,22 @@ fn parse_expanded(text: &str) -> SfzInstrument {
         }
     }
     if current == Level::Region {
-        finish(
+        finish_region(
             region.take(),
             &levels,
             &default_path,
             (octave_offset, note_offset),
+            budget,
+            cancelled,
             &mut inst,
-        );
+        )?;
     }
     for (name, count) in used_opcodes {
         if !is_supported_opcode(&name) && !inst.unsupported.contains_key(&name) {
             inst.unsupported.insert(name, count);
         }
     }
-    inst
+    Ok(inst)
 }
 
 fn whole_file(inst: &mut SfzInstrument, name: &str, value: &str) {
@@ -883,6 +1123,83 @@ mod tests {
         assert_eq!(inst.regions.len(), 1, "generator regions are skipped");
         assert_eq!(inst.regions[0].sample, "kick.wav");
         assert_eq!(inst.unsupported.get("cutoff"), Some(&1));
+    }
+
+    #[test]
+    fn include_expansion_budget_is_bounded() {
+        let text = "#include \"inc.sfz\"\n".repeat(MAX_SFZ_INCLUDES + 1);
+        let mut include = |_name: &str| Some("<region> sample=a.wav".to_string());
+        let error = parse_sfz(&text, &mut include).unwrap_err();
+        assert!(error.to_string().contains("include limit"), "{error}");
+        let mut huge = String::from("//");
+        huge.push_str(&"x".repeat(MAX_SFZ_EXPANSION_BYTES));
+        let error = parse_sfz(&huge, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error}");
+    }
+
+    #[test]
+    fn substitution_amplification_is_rejected_before_allocating_output() {
+        let value = "a".repeat(1024);
+        let text = format!("#define $B {value}\n{}\n", "$B".repeat(9_000));
+        assert!(text.len() < 100_000);
+        let error = parse_sfz(&text, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error}");
+
+        let control = parse_sfz(
+            "#define $S kick.wav\n<region> sample=$S key=60\n",
+            &mut |_| None,
+        )
+        .unwrap();
+        assert_eq!(control.regions[0].sample, "kick.wav");
+    }
+
+    #[test]
+    fn cumulative_include_input_and_region_work_are_bounded() {
+        let body = format!("// {}\n", "x".repeat(512 * 1024));
+        let text = "#include \"comments.inc\"\n".repeat(40);
+        let error = parse_sfz(&text, &mut |_| Some(body.clone())).unwrap_err();
+        assert!(error.to_string().contains("cumulative input"), "{error}");
+
+        let regions = "<region> sample=a.wav key=60\n".repeat(MAX_SFZ_REGIONS + 1);
+        let error = parse_sfz(&regions, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("region count"), "{error}");
+
+        let large_sample = "p".repeat(1024 * 1024);
+        let inherited = format!(
+            "<global> sample={large_sample}\n{}",
+            "<region> key=60\n".repeat(5)
+        );
+        let error = parse_sfz(&inherited, &mut |_| None).unwrap_err();
+        assert!(
+            error.to_string().contains("retained sample paths"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn cancellable_parse_stops_inside_expansion_and_propagates_include_errors() {
+        use std::cell::Cell;
+        let text = "<region> sample=a.wav key=60\n".repeat(2_000);
+        let calls = Cell::new(0_usize);
+        let cancel = || {
+            calls.set(calls.get() + 1);
+            calls.get() > 10
+        };
+        let mut include = |_name: &str| Err("missing include: x.sfz".to_string());
+        let error = parse_sfz_cancellable(&text, &mut include, &cancel).unwrap_err();
+        assert!(error.to_string().contains("cancelled"), "{error}");
+
+        let error = parse_sfz_cancellable(
+            "#include \"x.sfz\"\n<region> sample=a.wav",
+            &mut |_| Err("missing include: x.sfz".to_string()),
+            &|| false,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("include is unavailable")
+                && error.to_string().contains("missing include"),
+            "{error}"
+        );
     }
 
     #[test]
