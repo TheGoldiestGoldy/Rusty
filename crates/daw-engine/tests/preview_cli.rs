@@ -283,34 +283,11 @@ fn stale_cleanup_verifies_generated_ownership_and_protects_reserved_paths() {
         "instrument",
         FULL_FP,
     );
-    // 1) A rejected record pointing at an unrelated regular Ogg with
-    //    non-generated path metadata must be conservatively preserved.
     let personal_rel = "previews/ganjo/personal-reference.ogg";
     fs::create_dir_all(root.join("previews/ganjo")).unwrap();
     fs::write(root.join(personal_rel), b"personal").unwrap();
     let mut personal = attack_item.clone();
     personal.path = personal_rel.into();
-    let with_personal = PreviewManifest {
-        items: vec![ganjo.clone(), personal],
-        ..Default::default()
-    };
-    with_personal.save(&root).unwrap();
-    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
-    assert!(
-        output.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let after = PreviewManifest::load(&root).unwrap();
-    assert!(after.item(&rejected_id).is_none());
-    assert!(
-        root.join(personal_rel).is_file(),
-        "unrecognised Ogg preserved"
-    );
-    fs::remove_file(root.join(personal_rel)).unwrap();
-    // 2) Reserved manifest path, shared retained path, sibling prefix and
-    //    symlink escape are all protected even with owned metadata.
     let sibling_item = {
         let mut item = attack_item.clone();
         item.path = "previews-backup/keep.ogg".into();
@@ -340,22 +317,129 @@ fn stale_cleanup_verifies_generated_ownership_and_protects_reserved_paths() {
         FULL_FP,
     );
     let symlink_rel = symlink_item.path.clone();
-    let variants: [(&str, PreviewItem, bool); 4] = [
-        ("reserved manifest", manifest_item, false),
-        ("shared retained path", shared_item, false),
-        ("sibling prefix", sibling_item, false),
-        ("symlink escape", symlink_item, true),
+    std::os::unix::fs::symlink(&outside_target, root.join(&symlink_rel)).unwrap();
+    let variants: [(&str, PreviewItem); 5] = [
+        ("personal reference", personal),
+        ("reserved manifest", manifest_item),
+        ("shared retained path", shared_item),
+        ("sibling prefix", sibling_item),
+        ("symlink escape", symlink_item),
     ];
-    for (label, item, cleanup) in variants {
-        if cleanup {
-            std::os::unix::fs::symlink(&outside_target, root.join(&symlink_rel)).unwrap();
-        }
+    for (label, item) in variants {
         let with_excluded = PreviewManifest {
             items: vec![ganjo.clone(), item],
             ..Default::default()
         };
         with_excluded.save(&root).unwrap();
+        let manifest_path = root.join("previews/manifest.json");
+        let saved_manifest = fs::read(&manifest_path).unwrap();
         let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success(),
+            "{label}: exact render must refuse uncertain old paths, stdout {}\nstderr {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            stderr.contains("destination manifest is invalid")
+                && (stderr.contains("unsafe preview path")
+                    || stderr.contains("does not match expected generated preview")
+                    || stderr.contains("reference the same preview path")
+                    || stderr.contains("not a regular file")),
+            "{label}: {stderr}"
+        );
+        assert_eq!(
+            fs::read(&manifest_path).unwrap(),
+            saved_manifest,
+            "{label}: failed exact render must not replace the manifest"
+        );
+        assert!(root.join("previews/manifest.json").is_file(), "{label}");
+        assert!(ganjo_path.is_file(), "{label}: retained Ogg must remain");
+        assert!(
+            root.join(personal_rel).is_file(),
+            "{label}: personal Ogg preserved"
+        );
+        assert!(sibling_dir.join("keep.ogg").is_file(), "{label}");
+        assert!(
+            outside_target.is_file(),
+            "{label}: symlink target must remain"
+        );
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn ordinary_cleanup_preserves_unrecognized_legacy_paths() {
+    let root = preview_root("cleanup-legacy");
+    write_ganjo_pack(&root, false);
+    let rejected = rejected_catalogue_row();
+    write_rejected_pack(&root, &rejected);
+    let rendered = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(
+        rendered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest
+        .item("ganjo:instrument:ganjo.sfz")
+        .expect("ganjo item")
+        .clone();
+    let ganjo_path = root.join(&ganjo.path);
+    assert!(ganjo_path.is_file());
+    let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+    let sibling_dir = root.join("previews-backup");
+    fs::create_dir_all(&sibling_dir).unwrap();
+    fs::write(sibling_dir.join("keep.ogg"), b"sibling").unwrap();
+    let outside_target = root.join("outside-target.ogg");
+    fs::write(&outside_target, b"outside").unwrap();
+    let attack_item = owned_item(
+        &rejected_id,
+        &rejected.pack_id,
+        "Rejected · rejected",
+        "instrument",
+        FULL_FP,
+    );
+    let personal_rel = "previews/ganjo/personal-reference.ogg";
+    fs::create_dir_all(root.join("previews/ganjo")).unwrap();
+    fs::write(root.join(personal_rel), b"personal").unwrap();
+    let mut personal = attack_item.clone();
+    personal.path = personal_rel.into();
+    let mut sibling = attack_item.clone();
+    sibling.path = "previews-backup/keep.ogg".into();
+    let mut reserved = attack_item.clone();
+    reserved.path = "previews/manifest.json".into();
+    let mut shared = owned_item(
+        &rejected_id,
+        &ganjo.pack,
+        &ganjo.name,
+        &ganjo.kind,
+        &ganjo.fingerprint,
+    );
+    shared.path = ganjo.path.clone();
+    let symlink_item = owned_item(
+        &rejected_id,
+        "ganjo",
+        "escape preview",
+        "instrument",
+        FULL_FP,
+    );
+    let symlink_rel = symlink_item.path.clone();
+    std::os::unix::fs::symlink(&outside_target, root.join(&symlink_rel)).unwrap();
+    let variants: [(&str, PreviewItem); 5] = [
+        ("personal reference", personal),
+        ("reserved manifest", reserved),
+        ("shared retained path", shared),
+        ("sibling prefix", sibling),
+        ("symlink escape", symlink_item),
+    ];
+    for (label, item) in variants {
+        let with_excluded = PreviewManifest {
+            items: vec![ganjo.clone(), item],
+            ..Default::default()
+        };
+        with_excluded.save(&root).unwrap();
+        let output = run_previews(&root, &["--set", "factory", "--pack", &rejected.pack_id]);
         assert!(
             output.status.success(),
             "{label}: stdout {}\nstderr {}",
@@ -363,69 +447,23 @@ fn stale_cleanup_verifies_generated_ownership_and_protects_reserved_paths() {
             String::from_utf8_lossy(&output.stderr)
         );
         let after = PreviewManifest::load(&root).unwrap();
+        assert!(after.item(&rejected_id).is_none(), "{label}");
         assert!(
             after.item("ganjo:instrument:ganjo.sfz").is_some(),
             "{label}"
         );
-        assert!(after.item(&rejected_id).is_none(), "{label}");
+        assert!(ganjo_path.is_file(), "{label}: retained Ogg remains");
         assert!(
-            root.join("previews/manifest.json").is_file(),
-            "{label}: manifest must remain"
+            root.join(personal_rel).is_file(),
+            "{label}: personal Ogg preserved"
         );
-        assert!(ganjo_path.is_file(), "{label}: retained Ogg must remain");
         assert!(sibling_dir.join("keep.ogg").is_file(), "{label}");
+        assert!(outside_target.is_file(), "{label}: symlink target remains");
         assert!(
-            outside_target.is_file(),
-            "{label}: symlink target must remain"
+            root.join(&symlink_rel).symlink_metadata().is_ok(),
+            "{label}: symlink preserved"
         );
-        if cleanup {
-            fs::remove_file(root.join(&symlink_rel)).unwrap();
-        }
     }
-    // 3) A real cleanup failure is surfaced and the old manifest is retained
-    //    so the next attempt still knows which path to clean.
-    let failing_item = owned_item(
-        &rejected_id,
-        "ganjo",
-        "cleanup failure",
-        "instrument",
-        FULL_FP,
-    );
-    let failing_path = root.join(&failing_item.path);
-    fs::create_dir_all(&failing_path).unwrap();
-    let failing_manifest = PreviewManifest {
-        items: vec![ganjo.clone(), failing_item],
-        ..Default::default()
-    };
-    failing_manifest.save(&root).unwrap();
-    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let retained = PreviewManifest::load(&root).unwrap();
-    assert!(
-        !output.status.success(),
-        "cleanup failure must exit nonzero"
-    );
-    assert!(stderr.contains("FAILED cleanup"), "{stderr}");
-    assert!(
-        retained.item(&rejected_id).is_some(),
-        "failed cleanup must keep its manifest record for retry"
-    );
-    assert!(failing_path.is_dir());
-    fs::remove_dir(&failing_path).unwrap();
-    let retry = run_previews(&root, &["--set", "accepted", "--yes"]);
-    assert!(
-        retry.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&retry.stdout),
-        String::from_utf8_lossy(&retry.stderr)
-    );
-    let after = PreviewManifest::load(&root).unwrap();
-    assert!(after.item(&rejected_id).is_none());
-    assert!(
-        run_previews(&root, &["--set", "accepted", "--check"])
-            .status
-            .success()
-    );
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -486,23 +524,28 @@ fn replacing_a_candidate_removes_only_owned_old_paths() {
         ..Default::default()
     };
     malformed_manifest.save(&root).unwrap();
+    let manifest_path = root.join("previews/manifest.json");
+    let saved_manifest = fs::read(&manifest_path).unwrap();
     let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        !output.status.success(),
+        "malformed old candidate path must refuse exact rendering, stdout {}\nstderr {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        stderr.contains("destination manifest is invalid")
+            && stderr.contains("does not match expected generated preview"),
+        "{stderr}"
     );
     assert!(
         root.join(personal_rel).is_file(),
         "non-owned replacement path preserved"
     );
-    let checked = run_previews(&root, &["--set", "accepted", "--check"]);
-    assert!(!checked.status.success());
-    assert!(
-        String::from_utf8_lossy(&checked.stdout).contains("UNEXPECTED FILE"),
-        "{}",
-        String::from_utf8_lossy(&checked.stdout)
+    assert_eq!(
+        fs::read(&manifest_path).unwrap(),
+        saved_manifest,
+        "failed exact render must preserve the old manifest"
     );
     let _ = fs::remove_dir_all(&root);
 }
@@ -579,6 +622,25 @@ fn unsafe_preview_destinations_fail_before_external_mutation() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(fs::read(&external_file).unwrap(), b"sentinel");
+    assert!(!root.join("previews/manifest.json").exists());
+    let _ = fs::remove_dir_all(&root);
+
+    // 4) A regular hard link at the legacy manifest temp path is refused
+    //    without truncating the unrelated linked inode.
+    let root = preview_root("unsafe-temp-hardlink");
+    write_ganjo_pack(&root, false);
+    fs::create_dir_all(root.join("previews")).unwrap();
+    let sentinel = root.join("outside-hardlink-sentinel.json");
+    fs::write(&sentinel, b"hardlink sentinel").unwrap();
+    fs::hard_link(&sentinel, root.join("previews/manifest.json.tmp")).unwrap();
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("unsafe preview destination"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"hardlink sentinel");
     assert!(!root.join("previews/manifest.json").exists());
     let _ = fs::remove_dir_all(&root);
 }
@@ -796,6 +858,183 @@ fn accepted_pack_filter_rejects_out_of_navigation_exclusions() {
         .success()
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn partial_cleanup_failure_rolls_back_and_remains_retryable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = preview_root("cleanup-partial");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest_path = root.join("previews/manifest.json");
+    let mut manifest = PreviewManifest::load(&root).unwrap();
+    assert_eq!(manifest.items.len(), 2);
+    let mut old_files = Vec::new();
+    for (index, old_pack) in ["old-pack-a", "old-pack-b"].iter().enumerate() {
+        let item = &mut manifest.items[index];
+        let old_path = root.join(&item.path);
+        let relocated = preview_rel_path(&item.kind, old_pack, &item.name, &item.fingerprint);
+        let new_path = root.join(&relocated);
+        fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        fs::rename(&old_path, &new_path).unwrap();
+        item.pack = (*old_pack).into();
+        item.path = relocated;
+        old_files.push(new_path);
+    }
+    manifest.save(&root).unwrap();
+    let old_manifest_bytes = fs::read(&manifest_path).unwrap();
+
+    let readonly = root.join("previews/old-pack-b");
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "partial cleanup failure must exit nonzero: stdout {}\nstderr {stderr}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(stderr.contains("FAILED cleanup staging"), "{stderr}");
+    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        fs::read(&manifest_path).unwrap(),
+        old_manifest_bytes,
+        "failed cleanup must preserve the published manifest"
+    );
+    for old in &old_files {
+        assert!(
+            old.is_file(),
+            "published old file must be restored: {}",
+            old.display()
+        );
+    }
+    for actual_pack in ["ganjo", "octal-house-core"] {
+        let dir = root.join("previews").join(actual_pack);
+        if dir.is_dir() {
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                0,
+                "newly rendered files must roll back on cleanup failure"
+            );
+        }
+    }
+    let retry = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(
+        retry.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&retry.stdout),
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    for old in &old_files {
+        assert!(!old.exists(), "retry removes old published file");
+    }
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--check"])
+            .status
+            .success()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exact_check_rejects_aliased_symlinked_and_hardlinked_members() {
+    let root = preview_root("exact-members");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let instrument = manifest
+        .items
+        .iter()
+        .find(|item| item.kind == "instrument")
+        .expect("instrument item")
+        .clone();
+    let kit = manifest
+        .items
+        .iter()
+        .find(|item| item.kind == "kit")
+        .expect("kit item")
+        .clone();
+    let instrument_path = root.join(&instrument.path);
+    let kit_path = root.join(&kit.path);
+    let instrument_bytes = fs::read(&instrument_path).unwrap();
+
+    // 1) Instrument record aliased to the kit's valid Ogg; original file removed.
+    fs::remove_file(&instrument_path).unwrap();
+    let mut aliased = manifest.clone();
+    aliased
+        .items
+        .iter_mut()
+        .find(|item| item.kind == "instrument")
+        .unwrap()
+        .path = kit.path.clone();
+    aliased.save(&root).unwrap();
+    let checked = run_previews(&root, &["--set", "accepted", "--check"]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(!checked.status.success(), "{combined}");
+    assert!(
+        combined.contains("does not match expected generated preview")
+            || combined.contains("STALE"),
+        "{combined}"
+    );
+    assert!(kit_path.is_file());
+    fs::write(&instrument_path, &instrument_bytes).unwrap();
+    manifest.save(&root).unwrap();
+
+    // 2) Referenced Ogg replaced by a symlink to valid external audio.
+    let external = preview_root("external-audio");
+    let external_audio = external.join("external.ogg");
+    fs::write(&external_audio, &instrument_bytes).unwrap();
+    fs::remove_file(&instrument_path).unwrap();
+    std::os::unix::fs::symlink(&external_audio, &instrument_path).unwrap();
+    let checked = run_previews(&root, &["--set", "accepted", "--check"]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(!checked.status.success(), "{combined}");
+    assert!(combined.contains("not a regular file"), "{combined}");
+    let rendered = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(!rendered.status.success());
+    assert!(
+        String::from_utf8_lossy(&rendered.stderr).contains("not a regular file"),
+        "{}",
+        String::from_utf8_lossy(&rendered.stderr)
+    );
+    assert_eq!(fs::read(&external_audio).unwrap(), instrument_bytes);
+    fs::remove_file(&instrument_path).unwrap();
+    fs::write(&instrument_path, &instrument_bytes).unwrap();
+
+    // 3) Distinct paths hard-linked to share one physical preview file.
+    fs::remove_file(&instrument_path).unwrap();
+    fs::hard_link(&kit_path, &instrument_path).unwrap();
+    let checked = run_previews(&root, &["--set", "accepted", "--check"]);
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&checked.stdout),
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(!checked.status.success(), "{combined}");
+    assert!(
+        combined.contains("share one physical preview file"),
+        "{combined}"
+    );
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&external);
 }
 
 #[test]

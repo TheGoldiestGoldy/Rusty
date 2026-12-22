@@ -16,6 +16,7 @@ use daw_engine::multisample::{
     LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
     load_multisample,
 };
+use rubato::Resampler as _;
 use std::io::ErrorKind;
 use std::sync::{
     Condvar as PreviewCondvar, Mutex as PreviewMutex,
@@ -152,6 +153,9 @@ struct PreviewTrack {
     id: String,
     name: String,
     path: PathBuf,
+    /// Canonical pack boundary for raw-fallback sources; reopened playback
+    /// must stay inside this boundary off the UI thread.
+    source_pack_root: Option<PathBuf>,
     /// Tempo metadata from the browsed row, kept so PLAY can recompute the
     /// match from the current transport position instead of reusing a stale
     /// tempo from an earlier playhead.
@@ -161,6 +165,7 @@ struct PreviewTrack {
 /// One preview request handled by the single persistent audition worker.
 struct PreviewJob {
     path: PathBuf,
+    source_pack_root: Option<PathBuf>,
     rate: u32,
     tempo_match: Option<TempoMatchRequest>,
     cancel: Arc<PreviewAtomicBool>,
@@ -341,6 +346,37 @@ fn execute_preview_job(job: &PreviewJob) {
     execute_preview_job_with(job, decode_preview_job);
 }
 
+fn validate_preview_source_boundary(job: &PreviewJob) -> Result<(), String> {
+    let Some(pack_root) = &job.source_pack_root else {
+        return Ok(());
+    };
+    let metadata = std::fs::symlink_metadata(&job.path).map_err(|error| {
+        format!(
+            "raw preview source is unavailable {}: {error}",
+            job.path.display()
+        )
+    })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(format!(
+            "raw preview source is not a regular file: {}",
+            job.path.display()
+        ));
+    }
+    let canonical = job.path.canonicalize().map_err(|error| {
+        format!(
+            "raw preview source cannot be resolved {}: {error}",
+            job.path.display()
+        )
+    })?;
+    if !canonical.starts_with(pack_root) {
+        return Err(format!(
+            "raw preview source escapes the content pack: {}",
+            job.path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Job pipeline around a decode/read step. Tests inject a deliberately
 /// blocked read here to exercise teardown while a filesystem call is stalled.
 fn execute_preview_job_with(
@@ -353,6 +389,12 @@ fn execute_preview_job_with(
     ) -> Result<PreviewDecoded, PreviewFailure>,
 ) {
     if preview_cancelled(&job.cancel) {
+        return;
+    }
+    if let Err(error) = validate_preview_source_boundary(job) {
+        if !preview_cancelled(&job.cancel) {
+            let _ = job.result.send(Err(error));
+        }
         return;
     }
     match decode(&job.path, job.rate, job.tempo_match.as_ref(), &job.cancel) {
@@ -381,9 +423,17 @@ enum RawFallbackTarget {
 /// errors stay distinct so a broken mapping is never offered to the decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RawFallbackResult {
-    Audio(PathBuf),
+    Audio(RawFallbackAudio),
     MissingSource(PathBuf),
     Error(String),
+}
+
+/// A validated raw fallback source with the canonical pack boundary that must
+/// still contain it when the decode worker reopens it (including on replay).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RawFallbackAudio {
+    path: PathBuf,
+    pack_root: PathBuf,
 }
 
 struct RawFallbackJob {
@@ -745,7 +795,7 @@ fn resolve_instrument_raw_fallback(
         }
     }
     if let Some((_, path)) = best_existing {
-        RawFallbackResult::Audio(path)
+        RawFallbackResult::Audio(RawFallbackAudio { path, pack_root })
     } else if let Some(path) = first_missing {
         RawFallbackResult::MissingSource(path)
     } else {
@@ -792,7 +842,10 @@ fn resolve_kit_raw_fallback(
                     ));
                 }
                 if canonical.is_file() {
-                    return RawFallbackResult::Audio(canonical);
+                    return RawFallbackResult::Audio(RawFallbackAudio {
+                        path: canonical,
+                        pack_root,
+                    });
                 }
                 if first_missing.is_none() {
                     first_missing = Some(path);
@@ -979,6 +1032,7 @@ impl SamplePreviewer {
     fn play_track(
         &mut self,
         path: PathBuf,
+        source_pack_root: Option<PathBuf>,
         id: String,
         name: String,
         tempo_match: Option<TempoMatchRequest>,
@@ -989,6 +1043,7 @@ impl SamplePreviewer {
             id,
             name,
             path: path.clone(),
+            source_pack_root: source_pack_root.clone(),
             hint,
         });
         self.tempo = None;
@@ -1012,6 +1067,7 @@ impl SamplePreviewer {
         let (sender, receiver) = mpsc::channel();
         let job = PreviewJob {
             path: path.clone(),
+            source_pack_root,
             rate,
             tempo_match,
             cancel: Arc::clone(&cancel),
@@ -1029,6 +1085,7 @@ impl SamplePreviewer {
         let Some(track) = self.track.clone() else { return };
         self.play_track(
             track.path,
+            track.source_pack_root,
             track.id,
             track.name,
             tempo_match,
@@ -1248,6 +1305,171 @@ fn decode_preview(
 /// pinned parser rejects (for example VCSL's 20-byte PCM `fmt ` chunk).
 /// It reads at most the 60-second preview prefix, checks cancellation between
 /// chunks and delivers normal-rate frames through the same consumer callback.
+fn skip_cancellable_bytes<R: std::io::Read>(
+    reader: &mut R,
+    mut remaining: u64,
+    cancel: &PreviewAtomicBool,
+) -> Result<bool, daw_engine::AudioLoadError> {
+    use daw_engine::AudioLoadError;
+    let mut buffer = [0_u8; 64 * 1024];
+    while remaining > 0 {
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        let take = remaining.min(buffer.len() as u64) as usize;
+        let read = reader.read(&mut buffer[..take])?;
+        if read == 0 {
+            return Ok(false);
+        }
+        remaining -= read as u64;
+    }
+    Ok(true)
+}
+
+fn wav_sample_from_bytes(
+    tag: u16,
+    width: usize,
+    bytes: &[u8],
+) -> Result<f32, daw_engine::AudioLoadError> {
+    use daw_engine::AudioLoadError;
+    Ok(match (tag, width) {
+        (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
+        (1, 2) => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
+        (1, 3) => {
+            (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32 / 8_388_608.0
+        }
+        (1, 4) => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
+            / 2_147_483_648.0,
+        (3, 4) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        (3, 8) => f64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]) as f32,
+        _ => {
+            return Err(AudioLoadError::Decode(
+                "wav: unsupported sample format".into(),
+            ));
+        }
+    })
+}
+
+struct PlainWavResampler {
+    resampler: rubato::FftFixedInOut<f32>,
+    wave_in: Vec<Vec<f32>>,
+    wave_out: Vec<Vec<f32>>,
+    discard: usize,
+    emitted: u64,
+    output: Vec<StereoFrame>,
+    pending: usize,
+    chunk_in: usize,
+}
+
+impl PlainWavResampler {
+    fn new(input_rate: u32, output_rate: u32) -> Result<Self, daw_engine::AudioLoadError> {
+        use daw_engine::AudioLoadError;
+        let resampler = rubato::FftFixedInOut::<f32>::new(
+            input_rate as usize,
+            output_rate as usize,
+            4096,
+            2,
+        )
+        .map_err(|_| AudioLoadError::InvalidSampleRate)?;
+        let chunk_in = resampler.input_frames_next();
+        let chunk_out = resampler.output_frames_next();
+        let discard = resampler.output_delay();
+        Ok(Self {
+            resampler,
+            wave_in: vec![vec![0.0_f32; chunk_in]; 2],
+            wave_out: vec![vec![0.0_f32; chunk_out]; 2],
+            discard,
+            emitted: 0,
+            output: Vec::with_capacity(chunk_out.max(4096)),
+            pending: 0,
+            chunk_in,
+        })
+    }
+
+    fn push(&mut self, frame: StereoFrame) {
+        self.wave_in[0][self.pending] = frame.left;
+        self.wave_in[1][self.pending] = frame.right;
+        self.pending += 1;
+    }
+
+    fn full(&self) -> bool {
+        self.pending == self.chunk_in
+    }
+
+    fn process(
+        &mut self,
+        limit: u64,
+        cancel: &PreviewAtomicBool,
+        consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), daw_engine::AudioLoadError>,
+    ) -> Result<(), daw_engine::AudioLoadError> {
+        use daw_engine::AudioLoadError;
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        self.resampler
+            .process_into_buffer(&self.wave_in, &mut self.wave_out, None)
+            .map_err(|error| AudioLoadError::Decode(format!("resample: {error}")))?;
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        self.output.clear();
+        for (&left, &right) in self.wave_out[0].iter().zip(&self.wave_out[1]) {
+            if self.discard > 0 {
+                self.discard -= 1;
+            } else if self.emitted < limit {
+                self.output.push(StereoFrame { left, right });
+                self.emitted += 1;
+            }
+        }
+        if !self.output.is_empty() {
+            consume(&self.output)?;
+        }
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        target: u64,
+        cancel: &PreviewAtomicBool,
+        consume: &mut dyn FnMut(&[StereoFrame]) -> Result<(), daw_engine::AudioLoadError>,
+    ) -> Result<(), daw_engine::AudioLoadError> {
+        use daw_engine::AudioLoadError;
+        let mut iterations = 0_u64;
+        while self.emitted < target {
+            iterations += 1;
+            if iterations > 1_000_000 {
+                return Err(AudioLoadError::Decode(
+                    "wav: resampler did not converge".into(),
+                ));
+            }
+            if preview_cancelled(cancel) {
+                return Err(AudioLoadError::Decode("preview cancelled".into()));
+            }
+            if self.pending == 0 {
+                for channel in &mut self.wave_in {
+                    channel.fill(0.0);
+                }
+            } else {
+                for channel in &mut self.wave_in {
+                    channel[self.pending..].fill(0.0);
+                }
+                self.pending = 0;
+            }
+            self.process(target, cancel, consume)?;
+        }
+        Ok(())
+    }
+}
+
+/// Bounded streaming fallback for known WAV PCM headers that Symphonia's
+/// pinned parser rejects (for example VCSL's 20-byte PCM `fmt ` chunk).
+/// Formats are validated before allocation, conversion uses the same chunked
+/// resampler workspace guard and checks cancellation during conversion.
 fn decode_plain_wav_preview(
     path: &Path,
     output_rate: u32,
@@ -1257,6 +1479,9 @@ fn decode_plain_wav_preview(
     use daw_engine::AudioLoadError;
     use std::io::Read as _;
 
+    if output_rate == 0 {
+        return Err(AudioLoadError::InvalidSampleRate);
+    }
     if preview_cancelled(cancel) {
         return Err(AudioLoadError::Decode("preview cancelled".into()));
     }
@@ -1303,9 +1528,10 @@ fn decode_plain_wav_preview(
             reader
                 .read_exact(&mut body)
                 .map_err(|error| AudioLoadError::Decode(format!("wav fmt: {error}")))?;
-            if size > read_len as u64 {
-                let skip = size - read_len as u64;
-                std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())?;
+            if size > read_len as u64
+                && !skip_cancellable_bytes(&mut reader, size - read_len as u64, cancel)?
+            {
+                return Err(AudioLoadError::Decode("wav: truncated fmt chunk".into()));
             }
             if size & 1 == 1 {
                 let mut pad = [0_u8; 1];
@@ -1332,20 +1558,27 @@ fn decode_plain_wav_preview(
         }
         if id != *b"data" {
             let skip = size + (size & 1);
-            let copied =
-                std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())?;
-            if copied < skip {
+            if !skip_cancellable_bytes(&mut reader, skip, cancel)? {
                 break;
             }
             continue;
         }
         let (tag, file_channels, input_rate, bits) =
             fmt.ok_or_else(|| AudioLoadError::Decode("wav: data before fmt".into()))?;
-        if file_channels == 0 || input_rate == 0 || bits == 0 || bits % 8 != 0 {
-            return Err(AudioLoadError::Decode("wav: unsupported format".into()));
+        if file_channels == 0 || file_channels > 2 {
+            return Err(AudioLoadError::Decode("wav: unsupported channel count".into()));
+        }
+        if input_rate == 0 {
+            return Err(AudioLoadError::InvalidSampleRate);
+        }
+        if bits == 0 || bits % 8 != 0 {
+            return Err(AudioLoadError::Decode("wav: unsupported sample format".into()));
         }
         let width = bits / 8;
-        let channels = file_channels.min(2);
+        if !matches!((tag, width), (1, 1..=4) | (3, 4 | 8)) {
+            return Err(AudioLoadError::Decode("wav: unsupported sample format".into()));
+        }
+        daw_engine::audio_file::check_chunked_resampler_workspace(input_rate, output_rate)?;
         let frame_bytes = width * file_channels;
         let input_frames_needed = (max_frames
             .saturating_mul(u64::from(input_rate))
@@ -1353,9 +1586,14 @@ fn decode_plain_wav_preview(
         .max(1);
         let mut remaining_bytes = size;
         let mut byte_buf = vec![0_u8; frame_bytes * 4096];
-        let mut raw = Vec::<StereoFrame>::new();
         let mut frames_read = 0_u64;
-        while remaining_bytes >= frame_bytes as u64 && frames_read < input_frames_needed {
+        let mut same_rate = Vec::<StereoFrame>::new();
+        let mut resampler = if input_rate == output_rate {
+            None
+        } else {
+            Some(PlainWavResampler::new(input_rate, output_rate)?)
+        };
+        'data: while remaining_bytes >= frame_bytes as u64 && frames_read < input_frames_needed {
             if preview_cancelled(cancel) {
                 return Err(AudioLoadError::Decode("preview cancelled".into()));
             }
@@ -1374,56 +1612,55 @@ fn decode_plain_wav_preview(
             remaining_bytes -= aligned as u64;
             for frame in byte_buf[..aligned].chunks_exact(frame_bytes) {
                 if frames_read >= input_frames_needed {
-                    break;
+                    break 'data;
                 }
-                let sample = |channel: usize| -> Result<f32, AudioLoadError> {
-                    let bytes = &frame[channel * width..(channel + 1) * width];
-                    Ok(match (tag, width) {
-                        (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
-                        (1, 2) => {
-                            f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0
-                        }
-                        (1, 3) => {
-                            (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32
-                                / 8_388_608.0
-                        }
-                        (1, 4) => {
-                            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
-                                / 2_147_483_648.0
-                        }
-                        (3, 4) => f32::from_le_bytes([
-                            bytes[0], bytes[1], bytes[2], bytes[3],
-                        ]),
-                        (3, 8) => f64::from_le_bytes([
-                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
-                            bytes[6], bytes[7],
-                        ]) as f32,
-                        _ => {
-                            return Err(AudioLoadError::Decode(
-                                "wav: unsupported sample format".into(),
-                            ));
-                        }
-                    })
+                let left = wav_sample_from_bytes(tag, width, &frame[..width])?;
+                let right = if file_channels > 1 {
+                    wav_sample_from_bytes(tag, width, &frame[width..width * 2])?
+                } else {
+                    left
                 };
-                let left = sample(0)?;
-                let right = if channels > 1 { sample(1)? } else { left };
-                raw.push(StereoFrame { left, right });
                 frames_read += 1;
+                if let Some(resampler) = resampler.as_mut() {
+                    if preview_cancelled(cancel) {
+                        return Err(AudioLoadError::Decode("preview cancelled".into()));
+                    }
+                    resampler.push(StereoFrame { left, right });
+                    if resampler.full() {
+                        resampler.process(max_frames, cancel, consume)?;
+                        resampler.pending = 0;
+                        if resampler.emitted >= max_frames {
+                            break 'data;
+                        }
+                    }
+                } else {
+                    same_rate.push(StereoFrame { left, right });
+                    if same_rate.len() >= 4096 {
+                        if preview_cancelled(cancel) {
+                            return Err(AudioLoadError::Decode("preview cancelled".into()));
+                        }
+                        consume(&same_rate)?;
+                        same_rate.clear();
+                    }
+                }
             }
         }
-        if raw.is_empty() {
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
+        }
+        if frames_read == 0 {
             return Err(AudioLoadError::Empty);
         }
-        let resampled = if input_rate == output_rate {
-            raw
-        } else {
-            daw_engine::audio_file::resample_band_limited(&raw, input_rate, output_rate)?
-        };
-        for chunk in resampled.chunks(4096) {
-            if preview_cancelled(cancel) {
-                return Err(AudioLoadError::Decode("preview cancelled".into()));
-            }
-            consume(chunk)?;
+        if let Some(resampler) = resampler.as_mut() {
+            let target = (u128::from(frames_read) * u128::from(output_rate))
+                .div_ceil(u128::from(input_rate))
+                .min(u128::from(max_frames)) as u64;
+            resampler.flush(target, cancel, consume)?;
+        } else if !same_rate.is_empty() {
+            consume(&same_rate)?;
+        }
+        if preview_cancelled(cancel) {
+            return Err(AudioLoadError::Decode("preview cancelled".into()));
         }
         return Ok(());
     }
@@ -2676,6 +2913,7 @@ impl Studio {
                 self.factory.previewer.set_volume(self.factory.volume);
                 self.factory.previewer.play_track(
                     path,
+                    None,
                     id.to_string(),
                     name.to_string(),
                     tempo_match,
@@ -2696,12 +2934,13 @@ impl Studio {
         let generated = self.factory.generated_preview_state(&id);
         let manifest_error = self.factory.preview_error.clone();
         match result {
-            RawFallbackResult::Audio(path) => match generated {
+            RawFallbackResult::Audio(audio) => match generated {
                 GeneratedPreviewState::Ready(generated_path) => {
                     let tempo_match = self.preview_tempo_request_for(hint);
                     self.factory.previewer.set_volume(self.factory.volume);
                     self.factory.previewer.play_track(
                         generated_path,
+                        None,
                         id,
                         name.clone(),
                         tempo_match,
@@ -2713,7 +2952,7 @@ impl Studio {
                     self.play_validated_raw_fallback(
                         &id,
                         &name,
-                        &path,
+                        &audio,
                         hint,
                         &other,
                         manifest_error.as_deref(),
@@ -2746,7 +2985,7 @@ impl Studio {
         &mut self,
         id: &str,
         name: &str,
-        path: &Path,
+        audio: &RawFallbackAudio,
         hint: PreviewSoundHint,
         generated: &GeneratedPreviewState,
         manifest_error: Option<&str>,
@@ -2754,7 +2993,8 @@ impl Studio {
         let tempo_match = self.preview_tempo_request_for(hint);
         self.factory.previewer.set_volume(self.factory.volume);
         self.factory.previewer.play_track(
-            path.to_path_buf(),
+            audio.path.clone(),
+            Some(audio.pack_root.clone()),
             id.to_string(),
             name.to_string(),
             tempo_match,
@@ -2837,6 +3077,7 @@ impl Studio {
                 self.factory.previewer.set_volume(self.factory.volume);
                 self.factory.previewer.play_track(
                     path,
+                    None,
                     id.to_string(),
                     name.to_string(),
                     tempo_match,
@@ -2854,6 +3095,7 @@ impl Studio {
                 self.factory.previewer.set_volume(self.factory.volume);
                 self.factory.previewer.play_track(
                     path,
+                    None,
                     id.to_string(),
                     name.to_string(),
                     tempo_match,
@@ -3926,6 +4168,7 @@ mod factory_tests {
             id: "native:rusty-syn-1:Mono Glide".into(),
             name: "SYN-1 · Mono Glide".into(),
             path: path.clone(),
+            source_pack_root: None,
             hint: PreviewSoundHint::default(),
         });
         previewer.peaks = Some((path, Arc::from(vec![0.1_f32; 100]), 100));
@@ -4030,6 +4273,42 @@ mod factory_tests {
         assert!(!studio.factory.previewer.is_playing());
         assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
         assert!(studio.status.contains("no preview for missing sound"));
+    }
+
+    fn q18_plain_wav(
+        tag: u16,
+        channels: u16,
+        rate: u32,
+        bits: u16,
+        frames: u32,
+    ) -> Vec<u8> {
+        let width = usize::from(bits).div_ceil(8).max(1);
+        let frame_bytes = width * usize::from(channels).max(1);
+        let data_bytes = frames as usize * frame_bytes;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((4 + 28 + 8 + data_bytes) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&20_u32.to_le_bytes());
+        wav.extend_from_slice(&tag.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&rate.to_le_bytes());
+        wav.extend_from_slice(&(rate.saturating_mul(2)).to_le_bytes());
+        wav.extend_from_slice(&((frame_bytes as u16).max(1)).to_le_bytes());
+        wav.extend_from_slice(&bits.to_le_bytes());
+        wav.extend_from_slice(&[0, 0, 0, 0]);
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data_bytes as u32).to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame as f32 * 0.12).sin() * 15_000.0) as i16;
+            let bytes = sample.to_le_bytes();
+            for channel in 0..channels.max(1) {
+                for byte in 0..width {
+                    wav.push(if byte < 2 { bytes[byte] } else if channel == 0 { 0 } else { bytes[0] });
+                }
+            }
+        }
+        wav
     }
 
     fn q18_test_wav(path: &Path) {
@@ -4185,6 +4464,10 @@ mod factory_tests {
             track.path,
             ganjo_dir.join("tone.wav").canonicalize().unwrap()
         );
+        assert_eq!(
+            track.source_pack_root,
+            Some(ganjo_dir.canonicalize().unwrap())
+        );
         assert!(
             studio.status.contains("no generated preview"),
             "{}",
@@ -4199,6 +4482,10 @@ mod factory_tests {
             .expect("kit raw pad fallback");
         assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
         assert_eq!(track.path, kit_dir.join("kick.wav").canonicalize().unwrap());
+        assert_eq!(
+            track.source_pack_root,
+            Some(kit_dir.canonicalize().unwrap())
+        );
         assert!(
             studio.status.contains("no generated preview"),
             "{}",
@@ -4257,6 +4544,7 @@ mod factory_tests {
             id: "previous".into(),
             name: "Previous".into(),
             path: root.join("previous.ogg"),
+            source_pack_root: None,
             hint: PreviewSoundHint::default(),
         });
         studio.factory.previewer.shared.playback.lock().unwrap().playing = true;
@@ -4436,8 +4724,9 @@ mod factory_tests {
         .unwrap();
         let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
         let expected = pack_dir.join("tone.wav").canonicalize().unwrap();
+        let pack_root = pack_dir.canonicalize().unwrap();
         assert!(
-            matches!(&result, RawFallbackResult::Audio(path) if path == &expected),
+            matches!(&result, RawFallbackResult::Audio(audio) if audio.path == expected && audio.pack_root == pack_root),
             "{result:?}"
         );
         let _ = fs::remove_dir_all(&root);
@@ -4479,6 +4768,146 @@ mod factory_tests {
         let cancel = PreviewAtomicBool::new(true);
         let cancelled = decode_preview_job(&path, 48_000, None, &cancel);
         assert!(matches!(cancelled, Err(PreviewFailure::Cancelled)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plain_wav_fallback_rejects_unbounded_formats_and_cancels_during_resampling() {
+        let root = q18_temp_dir("fmt20-bounds");
+        // Unsupported channel count is rejected before allocating a frame buffer.
+        let channels = root.join("channels.wav");
+        fs::write(&channels, q18_plain_wav(1, 3, 48_000, 16, 120)).unwrap();
+        let error = match decode_preview(&channels, 48_000, None) {
+            Err(error) => error,
+            Ok(_) => panic!("unsupported channel count must fail"),
+        };
+        assert!(error.contains("unsupported channel count"), "{error}");
+        // Unsupported sample width is rejected before conversion.
+        let width = root.join("width.wav");
+        fs::write(&width, q18_plain_wav(1, 1, 48_000, 12, 120)).unwrap();
+        let error = match decode_preview(&width, 48_000, None) {
+            Err(error) => error,
+            Ok(_) => panic!("unsupported sample width must fail"),
+        };
+        assert!(error.contains("unsupported sample format"), "{error}");
+        // Malformed rate ratio fails through the existing workspace guard.
+        let ratio = root.join("ratio.wav");
+        fs::write(&ratio, q18_plain_wav(1, 1, 1, 16, 120)).unwrap();
+        let error = match decode_preview(&ratio, 48_000, None) {
+            Err(error) => error,
+            Ok(_) => panic!("malformed sample-rate ratio must fail"),
+        };
+        assert!(error.contains("sample rate"), "{error}");
+        // Mid-conversion cancellation stops a long 20-byte-fmt resampling job.
+        let long = root.join("long-resample.wav");
+        fs::write(&long, q18_plain_wav(1, 1, 44_100, 16, 20_000)).unwrap();
+        let cancel = PreviewAtomicBool::new(false);
+        let mut chunks = 0_usize;
+        let mut delivered_frames = 0_usize;
+        let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
+            chunks += 1;
+            delivered_frames += frames.len();
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        };
+        let result = decode_plain_wav_preview(&long, 48_000, &cancel, &mut consume);
+        let error = result.expect_err("cancellation during conversion must stop the fallback");
+        assert!(error.to_string().contains("preview cancelled"), "{error}");
+        assert_eq!(chunks, 1, "the first converted chunk requested cancellation");
+        assert!(delivered_frames > 0);
+        // Control: the same file without cancellation exceeds one chunk and decodes.
+        let mut decoded = 0_usize;
+        let never = PreviewAtomicBool::new(false);
+        let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
+            decoded += frames.len();
+            Ok(())
+        };
+        decode_plain_wav_preview(&long, 48_000, &never, &mut consume).unwrap();
+        assert!(decoded > delivered_frames);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn raw_fallback_replay_revalidates_pack_boundary_off_ui_thread() {
+        let root = q18_temp_dir("raw-boundary-replay");
+        let pack = root.join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        let sample = pack.join("tone.wav");
+        q18_test_wav(&sample);
+        let outside = root.join("outside.wav");
+        q18_test_wav(&outside);
+        let installed = InstalledPack {
+            dir: pack.clone(),
+            manifest: daw_core::content::PackManifest {
+                id: "ganjo".into(),
+                name: "Ganjo".into(),
+                ..Default::default()
+            },
+            assets: Vec::new(),
+        };
+        let inst = InstrumentDef {
+            name: "ganjo".into(),
+            sfz: "ganjo.sfz".into(),
+            family: "Guitar".into(),
+            preview_role: String::new(),
+        };
+        fs::write(pack.join("ganjo.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
+        let never = PreviewAtomicBool::new(false);
+        let RawFallbackResult::Audio(audio) = resolve_instrument_raw_fallback(&installed, &inst, &never)
+        else {
+            panic!("accepted raw fallback must resolve");
+        };
+        assert_eq!(audio.path, sample.canonicalize().unwrap());
+        assert_eq!(audio.pack_root, pack.canonicalize().unwrap());
+        let make_job = |path: PathBuf, pack_root: PathBuf| {
+            let (sender, receiver) = mpsc::channel();
+            (
+                PreviewJob {
+                    path,
+                    source_pack_root: Some(pack_root),
+                    rate: 48_000,
+                    tempo_match: None,
+                    cancel: Arc::new(PreviewAtomicBool::new(false)),
+                    result: sender,
+                },
+                receiver,
+            )
+        };
+        // Control: the resolved in-pack source decodes through the worker.
+        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
+        execute_preview_job(&job);
+        assert!(receiver.try_recv().unwrap().is_ok());
+        // Stop then replace the canonical in-pack sample with an external symlink.
+        fs::remove_file(&audio.path).unwrap();
+        std::os::unix::fs::symlink(&outside, &audio.path).unwrap();
+        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
+        execute_preview_job(&job);
+        let error = match receiver.try_recv().unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("external symlink must be rejected"),
+        };
+        assert!(
+            error.contains("raw preview source is not a regular file")
+                || error.contains("escapes the content pack"),
+            "{error}"
+        );
+        assert!(outside.is_file(), "external source remains untouched");
+        // A symlinked parent directory escaping the pack is also rejected.
+        fs::remove_file(&audio.path).unwrap();
+        let outside_pack = root.join("outside-pack");
+        fs::create_dir_all(&outside_pack).unwrap();
+        q18_test_wav(&outside_pack.join("tone.wav"));
+        fs::remove_file(pack.join("ganjo.sfz")).unwrap();
+        fs::remove_dir(&pack).unwrap();
+        std::os::unix::fs::symlink(&outside_pack, &pack).unwrap();
+        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
+        execute_preview_job(&job);
+        let error = match receiver.try_recv().unwrap() {
+            Err(error) => error,
+            Ok(_) => panic!("escaping parent symlink must be rejected"),
+        };
+        assert!(error.contains("escapes the content pack"), "{error}");
+        fs::remove_file(&pack).unwrap();
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5116,6 +5545,7 @@ mod factory_tests {
             id: "p:loop".into(),
             name: "Loop".into(),
             path: PathBuf::from("loop.wav"),
+            source_pack_root: None,
             hint: PreviewSoundHint { loop_kind: Some(true), bpm: None },
         });
         studio.playhead_frame = 0;
@@ -5168,6 +5598,7 @@ mod factory_tests {
         (
             PreviewJob {
                 path: path.to_owned(),
+                source_pack_root: None,
                 rate: PREVIEW_RATE,
                 tempo_match: None,
                 cancel,
@@ -5578,6 +6009,7 @@ mod factory_tests {
             id: "cue:proof".into(),
             name: "cue proof tone".into(),
             path: loop_wav.clone(),
+            source_pack_root: None,
             hint: PreviewSoundHint::default(),
         });
         studio.factory.previewer.peaks = Some((
@@ -5703,6 +6135,7 @@ mod factory_tests {
             id: "p:loop".into(),
             name: "Test Loop".into(),
             path: wav.clone(),
+            source_pack_root: None,
             hint: PreviewSoundHint::default(),
         });
         studio.factory.previewer.peaks = Some((wav, Arc::clone(&peaks), 48_000));
@@ -5881,6 +6314,7 @@ mod factory_tests {
             id: "cue:stem-proof".into(),
             name: "cue proof tone".into(),
             path: low,
+            source_pack_root: None,
             hint: PreviewSoundHint::default(),
         });
         *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {

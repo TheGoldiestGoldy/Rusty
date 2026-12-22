@@ -29,12 +29,18 @@ incremental and tolerate unrelated manifest entries.
 
 Before any write, the destination is validated: `previews/` and pack
 subdirectories must be real directories (symlink redirection is refused with
-`unsafe preview destination`), and existing targets/temporary paths must not be
-symlinks. Stale cleanup carries each old record's metadata and deletes only a
-regular `.ogg` whose path exactly matches `preview_rel_path` for that record's
+`unsafe preview destination`), and existing targets must not be symlinks.
+Manifest replacement uses an exclusively created fresh temporary file; any
+pre-existing legacy `manifest.json.tmp` entry is refused without being opened.
+Stale cleanup carries each old record's metadata and removes only a regular
+`.ogg` whose path exactly matches `preview_rel_path` for that record's
 kind/pack/name and full 64-hex fingerprint; unrecognised legacy paths are
-conservatively preserved. Cleanup runs before replacing the manifest, so a
-failed removal keeps the old record for retry and exits nonzero.
+conservatively preserved. In an exact accepted package, a preserved legacy file
+that would remain unreferenced is refused instead of reporting success. Old
+files are staged aside by atomic rename and the replacement manifest is saved
+before staged files are unlinked; a failed staging step or manifest save
+restores staged files (and removes newly written unreferenced files), leaving
+the previously published manifest consistent and retryable.
 
 ## Generate
 
@@ -129,14 +135,22 @@ presented as an instrument.
 Inputs that can change a preview are hashed: content pack version, SFZ file
 bytes and zone hashes, kit pad paths and hashes, asset SHA-256/processing, or
 native preset values. If an input changes, the old manifest entry is invalid,
-the renderer writes a new fingerprinted file and removes the old file only
-after the new manifest is saved. A failed item leaves the rest of the manifest
-valid; if its input changed, its old entry is removed rather than advertising
-stale audio.
+the renderer writes a new fingerprinted file and stages the old file aside; the
+old file is removed only after the new manifest is saved. If staging or
+manifest replacement fails, staged old files and newly written unreferenced
+files are restored/removed and the previous manifest remains consistent for
+retry. A failed item leaves the rest of the manifest valid; if its input
+changed, its old entry is removed rather than advertising stale audio.
 
-Preview files are written through a temporary file and rename. The manifest is
-also written to a temporary file and renamed. A crash cannot expose a partial
-Ogg or a half-written manifest.
+Exact accepted checking requires every record path to equal its generated
+`preview_rel_path`, every referenced member to be a regular non-symlink file
+inside the real `previews/` directory, and every physical preview inode to be
+used by one record only.
+
+Preview files are written through a fresh temporary file and rename. The
+manifest is also written through a fresh exclusive temporary file and renamed;
+pre-existing temporary hard links or symlinks are never opened or truncated. A
+crash cannot expose a partial Ogg or a half-written manifest.
 
 ## Storage
 
@@ -192,8 +206,13 @@ paths without UI-side re-probing; missing-source outcomes stay terminal until a
 new request even if the file later appears. WAV variants rejected by the
 Symphonia parser but known in the installed catalogue (such as VCSL's 20-byte
 PCM `fmt ` chunk) are decoded by the same bounded, cancellable preview path.
-Unreadable or missing mappings report source errors rather than becoming
-decoder input. A manifest whose Ogg is missing reports a broken preview install
+The fallback validates supported channel counts/sample formats before
+allocating, uses the shared resampler workspace guard, and checks cancellation
+during streaming conversion. Raw fallback sources remember their canonical
+pack boundary and the decode worker revalidates that boundary before every
+open, including cue replay, so retargeting a source symlink outside the pack is
+refused. Unreadable or missing mappings report source errors rather than
+becoming decoder input. A manifest whose Ogg is missing reports a broken preview install
 (`preview file missing`), a missing raw fallback reports the missing source
 file, and an unreadable existing manifest stays reported (also when raw
 fallback still plays) and is combined with later raw mapping failures instead

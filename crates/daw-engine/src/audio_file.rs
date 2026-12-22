@@ -359,7 +359,7 @@ pub(crate) fn decode_open_file_to_chunks(
 
 // Rubato rounds its chunk up to complete input/output rate-ratio units. A
 // small input packet can therefore request a huge FFT for a malformed rate.
-fn check_chunked_resampler_workspace(
+pub fn check_chunked_resampler_workspace(
     input_rate: u32,
     output_rate: u32,
 ) -> Result<(), AudioLoadError> {
