@@ -98,6 +98,17 @@ pub struct TakeDeliveryStatus {
 }
 
 impl TakeDeliveryStatus {
+    /// Control-thread query. Once the engine drops its producer it can
+    /// no longer decide queued deliveries, so waiting would be pointless.
+    pub fn in_flight(&self) -> bool {
+        self.registry.settled.load(Ordering::Acquire) < self.through
+            && !self.registry.overflowed()
+            && self.registry.consumer.lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|consumer| !consumer.is_abandoned())
+            })
+    }
+
     /// `Some(true)` is settled, `Some(false)` rejected. `None` means the
     /// callback still owns a message or the notification ring overflowed.
     pub fn outcome(&self) -> Option<bool> {

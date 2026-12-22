@@ -1597,20 +1597,52 @@ impl Studio {
         self.status = "recording midi notes • rec again or stop to finish".into();
     }
 
+    // Stop can arrive between applying an input notice and receiving its
+    // callback verdict. A later submission covers earlier work on the same
+    // sender. Do not hold a lock while waiting or move the recorded end.
+    fn settle_take_deliveries(&self) -> bool {
+        let Some(status) = self.midi_take.as_ref()
+            .and_then(|take| take.journal.as_ref())
+            .and_then(|journal| journal.edits.iter().rev().find_map(|edit| edit.status.as_ref()))
+        else {
+            return true;
+        };
+        let ms = (3_000 * u64::from(self.buffer_frames))
+            .div_ceil(u64::from(self.sample_rate.max(1)))
+            .clamp(32, 150);
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        while status.in_flight() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
+
     fn finish_midi_take(&mut self) {
         self.observe_clock_adoption();
-        if self.midi_take.is_some() {
-            self.rollback_rejected_deliveries();
+        let Some(overdub_valid) = self.midi_take.as_ref().map(MidiTake::session_overdub_valid)
+        else {
+            return;
+        };
+        let end_frame = self.midi_transport_frame();
+        let settled = !overdub_valid || self.settle_take_deliveries();
+        self.rollback_rejected_deliveries();
+        if !settled && self.error.is_none() {
+            self.error = Some(
+                "the audio engine did not confirm the last midi input. it was kept. check the end of the take."
+                    .into(),
+            );
         }
         let Some(take) = self.midi_take.take() else {
             return;
         };
         let session_slot = self.session_record_target.take();
-        if !take.session_overdub_valid() {
+        if !overdub_valid {
             self.error = Some("the clip relaunched or stopped. overdub cancelled.".into());
             return;
         }
-        let end_frame = self.midi_transport_frame();
         let start_ticks = take.start_tick;
         let overdub_clip = take.overdub_clip;
         let plan = take.timing;

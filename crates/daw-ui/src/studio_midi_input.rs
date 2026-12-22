@@ -12535,6 +12535,9 @@ mod live_midi_router_tests {
             fixture.studio.apply_routed_midi(routed);
         }
         fixture.studio.playhead_frame = 60_000;
+        // This fixture has no running audio thread. Decide delivery before
+        // Stop, as the real callback does. Stalls are covered separately.
+        process_engine(&mut fixture.engine, base + 5_000_000_000);
         fixture.studio.finish_midi_take();
         assert!(fixture.studio.error.is_none(), "{:?}", fixture.studio.error);
         let recorded = match &fixture.studio.project.tracks[0].clips[0].kind {
@@ -12634,7 +12637,6 @@ mod live_midi_router_tests {
             );
         }
 
-        process_engine(&mut fixture.engine, base + 5_000_000_000);
         let log = fixture.messages.lock().unwrap().clone();
         let note_off = log
             .iter()
@@ -16075,6 +16077,71 @@ mod followup_review_regression_tests {
             .filter(|(_, _, recorded, expected)| recorded != expected)
             .collect();
         assert!(failures.is_empty(), "wrong lane values (target, saturated, actual, expected): {failures:?}");
+    }
+
+    fn last_cc11(studio: &Studio) -> Option<u16> {
+        let ClipKind::Midi(clip) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected recorded controller clip");
+        };
+        let target = ControllerTarget::Cc(11);
+        let lane = clip.controllers.iter().find(|lane| lane.target == target)?;
+        lane.points.last().map(|point| target.to_raw(point.value))
+    }
+
+    #[test]
+    fn stop_waits_for_a_callback_that_decides_after_finalization_begins() {
+        for saturated in [false, true] {
+            let mut fixture = controller_take_fixture();
+            fixture.studio.buffer_frames = 2_048;
+            let base = live_clock_ns();
+            route_take_test_event(&mut fixture, test_control(32), base, 480);
+            process_local_at(&mut fixture, base + 20_000_000);
+            if saturated {
+                saturate_next_take_callback(&mut fixture);
+            }
+            let id = route_take_test_event(
+                &mut fixture, test_control(64), base + 30_000_000, 960,
+            );
+            let registry = fixture._controller.live_midi_sender().delivery_rejections();
+            assert_eq!(registry.track_take(id).outcome(), None);
+            fixture.studio.playhead_frame = 4_800;
+
+            let engine = &mut fixture.engine;
+            let studio = &mut fixture.studio;
+            let (stopping, stop) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    stop.recv().unwrap();
+                    std::thread::sleep(Duration::from_millis(5));
+                    let mut out = [0.0_f32; 1024];
+                    engine.process_interleaved_at(&mut out, 2, base + 50_000_000);
+                });
+                stopping.send(()).unwrap();
+                studio.finish_midi_take();
+            });
+
+            assert_eq!(registry.is_rejected(id), saturated);
+            assert_eq!(last_cc11(&fixture.studio), Some(if saturated { 32 } else { 64 }));
+        }
+    }
+
+    #[test]
+    fn stop_without_a_render_engine_keeps_input_and_does_not_wait() {
+        let mut fixture = controller_take_fixture();
+        route_take_test_event(&mut fixture, test_control(64), live_clock_ns(), 480);
+        drop(fixture.engine);
+        assert!(fixture.studio.settle_take_deliveries());
+        fixture.studio.finish_midi_take();
+        assert_eq!(last_cc11(&fixture.studio), Some(64));
+    }
+
+    #[test]
+    fn stop_with_a_stalled_callback_is_bounded_and_reports_kept_input() {
+        let mut fixture = controller_take_fixture();
+        route_take_test_event(&mut fixture, test_control(64), live_clock_ns(), 480);
+        fixture.studio.finish_midi_take();
+        assert_eq!(last_cc11(&fixture.studio), Some(64));
+        assert!(fixture.studio.error.as_deref().is_some_and(|e| e.contains("did not confirm")));
     }
 
     #[test]
