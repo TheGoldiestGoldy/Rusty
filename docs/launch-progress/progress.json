@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "21 DEC 2026 22:16  /  LISBON",
-  "note": "Launch Queue engineering estimates. Main CI passed on cc8ed18. Draft repairs and installed or physical acceptance remain open. No legacy scores transferred.",
+  "asof": "22 DEC 2026 15:36  /  LISBON",
+  "note": "Queue 18: accepted-catalogue previews and missing-preview recovery merged. Installed listening and full recorded-patch qualification remain open.",
   "groups": [
     [
       "First session",
@@ -208,10 +208,14 @@
             [
               4,
               25
+            ],
+            [
+              5,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "Draft accepted-catalogue filtering and missing preview handling. Merge, installed verification and listening remain open.",
+          "evidence": "Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/241"
           ]
@@ -1291,19 +1295,23 @@
       "21 DEC • Factory previews draft",
       "#639db1",
       "2026-12-21T21:54:36+00:00"
+    ],
+    [
+      "22 DEC 15:36 · #241",
+      "#7ea1dd",
+      "2026-12-22T15:36:41+00:00"
     ]
   ],
   "session_display_colors": [
     "#756b70",
     "#5d82d9",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17"
+    "#5988ce",
+    "#976ec5",
+    "#639db1",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    2,
-    3,
-    4
+    5
   ],
-  "rendered_at": "2026-12-21T22:16:10+00:00"
+  "rendered_at": "2026-12-22T15:38:57.030368+00:00"
 }

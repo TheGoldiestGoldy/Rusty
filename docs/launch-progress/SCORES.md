@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 21 DEC 2026 22:16 · LISBON.
+Snapshot: 22 DEC 2026 15:36 · LISBON.
 
-Launch Queue engineering estimates. Main CI passed on cc8ed18. Draft repairs and installed or physical acceptance remain open. No legacy scores transferred.
+Queue 18: accepted-catalogue previews and missing-preview recovery merged. Installed listening and full recorded-patch qualification remain open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -34,7 +34,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 15 | Check 96 kHz compensation transitions | — |   |
 | 16 | Check modulation across tempo and meter changes | 75% | Timeline-following modulation merged; integration and listening are open. Queue 15 compensation is separate. [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228) |
 | 17 | Recover supported existing SFZ patches | — |   |
-| 18 | Verify recorded patches and factory previews | 25% | Draft accepted-catalogue filtering and missing preview handling. Merge, installed verification and listening remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
+| 18 | Verify recorded patches and factory previews | 50% | Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
 | 19 | Close only unmatched desktop and hardening cases | — |   |
 
 ## Release
