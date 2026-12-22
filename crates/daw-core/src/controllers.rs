@@ -145,6 +145,11 @@ pub struct ControllerPoint {
     /// Hold this value until the next point instead of ramping to it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub step: bool,
+    /// Enter this point instantaneously at its tick: hold the previous value
+    /// until here instead of interpolating into it. Unlike `step`, this does
+    /// not control the segment after this point.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub discontinuity: bool,
 }
 
 /// A controller lane for one breakpoint curve. Authored lanes hold the first
@@ -195,11 +200,23 @@ impl ControllerLane {
 
     /// Insert or replace the point at `tick`. Returns its index.
     pub fn set_point(&mut self, tick: i64, value: f32, step: bool) -> usize {
+        self.set_point_with_discontinuity(tick, value, step, false)
+    }
+
+    /// Insert or replace a point with explicit incoming-discontinuity metadata.
+    pub fn set_point_with_discontinuity(
+        &mut self,
+        tick: i64,
+        value: f32,
+        step: bool,
+        discontinuity: bool,
+    ) -> usize {
         let tick = tick.max(0);
         let point = ControllerPoint {
             time: MusicalTime::from_ticks(tick),
             value: Self::clean(value),
             step,
+            discontinuity,
         };
         match self.points.binary_search_by_key(&tick, |p| p.time.ticks()) {
             Ok(index) => {
@@ -213,21 +230,12 @@ impl ControllerLane {
         }
     }
 
-    /// Insert a point while preserving a discontinuity arriving at `tick`:
-    /// when the incoming point is stepped, the preceding destination point
-    /// holds its prior value until this tick instead of ramping into it.
-    pub fn set_overdub_point(&mut self, tick: i64, value: f32, step: bool) {
-        let tick = tick.max(0);
-        if step
-            && let Some(previous) = self
-                .points
-                .iter_mut()
-                .rev()
-                .find(|point| point.time.ticks() < tick)
-        {
-            previous.step = true;
-        }
-        self.set_point(tick, value, step);
+    /// Insert a point for an overdub merge. `step` holds the new value after
+    /// this tick; `discontinuity` holds the previous value until this tick and
+    /// forces this breakpoint to emit even when the lane value is unchanged.
+    /// Neither flag is inferred from the other.
+    pub fn set_overdub_point(&mut self, tick: i64, value: f32, step: bool, discontinuity: bool) {
+        self.set_point_with_discontinuity(tick, value, step, discontinuity);
     }
 
     /// Keep points sorted and unique in time after a drag.
@@ -335,6 +343,7 @@ impl ControllerLane {
                 time: rebase(from_cut),
                 value,
                 step,
+                discontinuity: false,
             });
         }
         lane.points.extend(
@@ -361,6 +370,7 @@ impl ControllerLane {
                 time: rebase(to),
                 value,
                 step,
+                discontinuity: false,
             });
         }
         lane
@@ -397,7 +407,7 @@ impl ControllerLane {
         let Some(b) = self.points.get(index) else {
             return Some(a.value);
         };
-        if a.step {
+        if a.step || b.discontinuity {
             return Some(a.value);
         }
         let span = (b.time.ticks() - a.time.ticks()).max(1) as f32;
@@ -439,16 +449,16 @@ impl ControllerLane {
                 // repeated value that restores state after a note-owned curve.
                 emit(at, point.value, true, &mut out);
             } else if at > 0 {
-                // A stepped breakpoint is an explicit transition (for example
-                // a materialized boundary reset), even when its value equals
-                // the preceding lane value but intervening note expression
-                // moved the instrument away.
-                emit(at, point.value, point.step, &mut out);
+                // A stepped or discontinuous breakpoint is an explicit
+                // transition (for example a materialized boundary reset), even
+                // when its value equals the preceding lane value but
+                // intervening note expression moved the instrument away.
+                emit(at, point.value, point.step || point.discontinuity, &mut out);
             }
             let Some(next) = self.points.get(i + 1) else {
                 break;
             };
-            if point.step || next.value == point.value {
+            if point.step || next.discontinuity || next.value == point.value {
                 continue;
             }
             let mut tick = at.max(0) + CONTROLLER_RESOLUTION_TICKS;
@@ -800,6 +810,7 @@ mod crop_tests {
                     time: MusicalTime::from_ticks(t),
                     value,
                     step: false,
+                    discontinuity: false,
                 })
                 .collect(),
             start_at_first: false,
@@ -852,16 +863,19 @@ mod crop_tests {
                     time: MusicalTime::from_ticks(-240),
                     value: 0.2,
                     step: false,
+                    discontinuity: false,
                 },
                 ControllerPoint {
                     time: MusicalTime::from_ticks(240),
                     value: 0.8,
                     step: false,
+                    discontinuity: false,
                 },
                 ControllerPoint {
                     time: MusicalTime::from_ticks(960),
                     value: 0.0,
                     step: false,
+                    discontinuity: false,
                 },
             ],
             start_at_first: false,
@@ -891,11 +905,13 @@ mod crop_tests {
                     time: MusicalTime::ZERO,
                     value: ControllerTarget::PitchBend.from_raw(8192),
                     step: true,
+                    discontinuity: false,
                 },
                 ControllerPoint {
                     time: MusicalTime::from_ticks(480),
                     value: ControllerTarget::PitchBend.from_raw(12_288),
                     step: true,
+                    discontinuity: false,
                 },
             ],
             start_at_first: true,

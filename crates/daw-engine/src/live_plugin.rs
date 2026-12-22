@@ -1087,7 +1087,13 @@ pub struct LivePluginEffect {
     position: u64,
     sequence_base: u64,
     stop: Arc<AtomicBool>,
+    /// Total fallback/overflow counter retained for existing telemetry.
     missed_blocks: Arc<AtomicU64>,
+    /// Worker replies missing at their sequenced output deadline, including
+    /// offline-wait deadline expiry. Distinct from substituted worker blocks.
+    schedule_misses: Arc<AtomicU64>,
+    /// Processing blocks returned by the worker flagged as substituted.
+    substituted_blocks: Arc<AtomicU64>,
     control: LivePluginControl,
     /// False in every playback graph. True only for a graph rendered on the
     /// export thread, where waiting cannot block an audio callback.
@@ -1688,6 +1694,7 @@ impl LivePluginEffect {
         }
         if self.selected_output.is_none() {
             self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+            self.schedule_misses.fetch_add(1, Ordering::Relaxed);
             self.offline_failed |= self.offline_wait;
         }
     }
@@ -1836,8 +1843,21 @@ impl LivePluginEffect {
         result
     }
 
+    /// Total fallback/overflow blocks, including substituted worker blocks,
+    /// deadline misses and bounded-capacity drops.
     pub fn missed_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.missed_blocks)
+    }
+
+    /// Worker replies missing at their sequenced output deadline (or offline
+    /// wait deadline expiry), excluding on-time substituted blocks.
+    pub fn schedule_miss_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.schedule_misses)
+    }
+
+    /// Processing blocks the worker itself flagged as substituted.
+    pub fn substituted_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.substituted_blocks)
     }
 
     /// UI/worker-side control handle for native state and reported latency.
@@ -1901,6 +1921,7 @@ pub struct LivePluginWorker {
     output: Producer<LiveAudioBlock>,
     stop: Arc<AtomicBool>,
     missed_blocks: Arc<AtomicU64>,
+    substituted_blocks: Arc<AtomicU64>,
     control: LivePluginControl,
 }
 impl LivePluginWorker {
@@ -1910,10 +1931,11 @@ impl LivePluginWorker {
     pub fn send(&mut self, block: LiveAudioBlock) -> bool {
         self.output.push(block).is_ok()
     }
-    /// Deliver the worker's time-aligned fallback and count it as a missed
-    /// processing block even when the process replied on time.
+    /// Deliver the worker's time-aligned fallback and count it as a
+    /// substituted processing block even when the process replied on time.
     pub fn send_substituted(&mut self, block: LiveAudioBlock) -> bool {
         self.missed_blocks.fetch_add(1, Ordering::Relaxed);
+        self.substituted_blocks.fetch_add(1, Ordering::Relaxed);
         self.send(block)
     }
     pub fn stopped(&self) -> bool {
@@ -1932,6 +1954,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
     let (output_tx, output_rx) = RingBuffer::new(LIVE_QUEUE_BLOCKS);
     let stop = Arc::new(AtomicBool::new(false));
     let missed_blocks = Arc::new(AtomicU64::new(0));
+    let schedule_misses = Arc::new(AtomicU64::new(0));
+    let substituted_blocks = Arc::new(AtomicU64::new(0));
     let (param_tx, param_rx) = RingBuffer::new(PARAM_QUEUE);
     static NEXT_WORKER_ID: AtomicUsize = AtomicUsize::new(1);
     let control = LivePluginControl {
@@ -1999,6 +2023,8 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         sequence_base: 0,
         stop: Arc::clone(&stop),
         missed_blocks: Arc::clone(&missed_blocks),
+        schedule_misses,
+        substituted_blocks: Arc::clone(&substituted_blocks),
         control: control.clone(),
         offline_wait: false,
         offline_failed: false,
@@ -2010,6 +2036,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         output: output_tx,
         stop,
         missed_blocks,
+        substituted_blocks,
         control,
     };
     (rt, worker)
@@ -2164,6 +2191,8 @@ mod tests {
     fn on_time_worker_substitution_is_counted_and_stays_aligned() {
         let (mut callback, mut worker) = live_plugin_pair();
         let missed = callback.missed_counter();
+        let schedule = callback.schedule_miss_counter();
+        let substituted = callback.substituted_counter();
         for n in 0..(LIVE_DELAY + LIVE_BLOCK) {
             let value = StereoFrame {
                 left: n as f32 + 1.0,
@@ -2183,6 +2212,26 @@ mod tests {
             }
         }
         assert_eq!(missed.load(Ordering::Relaxed), 1);
+        assert_eq!(substituted.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            schedule.load(Ordering::Relaxed),
+            0,
+            "an on-time substituted block is not a sequencing deadline miss"
+        );
+    }
+
+    #[test]
+    fn missing_worker_reply_counts_as_a_scheduling_deadline_miss_not_substitution() {
+        let (mut callback, _worker) = live_plugin_pair();
+        let missed = callback.missed_counter();
+        let schedule = callback.schedule_miss_counter();
+        let substituted = callback.substituted_counter();
+        for _ in 0..2_048 {
+            let _ = callback.process(StereoFrame::ZERO);
+        }
+        assert!(schedule.load(Ordering::Relaxed) > 0);
+        assert_eq!(substituted.load(Ordering::Relaxed), 0);
+        assert!(missed.load(Ordering::Relaxed) >= schedule.load(Ordering::Relaxed));
     }
 
     #[test]

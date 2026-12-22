@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use crate::live_midi::LiveDeliveryRejections;
 use crate::live_plugin::LiveMidiMessage;
 
 const WINDOW_NS: u64 = 60_000_000_000;
@@ -38,6 +39,9 @@ pub struct CapturedMidi {
     /// True for synthetic destination-ownership restoration messages, whose
     /// recorded transitions are instantaneous preserves of the prior value.
     pub restore: bool,
+    /// Route transaction identity matching the live event sent to the engine;
+    /// callback-reported admission rejections remove it from capture results.
+    pub delivery_id: u64,
 }
 
 impl CapturedMidi {
@@ -53,22 +57,41 @@ impl CapturedMidi {
     }
 }
 
+/// One destination carried by a capture transaction. `delivered` is true only
+/// when the live event was actually sent to this node; false marks an
+/// armed/selected capture-copy mirror that shares the event stream without
+/// owning another port's release obligations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureTarget {
+    pub node: u32,
+    pub effective: Option<u8>,
+    pub delivered: bool,
+}
+
 /// Authoritative destination pairs carried by one capture transaction.
-pub type CaptureTargets = Arc<[(u32, Option<u8>)]>;
+pub type CaptureTargets = Arc<[CaptureTarget]>;
 
 /// One copy of each event even when several tracks are armed. All reads and
 /// writes happen off the audio callback, independently of its live MIDI queue.
 #[derive(Default)]
 pub struct MidiCaptureHistory {
     events: VecDeque<(CapturedMidi, CaptureTargets)>,
+    rejections: Option<Arc<LiveDeliveryRejections>>,
 }
 
 impl MidiCaptureHistory {
+    pub fn set_rejections(&mut self, rejections: Option<Arc<LiveDeliveryRejections>>) {
+        self.rejections = rejections;
+    }
     pub fn push(&mut self, event: CapturedMidi, targets: Arc<[u32]>) {
         let effective = event.effective_channel;
-        let routed: Arc<[(u32, Option<u8>)]> = targets
+        let routed: CaptureTargets = targets
             .iter()
-            .map(|&node| (node, effective))
+            .map(|&node| CaptureTarget {
+                node,
+                effective,
+                delivered: true,
+            })
             .collect::<Vec<_>>()
             .into();
         self.push_routed(event, routed);
@@ -116,9 +139,18 @@ impl MidiCaptureHistory {
             if !(oldest..=now_ns).contains(&event.time_ns) {
                 continue;
             }
-            let target = targets.iter().find(|(target, _)| *target == node).copied();
-            let targeted = target.is_some();
-            let targeted_effective = target.and_then(|(_, effective)| effective);
+            if event.delivery_id != 0
+                && self
+                    .rejections
+                    .as_ref()
+                    .is_some_and(|rejections| rejections.is_rejected(event.delivery_id))
+            {
+                continue;
+            }
+            let target = targets.iter().find(|target| target.node == node).copied();
+            let targeted = target.is_some_and(|target| target.delivered);
+            let copy_target = target.is_some();
+            let targeted_effective = target.and_then(|target| target.effective);
             let port = &event.port;
             let channel = event.channel;
             let effective = targeted_effective.or(event.effective_channel);
@@ -127,7 +159,7 @@ impl MidiCaptureHistory {
             };
             let selected_effective = match event.message {
                 LiveMidiMessage::NoteOn(note, _) => {
-                    if !targeted {
+                    if !copy_target {
                         continue;
                     }
                     notes.retain(|item| {
@@ -152,16 +184,16 @@ impl MidiCaptureHistory {
                                 && item.note == note
                         })
                         .map(|index| notes.remove(index).effective);
-                    if targeted {
-                        stored.unwrap_or(effective)
-                    } else if let Some(stored) = stored {
+                    if let Some(stored) = stored {
                         stored
+                    } else if targeted {
+                        effective
                     } else {
                         continue;
                     }
                 }
                 LiveMidiMessage::Sustain(value) if value >= 64 => {
-                    if !targeted {
+                    if !copy_target {
                         continue;
                     }
                     sustains.retain(|item| {
@@ -257,7 +289,7 @@ impl MidiCaptureHistory {
                     selected
                 }
                 _ => {
-                    if !targeted {
+                    if !copy_target {
                         continue;
                     }
                     effective
@@ -289,6 +321,7 @@ mod tests {
             effective_channel: None,
             sequence: 0,
             restore: false,
+            delivery_id: 0,
         }
     }
 
@@ -334,25 +367,39 @@ mod routed_capture_tests {
             effective_channel: None,
             sequence,
             restore: false,
+            delivery_id: 0,
         }
+    }
+
+    fn targets(items: &[(u32, Option<u8>)]) -> CaptureTargets {
+        Arc::from(
+            items
+                .iter()
+                .map(|&(node, effective)| CaptureTarget {
+                    node,
+                    effective,
+                    delivered: true,
+                })
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[test]
     fn releases_and_effective_channels_are_filtered_per_destination_transaction() {
         let mut history = MidiCaptureHistory::default();
-        let a_on: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(1)), (2, Some(2))]);
+        let a_on = targets(&[(1, Some(1)), (2, Some(2))]);
         history.push_routed(captured(10, LiveMidiMessage::NoteOn(60, 100), 1), a_on);
         // Port Q's pedal-up belongs only to destination 2. It must not lift
         // destination 1's sustain during capture reconstruction.
-        let q_release: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(2, Some(2))]);
+        let q_release = targets(&[(2, Some(2))]);
         let mut q_pedal = captured(20, LiveMidiMessage::Sustain(0), 2);
         q_pedal.port = Arc::from("Q");
         history.push_routed(q_pedal, q_release);
-        let a_cc121: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(3))]);
+        let a_cc121 = targets(&[(1, Some(3))]);
         let mut a_only = captured(30, LiveMidiMessage::ControlChange(121, 0), 3);
         a_only.port = Arc::from("AOnly");
         history.push_routed(a_only, a_cc121);
-        let b_cc11: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(2, Some(2))]);
+        let b_cc11 = targets(&[(2, Some(2))]);
         let mut q_cc11 = captured(40, LiveMidiMessage::ControlChange(11, 127), 4);
         q_cc11.port = Arc::from("Q");
         history.push_routed(q_cc11, b_cc11);
@@ -383,11 +430,11 @@ mod routed_capture_tests {
     fn cc121_keeps_outstanding_note_release_but_channel_panic_clears() {
         for channel_panic in [false, true] {
             let mut history = MidiCaptureHistory::default();
-            let note_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+            let note_targets = targets(&[(1, Some(2))]);
             let mut on = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
             on.effective_channel = Some(2);
             history.push_routed(on, note_targets);
-            let ctrl_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+            let ctrl_targets = targets(&[(1, Some(2))]);
             let message = if channel_panic {
                 LiveMidiMessage::ChannelPanic
             } else {
@@ -396,7 +443,7 @@ mod routed_capture_tests {
             let mut ctrl = captured(20, message, 2);
             ctrl.effective_channel = Some(2);
             history.push_routed(ctrl, ctrl_targets);
-            let release_targets: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(9, None)]);
+            let release_targets = targets(&[(9, None)]);
             let mut off = captured(30, LiveMidiMessage::NoteOff(60), 3);
             off.effective_channel = None;
             history.push_routed(off, release_targets);
@@ -417,22 +464,22 @@ mod routed_capture_tests {
     #[test]
     fn ownership_expires_on_release_and_preserves_outstanding_effective_channel() {
         let mut history = MidiCaptureHistory::default();
-        let p_note: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(2))]);
+        let p_note = targets(&[(1, Some(2))]);
         let mut on = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
         on.effective_channel = Some(2);
         history.push_routed(on, Arc::clone(&p_note));
         let mut off = captured(20, LiveMidiMessage::NoteOff(60), 2);
         off.effective_channel = None;
-        let p_off: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, None)]);
+        let p_off = targets(&[(1, None)]);
         history.push_routed(off, p_off);
         // A later pedal-up from P to another destination must not inherit
         // A's historical port presence.
-        let q_sustain: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(1, Some(3))]);
+        let q_sustain = targets(&[(1, Some(3))]);
         let mut sustain_on = captured(30, LiveMidiMessage::Sustain(127), 3);
         sustain_on.port = Arc::from("Q");
         sustain_on.effective_channel = Some(3);
         history.push_routed(sustain_on, q_sustain);
-        let b_pedal: Arc<[(u32, Option<u8>)]> = Arc::from(vec![(2, Some(3))]);
+        let b_pedal = targets(&[(2, Some(3))]);
         let mut old_p_pedal = captured(40, LiveMidiMessage::Sustain(0), 4);
         old_p_pedal.port = Arc::from("P");
         history.push_routed(old_p_pedal, Arc::clone(&b_pedal));

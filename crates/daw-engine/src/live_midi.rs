@@ -9,18 +9,21 @@
 //! same offset in this one: constant latency, no jitter from buffer
 //! boundaries or the UI.
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use std::sync::atomic::Ordering;
-
-use rtrb::Producer;
+use rtrb::{Consumer, Producer};
 
 use crate::engine::EngineTelemetry;
 use crate::live_plugin::LiveMidiMessage;
 
 /// Live MIDI events in flight between the MIDI thread and the callback.
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
+/// Callback-side live admission failures reported back to capture/UI.
+pub const LIVE_REJECTION_CAPACITY: usize = 4096;
+const MAX_RECORDED_REJECTIONS: usize = 4096;
 
 /// Callback times more than this many buffers off the smoothed clock reset
 /// it (an xrun, a stall or the first callback).
@@ -50,6 +53,99 @@ pub struct TimedLiveMidi {
     /// Input-routing generation fencing stale events during emergency
     /// recovery. Zero is valid before any recovery barrier.
     pub generation: u64,
+    /// Route transaction identity shared by all messages of one routing
+    /// event, used to report callback-side admission failures back to
+    /// retrospective capture and the active-take mirror. Zero means untagged.
+    pub delivery_id: u64,
+}
+
+/// Callback-to-control notifications of live events rejected by the engine's
+/// pending store after ring admission succeeded. The callback only pushes a
+/// `u64` into the preallocated walkie-talkie ring; readers drain it under a
+/// non-realtime mutex.
+pub struct LiveDeliveryRejections {
+    consumer: Mutex<Option<Consumer<u64>>>,
+    state: Mutex<RejectionState>,
+    pending: Mutex<VecDeque<u64>>,
+    overflowed: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct RejectionState {
+    order: VecDeque<u64>,
+    set: HashSet<u64>,
+}
+
+impl LiveDeliveryRejections {
+    pub(crate) fn new(consumer: Consumer<u64>) -> Self {
+        Self {
+            consumer: Mutex::new(Some(consumer)),
+            state: Mutex::new(RejectionState::default()),
+            pending: Mutex::new(VecDeque::new()),
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn overflow_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.overflowed)
+    }
+
+    fn drain(&self) {
+        let mut fresh = Vec::new();
+        if let Ok(mut slot) = self.consumer.lock()
+            && let Some(consumer) = slot.as_mut()
+        {
+            while let Ok(id) = consumer.pop() {
+                fresh.push(id);
+            }
+        }
+        if fresh.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            for id in &fresh {
+                if state.set.insert(*id) {
+                    state.order.push_back(*id);
+                    while state.order.len() > MAX_RECORDED_REJECTIONS {
+                        if let Some(old) = state.order.pop_front() {
+                            state.set.remove(&old);
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.extend(fresh);
+        }
+    }
+
+    /// True when the callback reported that this delivery failed admission.
+    pub fn is_rejected(&self, delivery_id: u64) -> bool {
+        if delivery_id == 0 {
+            return false;
+        }
+        self.drain();
+        if self.overflowed.load(Ordering::Acquire) {
+            return true;
+        }
+        self.state
+            .lock()
+            .is_ok_and(|state| state.set.contains(&delivery_id))
+    }
+
+    /// Consume rejected delivery ids for active-take invalidation.
+    pub fn take_newly_rejected(&self) -> Vec<u64> {
+        self.drain();
+        self.pending
+            .lock()
+            .ok()
+            .map(|mut pending| pending.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::Acquire)
+    }
 }
 
 /// Sends timestamped live MIDI to one engine. Clones share the same queue;
@@ -58,14 +154,24 @@ pub struct TimedLiveMidi {
 pub struct LiveMidiSender {
     producer: Arc<Mutex<Producer<TimedLiveMidi>>>,
     telemetry: Arc<EngineTelemetry>,
+    rejections: Arc<LiveDeliveryRejections>,
 }
 
 impl LiveMidiSender {
-    pub(crate) fn new(producer: Producer<TimedLiveMidi>, telemetry: Arc<EngineTelemetry>) -> Self {
+    pub(crate) fn new(
+        producer: Producer<TimedLiveMidi>,
+        telemetry: Arc<EngineTelemetry>,
+        rejections: Arc<LiveDeliveryRejections>,
+    ) -> Self {
         Self {
             producer: Arc::new(Mutex::new(producer)),
             telemetry,
+            rejections,
         }
+    }
+
+    pub fn delivery_rejections(&self) -> Arc<LiveDeliveryRejections> {
+        Arc::clone(&self.rejections)
     }
 
     /// Queue one event. False when the queue is full, which is counted as

@@ -31,8 +31,7 @@ impl Studio {
         // Starting a Session take is a competing capture context. Invalidate
         // any Arrangement take waiting for publication media.
         if self.pending_queued_resume.take().is_some() {
-            self.recording_context_generation =
-                self.recording_context_generation.wrapping_add(1);
+            self.recording_context_generation = self.recording_context_generation.wrapping_add(1);
             self.status = "queued recording canceled".into();
         }
         let Some(track) = self
@@ -81,7 +80,8 @@ impl Studio {
         let running = self.playing && self.playback_view == View::Session;
         // A stopped take starts on a bar line so the WAV and the clip share one
         // exact tick span; a raw playhead is neither bar nor tick aligned.
-        let stopped_tick = (!running).then(|| self.session_bar_start_at_or_after(self.playhead_frame));
+        let stopped_tick =
+            (!running).then(|| self.session_bar_start_at_or_after(self.playhead_frame));
         let mut start = stopped_tick.map_or(now, |tick| self.playback_frame_at(tick));
         if running {
             let lead = self.driver.as_ref().map_or(1024, |driver| {
@@ -147,7 +147,11 @@ impl Studio {
         let initial = self.project.time_signature;
         let tick = self.playback_tick_at(frame);
         let (bar, offset) = bar_and_offset_of_tick(changes, initial, tick);
-        let bar = if offset == 0 { bar } else { bar.saturating_add(1) };
+        let bar = if offset == 0 {
+            bar
+        } else {
+            bar.saturating_add(1)
+        };
         bar_start_tick(changes, initial, bar)
     }
 
@@ -404,11 +408,16 @@ impl Studio {
                 {
                     destination.anchor_before_overdub(earliest);
                 }
+                let mut previous_step: Option<bool> = None;
                 for point in lane.points {
+                    let discontinuity = point.discontinuity
+                        || (point.step && previous_step.is_none_or(|step| step));
+                    previous_step = Some(point.step);
                     destination.set_overdub_point(
                         phase_at(point.time.ticks()),
                         point.value,
                         point.step,
+                        discontinuity,
                     );
                 }
             }
@@ -446,7 +455,9 @@ impl Studio {
                 ));
             }
             Err(error) => {
-                self.error = Some(format!("{reason}. the midi take could not be saved: {error}"));
+                self.error = Some(format!(
+                    "{reason}. the midi take could not be saved: {error}"
+                ));
             }
         }
     }
@@ -768,7 +779,10 @@ mod session_recording_tests {
         let slot = destination(Some(2));
         let plan = studio.session_record_plan(slot);
         assert_eq!(plan.end, Some(168_000));
-        assert_eq!(studio.session_take_duration(slot, plan, 1, studio.sample_rate), 7 * PPQ);
+        assert_eq!(
+            studio.session_take_duration(slot, plan, 1, studio.sample_rate),
+            7 * PPQ
+        );
     }
 
     #[test]
@@ -900,6 +914,7 @@ mod session_recording_tests {
                 time_ns: 0,
                 node,
                 delivered,
+                delivery_id: 0,
             });
         }
         let take = studio.midi_take.take().unwrap();
@@ -930,6 +945,7 @@ mod session_recording_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            delivery_id: 0,
         });
         for (port, frame) in [("excluded", 30_000), ("included", 36_000)] {
             studio.playhead_frame = frame;
@@ -939,6 +955,7 @@ mod session_recording_tests {
                 time_ns: 0,
                 node: None,
                 delivered: true,
+                delivery_id: 0,
             });
         }
         let (_, midi, _) = studio.midi_take.take().unwrap().finish(48_000);
@@ -1088,15 +1105,23 @@ mod session_recording_tests {
                                 .unwrap()
                         };
                         assert_eq!(plan.start, at(start_tick), "{label}");
-                        let clip_ticks = studio.session_take_duration(slot, plan, 0, studio.sample_rate);
+                        let clip_ticks =
+                            studio.session_take_duration(slot, plan, 0, studio.sample_rate);
                         assert_eq!(clip_ticks, i64::from(bars) * 4 * PPQ, "{label}");
                         // The WAV length is the frame span of the clip's own ticks.
                         let wav_frames = plan.end.unwrap() - plan.start;
-                        assert_eq!(wav_frames, at(start_tick + clip_ticks) - at(start_tick), "{label}");
+                        assert_eq!(
+                            wav_frames,
+                            at(start_tick + clip_ticks) - at(start_tick),
+                            "{label}"
+                        );
                         // Against the real-valued length the only error is the
                         // rounding of two frame conversions: under one frame.
                         let exact = f64::from(bars) * 4.0 * 60.0 / bpm * f64::from(rate);
-                        assert!((wav_frames as f64 - exact).abs() < 1.0, "{label}: {wav_frames} vs {exact}");
+                        assert!(
+                            (wav_frames as f64 - exact).abs() < 1.0,
+                            "{label}: {wav_frames} vs {exact}"
+                        );
                     }
                 }
             }
@@ -1220,7 +1245,11 @@ mod session_recording_tests {
         studio.finish_session_midi_take(slot, two_note_clip(), 4 * PPQ, 0);
         assert_eq!(studio.project, before);
         assert_eq!(recovered_notes(&scratch.path), vec![60, 64]);
-        assert!(studio.status.starts_with("midi take saved at "), "{}", studio.status);
+        assert!(
+            studio.status.starts_with("midi take saved at "),
+            "{}",
+            studio.status
+        );
         assert!(
             studio
                 .error
@@ -1325,30 +1354,26 @@ mod session_recording_tests {
         let lane = merged
             .controllers
             .iter()
-            .find(|lane| {
-                lane.target == ControllerTarget::Cc(64)
-                    && lane.midi_channel == Some(1)
-            })
+            .find(|lane| lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1))
             .expect("merged sustain lane");
-        let events = daw_core::clip_controller_events(
-            std::slice::from_ref(lane),
-            1920,
-            false,
-        );
+        let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
         assert!(
             events.iter().any(|event| event.tick == 0 && event.raw == 0),
             "phase-wrapped overdub must preserve the authored tick-zero hold: {events:?}"
         );
         assert!(
-            events.iter().all(|event| event.tick >= 480 || event.raw == 0),
+            events
+                .iter()
+                .all(|event| event.tick >= 480 || event.raw == 0),
             "wrapped pedal-down leaked before tick 480: {events:?}"
         );
         assert!(
-            events.iter().any(|event| event.tick == 480 && event.raw == 127),
+            events
+                .iter()
+                .any(|event| event.tick == 480 && event.raw == 127),
             "wrapped incoming pedal-down missing: {events:?}"
         );
     }
-
 }
 
 #[cfg(test)]
@@ -1405,12 +1430,9 @@ mod equal_tick_session_overdub_tests {
         let lane = merged
             .controllers
             .iter()
-            .find(|lane| {
-                lane.target == ControllerTarget::Cc(11) && lane.midi_channel == Some(1)
-            })
+            .find(|lane| lane.target == ControllerTarget::Cc(11) && lane.midi_channel == Some(1))
             .expect("merged expression lane");
-        let events =
-            daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
+        let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
         assert!(
             events
                 .iter()
@@ -1419,7 +1441,9 @@ mod equal_tick_session_overdub_tests {
             "phase-wrapped restoration must not ramp toward 127 early: {events:?}"
         );
         assert!(
-            events.iter().any(|event| event.tick == 480 && event.raw == 127),
+            events
+                .iter()
+                .any(|event| event.tick == 480 && event.raw == 127),
             "phase-wrapped restoration missing at tick 480: {events:?}"
         );
     }
@@ -1476,9 +1500,7 @@ mod equal_tick_session_overdub_tests {
         let lane = merged
             .controllers
             .iter()
-            .find(|lane| {
-                lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1)
-            })
+            .find(|lane| lane.target == ControllerTarget::Cc(64) && lane.midi_channel == Some(1))
             .expect("merged sustain lane");
         let events = daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
         assert!(
@@ -1486,12 +1508,77 @@ mod equal_tick_session_overdub_tests {
             "wrapped equal-tick overdub must keep the authored hold: {events:?}"
         );
         assert!(
-            events.iter().all(|event| event.tick >= 960 || event.raw == 0),
+            events
+                .iter()
+                .all(|event| event.tick >= 960 || event.raw == 0),
             "wrapped replacement leaked before tick 960: {events:?}"
         );
         assert!(
-            events.iter().any(|event| event.tick == 960 && event.raw == 127),
+            events
+                .iter()
+                .any(|event| event.tick == 960 && event.raw == 127),
             "wrapped replacement at tick 960 missing: {events:?}"
         );
+    }
+
+    #[test]
+    fn session_overdub_keeps_legitimate_ramp_before_stepped_hold() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("slot ramp", Tempo::from_bpm(120.0).unwrap());
+        studio.project.session = Some(daw_core::Session::default());
+        let mut track = Track::new(1, "record", TrackKind::Midi);
+        track.armed = true;
+        studio.project.tracks.push(track);
+        studio.view = View::Session;
+        studio.next_id = 10;
+        studio.history = ProjectHistory::new(&studio.project);
+        studio.session_append_midi(1, 1);
+        let id = studio.project.tracks[0].session_slots[&1].id;
+        {
+            let clip = studio.project.tracks[0].session_slots.get_mut(&1).unwrap();
+            clip.duration = MusicalTime::from_ticks(1920);
+            let ClipKind::Midi(existing) = &mut clip.kind else {
+                panic!("expected MIDI slot")
+            };
+            existing.notes.clear();
+            existing.controllers.clear();
+        }
+        let mut incoming = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(11));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = true;
+        lane.set_point(0, ControllerTarget::Cc(11).from_raw(20), false);
+        lane.set_point(240, ControllerTarget::Cc(11).from_raw(100), true);
+        lane.set_point(480, ControllerTarget::Cc(11).from_raw(127), true);
+        incoming.controllers.push(lane);
+        studio.finish_session_midi_take(
+            SessionRecordTarget {
+                track: 1,
+                scene: 1,
+                overdub: Some(id),
+                bars: None,
+            },
+            incoming,
+            1920,
+            0,
+        );
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].session_slots[&1].kind else {
+            panic!("expected MIDI slot")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| lane.target == ControllerTarget::Cc(11) && lane.midi_channel == Some(1))
+            .expect("merged expression lane");
+        let raw_at = |tick: i64| ControllerTarget::Cc(11).to_raw(lane.value_at(tick).unwrap());
+        let midpoint = raw_at(120);
+        assert!(
+            midpoint > 20 && midpoint < 100,
+            "session overdub replaced a legitimate ramp with a hold: {midpoint} {:?}",
+            lane.points
+        );
+        assert_eq!(raw_at(240), 100);
+        assert_eq!(raw_at(479), 100);
+        assert_eq!(raw_at(480), 127);
     }
 }

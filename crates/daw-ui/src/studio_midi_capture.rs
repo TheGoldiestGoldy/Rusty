@@ -117,13 +117,9 @@ impl MidiTake {
                         .copied()
                         .filter(|effective| (1..16).contains(effective))
                         .collect();
-                    effectives.extend(
-                        self.member_controllers
-                            .keys()
-                            .filter_map(|(effective, _)| {
-                                (1..16).contains(effective).then_some(*effective)
-                            }),
-                    );
+                    effectives.extend(self.member_controllers.keys().filter_map(
+                        |(effective, _)| (1..16).contains(effective).then_some(*effective),
+                    ));
                     for member in 1..16u8 {
                         self.reset_member_expression(member, frame);
                     }
@@ -133,7 +129,9 @@ impl MidiTake {
                     self.group_sustain.clear();
                 } else if channel > 0 {
                     let mut effectives = Vec::new();
-                    if let Some(effective) = effective_hint.filter(|effective| (1..16).contains(effective)) {
+                    if let Some(effective) =
+                        effective_hint.filter(|effective| (1..16).contains(effective))
+                    {
                         effectives.push(effective);
                     }
                     if let Some(effective) = self.group_channels.get(&key).copied()
@@ -143,7 +141,7 @@ impl MidiTake {
                     }
                     self.reset_member_expression_from_port(channel, frame, &port);
                     for effective in effectives {
-                        self.reset_controller_lanes(frame, channel, Some(effective));
+                        self.reset_panic_lanes(frame, channel, Some(effective));
                     }
                     self.group_sustain.remove(&key);
                 }
@@ -225,11 +223,13 @@ impl MidiTake {
             LiveMidiMessage::ControlChange(121, _) => {
                 if channel == 0 {
                     self.reset_member_expression_from_port(0, frame, &port);
-                    self.reset_controller_lanes(frame, 0, None);
+                    self.reset_cc121_lanes(frame, 0, None);
                 } else if self.mpe_enabled {
                     let key = (channel, Some(Arc::clone(&port)));
                     let mut effectives = Vec::new();
-                    if let Some(effective) = effective_hint.filter(|effective| (1..16).contains(effective)) {
+                    if let Some(effective) =
+                        effective_hint.filter(|effective| (1..16).contains(effective))
+                    {
                         effectives.push(effective);
                     }
                     if let Some(effective) = self.group_channels.get(&key).copied()
@@ -239,12 +239,12 @@ impl MidiTake {
                     }
                     self.reset_member_expression_from_port(channel, frame, &port);
                     for effective in effectives {
-                        self.reset_controller_lanes(frame, channel, Some(effective));
+                        self.reset_cc121_lanes(frame, channel, Some(effective));
                     }
                     self.group_sustain.remove(&key);
                     self.release_idle_group(channel, &key.1);
                 } else {
-                    self.reset_controller_lanes(frame, channel, None);
+                    self.reset_cc121_lanes(frame, channel, None);
                 }
             }
             LiveMidiMessage::ControlChange(cc, value) => {
@@ -499,25 +499,49 @@ mod midi_capture_tests {
         studio.midi_mpe_recording = true;
         studio.sync_live_midi();
         let mut router = LiveMidiRouter::new(studio.midi_live.clone());
-        router.route(MidiInputEvent::PitchBend { channel: 1, value: 12_288 }, 0);
         router.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 12_288,
+            },
             0,
         );
         router.route(
-            MidiInputEvent::ControlChange { channel: 1, controller: 121, value: 0 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 90,
+            },
+            0,
+        );
+        router.route(
+            MidiInputEvent::ControlChange {
+                channel: 1,
+                controller: 121,
+                value: 0,
+            },
             100_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 64,
+                velocity: 100,
+            },
             150_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
             300_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 64,
+            },
             300_000_000,
         );
         studio.capture_recent_midi(500_000_000);
@@ -541,26 +565,53 @@ mod midi_capture_tests {
         assert_eq!(b.timbre[0].value, 64);
         use daw_core::model::NoteExpressionKind;
         let events = a.events(first.duration.ticks());
-        let pitch: Vec<u16> = events.iter().filter_map(|(_, kind)| match kind {
-            NoteExpressionKind::Pitch(value) => Some(*value),
-            _ => None,
-        }).collect();
-        let reset = pitch.iter().position(|value| *value == 8192).expect("neutral pitch after reset");
-        assert!(pitch[..reset].iter().all(|value| *value == 12_288), "pitch ramped before CC121: {pitch:?}");
+        let pitch: Vec<u16> = events
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                NoteExpressionKind::Pitch(value) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        let reset = pitch
+            .iter()
+            .position(|value| *value == 8192)
+            .expect("neutral pitch after reset");
+        assert!(
+            pitch[..reset].iter().all(|value| *value == 12_288),
+            "pitch ramped before CC121: {pitch:?}"
+        );
         assert!(pitch[reset..].iter().all(|value| *value == 8192));
-        let pressure: Vec<u8> = events.iter().filter_map(|(_, kind)| match kind {
-            NoteExpressionKind::Pressure(value) => Some(*value),
-            _ => None,
-        }).collect();
-        let reset = pressure.iter().position(|value| *value == 0).expect("neutral pressure after reset");
-        assert!(pressure[..reset].iter().all(|value| *value == 80), "pressure ramped before CC121: {pressure:?}");
+        let pressure: Vec<u8> = events
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                NoteExpressionKind::Pressure(value) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        let reset = pressure
+            .iter()
+            .position(|value| *value == 0)
+            .expect("neutral pressure after reset");
+        assert!(
+            pressure[..reset].iter().all(|value| *value == 80),
+            "pressure ramped before CC121: {pressure:?}"
+        );
         assert!(pressure[reset..].iter().all(|value| *value == 0));
-        let timbre: Vec<u8> = events.iter().filter_map(|(_, kind)| match kind {
-            NoteExpressionKind::Timbre(value) => Some(*value),
-            _ => None,
-        }).collect();
-        let reset = timbre.iter().position(|value| *value == 64).expect("neutral timbre after reset");
-        assert!(timbre[..reset].iter().all(|value| *value == 110), "timbre ramped before CC121: {timbre:?}");
+        let timbre: Vec<u8> = events
+            .iter()
+            .filter_map(|(_, kind)| match kind {
+                NoteExpressionKind::Timbre(value) => Some(*value),
+                _ => None,
+            })
+            .collect();
+        let reset = timbre
+            .iter()
+            .position(|value| *value == 64)
+            .expect("neutral timbre after reset");
+        assert!(
+            timbre[..reset].iter().all(|value| *value == 110),
+            "timbre ramped before CC121: {timbre:?}"
+        );
         assert!(timbre[reset..].iter().all(|value| *value == 64));
     }
 
@@ -572,19 +623,34 @@ mod midi_capture_tests {
         studio.sync_live_midi();
         let mut router = LiveMidiRouter::new(studio.midi_live.clone());
         router.route(
-            MidiInputEvent::NoteOn { channel: 0, note: 60, velocity: 90 },
+            MidiInputEvent::NoteOn {
+                channel: 0,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
         router.route(
-            MidiInputEvent::PolyPressure { channel: 0, note: 60, value: 90 },
+            MidiInputEvent::PolyPressure {
+                channel: 0,
+                note: 60,
+                value: 90,
+            },
             100_000_000,
         );
         router.route(
-            MidiInputEvent::ControlChange { channel: 0, controller: 121, value: 0 },
+            MidiInputEvent::ControlChange {
+                channel: 0,
+                controller: 121,
+                value: 0,
+            },
             150_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOff { channel: 0, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 0,
+                note: 60,
+            },
             300_000_000,
         );
         studio.capture_recent_midi(500_000_000);
@@ -592,7 +658,10 @@ mod midi_capture_tests {
             panic!("expected a MIDI clip")
         };
         let note = midi.notes.iter().find(|note| note.pitch == 60).unwrap();
-        let expression = note.expression.as_ref().expect("master poly pressure expression");
+        let expression = note
+            .expression
+            .as_ref()
+            .expect("master poly pressure expression");
         assert_eq!(
             expression.pressure.last().map(|point| point.value),
             Some(0),
@@ -633,7 +702,12 @@ mod midi_capture_tests {
 
         assert_eq!(studio.project, before);
         assert_eq!(studio.history.undo_len(), undo);
-        assert!(studio.error.as_deref().is_some_and(|error| error.starts_with("unfreeze")));
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("unfreeze"))
+        );
 
         studio.session_append_midi(1, 1);
         assert!(studio.project.tracks[0].session_slots.contains_key(&1));
@@ -698,34 +772,71 @@ mod midi_capture_tests {
         studio.midi_mpe_recording = true;
         studio.sync_live_midi();
         let mut router = LiveMidiRouter::new(studio.midi_live.clone());
-        router.route(MidiInputEvent::PitchBend { channel: 1, value: 10_000 }, 0);
         router.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 10_000,
+            },
             0,
         );
         router.route(
-            MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 91 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
         router.route(
-            MidiInputEvent::ControlChange { channel: 1, controller: 74, value: 100 },
+            MidiInputEvent::NoteOn {
+                channel: 2,
+                note: 60,
+                velocity: 91,
+            },
+            0,
+        );
+        router.route(
+            MidiInputEvent::ControlChange {
+                channel: 1,
+                controller: 74,
+                value: 100,
+            },
             100_000_000,
         );
         router.route(
-            MidiInputEvent::ChannelPressure { channel: 2, value: 70 },
+            MidiInputEvent::ChannelPressure {
+                channel: 2,
+                value: 70,
+            },
             100_000_000,
         );
         router.route(
-            MidiInputEvent::PolyPressure { channel: 1, note: 60, value: 55 },
+            MidiInputEvent::PolyPressure {
+                channel: 1,
+                note: 60,
+                value: 55,
+            },
             100_000_000,
         );
-        router.route(MidiInputEvent::PitchBend { channel: 2, value: 4096 }, 100_000_000);
         router.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            MidiInputEvent::PitchBend {
+                channel: 2,
+                value: 4096,
+            },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
             200_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOff { channel: 2, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 2,
+                note: 60,
+            },
             200_000_000,
         );
         // Normal UI polling leaves the current live controller snapshot at
@@ -762,12 +873,25 @@ mod midi_capture_tests {
         plain.sync_live_midi();
         let mut router = LiveMidiRouter::new(plain.midi_live.clone());
         router.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
-        router.route(MidiInputEvent::PitchBend { channel: 1, value: 10_000 }, 100_000_000);
         router.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 10_000,
+            },
+            100_000_000,
+        );
+        router.route(
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
             200_000_000,
         );
         plain.capture_recent_midi(500_000_000);
@@ -926,6 +1050,7 @@ mod midi_capture_tests {
             effective_channel: None,
             sequence: 0,
             restore: false,
+            delivery_id: 0,
         };
         let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
         let passage = recent_midi_passage(&events);
@@ -986,23 +1111,40 @@ mod midi_capture_tests {
         studio.sync_live_midi();
         let mut router = LiveMidiRouter::new(studio.midi_live.clone());
         router.route(
-            MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 90 },
+            MidiInputEvent::NoteOn {
+                channel: 2,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
         router.route(
-            MidiInputEvent::Sustain { channel: 2, value: 127 },
+            MidiInputEvent::Sustain {
+                channel: 2,
+                value: 127,
+            },
             50_000_000,
         );
         router.route(
-            MidiInputEvent::PitchBend { channel: 2, value: 12_000 },
+            MidiInputEvent::PitchBend {
+                channel: 2,
+                value: 12_000,
+            },
             60_000_000,
         );
         router.route(
-            MidiInputEvent::ControlChange { channel: 2, controller: 121, value: 0 },
+            MidiInputEvent::ControlChange {
+                channel: 2,
+                controller: 121,
+                value: 0,
+            },
             100_000_000,
         );
         router.route(
-            MidiInputEvent::NoteOff { channel: 2, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 2,
+                note: 60,
+            },
             200_000_000,
         );
         studio.capture_recent_midi(300_000_000);
@@ -1047,35 +1189,61 @@ mod midi_capture_tests {
             Arc::new(AtomicBool::new(true)),
         );
         port_a.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
         port_a.route(
-            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 127,
+            },
             10_000_000,
         );
         port_b.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 64,
+                velocity: 100,
+            },
             20_000_000,
         );
         port_b.route(
-            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 127,
+            },
             30_000_000,
         );
         port_a.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
             200_000_000,
         );
         port_b.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 64,
+            },
             210_000_000,
         );
         port_a.route(
-            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 0,
+            },
             220_000_000,
         );
         port_b.route(
-            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 0,
+            },
             230_000_000,
         );
         studio.capture_recent_midi(300_000_000);
@@ -1123,35 +1291,61 @@ mod midi_capture_tests {
             Arc::new(AtomicBool::new(true)),
         );
         port_a.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 90 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 90,
+            },
             0,
         );
         port_a.route(
-            MidiInputEvent::Sustain { channel: 1, value: 127 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 127,
+            },
             10_000_000,
         );
         port_a.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
             20_000_000,
         );
         port_b.route(
-            MidiInputEvent::NoteOn { channel: 1, note: 64, velocity: 100 },
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 64,
+                velocity: 100,
+            },
             30_000_000,
         );
         port_b.route(
-            MidiInputEvent::PitchBend { channel: 1, value: 12_000 },
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 12_000,
+            },
             35_000_000,
         );
         port_a.route(
-            MidiInputEvent::Sustain { channel: 1, value: 0 },
+            MidiInputEvent::Sustain {
+                channel: 1,
+                value: 0,
+            },
             40_000_000,
         );
         port_b.route(
-            MidiInputEvent::PitchBend { channel: 1, value: 7_000 },
+            MidiInputEvent::PitchBend {
+                channel: 1,
+                value: 7_000,
+            },
             45_000_000,
         );
         port_b.route(
-            MidiInputEvent::NoteOff { channel: 1, note: 64 },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 64,
+            },
             50_000_000,
         );
         studio.capture_recent_midi(60_000_000);
@@ -1197,7 +1391,10 @@ mod midi_capture_tests {
             .iter()
             .map(|point| point.value)
             .collect();
-        assert!(bends.contains(&12_000) && bends.contains(&7_000), "{bends:?}");
+        assert!(
+            bends.contains(&12_000) && bends.contains(&7_000),
+            "{bends:?}"
+        );
     }
 
     #[test]
@@ -1222,11 +1419,18 @@ mod midi_capture_tests {
             );
             // Controller-only sustain reserves member 1 before any note.
             port_a.route(
-                MidiInputEvent::Sustain { channel: 1, value: 127 },
+                MidiInputEvent::Sustain {
+                    channel: 1,
+                    value: 127,
+                },
                 0,
             );
             port_b.route(
-                MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 100 },
+                MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note: 60,
+                    velocity: 100,
+                },
                 10_000_000,
             );
             if panic {
@@ -1242,18 +1446,28 @@ mod midi_capture_tests {
                 );
             }
             port_b.route(
-                MidiInputEvent::PitchBend { channel: 1, value: 9_000 },
+                MidiInputEvent::PitchBend {
+                    channel: 1,
+                    value: 9_000,
+                },
                 25_000_000,
             );
             port_b.route(
-                MidiInputEvent::NoteOff { channel: 1, note: 60 },
+                MidiInputEvent::NoteOff {
+                    channel: 1,
+                    note: 60,
+                },
                 30_000_000,
             );
             studio.capture_recent_midi(40_000_000);
             let ClipKind::Midi(midi) = &studio.project.tracks[0].clips[0].kind else {
                 panic!("expected a MIDI clip")
             };
-            let note = midi.notes.iter().find(|note| note.pitch == 60).expect("B note");
+            let note = midi
+                .notes
+                .iter()
+                .find(|note| note.pitch == 60)
+                .expect("B note");
             assert_eq!(note.expression.as_ref().unwrap().channel, Some(2));
             let sustain = midi
                 .controllers
@@ -1272,5 +1486,4 @@ mod midi_capture_tests {
             );
         }
     }
-
 }

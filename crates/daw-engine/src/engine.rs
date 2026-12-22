@@ -16,7 +16,8 @@ use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::graph::{AudioGraph, StereoFrame};
 use crate::live_midi::{
-    LIVE_MIDI_CAPACITY, LiveClock, LiveClockSnapshot, LiveMidiSender, TimedLiveMidi, live_clock_ns,
+    LIVE_MIDI_CAPACITY, LIVE_REJECTION_CAPACITY, LiveClock, LiveClockSnapshot,
+    LiveDeliveryRejections, LiveMidiSender, TimedLiveMidi, live_clock_ns,
 };
 use crate::sequencer::ArrangementSequencer;
 use crate::track_capture::TrackCapture;
@@ -1143,6 +1144,8 @@ pub struct RenderEngine {
     capture: Option<TrackCapture>,
     recovery: Consumer<RecoveryItem>,
     live_midi: Consumer<TimedLiveMidi>,
+    live_midi_rejections: Producer<u64>,
+    live_rejection_overflow: Arc<std::sync::atomic::AtomicBool>,
     live_midi_fence: u64,
     live_clock: LiveClock,
     telemetry: Arc<EngineTelemetry>,
@@ -1225,6 +1228,9 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let (retired_sequencer_queue, retired_sequencers) =
         RingBuffer::new(SEQUENCER_SWAP_CAPACITY + 1);
     let (live_midi_queue, live_midi) = RingBuffer::new(LIVE_MIDI_CAPACITY);
+    let (rejection_queue, rejection_consumer) = RingBuffer::new(LIVE_REJECTION_CAPACITY);
+    let rejections = Arc::new(LiveDeliveryRejections::new(rejection_consumer));
+    let rejection_overflow = rejections.overflow_flag();
     let (capture_queue, captures) = RingBuffer::new(1);
     let (retired_capture_queue, retired_captures) = RingBuffer::new(2);
     let (recovery_queue, recovery) = RingBuffer::new(RECOVERY_CAPACITY);
@@ -1236,7 +1242,11 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
     let controller = Controller {
         last_nodes,
         master_output_pair: graph.master_output_pair(),
-        live_midi: LiveMidiSender::new(live_midi_queue, Arc::clone(&telemetry)),
+        live_midi: LiveMidiSender::new(
+            live_midi_queue,
+            Arc::clone(&telemetry),
+            Arc::clone(&rejections),
+        ),
         queue,
         sessions: session_queue,
         scene_clocks: scene_clock_queue,
@@ -1275,6 +1285,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         capture: None,
         recovery,
         live_midi,
+        live_midi_rejections: rejection_queue,
+        live_rejection_overflow: rejection_overflow,
         live_midi_fence: 0,
         live_clock,
         epoch: 0,
@@ -1809,8 +1821,10 @@ impl RenderEngine {
     }
 
     /// Pending-store admission failed for accepted live voice input. Drop all
-    /// queued live messages for that destination so no earlier onset can run
-    /// after the lost release, then silence the destination immediately.
+    /// queued voice commands for that destination (timestamped live input,
+    /// ordinary note commands and scheduled live messages) so no earlier onset
+    /// can run after the lost release, then silence the destination
+    /// immediately.
     fn fail_closed_live_node(&mut self, node: u32) {
         let mut keep = 0;
         for index in 0..self.pending_len {
@@ -1818,6 +1832,23 @@ impl RenderEngine {
                 matches!(
                     pending.event.command,
                     EngineCommand::LiveInputMidi {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::NoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::MidiFxNoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::MidiFxMemberNoteOn {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::NoteOff {
+                        node: pending_node,
+                        ..
+                    } | EngineCommand::AllNotesOff {
+                        node: pending_node,
+                    } | EngineCommand::LiveMidi {
                         node: pending_node,
                         ..
                     } if pending_node == node
@@ -1864,7 +1895,17 @@ impl RenderEngine {
                 // A lost release must not execute ahead of an earlier pending
                 // onset; drop that node's pending live work and fail closed.
                 self.fail_closed_live_node(event.node);
+                self.report_live_rejection(event.delivery_id);
             }
+        }
+    }
+
+    fn report_live_rejection(&mut self, delivery_id: u64) {
+        if delivery_id == 0 {
+            return;
+        }
+        if self.live_midi_rejections.push(delivery_id).is_err() {
+            self.live_rejection_overflow.store(true, Ordering::Release);
         }
     }
 
@@ -5153,6 +5194,7 @@ mod ownership_recovery_regression_tests {
             channel: 0,
             message: LiveMidiMessage::NoteOn(64, 110),
             generation: 0,
+            delivery_id: 0,
         }));
         let mut filled = 0usize;
         while ui.immediate(EngineCommand::ResetClipMeters).is_ok() {
@@ -5278,6 +5320,7 @@ mod followup_review2_engine_tests {
             channel: 0,
             message: LiveMidiMessage::NoteOff(60),
             generation: 0,
+            delivery_id: 0,
         }));
         let mut released = [0.0_f32; 256];
         engine.process_interleaved_at(&mut released, 2, start + 3_000_000);
@@ -5311,6 +5354,7 @@ mod followup_review2_engine_tests {
                 channel: 0,
                 message: LiveMidiMessage::NoteOn(60, 110),
                 generation: 0,
+                delivery_id: 0,
             }));
             assert!(sender.send(TimedLiveMidi {
                 time_ns: start + 10_000_000,
@@ -5318,6 +5362,7 @@ mod followup_review2_engine_tests {
                 channel: 0,
                 message: LiveMidiMessage::NoteOff(60),
                 generation: 0,
+                delivery_id: 0,
             }));
             let mut sounded = false;
             let mut final_out = [0.0_f32; 256];
@@ -5392,6 +5437,57 @@ mod followup_review2_engine_tests {
         assert!(audio.iter().all(|sample| *sample == 0.0));
         assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
         assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn ordinary_immediate_note_pair_fails_closed_at_pending_boundary() {
+        for occupied in [MAX_PENDING_COMMANDS - 2, MAX_PENDING_COMMANDS - 1] {
+            let (mut ui, mut engine) = engine_fixture();
+            let start = live_clock_ns();
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            let mut warm = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut warm, 2, start);
+            for _ in 0..occupied {
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+            }
+            let mut filled = [0.0_f32; 256];
+            engine.process_interleaved_at(&mut filled, 2, start + 100_000);
+            assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+            ui.immediate(EngineCommand::NoteOn {
+                node: 2,
+                note: 60,
+                velocity: 110,
+            })
+            .unwrap();
+            ui.immediate(EngineCommand::NoteOff { node: 2, note: 60 })
+                .unwrap();
+            let mut now = start + 5_300_000;
+            let mut sounded = false;
+            for _ in 0..8 {
+                let mut out = [0.0_f32; 256];
+                engine.process_interleaved_at(&mut out, 2, now);
+                if out.iter().any(|sample| sample.abs() > 0.01) {
+                    sounded = true;
+                }
+                now += 5_300_000;
+            }
+            assert!(
+                !sounded,
+                "occupied={occupied}: a lost ordinary release must not leave its onset sounding"
+            );
+            assert_eq!(
+                ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+                if occupied == MAX_PENDING_COMMANDS - 1 {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
     }
 
     #[test]

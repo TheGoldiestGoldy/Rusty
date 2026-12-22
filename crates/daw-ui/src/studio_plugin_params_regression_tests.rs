@@ -4,7 +4,14 @@
 use super::plugin_param_tests::{fixture_insert, with_fixture};
 use super::*;
 
-fn param(id: u32, name: &str, default: f64, flags: u32, steps: u32, value: f64) -> daw_engine::plugin_params::PluginParam {
+fn param(
+    id: u32,
+    name: &str,
+    default: f64,
+    flags: u32,
+    steps: u32,
+    value: f64,
+) -> daw_engine::plugin_params::PluginParam {
     daw_engine::plugin_params::PluginParam {
         info: daw_engine::plugin_params::PluginParamInfo {
             id,
@@ -83,7 +90,10 @@ fn row_gestures_separate_wheel_bursts_from_drag_and_reset_boundaries() {
     else {
         panic!("a continuous knob wheel notch must report ParamGesture::Wheel");
     };
-    assert!((after_wheel - (0.5 + 3.0 * 0.02)).abs() < 1e-4, "{after_wheel}");
+    assert!(
+        (after_wheel - (0.5 + 3.0 * 0.02)).abs() < 1e-4,
+        "{after_wheel}"
+    );
     assert_eq!(row_frame(&ctx, &continuous, 0.2, knob, vec![]), None);
 
     // Drag changes emit Move while held and one End on release.
@@ -92,9 +102,7 @@ fn row_gestures_separate_wheel_bursts_from_drag_and_reset_boundaries() {
         row_frame(&ctx, &continuous, 0.3, knob, vec![button(knob, true)]),
         None
     );
-    let Some(ParamGesture::Move(7, dragged)) =
-        row_frame(&ctx, &continuous, 0.4, up, vec![])
-    else {
+    let Some(ParamGesture::Move(7, dragged)) = row_frame(&ctx, &continuous, 0.4, up, vec![]) else {
         panic!("a held drag must report ParamGesture::Move");
     };
     assert!(dragged > 0.5, "{dragged}");
@@ -105,9 +113,18 @@ fn row_gestures_separate_wheel_bursts_from_drag_and_reset_boundaries() {
     assert_eq!(row_frame(&ctx, &continuous, 0.6, up, vec![]), None);
 
     // Double-click is a single reset Commit with the default normalized value.
-    assert_eq!(row_frame(&ctx, &continuous, 1.0, knob, vec![button(knob, true)]), None);
-    assert_eq!(row_frame(&ctx, &continuous, 1.05, knob, vec![button(knob, false)]), None);
-    assert_eq!(row_frame(&ctx, &continuous, 1.10, knob, vec![button(knob, true)]), None);
+    assert_eq!(
+        row_frame(&ctx, &continuous, 1.0, knob, vec![button(knob, true)]),
+        None
+    );
+    assert_eq!(
+        row_frame(&ctx, &continuous, 1.05, knob, vec![button(knob, false)]),
+        None
+    );
+    assert_eq!(
+        row_frame(&ctx, &continuous, 1.10, knob, vec![button(knob, true)]),
+        None
+    );
     let Some(ParamGesture::Commit(7, reset)) =
         row_frame(&ctx, &continuous, 1.15, knob, vec![button(knob, false)])
     else {
@@ -197,7 +214,10 @@ impl EngineSpinner {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        Self { stop, handle: Some(handle) }
+        Self {
+            stop,
+            handle: Some(handle),
+        }
     }
 }
 
@@ -210,9 +230,7 @@ impl Drop for EngineSpinner {
     }
 }
 
-fn live_param_studio(
-    clap: PathBuf,
-) -> (Studio, LivePluginControl, EngineSpinner, egui::Context) {
+fn live_param_studio(clap: PathBuf) -> (Studio, LivePluginControl, EngineSpinner, egui::Context) {
     let mut studio = Studio::with_sample_rate(48_000);
     studio.view = View::Arrangement;
     studio.project = Project::new("wheel state", Tempo::default());
@@ -240,7 +258,9 @@ fn live_param_studio(
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(
-        control.with_params(|table| table.loaded && table.params.len() == 4).unwrap_or(false),
+        control
+            .with_params(|table| table.loaded && table.params.len() == 4)
+            .unwrap_or(false),
         "fixture parameter list loaded"
     );
     (studio, control, spinner, eg_test_context())
@@ -251,9 +271,14 @@ fn wheel_burst_captures_native_state_once_and_reopens_in_the_plugin() {
     with_fixture(|clap| {
         let (mut studio, control, _spinner, ctx) = live_param_studio(clap);
         let none = EditorSelection::default();
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         let undo_before = studio.history.undo_len();
-        assert!(studio.driver.is_none(), "capture must not depend on an active driver");
+        assert!(
+            studio.driver.is_none(),
+            "capture must not depend on an active driver"
+        );
 
         next_time(&ctx, 1.0);
         studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Wheel(7, 0.75));
@@ -288,13 +313,19 @@ fn wheel_burst_captures_native_state_once_and_reopens_in_the_plugin() {
         let captured = insert.state.clone();
 
         // The entire two-notch burst is one undo step.
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         assert_eq!(studio.history.undo_len(), undo_before + 1);
         next_time(&ctx, 1.6);
         studio.flush_wheel_gesture(&ctx, false);
         studio.history.observe(&mut studio.project, none, false);
         assert_eq!(studio.project.tracks[0].live_inserts[0].state, captured);
-        assert_eq!(studio.history.undo_len(), undo_before + 1, "no repeated End or undo");
+        assert_eq!(
+            studio.history.undo_len(),
+            undo_before + 1,
+            "no repeated End or undo"
+        );
 
         // Save/reopen JSON and load the blob into a fresh real worker.
         let json = serde_json::to_string(&studio.project).unwrap();
@@ -306,7 +337,11 @@ fn wheel_burst_captures_native_state_once_and_reopens_in_the_plugin() {
             .with_params(|table| table.get(7).cloned())
             .unwrap()
             .expect("fixture Level parameter");
-        assert!((restored.value - 0.9).abs() < 0.02, "reopened value {}", restored.value);
+        assert!(
+            (restored.value - 0.9).abs() < 0.02,
+            "reopened value {}",
+            restored.value
+        );
         assert_eq!(restored.text, "0.80 V");
         drop(effect);
         runtime.bridge.join().unwrap();
@@ -318,27 +353,35 @@ fn drag_reset_and_stepped_wheel_capture_once_without_repeated_gestures() {
     with_fixture(|clap| {
         let (mut studio, control, _spinner, ctx) = live_param_studio(clap);
         let none = EditorSelection::default();
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         let undo_before = studio.history.undo_len();
 
         // A held drag reports Move only; its release captures once.
         next_time(&ctx, 1.0);
         studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, 0.25));
         wait_param_text(&control, 7, "-0.50 V");
-        studio.history.observe(&mut studio.project, none.clone(), true);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), true);
         assert!(studio.project.tracks[0].live_inserts[0].state.is_none());
         assert_eq!(studio.history.undo_len(), undo_before);
         studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::End(7));
         let (level, _, _) = saved_values(&studio.project.tracks[0].live_inserts[0]);
         assert!((level + 0.5).abs() < 0.01, "dragged level {level}");
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         assert_eq!(studio.history.undo_len(), undo_before + 1, "one drag undo");
 
         // Double-click reset is a Commit with the same single capture.
         studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Commit(7, 0.5));
         let (level, _, _) = saved_values(&studio.project.tracks[0].live_inserts[0]);
         assert!(level.abs() < 0.01, "reset level {level}");
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         assert_eq!(studio.history.undo_len(), undo_before + 2, "one reset undo");
 
         // Stepped wheel bursts persist through the same idle commit.
@@ -350,7 +393,11 @@ fn drag_reset_and_stepped_wheel_capture_once_without_repeated_gestures() {
         let (_, _, mode) = saved_values(&studio.project.tracks[0].live_inserts[0]);
         assert_eq!(mode, 1.0, "stepped wheel state");
         studio.history.observe(&mut studio.project, none, false);
-        assert_eq!(studio.history.undo_len(), undo_before + 3, "one stepped wheel undo");
+        assert_eq!(
+            studio.history.undo_len(),
+            undo_before + 3,
+            "one stepped wheel undo"
+        );
     });
 }
 
@@ -359,7 +406,9 @@ fn wheel_on_another_parameter_finishes_the_previous_burst_first() {
     with_fixture(|clap| {
         let (mut studio, control, _spinner, ctx) = live_param_studio(clap);
         let none = EditorSelection::default();
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         let undo_before = studio.history.undo_len();
 
         next_time(&ctx, 1.0);
@@ -372,7 +421,9 @@ fn wheel_on_another_parameter_finishes_the_previous_burst_first() {
         let (level, _, mode) = saved_values(&studio.project.tracks[0].live_inserts[0]);
         assert!((level - 0.5).abs() < 0.01, "first burst level {level}");
         assert_eq!(mode, 0.0, "second burst is still pending");
-        studio.history.observe(&mut studio.project, none.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, none.clone(), false);
         assert_eq!(studio.history.undo_len(), undo_before + 1);
 
         next_time(&ctx, 1.30);

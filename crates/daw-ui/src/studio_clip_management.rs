@@ -4,22 +4,56 @@
 // WAV. The source file itself is never rewritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipAction {
-    Duplicate { track: u64, clip: u64 },
-    SplitAtPlayhead { track: u64, clip: u64 },
-    Delete { track: u64, clip: u64 },
+    Duplicate {
+        track: u64,
+        clip: u64,
+    },
+    SplitAtPlayhead {
+        track: u64,
+        clip: u64,
+    },
+    Delete {
+        track: u64,
+        clip: u64,
+    },
     /// Reverse (toggle) an audio clip.
-    ToggleReverse { track: u64, clip: u64 },
+    ToggleReverse {
+        track: u64,
+        clip: u64,
+    },
     /// Open the Slice to Drum Rack window for an audio clip.
-    SliceToDrumRack { track: u64, clip: u64 },
-    Copy { track: u64, clip: u64 },
+    SliceToDrumRack {
+        track: u64,
+        clip: u64,
+    },
+    Copy {
+        track: u64,
+        clip: u64,
+    },
     /// Time-stretch a MIDI clip by `factor_num / factor_den`.
-    Stretch { track: u64, clip: u64, factor_num: u32, factor_den: u32 },
+    Stretch {
+        track: u64,
+        clip: u64,
+        factor_num: u32,
+        factor_den: u32,
+    },
     /// Override the clip colour; `None` follows the track colour.
-    SetColor { track: u64, clip: u64, color: Option<daw_core::TimelineColor> },
+    SetColor {
+        track: u64,
+        clip: u64,
+        color: Option<daw_core::TimelineColor>,
+    },
     /// Gain law of the incoming crossfade against the previous clip.
-    SetCrossfadeCurve { track: u64, clip: u64, curve: daw_core::CrossfadeCurve },
+    SetCrossfadeCurve {
+        track: u64,
+        clip: u64,
+        curve: daw_core::CrossfadeCurve,
+    },
     /// Render audio or merge MIDI into one clip over the exact selected range.
-    Consolidate { track: u64, clip: u64 },
+    Consolidate {
+        track: u64,
+        clip: u64,
+    },
 }
 
 /// Which edge of an arrangement clip a pointer drag captured.
@@ -43,28 +77,62 @@ struct ClipMenuTarget {
     crossfade_curve: Option<daw_core::CrossfadeCurve>,
 }
 
-fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
-    groups: &[GroupMenuEntry], track_action: &mut Option<TrackAction>,
+fn clip_context_menu(
+    ui: &mut egui::Ui,
+    target: ClipMenuTarget,
+    groups: &[GroupMenuEntry],
+    track_action: &mut Option<TrackAction>,
     clip_action: &mut Option<ClipAction>,
 ) {
     eg_menu_body(ui);
-    let ClipMenuTarget { track, clip, kind, parent, can_split, can_paste_channel,
-        audio_reversed, color, crossfade_curve } = target;
-    ui.label(egui::RichText::new("CLIP ACTIONS").size(10.0).color(STUDIO_DIM));
-    if ui.button("copy clip").help("COPY CLIP", 
-        "copy this clip. ctrl+v pastes it at the playhead.").clicked() {
+    let ClipMenuTarget {
+        track,
+        clip,
+        kind,
+        parent,
+        can_split,
+        can_paste_channel,
+        audio_reversed,
+        color,
+        crossfade_curve,
+    } = target;
+    ui.label(
+        egui::RichText::new("CLIP ACTIONS")
+            .size(10.0)
+            .color(STUDIO_DIM),
+    );
+    if ui
+        .button("copy clip")
+        .help(
+            "COPY CLIP",
+            "copy this clip. ctrl+v pastes it at the playhead.",
+        )
+        .clicked()
+    {
         *clip_action = Some(ClipAction::Copy { track, clip });
         ui.close();
     }
-    if ui.button("duplicate clip").help("DUPLICATE CLIP", 
-        "place a copy right after this clip.").clicked() {
+    if ui
+        .button("duplicate clip")
+        .help("DUPLICATE CLIP", "place a copy right after this clip.")
+        .clicked()
+    {
         *clip_action = Some(ClipAction::Duplicate { track, clip });
         ui.close();
     }
     if let Some(reversed) = audio_reversed {
-        if ui.add(egui::Button::new("reverse").selected(reversed)
-            .shortcut_text("r")).help("REVERSE",
-            "play this clip backwards. the audio file is not changed. click again to undo.").clicked() {
+        if ui
+            .add(
+                egui::Button::new("reverse")
+                    .selected(reversed)
+                    .shortcut_text("r"),
+            )
+            .help(
+                "REVERSE",
+                "play this clip backwards. the audio file is not changed. click again to undo.",
+            )
+            .clicked()
+        {
             *clip_action = Some(ClipAction::ToggleReverse { track, clip });
             ui.close();
         }
@@ -75,16 +143,31 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
             ui.close();
         }
     }
-    ui.menu_button("colour", |ui| { eg_menu_body(ui);
-        if ui.add(egui::Button::new("track colour").selected(color.is_none()))
-            .help("CLIP COLOUR", "follow this track's colour.").clicked() {
-            *clip_action = Some(ClipAction::SetColor { track, clip, color: None });
+    ui.menu_button("colour", |ui| {
+        eg_menu_body(ui);
+        if ui
+            .add(egui::Button::new("track colour").selected(color.is_none()))
+            .help("CLIP COLOUR", "follow this track's colour.")
+            .clicked()
+        {
+            *clip_action = Some(ClipAction::SetColor {
+                track,
+                clip,
+                color: None,
+            });
             ui.close();
         }
         for choice in daw_core::TimelineColor::ALL {
             let selected = color == Some(choice);
-            if ui.add(egui::Button::new(choice.label().to_lowercase()).selected(selected)).clicked() {
-                *clip_action = Some(ClipAction::SetColor { track, clip, color: Some(choice) });
+            if ui
+                .add(egui::Button::new(choice.label().to_lowercase()).selected(selected))
+                .clicked()
+            {
+                *clip_action = Some(ClipAction::SetColor {
+                    track,
+                    clip,
+                    color: Some(choice),
+                });
                 ui.close();
             }
         }
@@ -125,30 +208,51 @@ fn clip_context_menu(ui: &mut egui::Ui, target: ClipMenuTarget,
         *clip_action = Some(ClipAction::Consolidate { track, clip });
         ui.close();
     }
-    if ui.add_enabled(can_split, egui::Button::new("split clip at playhead"))
-        .help("SPLIT", "cut into two clips here without modifying the audio source")
-        .clicked() {
+    if ui
+        .add_enabled(can_split, egui::Button::new("split clip at playhead"))
+        .help(
+            "SPLIT",
+            "cut into two clips here without modifying the audio source",
+        )
+        .clicked()
+    {
         *clip_action = Some(ClipAction::SplitAtPlayhead { track, clip });
         ui.close();
     }
-    if ui.button("delete clip…").help("DELETE CLIP", 
-        "remove this clip. the audio file stays on disk.")
-        .clicked() {
+    if ui
+        .button("delete clip…")
+        .help(
+            "DELETE CLIP",
+            "remove this clip. the audio file stays on disk.",
+        )
+        .clicked()
+    {
         *clip_action = Some(ClipAction::Delete { track, clip });
         ui.close();
     }
     ui.separator();
     // Track-wide operations stay reachable from the clip, but as a submenu:
     // the right-clicked clip owns the first level.
-    ui.menu_button("track", |ui| { eg_menu_body(ui);
-        track_context_menu(ui, track, kind, parent, groups, can_paste_channel, track_action);
+    ui.menu_button("track", |ui| {
+        eg_menu_body(ui);
+        track_context_menu(
+            ui,
+            track,
+            kind,
+            parent,
+            groups,
+            can_paste_channel,
+            track_action,
+        );
     });
 }
 
 /// Convert a pointer/tick delta into a snapped tick delta. Snap stays at the
 /// arrangement's 1/16 grid; disabling snap keeps the sub-tick drag resolution.
 fn snapped_tick_delta(raw_ticks: i64, snap: bool, quantum: i64) -> i64 {
-    if !snap { return raw_ticks; }
+    if !snap {
+        return raw_ticks;
+    }
     let q = quantum.max(1);
     let half = q / 2;
     if raw_ticks >= 0 {
@@ -189,11 +293,7 @@ fn clamped_left_trim(requested: i64, start_ticks: i64, duration_ticks: i64) -> i
 }
 
 /// Clamp a right-edge drag to one tick and to the available source length.
-fn clamped_right_duration(
-    requested: i64,
-    duration_ticks: i64,
-    max_ticks: i64,
-) -> i64 {
+fn clamped_right_duration(requested: i64, duration_ticks: i64, max_ticks: i64) -> i64 {
     duration_ticks
         .saturating_add(requested)
         .clamp(1, max_ticks.max(1))
@@ -267,8 +367,11 @@ fn shift_midi_content(midi: &mut MidiClip, delta_ticks: i64) {
     for note in &mut midi.notes {
         note.start = MusicalTime::from_ticks(note.start.ticks().saturating_sub(delta_ticks));
     }
-    midi.controllers = midi.controllers.iter()
-        .map(|lane| lane.shifted(delta_ticks.saturating_neg())).collect();
+    midi.controllers = midi
+        .controllers
+        .iter()
+        .map(|lane| lane.shifted(delta_ticks.saturating_neg()))
+        .collect();
 }
 
 /// Split one controller lane at a clip tick. Points hidden before tick 0
@@ -290,6 +393,7 @@ fn split_controller_lane(lane: &ControllerLane, at: i64) -> (ControllerLane, Con
             time: MusicalTime::from_ticks(at),
             value,
             step,
+            discontinuity: false,
         });
     }
     (left, lane.crop(at, None))
@@ -312,7 +416,10 @@ fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<Mid
             let mut first = note.clone();
             let length = end.min(at_tick).saturating_sub(start).max(1);
             first.duration = MusicalTime::from_ticks(length);
-            first.expression = note.expression.as_ref().map(|expression| expression.cropped(0, length));
+            first.expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(0, length));
             left.push(first);
         }
         if end > at_tick {
@@ -320,11 +427,14 @@ fn split_midi_notes(notes: &[MidiNote], at_tick: i64) -> (Vec<MidiNote>, Vec<Mid
             later.start = MusicalTime::from_ticks(start.max(at_tick).saturating_sub(at_tick));
             later.duration = MusicalTime::from_ticks(end.saturating_sub(start.max(at_tick)));
             let cut = start.max(at_tick).saturating_sub(start);
-            later.expression = note.expression.as_ref().map(|expression| expression.cropped(cut, note.duration.ticks()));
+            later.expression = note
+                .expression
+                .as_ref()
+                .map(|expression| expression.cropped(cut, note.duration.ticks()));
             right.push(later);
         }
     }
-    (left,right)
+    (left, right)
 }
 
 /// Arrangement preview rectangle for a clip. Left trims move the left edge
@@ -342,9 +452,7 @@ fn clip_preview_bounds(
             let delta = delta.clamp(-(full_width - min_width), full_width - min_width);
             (start_x + delta, (full_width - delta).max(min_width))
         }
-        Some((ClipTrimEdge::Right, delta)) => {
-            (start_x, (full_width + delta).max(min_width))
-        }
+        Some((ClipTrimEdge::Right, delta)) => (start_x, (full_width + delta).max(min_width)),
         None => (start_x + move_delta, full_width.max(min_width)),
     }
 }
@@ -408,8 +516,12 @@ fn choose_paste_track(
         .filter(|t| compatible(t))
         .map(|t| t.id);
     let clip_track = selected_clip
-        .and_then(|id| project.tracks.iter()
-            .find(|t| t.clips.iter().any(|c| c.id == id)))
+        .and_then(|id| {
+            project
+                .tracks
+                .iter()
+                .find(|t| t.clips.iter().any(|c| c.id == id))
+        })
         .filter(|t| compatible(t))
         .map(|t| t.id);
     let first = project.tracks.iter().find(|t| compatible(t)).map(|t| t.id);
@@ -435,7 +547,9 @@ fn split_clip_in_project(
     end: i64,
     plan: SplitPlan,
 ) -> bool {
-    let Some(track) = project.track_mut(track_id) else { return false };
+    let Some(track) = project.track_mut(track_id) else {
+        return false;
+    };
     let Some(index) = track.clips.iter().position(|c| c.id == clip_id) else {
         return false;
     };
@@ -448,21 +562,32 @@ fn split_clip_in_project(
         (ClipKind::Audio(left), ClipKind::Audio(audio)) => {
             audio.placement_offset_ns = 0;
             let rate = audio.playback_rate();
-            let scaled = |frames: u64| if rate == 1.0 { frames }
-                else { (frames as f64 * rate).round() as u64 };
+            let scaled = |frames: u64| {
+                if rate == 1.0 {
+                    frames
+                } else {
+                    (frames as f64 * rate).round() as u64
+                }
+            };
             if let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref()) {
-                let Some(first) = map.trimmed(0, plan.left_ticks) else { return false };
-                let Some(second) = map.trimmed(plan.left_ticks, end - begin) else { return false };
+                let Some(first) = map.trimmed(0, plan.left_ticks) else {
+                    return false;
+                };
+                let Some(second) = map.trimmed(plan.left_ticks, end - begin) else {
+                    return false;
+                };
                 audio.source_offset_frames = second.anchors[0].source_frame;
                 audio.warp.as_mut().unwrap().map = Some(second);
                 left.warp.as_mut().unwrap().map = Some(first);
             } else if audio.reversed {
                 // Reversed playback starts at the source end, so the first
                 // (left) part owns the end of the region.
-                left.source_offset_frames = left.source_offset_frames
+                left.source_offset_frames = left
+                    .source_offset_frames
                     .saturating_add(scaled(plan.right_frames));
             } else {
-                audio.source_offset_frames = audio.source_offset_frames
+                audio.source_offset_frames = audio
+                    .source_offset_frames
                     .saturating_add(scaled(plan.source_advance_frames));
             }
         }
@@ -470,8 +595,11 @@ fn split_clip_in_project(
             let (a, b) = split_midi_notes(&left.notes, plan.left_ticks);
             left.notes = a;
             second.notes = b;
-            let (first, later): (Vec<_>, Vec<_>) = left.controllers.iter()
-                .map(|lane| split_controller_lane(lane, plan.left_ticks)).unzip();
+            let (first, later): (Vec<_>, Vec<_>) = left
+                .controllers
+                .iter()
+                .map(|lane| split_controller_lane(lane, plan.left_ticks))
+                .unzip();
             left.controllers = first;
             second.controllers = later;
         }
@@ -493,17 +621,27 @@ impl Studio {
 
     /// Check callers that write Arrangement clips regardless of the visible view.
     fn arrangement_tracks_unfrozen(&mut self, ids: impl IntoIterator<Item = u64>) -> bool {
-        let frozen = ids.into_iter().find_map(|id| self.project.tracks.iter()
-            .find(|track| track.id == id && track.frozen.is_some()));
+        let frozen = ids.into_iter().find_map(|id| {
+            self.project
+                .tracks
+                .iter()
+                .find(|track| track.id == id && track.frozen.is_some())
+        });
         if let Some(track) = frozen {
-            self.error = Some(format!("unfreeze '{}' before editing its arrangement clips", track.name));
+            self.error = Some(format!(
+                "unfreeze '{}' before editing its arrangement clips",
+                track.name
+            ));
             return false;
         }
         true
     }
 
     fn selected_arrangement_editable(&mut self) -> bool {
-        let ids: Vec<_> = self.selected_arrangement_clips().map(|(track, _)| track.id).collect();
+        let ids: Vec<_> = self
+            .selected_arrangement_clips()
+            .map(|(track, _)| track.id)
+            .collect();
         self.arrangement_tracks_editable(ids)
     }
 
@@ -514,8 +652,13 @@ impl Studio {
     /// Apply a right-edge trim or left-edge trim to one clip. The caller has
     /// already converted pixels into a tick delta and applied snap.
     fn apply_clip_trim(&mut self, clip_id: u64, edge: ClipTrimEdge, tick_delta: i64) {
-        if tick_delta == 0 { return; }
-        let track = self.project.tracks.iter()
+        if tick_delta == 0 {
+            return;
+        }
+        let track = self
+            .project
+            .tracks
+            .iter()
             .find(|track| track.clips.iter().any(|clip| clip.id == clip_id))
             .map(|track| track.id);
         if !self.arrangement_tracks_editable(track) {
@@ -528,23 +671,35 @@ impl Studio {
         let tempo_map = &self.project.tempo_map;
         // All audio offsets are in decoded PCM frames; use the real tempo map
         // at the clip's absolute position, not relative-beat approximations.
-        let frame_at_tick = |tick: i64| tempo_map.sample_frame_at(
-            MusicalTime::from_ticks(tick.max(0)), sample_rate,
-        ).unwrap_or(0);
+        let frame_at_tick = |tick: i64| {
+            tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), sample_rate)
+                .unwrap_or(0)
+        };
         for track in &mut self.project.tracks {
-            let Some(clip) = track.all_clips_mut().find(|c| c.id == clip_id) else { continue };
+            let Some(clip) = track.all_clips_mut().find(|c| c.id == clip_id) else {
+                continue;
+            };
             let start = clip.start.ticks();
             let duration = clip.duration.ticks().max(1);
             if let ClipKind::Audio(audio) = &mut clip.kind
-                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref()) {
-                let (begin,end) = match edge {
-                    ClipTrimEdge::Left => (clamped_left_trim(tick_delta, start, duration), duration),
+                && let Some(map) = audio.warp.as_ref().and_then(|warp| warp.map.as_ref())
+            {
+                let (begin, end) = match edge {
+                    ClipTrimEdge::Left => {
+                        (clamped_left_trim(tick_delta, start, duration), duration)
+                    }
                     ClipTrimEdge::Right => (0, duration.saturating_add(tick_delta).max(1)),
                 };
-                let Some(trimmed) = map.trimmed(begin,end) else { return };
+                let Some(trimmed) = map.trimmed(begin, end) else {
+                    return;
+                };
                 let new_duration = end - begin;
                 if let Some(media) = self.media.get(&audio.source)
-                    && trimmed.tick_to_source(new_duration,sample_rate).is_none_or(|frame| frame > media.frames()) {
+                    && trimmed
+                        .tick_to_source(new_duration, sample_rate)
+                        .is_none_or(|frame| frame > media.frames())
+                {
                     return;
                 }
                 audio.source_offset_frames = trimmed.anchors[0].source_frame;
@@ -552,119 +707,152 @@ impl Studio {
                 clip.start = MusicalTime::from_ticks(start + begin);
                 clip.duration = MusicalTime::from_ticks(new_duration);
             } else {
-            match edge {
-                ClipTrimEdge::Right => {
-                    // Reversed or repitched audio trims in source frames.
-                    if let ClipKind::Audio(audio) = &mut clip.kind
-                        && !audio.is_plain_playback()
-                    {
-                        let len = self.media.get(&audio.source)
-                            .map_or(i64::MAX as u64, |cache| cache.frames());
-                        let requested = duration.saturating_add(tick_delta).max(1) - duration;
-                        let Some(plan) = plan_audio_trim(audio, len, edge, requested,
-                            start, duration, &frame_at_tick) else { return };
-                        audio.source_offset_frames = plan.offset;
-                        clip.duration = MusicalTime::from_ticks(duration + plan.applied);
-                    } else {
-                    let max_ticks = match &clip.kind {
-                        ClipKind::Audio(a) => self.media.get(&a.source).map_or(i64::MAX, |cache| {
-                            let available = (cache.frames())
-                                .saturating_sub(a.source_offset_frames);
-                            let old_frame = frame_at_tick(start);
-                            let desired = duration.saturating_add(tick_delta).max(1);
-                            // Find the last musical tick which fits in the
-                            // decoded file, including tempo changes.
-                            let (mut low, mut high) = (0_i64, desired);
-                            while low < high {
-                                let mid = low + (high - low) / 2 + (high - low) % 2;
-                                if frame_at_tick(start.saturating_add(mid))
-                                    .saturating_sub(old_frame) <= available
-                                {
-                                    low = mid;
-                                } else {
-                                    high = mid - 1;
-                                }
-                            }
-                            low.max(1)
-                        }),
-                        ClipKind::Midi(_) => i64::MAX,
-                    };
-                    let new_duration = clamped_right_duration(tick_delta, duration, max_ticks);
-                    // Only the window moves: MIDI notes and controller points
-                    // past the new end stay stored (hidden, silent) so that
-                    // dragging the edge out again brings them back.
-                    clip.duration = MusicalTime::from_ticks(new_duration);
-                    }
-                }
-                ClipTrimEdge::Left => {
-                    let mut applied = clamped_left_trim(tick_delta, start, duration);
-                    if applied == 0 { return; }
-                    match &mut clip.kind {
-                        ClipKind::Audio(audio) if !audio.is_plain_playback() => {
-                            let len = self.media.get(&audio.source)
+                match edge {
+                    ClipTrimEdge::Right => {
+                        // Reversed or repitched audio trims in source frames.
+                        if let ClipKind::Audio(audio) = &mut clip.kind
+                            && !audio.is_plain_playback()
+                        {
+                            let len = self
+                                .media
+                                .get(&audio.source)
                                 .map_or(i64::MAX as u64, |cache| cache.frames());
-                            let Some(plan) = plan_audio_trim(audio, len, edge, applied,
-                                start, duration, &frame_at_tick) else { return };
-                            applied = plan.applied;
+                            let requested = duration.saturating_add(tick_delta).max(1) - duration;
+                            let Some(plan) = plan_audio_trim(
+                                audio,
+                                len,
+                                edge,
+                                requested,
+                                start,
+                                duration,
+                                &frame_at_tick,
+                            ) else {
+                                return;
+                            };
                             audio.source_offset_frames = plan.offset;
-                        }
-                        ClipKind::Audio(audio) => {
-                            let old_frame = frame_at_tick(start);
-                            if applied > 0 {
-                                let available = self.media.get(&audio.source).map_or(
-                                    u64::MAX, |cache| (cache.frames())
-                                        .saturating_sub(audio.source_offset_frames)
-                                        .saturating_sub(1),
-                                );
-                                let (mut low, mut high) = (0_i64, applied);
-                                while low < high {
-                                    let mid = low + (high - low) / 2 + (high - low) % 2;
-                                    let advance = frame_at_tick(start.saturating_add(mid))
-                                        .saturating_sub(old_frame);
-                                    if advance <= available {
-                                        low = mid;
-                                    } else {
-                                        high = mid - 1;
-                                    }
+                            clip.duration = MusicalTime::from_ticks(duration + plan.applied);
+                        } else {
+                            let max_ticks = match &clip.kind {
+                                ClipKind::Audio(a) => {
+                                    self.media.get(&a.source).map_or(i64::MAX, |cache| {
+                                        let available =
+                                            (cache.frames()).saturating_sub(a.source_offset_frames);
+                                        let old_frame = frame_at_tick(start);
+                                        let desired = duration.saturating_add(tick_delta).max(1);
+                                        // Find the last musical tick which fits in the
+                                        // decoded file, including tempo changes.
+                                        let (mut low, mut high) = (0_i64, desired);
+                                        while low < high {
+                                            let mid = low + (high - low) / 2 + (high - low) % 2;
+                                            if frame_at_tick(start.saturating_add(mid))
+                                                .saturating_sub(old_frame)
+                                                <= available
+                                            {
+                                                low = mid;
+                                            } else {
+                                                high = mid - 1;
+                                            }
+                                        }
+                                        low.max(1)
+                                    })
                                 }
-                                applied = low;
-                                if applied == 0 { return; }
-                                let advance = frame_at_tick(start.saturating_add(applied))
-                                    .saturating_sub(old_frame);
-                                audio.source_offset_frames = audio.source_offset_frames
-                                    .saturating_add(advance);
-                            } else {
-                                // Revealing earlier material must not underflow
-                                // the source, even at fractional frames per tick.
-                                let (mut low, mut high) = (applied, 0_i64);
-                                while low < high {
-                                    let mid = low + (high - low) / 2;
-                                    let reveal = old_frame.saturating_sub(
-                                        frame_at_tick(start.saturating_add(mid)),
-                                    );
-                                    if reveal <= audio.source_offset_frames {
-                                        high = mid;
-                                    } else {
-                                        low = mid + 1;
-                                    }
-                                }
-                                applied = low;
-                                if applied == 0 { return; }
-                                let reveal = old_frame.saturating_sub(
-                                    frame_at_tick(start.saturating_add(applied)),
-                                );
-                                audio.source_offset_frames = audio.source_offset_frames
-                                    .saturating_sub(reveal);
-                            }
+                                ClipKind::Midi(_) => i64::MAX,
+                            };
+                            let new_duration =
+                                clamped_right_duration(tick_delta, duration, max_ticks);
+                            // Only the window moves: MIDI notes and controller points
+                            // past the new end stay stored (hidden, silent) so that
+                            // dragging the edge out again brings them back.
+                            clip.duration = MusicalTime::from_ticks(new_duration);
                         }
-                        // Content stays where it is on the timeline; extending
-                        // past the earliest note simply reveals empty time.
-                        ClipKind::Midi(midi) => shift_midi_content(midi, applied),
                     }
-                    clip.start = MusicalTime::from_ticks(start + applied);
-                    clip.duration = MusicalTime::from_ticks(duration - applied);
+                    ClipTrimEdge::Left => {
+                        let mut applied = clamped_left_trim(tick_delta, start, duration);
+                        if applied == 0 {
+                            return;
+                        }
+                        match &mut clip.kind {
+                            ClipKind::Audio(audio) if !audio.is_plain_playback() => {
+                                let len = self
+                                    .media
+                                    .get(&audio.source)
+                                    .map_or(i64::MAX as u64, |cache| cache.frames());
+                                let Some(plan) = plan_audio_trim(
+                                    audio,
+                                    len,
+                                    edge,
+                                    applied,
+                                    start,
+                                    duration,
+                                    &frame_at_tick,
+                                ) else {
+                                    return;
+                                };
+                                applied = plan.applied;
+                                audio.source_offset_frames = plan.offset;
+                            }
+                            ClipKind::Audio(audio) => {
+                                let old_frame = frame_at_tick(start);
+                                if applied > 0 {
+                                    let available =
+                                        self.media.get(&audio.source).map_or(u64::MAX, |cache| {
+                                            (cache.frames())
+                                                .saturating_sub(audio.source_offset_frames)
+                                                .saturating_sub(1)
+                                        });
+                                    let (mut low, mut high) = (0_i64, applied);
+                                    while low < high {
+                                        let mid = low + (high - low) / 2 + (high - low) % 2;
+                                        let advance = frame_at_tick(start.saturating_add(mid))
+                                            .saturating_sub(old_frame);
+                                        if advance <= available {
+                                            low = mid;
+                                        } else {
+                                            high = mid - 1;
+                                        }
+                                    }
+                                    applied = low;
+                                    if applied == 0 {
+                                        return;
+                                    }
+                                    let advance = frame_at_tick(start.saturating_add(applied))
+                                        .saturating_sub(old_frame);
+                                    audio.source_offset_frames =
+                                        audio.source_offset_frames.saturating_add(advance);
+                                } else {
+                                    // Revealing earlier material must not underflow
+                                    // the source, even at fractional frames per tick.
+                                    let (mut low, mut high) = (applied, 0_i64);
+                                    while low < high {
+                                        let mid = low + (high - low) / 2;
+                                        let reveal = old_frame.saturating_sub(frame_at_tick(
+                                            start.saturating_add(mid),
+                                        ));
+                                        if reveal <= audio.source_offset_frames {
+                                            high = mid;
+                                        } else {
+                                            low = mid + 1;
+                                        }
+                                    }
+                                    applied = low;
+                                    if applied == 0 {
+                                        return;
+                                    }
+                                    let reveal = old_frame.saturating_sub(frame_at_tick(
+                                        start.saturating_add(applied),
+                                    ));
+                                    audio.source_offset_frames =
+                                        audio.source_offset_frames.saturating_sub(reveal);
+                                }
+                            }
+                            // Content stays where it is on the timeline; extending
+                            // past the earliest note simply reveals empty time.
+                            ClipKind::Midi(midi) => shift_midi_content(midi, applied),
+                        }
+                        clip.start = MusicalTime::from_ticks(start + applied);
+                        clip.duration = MusicalTime::from_ticks(duration - applied);
+                    }
                 }
-            }
             }
             self.selected_clip = Some(clip_id);
             self.enable_overlap_crossfades(&[clip_id]);
@@ -693,7 +881,8 @@ impl Studio {
         if self.arrangement_selection.last().copied() != self.selected_clip {
             self.arrangement_selection = self.selected_clip.into_iter().collect();
         }
-        if toggle && let Some(index) = self.arrangement_selection.iter().position(|id| *id == clip) {
+        if toggle && let Some(index) = self.arrangement_selection.iter().position(|id| *id == clip)
+        {
             self.arrangement_selection.remove(index);
             self.selected_clip = self.arrangement_selection.last().copied();
             if let Some((owner, _)) = self.selected_clip_pair() {
@@ -714,7 +903,8 @@ impl Studio {
     fn selected_arrangement_clips(&self) -> impl Iterator<Item = (&Track, &Clip)> {
         self.project.tracks.iter().flat_map(move |track| {
             track.clips.iter().filter_map(move |clip| {
-                self.arrangement_clip_selected(clip.id).then_some((track, clip))
+                self.arrangement_clip_selected(clip.id)
+                    .then_some((track, clip))
             })
         })
     }
@@ -748,19 +938,15 @@ impl Studio {
         else {
             return;
         };
-        let raw_tick = (f64::from(x_offset.max(0.0)) / f64::from(self.zoom) * PPQ as f64)
-            .round() as i64;
+        let raw_tick =
+            (f64::from(x_offset.max(0.0)) / f64::from(self.zoom) * PPQ as f64).round() as i64;
         let signature = self.project.time_signature;
         let meters = self.project.meter_changes.clone();
         let grid = self.effective_arrange_grid();
         let start = snap_timeline_tick(signature, &meters, grid, self.snap, raw_tick).max(0);
         let (bar, _) = daw_core::meter::bar_and_offset_of_tick(&meters, signature, start);
-        let length = daw_core::meter::bar_ticks(daw_core::meter::meter_at(
-            &meters,
-            signature,
-            bar,
-        ))
-        .max(1);
+        let length =
+            daw_core::meter::bar_ticks(daw_core::meter::meter_at(&meters, signature, bar)).max(1);
         let end = start.saturating_add(length);
         // Existing clips on this track own their time range. Refuse rather
         // than overlap or trim them, and say where there is room.
@@ -774,20 +960,16 @@ impl Studio {
             let conflict_bar =
                 daw_core::meter::bar_and_offset_of_tick(&meters, signature, conflict.start.ticks())
                     .0
-                + 1;
+                    + 1;
             let clips = &self.project.tracks[track_index].clips;
             let mut free = None;
             for offset in 1..=256 {
                 let next = bar + offset;
                 let at = daw_core::meter::bar_start_tick(&meters, signature, next);
-                let len = daw_core::meter::bar_ticks(daw_core::meter::meter_at(
-                    &meters,
-                    signature,
-                    next,
-                ));
+                let len =
+                    daw_core::meter::bar_ticks(daw_core::meter::meter_at(&meters, signature, next));
                 let blocked = clips.iter().any(|clip| {
-                    clip.start.ticks() < at + len
-                        && clip.start.ticks() + clip.duration.ticks() > at
+                    clip.start.ticks() < at + len && clip.start.ticks() + clip.duration.ticks() > at
                 });
                 if !blocked {
                     free = Some(next);
@@ -801,8 +983,9 @@ impl Studio {
                     conflict_bar,
                     free + 1
                 ),
-                None => "a one-bar midi clip does not fit here and no free bar was found nearby."
-                    .into(),
+                None => {
+                    "a one-bar midi clip does not fit here and no free bar was found nearby.".into()
+                }
             });
             return;
         }
@@ -834,7 +1017,11 @@ impl Studio {
         // History records the edit, but only the edit path marks the
         // document dirty, and New Project must see it before discarding.
         self.dirty = true;
-        if self.error.as_deref().is_some_and(|message| message.starts_with("a one-bar midi clip does not fit here")) {
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|message| message.starts_with("a one-bar midi clip does not fit here"))
+        {
             self.error = None;
         }
         self.status = format!("new midi clip · bar {}", bar + 1);
@@ -842,13 +1029,16 @@ impl Studio {
 
     fn copy_selected_clip(&mut self) -> bool {
         if self.view == View::Session {
-            let Some((track, clip)) = self.selected_clip_pair() else { return false };
+            let Some((track, clip)) = self.selected_clip_pair() else {
+                return false;
+            };
             self.clip_clipboard = vec![(track.id, clip.clone())];
             self.editor_clipboard_text = Some("rusty clips · 1".into());
             self.status = "session clip copied".into();
             return true;
         }
-        let clips: Vec<_> = self.selected_arrangement_clips()
+        let clips: Vec<_> = self
+            .selected_arrangement_clips()
             .map(|(track, clip)| (track.id, clip.clone()))
             .collect();
         if clips.is_empty() {
@@ -869,7 +1059,10 @@ impl Studio {
         }
         if let [(track_id, clip)] = clips.as_mut_slice() {
             let Some(target) = choose_paste_track(
-                &self.project, self.selected_track, self.selected_clip, &clip.kind,
+                &self.project,
+                self.selected_track,
+                self.selected_clip,
+                &clip.kind,
             ) else {
                 self.error = Some("add a compatible audio or midi track before pasting".into());
                 return;
@@ -885,8 +1078,18 @@ impl Studio {
             return;
         }
         let raw_tick = self.tick_at_frame(self.playhead_frame);
-        let paste_tick = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes, self.effective_arrange_grid(), self.snap, raw_tick);
-        let first_tick = clips.iter().map(|(_, clip)| clip.start.ticks()).min().unwrap_or(0);
+        let paste_tick = snap_timeline_tick(
+            self.project.time_signature,
+            &self.project.meter_changes,
+            self.effective_arrange_grid(),
+            self.snap,
+            raw_tick,
+        );
+        let first_tick = clips
+            .iter()
+            .map(|(_, clip)| clip.start.ticks())
+            .min()
+            .unwrap_or(0);
         self.insert_clip_copies(clips, paste_tick.saturating_sub(first_tick), false);
     }
 
@@ -927,15 +1130,16 @@ impl Studio {
             // the copy becomes an ordinary audio clip.
             if clip.take_id.is_some_and(|id| {
                 !self.project.tracks.iter().any(|track| {
-                    track.id == *track_id
-                        && track.take_lanes.iter().any(|lane| lane.id == id)
+                    track.id == *track_id && track.take_lanes.iter().any(|lane| lane.id == id)
                 })
             }) {
                 clip.take_id = None;
             }
-            let Some(start) = clip.start.ticks().checked_add(delta).filter(|start| {
-                *start >= 0 && start.checked_add(clip.duration.ticks()).is_some()
-            }) else {
+            let Some(start) =
+                clip.start.ticks().checked_add(delta).filter(|start| {
+                    *start >= 0 && start.checked_add(clip.duration.ticks()).is_some()
+                })
+            else {
                 self.error = Some("the selection extends beyond the timeline".into());
                 return;
             };
@@ -952,7 +1156,10 @@ impl Studio {
             self.selected_clip = Some(clip.id);
             if let Some(track) = self.project.track_mut(track_id) {
                 let index = if duplicate {
-                    track.clips.iter().position(|item| item.id == original_id)
+                    track
+                        .clips
+                        .iter()
+                        .position(|item| item.id == original_id)
                         .map_or(track.clips.len(), |index| index + 1)
                 } else {
                     track.clips.len()
@@ -975,7 +1182,8 @@ impl Studio {
             }
             return;
         }
-        let targets: Vec<_> = self.selected_arrangement_clips()
+        let targets: Vec<_> = self
+            .selected_arrangement_clips()
             .map(|(track, clip)| (track.id, clip.id))
             .collect();
         if targets.is_empty() {
@@ -1017,7 +1225,8 @@ impl Studio {
             }
             return;
         }
-        let clips = self.selected_arrangement_clips()
+        let clips = self
+            .selected_arrangement_clips()
             .map(|(track, clip)| (track.id, clip.clone()))
             .collect();
         self.duplicate_arrangement_clips(clips);
@@ -1028,15 +1237,18 @@ impl Studio {
             self.error = Some("select clips to duplicate".into());
             return;
         };
-        let end = clips.iter().map(|(_, clip)| {
-            clip.start.ticks().saturating_add(clip.duration.ticks())
-        }).max().unwrap_or(first);
+        let end = clips
+            .iter()
+            .map(|(_, clip)| clip.start.ticks().saturating_add(clip.duration.ticks()))
+            .max()
+            .unwrap_or(first);
         self.insert_clip_copies(clips, end.saturating_sub(first), true);
     }
 
     fn split_selected_clip(&mut self) {
         let tick = self.tick_at_frame(self.playhead_frame);
-        let splits = self.selected_arrangement_clips()
+        let splits = self
+            .selected_arrangement_clips()
             .filter_map(|(track, clip)| self.plan_clip_split(track.id, clip, tick))
             .collect();
         self.apply_arrangement_splits(splits);
@@ -1051,9 +1263,19 @@ impl Studio {
         };
         let plan = plan_split(self.playhead_frame, tick, begin, end, |tick| {
             let frame = self.tick_to_frame(tick);
-            if tick == begin { frame.saturating_add_signed(offset) } else { frame }
+            if tick == begin {
+                frame.saturating_add_signed(offset)
+            } else {
+                frame
+            }
         })?;
-        Some(ArrangementSplit { track, clip: clip.id, begin, end, plan })
+        Some(ArrangementSplit {
+            track,
+            clip: clip.id,
+            begin,
+            end,
+            plan,
+        })
     }
 
     fn apply_arrangement_splits(&mut self, splits: Vec<ArrangementSplit>) {
@@ -1070,7 +1292,14 @@ impl Studio {
             return;
         }
         self.clear_arrangement_selection();
-        for ArrangementSplit { track, clip, begin, end, plan } in splits {
+        for ArrangementSplit {
+            track,
+            clip,
+            begin,
+            end,
+            plan,
+        } in splits
+        {
             let new_id = self.next_id;
             if split_clip_in_project(&mut self.project, track, clip, new_id, begin, end, plan) {
                 self.next_id += 1;
@@ -1088,8 +1317,16 @@ impl Studio {
         if delta == 0 || !self.selected_arrangement_editable() {
             return;
         }
-        let ids: Vec<_> = self.selected_arrangement_clips().map(|(_, clip)| clip.id).collect();
-        for clip in self.project.tracks.iter_mut().flat_map(|track| &mut track.clips) {
+        let ids: Vec<_> = self
+            .selected_arrangement_clips()
+            .map(|(_, clip)| clip.id)
+            .collect();
+        for clip in self
+            .project
+            .tracks
+            .iter_mut()
+            .flat_map(|track| &mut track.clips)
+        {
             if ids.contains(&clip.id) {
                 clip.start = MusicalTime::from_ticks(clip.start.ticks().saturating_add(delta));
             }
@@ -1108,9 +1345,16 @@ impl Studio {
             earliest = earliest.min(clip.start.ticks());
             latest = latest.max(clip.start.ticks().saturating_add(clip.duration.ticks()));
         }
-        if earliest == i64::MAX || raw_ticks == 0 { return 0; }
-        let ticks = snap_timeline_tick(self.project.time_signature, &self.project.meter_changes,
-            frozen.grid, frozen.enabled, earliest.saturating_add(raw_ticks)) - earliest;
+        if earliest == i64::MAX || raw_ticks == 0 {
+            return 0;
+        }
+        let ticks = snap_timeline_tick(
+            self.project.time_signature,
+            &self.project.meter_changes,
+            frozen.grid,
+            frozen.enabled,
+            earliest.saturating_add(raw_ticks),
+        ) - earliest;
         ticks.clamp(-earliest, i64::MAX - latest)
     }
 
@@ -1156,14 +1400,18 @@ impl Studio {
         if clips.iter().any(|clip| clip.session_capture.is_some()) {
             return Err("recorded session clips can't be consolidated yet. delete the clip and record the performance again.".into());
         }
-        if clips.iter().any(|clip| !matches!(clip.kind, ClipKind::Midi(_))) {
+        if clips
+            .iter()
+            .any(|clip| !matches!(clip.kind, ClipKind::Midi(_)))
+        {
             return Err("select only clips of the same kind".into());
         }
         clips.sort_by_key(|clip| clip.start.ticks());
         let first = &clips[0];
-        if clips.iter().any(|clip| {
-            clip.scale_override != first.scale_override || clip.groove != first.groove
-        }) {
+        if clips
+            .iter()
+            .any(|clip| clip.scale_override != first.scale_override || clip.groove != first.groove)
+        {
             return Err("consolidate clips with the same groove and scale".into());
         }
         for clip in &clips {
@@ -1192,7 +1440,8 @@ impl Studio {
             .map(|clip| clip.start.ticks() + clip.duration.ticks())
             .max()
             .unwrap_or(start);
-        let step_view = clips.iter()
+        let step_view = clips
+            .iter()
             .filter_map(|clip| match &clip.kind {
                 ClipKind::Midi(midi) => Some(midi.step_view),
                 ClipKind::Audio(_) => None,
@@ -1201,7 +1450,9 @@ impl Studio {
             .flatten();
         let mut channel_combo: Option<Option<u8>> = None;
         for clip in &clips {
-            let ClipKind::Midi(midi) = &clip.kind else { continue };
+            let ClipKind::Midi(midi) = &clip.kind else {
+                continue;
+            };
             let channel = midi.midi_channel;
             match channel_combo {
                 None => channel_combo = Some(channel),
@@ -1224,7 +1475,9 @@ impl Studio {
             u16,
         )> = Default::default();
         for clip in &clips {
-            let ClipKind::Midi(midi) = &clip.kind else { continue };
+            let ClipKind::Midi(midi) = &clip.kind else {
+                continue;
+            };
             let offset = clip.start.ticks() - start;
             let window = clip.duration.ticks();
             color = color.or(clip.color);
@@ -1254,11 +1507,8 @@ impl Studio {
                 // clip's own rendered events separately so its synthetic
                 // clip-end reset can be distinguished from ordinary ramps.
                 let cropped = lane.crop(0, Some(window));
-                let rendered = daw_core::clip_controller_events(
-                    std::slice::from_ref(lane),
-                    window,
-                    false,
-                );
+                let rendered =
+                    daw_core::clip_controller_events(std::slice::from_ref(lane), window, false);
                 let reset_channel = lane
                     .midi_channel
                     .or(midi.midi_channel)
@@ -1267,8 +1517,8 @@ impl Studio {
                 let reset_rest = daw_core::controller_reset_rest(lane.target, reset_channel);
                 let reset_needed = reset_rest
                     .is_some_and(|rest| rendered.last().is_some_and(|event| event.raw != rest));
-                let rest = reset_rest
-                    .unwrap_or_else(|| lane.target.to_raw(lane.target.default_value()));
+                let rest =
+                    reset_rest.unwrap_or_else(|| lane.target.to_raw(lane.target.default_value()));
                 if cropped.points.is_empty() && !reset_needed {
                     continue;
                 }
@@ -1284,8 +1534,7 @@ impl Studio {
                         .is_some_and(|point| point.time.ticks() == window);
                 let lane_key = (lane.target, lane.midi_channel);
                 let was_synthetic = synthetic_lanes.remove(&lane_key);
-                let destination =
-                    merged.controller_mut_for_channel(lane.target, lane.midi_channel);
+                let destination = merged.controller_mut_for_channel(lane.target, lane.midi_channel);
                 if destination.points.is_empty() {
                     // If the first movement belongs to a later clip, begin at
                     // its own window rather than emitting an authored lane
@@ -1303,10 +1552,7 @@ impl Studio {
                 // controller, resetting or not, so changing that endpoint can
                 // never alter the values heard before the edit boundary.
                 let writes_start = !cropped.start_at_first
-                    || cropped
-                        .points
-                        .iter()
-                        .any(|point| point.time.ticks() == 0);
+                    || cropped.points.iter().any(|point| point.time.ticks() == 0);
                 if writes_start
                     && destination
                         .points
@@ -1370,23 +1616,24 @@ impl Studio {
                     }
                     for point in &cropped.points {
                         let at = point.time.ticks().saturating_add(offset);
-                        let step = point.step
+                        let discontinuity = point.discontinuity
                             || protected_resets.contains(&(
                                 lane_key,
                                 at,
                                 lane.target.to_raw(point.value),
                             ));
-                        destination.set_point(at, point.value, step);
+                        destination.set_point_with_discontinuity(
+                            at,
+                            point.value,
+                            point.step,
+                            discontinuity,
+                        );
                     }
                 }
                 if reset_needed {
                     let at = window.saturating_add(offset);
                     hold_before(destination, at);
-                    destination.set_point(
-                        at,
-                        destination.target.from_raw(rest),
-                        true,
-                    );
+                    destination.set_point(at, destination.target.from_raw(rest), true);
                 }
             }
             // Materialize expression-derived and member-CC74 resets at this
@@ -1418,11 +1665,8 @@ impl Studio {
                 &effective_notes,
                 merged.midi_channel.unwrap_or(0),
             );
-            for reset in daw_core::clip_note_reset_events_for_notes(
-                midi,
-                window,
-                &effective_notes,
-            ) {
+            for reset in daw_core::clip_note_reset_events_for_notes(midi, window, &effective_notes)
+            {
                 if !combined_resets.iter().any(|combined| {
                     combined.tick == reset.tick
                         && combined.target == reset.target
@@ -1466,14 +1710,14 @@ impl Studio {
                 let reset_target = destination.target;
                 protected_resets.insert((lane_key, at, reset.raw));
                 if let Some(point) = destination.points.iter_mut().find(|point| {
-                    point.time.ticks() == at
-                        && reset_target.to_raw(point.value) == reset.raw
+                    point.time.ticks() == at && reset_target.to_raw(point.value) == reset.raw
                 }) {
                     // A combined note/lane reset still has to emit at this
                     // boundary even when a neutral authored point already sits
                     // there; lane-only dedup cannot see intervening note
-                    // expression.
-                    point.step = true;
+                    // expression. Mark incoming discontinuity without
+                    // changing `step`, which would suppress the following ramp.
+                    point.discontinuity = true;
                     continue;
                 }
                 // The combined effective stream can require an
@@ -1483,17 +1727,9 @@ impl Studio {
                 // the endpoint, so a ramp never collapses into an early hold.
                 let previous = destination.densify(at);
                 for event in previous.into_iter().filter(|event| event.tick < at) {
-                    destination.set_point(
-                        event.tick,
-                        destination.target.from_raw(event.raw),
-                        true,
-                    );
+                    destination.set_point(event.tick, destination.target.from_raw(event.raw), true);
                 }
-                destination.set_point(
-                    at,
-                    destination.target.from_raw(reset.raw),
-                    true,
-                );
+                destination.set_point(at, destination.target.from_raw(reset.raw), true);
             }
         }
         merged.step_view = step_view;
@@ -1534,7 +1770,9 @@ impl Studio {
         self.edit_focus = EditFocus::Clips;
         match action {
             ClipAction::Copy { track, clip } => {
-                if let Some(source) = self.project.track_mut(track)
+                if let Some(source) = self
+                    .project
+                    .track_mut(track)
                     .and_then(|track| track.all_clips().find(|item| item.id == clip))
                 {
                     self.clip_clipboard = vec![(track, source.clone())];
@@ -1549,16 +1787,22 @@ impl Studio {
             ClipAction::ToggleReverse { track, clip } => {
                 // Right-clicking a clip inside a multi-selection reverses them all.
                 let mut targets = self.selected_audio_clips();
-                if !targets.contains(&(track, clip)) { targets = vec![(track, clip)]; }
+                if !targets.contains(&(track, clip)) {
+                    targets = vec![(track, clip)];
+                }
                 self.toggle_reverse(&targets);
             }
             ClipAction::SliceToDrumRack { track, clip } => {
                 self.slice_dialog = Some(SliceDialog::new(SliceTarget::Clip { track, clip }));
             }
             ClipAction::Duplicate { track, clip } => {
-                if let Some(source) = self.project.track_mut(track)
-                    .and_then(|item| item.playback_clips(self.view == View::Session)
-                        .find(|item| item.id == clip))
+                if let Some(source) = self
+                    .project
+                    .track_mut(track)
+                    .and_then(|item| {
+                        item.playback_clips(self.view == View::Session)
+                            .find(|item| item.id == clip)
+                    })
                     .cloned()
                 {
                     if self.view == View::Session {
@@ -1568,14 +1812,25 @@ impl Studio {
                     }
                 }
             }
-            ClipAction::Stretch { track, clip, factor_num, factor_den } => {
+            ClipAction::Stretch {
+                track,
+                clip,
+                factor_num,
+                factor_den,
+            } => {
                 if !self.arrangement_tracks_editable([track]) {
                     return;
                 }
-                let Some(target) = self.project.track_mut(track)
+                let Some(target) = self
+                    .project
+                    .track_mut(track)
                     .and_then(|track| track.all_clips_mut().find(|item| item.id == clip))
-                else { return };
-                let ClipKind::Midi(midi) = &mut target.kind else { return };
+                else {
+                    return;
+                };
+                let ClipKind::Midi(midi) = &mut target.kind else {
+                    return;
+                };
                 stretch_midi_clip(&mut target.duration, midi, factor_num, factor_den);
                 self.selected_clip = Some(clip);
                 self.dirty = true;
@@ -1607,18 +1862,28 @@ impl Studio {
                 }
             }
             ClipAction::SetColor { track, clip, color } => {
-                let Some(target) = self.project.track_mut(track)
+                let Some(target) = self
+                    .project
+                    .track_mut(track)
                     .and_then(|track| track.clips.iter_mut().find(|item| item.id == clip))
-                else { return };
+                else {
+                    return;
+                };
                 target.color = color;
                 self.dirty = true;
                 self.status = "clip colour updated".into();
             }
             ClipAction::SetCrossfadeCurve { track, clip, curve } => {
-                let Some(target) = self.project.track_mut(track)
+                let Some(target) = self
+                    .project
+                    .track_mut(track)
                     .and_then(|track| track.clips.iter_mut().find(|item| item.id == clip))
-                else { return };
-                let ClipKind::Audio(audio) = &mut target.kind else { return };
+                else {
+                    return;
+                };
+                let ClipKind::Audio(audio) = &mut target.kind else {
+                    return;
+                };
                 audio.crossfade_curve = curve;
                 // Choosing a curve is an explicit request to use a fade.
                 audio.crossfade_in_ms.get_or_insert(0);
@@ -1627,39 +1892,56 @@ impl Studio {
                 self.status = "crossfade curve updated".into();
             }
             ClipAction::SplitAtPlayhead { track, clip } => {
-                if self.view == View::Session { return; }
+                if self.view == View::Session {
+                    return;
+                }
                 let tick = self.tick_at_frame(self.playhead_frame);
-                let splits = self.project.tracks.iter()
+                let splits = self
+                    .project
+                    .tracks
+                    .iter()
                     .find(|item| item.id == track)
                     .and_then(|track| track.clips.iter().find(|item| item.id == clip))
                     .and_then(|source| self.plan_clip_split(track, source, tick))
-                    .into_iter().collect();
+                    .into_iter()
+                    .collect();
                 self.apply_arrangement_splits(splits);
             }
         }
     }
 
     fn draw_clip_delete_window(&mut self, ctx: &egui::Context) {
-        let Some((track,clip))=self.clip_delete else {return};
-        let mut confirm=false;
-        let mut cancel=false;
+        let Some((track, clip)) = self.clip_delete else {
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
         eg_window("delete clip?")
             .id(egui::Id::new("delete_clip_dialog"))
-            .collapsible(false).resizable(false)
-            .show(ctx,|ui| {
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
                 ui.label("remove this clip from the project?");
                 ui.weak("the original wav is kept. delete is reversible with ctrl+z.");
                 ui.horizontal(|ui| {
-                    if ui.button("delete clip").clicked(){confirm=true;}
-                    if ui.button("cancel").clicked(){cancel=true;}
+                    if ui.button("delete clip").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("cancel").clicked() {
+                        cancel = true;
+                    }
                 });
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)){cancel=true;}
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
             });
-        if cancel || confirm {self.clip_delete=None;}
+        if cancel || confirm {
+            self.clip_delete = None;
+        }
         if confirm {
-            if self.project.tracks.iter().any(|owner| owner.id == track
-                && owner.session_slots.values().any(|item| item.id == clip))
-            {
+            if self.project.tracks.iter().any(|owner| {
+                owner.id == track && owner.session_slots.values().any(|item| item.id == clip)
+            }) {
                 self.delete_session_clip(track, clip);
             } else {
                 self.delete_arrangement_clips(&[(track, clip)]);
@@ -1673,9 +1955,12 @@ mod clip_edit_tests {
     use super::*;
 
     fn note(start: i64, duration: i64) -> MidiNote {
-        MidiNote { expression: None,
+        MidiNote {
+            expression: None,
             step: Default::default(),
-            pitch: 60, velocity: 100, muted: false,
+            pitch: 60,
+            velocity: 100,
+            muted: false,
             start: MusicalTime::from_ticks(start),
             duration: MusicalTime::from_ticks(duration),
         }
@@ -1715,24 +2000,37 @@ mod clip_edit_tests {
         studio.change_frozen_track(1, false).unwrap();
         studio.arrangement_selection = vec![4, 2];
         studio.delete_selected_clip();
-        assert!(studio.project.tracks.iter().all(|track| track.clips.is_empty()));
+        assert!(
+            studio
+                .project
+                .tracks
+                .iter()
+                .all(|track| track.clips.is_empty())
+        );
     }
 
     #[test]
     fn batch_edits_preserve_mixed_tracks_offsets_and_survive_save_reopen() {
         let temp = std::env::temp_dir().join(format!(
-            "rustie-batch-{}-{}", std::process::id(),
+            "rustie-batch-{}-{}",
+            std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         fs::create_dir(&temp).unwrap();
         let wav = temp.join("source.wav");
-        let mut writer = hound::WavWriter::create(&wav, hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        }).unwrap();
+        let mut writer = hound::WavWriter::create(
+            &wav,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
         for sample in (0..48_000 * 6).map(|i| (i % 4096) as i16) {
             writer.write_sample(sample).unwrap();
         }
@@ -1747,7 +2045,10 @@ mod clip_edit_tests {
         let audio_id = group_id + 1;
         let audio_clip_id = audio_id + 1;
         studio.project.tracks[0].group_id = Some(group_id);
-        studio.project.tracks.push(Track::new(group_id, "Group", TrackKind::Group));
+        studio
+            .project
+            .tracks
+            .push(Track::new(group_id, "Group", TrackKind::Group));
         let mut audio = Track::new(audio_id, "Audio", TrackKind::Audio);
         audio.group_id = Some(group_id);
         audio.clips.push(Clip {
@@ -1760,7 +2061,10 @@ mod clip_edit_tests {
                 placement_offset_ns: 0,
                 gain: 1.0,
                 fade_in_ms: 0,
-                fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                fade_out_ms: 0,
+                reversed: false,
+                pitch_semitones: 0.0,
+                fine_cents: 0.0,
                 warped: false,
                 warp: None,
                 crossfade_in_ms: None,
@@ -1780,13 +2084,19 @@ mod clip_edit_tests {
         studio.select_arrangement_clip(1, 2, false, false);
         studio.select_arrangement_clip(audio_id, audio_clip_id, true, false);
         let selection = studio.editor_selection();
-        studio.history.observe(&mut studio.project, selection.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
         assert_eq!(studio.arrangement_move_delta(-studio.zoom), 0);
         studio.duplicate_selected_clip();
         let duplicated = studio.editor_selection();
-        studio.history.observe(&mut studio.project, duplicated, false);
-        let duplicate_starts = studio.selected_arrangement_clips()
-            .map(|(_, clip)| clip.start.ticks()).collect::<Vec<_>>();
+        studio
+            .history
+            .observe(&mut studio.project, duplicated, false);
+        let duplicate_starts = studio
+            .selected_arrangement_clips()
+            .map(|(_, clip)| clip.start.ticks())
+            .collect::<Vec<_>>();
         assert_eq!(duplicate_starts, vec![9 * PPQ, 10 * PPQ]);
         studio.history_step(false);
         assert_eq!(studio.editor_selection(), selection);
@@ -1795,34 +2105,53 @@ mod clip_edit_tests {
         let pasted_id = studio.next_id;
         studio.paste_clip();
         let pasted = studio.editor_selection();
-        studio.history.observe(&mut studio.project, pasted.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, pasted.clone(), false);
         assert_eq!(pasted.clips, vec![pasted_id, pasted_id + 1]);
-        let starts = studio.selected_arrangement_clips().map(|(track, clip)| {
-            (track.id, clip.start.ticks())
-        }).collect::<Vec<_>>();
+        let starts = studio
+            .selected_arrangement_clips()
+            .map(|(track, clip)| (track.id, clip.start.ticks()))
+            .collect::<Vec<_>>();
         assert_eq!(starts, vec![(1, 12 * PPQ), (audio_id, 13 * PPQ)]);
         studio.history_step(false);
         assert_eq!(studio.editor_selection(), selection);
         studio.history_step(true);
         assert_eq!(studio.editor_selection(), pasted);
 
-        studio.project.tempo_map.insert(
-            MusicalTime::from_ticks(13 * PPQ), Tempo::from_bpm(96.0).unwrap(),
-        ).unwrap();
+        studio
+            .project
+            .tempo_map
+            .insert(
+                MusicalTime::from_ticks(13 * PPQ),
+                Tempo::from_bpm(96.0).unwrap(),
+            )
+            .unwrap();
         let after_tempo = studio.editor_selection();
-        studio.history.observe(&mut studio.project, after_tempo, false);
+        studio
+            .history
+            .observe(&mut studio.project, after_tempo, false);
         studio.playhead_frame = studio.tick_to_frame(14 * PPQ);
         studio.split_selected_clip();
-        let right = studio.selected_arrangement_clips().map(|(_, clip)| clip).collect::<Vec<_>>();
+        let right = studio
+            .selected_arrangement_clips()
+            .map(|(_, clip)| clip)
+            .collect::<Vec<_>>();
         assert_eq!(right.len(), 2);
         assert!(right.iter().all(|clip| clip.start.ticks() == 14 * PPQ));
-        let ClipKind::Audio(region) = &right[1].kind else { panic!("audio region") };
+        let ClipKind::Audio(region) = &right[1].kind else {
+            panic!("audio region")
+        };
         assert_eq!(region.source_offset_frames, 30_032);
         let after_split = studio.editor_selection();
-        studio.history.observe(&mut studio.project, after_split.clone(), false);
+        studio
+            .history
+            .observe(&mut studio.project, after_split.clone(), false);
         studio.delete_selected_clip();
         let after_delete = studio.editor_selection();
-        studio.history.observe(&mut studio.project, after_delete, false);
+        studio
+            .history
+            .observe(&mut studio.project, after_delete, false);
         studio.history_step(false);
         assert_eq!(studio.editor_selection(), after_split);
 
@@ -1885,15 +2214,15 @@ mod clip_edit_tests {
 
     #[test]
     fn split_midi_preserves_notes_across_split_and_rebases_right() {
-        let (left,right)=split_midi_notes(&[note(0,480),note(720,240),note(1200,480)],960);
-        assert_eq!(left.len(),2);
-        assert_eq!(right.len(),1);
-        assert_eq!(right[0].start.ticks(),240);
-        let (left,right)=split_midi_notes(&[note(800,500)],960);
-        assert_eq!(left[0].start.ticks(),800);
-        assert_eq!(left[0].duration.ticks(),160);
-        assert_eq!(right[0].start.ticks(),0);
-        assert_eq!(right[0].duration.ticks(),340);
+        let (left, right) = split_midi_notes(&[note(0, 480), note(720, 240), note(1200, 480)], 960);
+        assert_eq!(left.len(), 2);
+        assert_eq!(right.len(), 1);
+        assert_eq!(right[0].start.ticks(), 240);
+        let (left, right) = split_midi_notes(&[note(800, 500)], 960);
+        assert_eq!(left[0].start.ticks(), 800);
+        assert_eq!(left[0].duration.ticks(), 160);
+        assert_eq!(right[0].start.ticks(), 0);
+        assert_eq!(right[0].duration.ticks(), 340);
     }
 
     #[test]
@@ -1902,7 +2231,16 @@ mod clip_edit_tests {
         let mut original = note(800, 500);
         original.expression = Some(NoteExpression {
             channel: Some(3),
-            pitch: vec![NoteExpressionPoint { tick: 0, value: 8000 }, NoteExpressionPoint { tick: 320, value: 12000 }],
+            pitch: vec![
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8000,
+                },
+                NoteExpressionPoint {
+                    tick: 320,
+                    value: 12000,
+                },
+            ],
             ..Default::default()
         });
         let (left, right) = split_midi_notes(&[original], 960);
@@ -1911,8 +2249,20 @@ mod clip_edit_tests {
         assert_eq!(left_expression.channel, Some(3));
         assert_eq!(left_expression.pitch.last().unwrap().value, 10000);
         assert_eq!(left_expression.pitch.last().unwrap().tick, 160);
-        assert_eq!(right_expression.pitch[0], NoteExpressionPoint { tick: 0, value: 10000 });
-        assert_eq!(right_expression.pitch[1], NoteExpressionPoint { tick: 160, value: 12000 });
+        assert_eq!(
+            right_expression.pitch[0],
+            NoteExpressionPoint {
+                tick: 0,
+                value: 10000
+            }
+        );
+        assert_eq!(
+            right_expression.pitch[1],
+            NoteExpressionPoint {
+                tick: 160,
+                value: 12000
+            }
+        );
     }
 
     #[test]
@@ -1924,7 +2274,10 @@ mod clip_edit_tests {
             note.expression = Some(NoteExpression {
                 channel: Some(2),
                 pitch: vec![
-                    NoteExpressionPoint { tick: 0, value: 8192 },
+                    NoteExpressionPoint {
+                        tick: 0,
+                        value: 8192,
+                    },
                     NoteExpressionPoint {
                         tick: 480,
                         value: 9000,
@@ -1944,7 +2297,10 @@ mod clip_edit_tests {
         assert_eq!(
             midi.notes[0].expression.as_ref().unwrap().pitch,
             vec![
-                NoteExpressionPoint { tick: 0, value: 8192 },
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 8192
+                },
                 NoteExpressionPoint {
                     tick: 960,
                     value: 9000,
@@ -1985,10 +2341,17 @@ mod clip_edit_tests {
                 start: MusicalTime::from_ticks(clip_start),
                 duration: MusicalTime::from_ticks(duration),
                 kind: ClipKind::Audio(AudioClip {
-                    source: "untouched.wav".into(), warped: false, warp: None,
+                    source: "untouched.wav".into(),
+                    warped: false,
+                    warp: None,
                     source_offset_frames: original_offset,
                     placement_offset_ns: 0,
-                    gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+                    gain: 1.0,
+                    fade_in_ms: 0,
+                    fade_out_ms: 0,
+                    reversed: false,
+                    pitch_semitones: 0.0,
+                    fine_cents: 0.0,
                     crossfade_in_ms: None,
                     crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
                 }),
@@ -2005,27 +2368,51 @@ mod clip_edit_tests {
             let frame_at = |tick| frames_for_ticks(tick, bpm, rate);
             let start_frame = frame_at(clip_start);
             let split_frame = frame_at(tick);
-            let plan = plan_split(split_frame + 3, tick, clip_start, clip_start + duration, frame_at)
-                .unwrap();
+            let plan = plan_split(
+                split_frame + 3,
+                tick,
+                clip_start,
+                clip_start + duration,
+                frame_at,
+            )
+            .unwrap();
             assert!(split_clip_in_project(
-                &mut project, 1, 2, 3, clip_start, clip_start + duration, plan,
+                &mut project,
+                1,
+                2,
+                3,
+                clip_start,
+                clip_start + duration,
+                plan,
             ));
             let clips = &project.tracks[0].clips;
             assert_eq!(clips.len(), 2);
-            assert_eq!(clips[0].start.ticks() + clips[0].duration.ticks(),
-                clips[1].start.ticks());
-            let ClipKind::Audio(left_audio) = &clips[0].kind else { panic!("audio left") };
-            let ClipKind::Audio(right_audio) = &clips[1].kind else { panic!("audio right") };
+            assert_eq!(
+                clips[0].start.ticks() + clips[0].duration.ticks(),
+                clips[1].start.ticks()
+            );
+            let ClipKind::Audio(left_audio) = &clips[0].kind else {
+                panic!("audio left")
+            };
+            let ClipKind::Audio(right_audio) = &clips[1].kind else {
+                panic!("audio right")
+            };
             assert_eq!(left_audio.source_offset_frames, original_offset);
-            assert_eq!(right_audio.source_offset_frames,
-                original_offset + split_frame - start_frame);
+            assert_eq!(
+                right_audio.source_offset_frames,
+                original_offset + split_frame - start_frame
+            );
             // Adjacent clips address adjacent source frames, not the cursor's
             // off-grid frame. This also detects one-frame rounding errors.
             let first_right_source_frame = right_audio.source_offset_frames;
             let last_left_source_frame = left_audio.source_offset_frames
-                + frames_for_ticks(clips[0].start.ticks()
-                    + clips[0].duration.ticks(), bpm, rate)
-                - frames_for_ticks(clips[0].start.ticks(), bpm, rate) - 1;
+                + frames_for_ticks(
+                    clips[0].start.ticks() + clips[0].duration.ticks(),
+                    bpm,
+                    rate,
+                )
+                - frames_for_ticks(clips[0].start.ticks(), bpm, rate)
+                - 1;
             assert_eq!(first_right_source_frame, last_left_source_frame + 1);
             assert_eq!(left_audio.source, right_audio.source);
             let encoded = serde_json::to_vec(&project).unwrap();
@@ -2033,8 +2420,13 @@ mod clip_edit_tests {
             assert_eq!(reopened, project);
             let mut history = ProjectHistory::new(&before);
             let selection = EditorSelection {
-                track: Some(1), clip: Some(2), piano_note: None, clips: vec![2],
-                piano_notes: BTreeSet::new(), piano_span: None, piano_note_owned: false,
+                track: Some(1),
+                clip: Some(2),
+                piano_note: None,
+                clips: vec![2],
+                piano_notes: BTreeSet::new(),
+                piano_span: None,
+                piano_note_owned: false,
             };
             history.observe(&mut before.clone(), selection.clone(), false);
             history.observe(&mut project, selection.clone(), false);
@@ -2056,8 +2448,16 @@ mod clip_edit_tests {
     #[test]
     fn left_trim_moves_start_and_clamps_to_available_room() {
         assert_eq!(clamped_left_trim(480, 0, 1920), 480);
-        assert_eq!(clamped_left_trim(-480, 0, 1920), 0, "cannot start before zero");
-        assert_eq!(clamped_left_trim(9999, 960, 1920), 1919, "one tick must remain");
+        assert_eq!(
+            clamped_left_trim(-480, 0, 1920),
+            0,
+            "cannot start before zero"
+        );
+        assert_eq!(
+            clamped_left_trim(9999, 960, 1920),
+            1919,
+            "one tick must remain"
+        );
         assert_eq!(clamped_left_trim(-9999, 960, 1920), -960);
     }
 
@@ -2075,7 +2475,16 @@ mod clip_edit_tests {
         assert_eq!(snapped_tick_delta(130, true, PPQ / 4), PPQ / 4);
         assert_eq!(snapped_tick_delta(-130, true, PPQ / 4), -(PPQ / 4));
         assert_eq!(snapped_tick_delta(137, false, PPQ / 4), 137);
-        assert_eq!(snap_timeline_tick(TimeSignature::default(), &[], ArrangeGrid::Sixteenth, true, 1800), PPQ * 2);
+        assert_eq!(
+            snap_timeline_tick(
+                TimeSignature::default(),
+                &[],
+                ArrangeGrid::Sixteenth,
+                true,
+                1800
+            ),
+            PPQ * 2
+        );
     }
 
     /// The demo MIDI clip (track 1, clip 2) placed at `start` with eight
@@ -2083,11 +2492,21 @@ mod clip_edit_tests {
     fn midi_trim_studio(start: i64) -> Studio {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
-        let clip = studio.project.tracks[0].clips.iter_mut().find(|c| c.id == 2).unwrap();
+        let clip = studio.project.tracks[0]
+            .clips
+            .iter_mut()
+            .find(|c| c.id == 2)
+            .unwrap();
         clip.start = MusicalTime::from_ticks(start);
         clip.duration = MusicalTime::from_ticks(8 * PPQ);
-        let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo clip is MIDI") };
-        midi.notes = (0..8).map(|i| MidiNote { pitch: 60 + i as u8, ..note(i * PPQ, PPQ * 3 / 4) })
+        let ClipKind::Midi(midi) = &mut clip.kind else {
+            panic!("demo clip is MIDI")
+        };
+        midi.notes = (0..8)
+            .map(|i| MidiNote {
+                pitch: 60 + i as u8,
+                ..note(i * PPQ, PPQ * 3 / 4)
+            })
             .collect();
         let lane = midi.controller_mut(ControllerTarget::Cc(1));
         lane.set_point(0, 0.1, false);
@@ -2098,7 +2517,12 @@ mod clip_edit_tests {
     }
 
     fn demo_clip(studio: &Studio) -> Clip {
-        studio.project.tracks[0].clips.iter().find(|c| c.id == 2).unwrap().clone()
+        studio.project.tracks[0]
+            .clips
+            .iter()
+            .find(|c| c.id == 2)
+            .unwrap()
+            .clone()
     }
 
     fn demo_midi(studio: &Studio) -> MidiClip {
@@ -2115,7 +2539,10 @@ mod clip_edit_tests {
         studio.apply_clip_trim(2, ClipTrimEdge::Right, -4 * PPQ);
         let trimmed = demo_clip(&studio);
         assert_eq!(trimmed.duration.ticks(), 4 * PPQ);
-        assert_eq!(trimmed.kind, before.kind, "notes and controllers are untouched");
+        assert_eq!(
+            trimmed.kind, before.kind,
+            "notes and controllers are untouched"
+        );
         studio.apply_clip_trim(2, ClipTrimEdge::Right, 4 * PPQ);
         assert_eq!(demo_clip(&studio), before);
         // Down to the one-tick minimum and back out: everything returns.
@@ -2129,17 +2556,33 @@ mod clip_edit_tests {
     fn midi_left_trim_then_extend_restores_every_note() {
         let mut studio = midi_trim_studio(4 * PPQ);
         let before = demo_clip(&studio);
-        let durations: Vec<i64> = demo_midi(&studio).notes.iter()
-            .map(|n| n.duration.ticks()).collect();
+        let durations: Vec<i64> = demo_midi(&studio)
+            .notes
+            .iter()
+            .map(|n| n.duration.ticks())
+            .collect();
         studio.apply_clip_trim(2, ClipTrimEdge::Left, 2 * PPQ);
         let trimmed = demo_clip(&studio);
-        assert_eq!((trimmed.start.ticks(), trimmed.duration.ticks()), (6 * PPQ, 6 * PPQ));
+        assert_eq!(
+            (trimmed.start.ticks(), trimmed.duration.ticks()),
+            (6 * PPQ, 6 * PPQ)
+        );
         let midi = demo_midi(&studio);
         assert_eq!(midi.notes.len(), 8, "hidden notes are kept");
         assert_eq!(midi.notes[0].start.ticks(), -2 * PPQ);
-        assert_eq!(midi.notes[2].start.ticks(), 0, "a note at the cut stays visible at tick 0");
-        assert_eq!(midi.notes.iter().map(|n| n.duration.ticks()).collect::<Vec<_>>(), durations,
-            "edge drags never change note lengths");
+        assert_eq!(
+            midi.notes[2].start.ticks(),
+            0,
+            "a note at the cut stays visible at tick 0"
+        );
+        assert_eq!(
+            midi.notes
+                .iter()
+                .map(|n| n.duration.ticks())
+                .collect::<Vec<_>>(),
+            durations,
+            "edge drags never change note lengths"
+        );
         assert_eq!(midi.controllers[0].points[0].time.ticks(), -2 * PPQ);
         studio.apply_clip_trim(2, ClipTrimEdge::Left, -2 * PPQ);
         assert_eq!(demo_clip(&studio), before);
@@ -2157,10 +2600,18 @@ mod clip_edit_tests {
         let mut studio = midi_trim_studio(4 * PPQ);
         studio.apply_clip_trim(2, ClipTrimEdge::Left, -100 * PPQ);
         let clip = demo_clip(&studio);
-        assert_eq!(clip.start.ticks(), 0, "only the timeline start limits the edge");
+        assert_eq!(
+            clip.start.ticks(),
+            0,
+            "only the timeline start limits the edge"
+        );
         assert_eq!(clip.duration.ticks(), 12 * PPQ);
         let midi = demo_midi(&studio);
-        assert_eq!(midi.notes[0].start.ticks(), 4 * PPQ, "notes stay where they were");
+        assert_eq!(
+            midi.notes[0].start.ticks(),
+            4 * PPQ,
+            "notes stay where they were"
+        );
         assert_eq!(midi.controllers[0].points[0].time.ticks(), 4 * PPQ);
     }
 
@@ -2172,19 +2623,25 @@ mod clip_edit_tests {
         studio.apply_clip_trim(2, ClipTrimEdge::Right, -2 * PPQ);
         assert_eq!(demo_midi(&studio).notes.len(), 8);
         let node = Studio::track_midi_node(1).unwrap();
-        let mut pitches: Vec<u8> = studio.compiled_midi_events().iter()
+        let mut pitches: Vec<u8> = studio
+            .compiled_midi_events()
+            .iter()
             .filter_map(|(_, command)| match command {
                 EngineCommand::NoteOn { node: n, note, .. } if *n == node => Some(*note),
                 _ => None,
-            }).collect();
+            })
+            .collect();
         pitches.sort_unstable();
         assert_eq!(pitches, vec![62, 63, 64, 65]);
         studio.selected_track = Some(1);
         studio.selected_clip = Some(2);
         let (bytes, _) = studio.midi_export_bytes(false).unwrap();
         let imported = daw_core::import_midi(&bytes).unwrap();
-        let mut exported: Vec<u8> = imported.tracks.iter()
-            .flat_map(|t| t.clip.notes.iter().map(|n| n.pitch)).collect();
+        let mut exported: Vec<u8> = imported
+            .tracks
+            .iter()
+            .flat_map(|t| t.clip.notes.iter().map(|n| n.pitch))
+            .collect();
         exported.sort_unstable();
         assert_eq!(exported, vec![62, 63, 64, 65]);
     }
@@ -2194,41 +2651,91 @@ mod clip_edit_tests {
         let mut project = Project::new("Split", Tempo::from_bpm(120.0).unwrap());
         let mut track = Track::new(1, "Keys", TrackKind::Midi);
         let mut midi = MidiClip::new(vec![
-            note(-PPQ, PPQ / 2),     // hidden by an earlier left trim
+            note(-PPQ, PPQ / 2), // hidden by an earlier left trim
             note(0, PPQ),
             note(3 * PPQ, PPQ),
-            note(5 * PPQ, PPQ),      // hidden by an earlier right trim
+            note(5 * PPQ, PPQ), // hidden by an earlier right trim
         ]);
         let lane = midi.controller_mut(ControllerTarget::Cc(1));
         lane.points = vec![
-            ControllerPoint { time: MusicalTime::from_ticks(-PPQ), value: 0.2, step: false },
-            ControllerPoint { time: MusicalTime::from_ticks(PPQ), value: 0.6, step: false },
-            ControllerPoint { time: MusicalTime::from_ticks(6 * PPQ), value: 1.0, step: false },
+            ControllerPoint {
+                time: MusicalTime::from_ticks(-PPQ),
+                value: 0.2,
+                step: false,
+                discontinuity: false,
+            },
+            ControllerPoint {
+                time: MusicalTime::from_ticks(PPQ),
+                value: 0.6,
+                step: false,
+                discontinuity: false,
+            },
+            ControllerPoint {
+                time: MusicalTime::from_ticks(6 * PPQ),
+                value: 1.0,
+                step: false,
+                discontinuity: false,
+            },
         ];
         track.clips.push(Clip {
-            id: 2, start: MusicalTime::from_ticks(8 * PPQ), duration: MusicalTime::from_ticks(4 * PPQ),
-            kind: ClipKind::Midi(midi), scale_override: None, envelopes: Vec::new(), session_capture: None, take_id: None, groove: None,
+            id: 2,
+            start: MusicalTime::from_ticks(8 * PPQ),
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(midi),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
             color: None,
         });
         project.tracks.push(track);
-        let plan = SplitPlan { left_ticks: 2 * PPQ, source_advance_frames: 0, right_frames: 0 };
-        assert!(split_clip_in_project(&mut project, 1, 2, 3, 8 * PPQ, 12 * PPQ, plan));
+        let plan = SplitPlan {
+            left_ticks: 2 * PPQ,
+            source_advance_frames: 0,
+            right_frames: 0,
+        };
+        assert!(split_clip_in_project(
+            &mut project,
+            1,
+            2,
+            3,
+            8 * PPQ,
+            12 * PPQ,
+            plan
+        ));
         let clips = &project.tracks[0].clips;
-        let ClipKind::Midi(left) = &clips[0].kind else { panic!("left MIDI") };
-        let ClipKind::Midi(right) = &clips[1].kind else { panic!("right MIDI") };
+        let ClipKind::Midi(left) = &clips[0].kind else {
+            panic!("left MIDI")
+        };
+        let ClipKind::Midi(right) = &clips[1].kind else {
+            panic!("right MIDI")
+        };
         let starts = |m: &MidiClip| m.notes.iter().map(|n| n.start.ticks()).collect::<Vec<_>>();
         assert_eq!(starts(left), vec![-PPQ, 0], "hidden-left notes stay left");
-        assert_eq!(starts(right), vec![PPQ, 3 * PPQ], "hidden-right notes go right, rebased");
+        assert_eq!(
+            starts(right),
+            vec![PPQ, 3 * PPQ],
+            "hidden-right notes go right, rebased"
+        );
         assert_eq!(clips[1].duration.ticks(), 2 * PPQ);
         assert_eq!(left.controllers[0].points[0].time.ticks(), -PPQ);
-        assert_eq!(right.controllers[0].points.last().unwrap().time.ticks(), 4 * PPQ);
+        assert_eq!(
+            right.controllers[0].points.last().unwrap().time.ticks(),
+            4 * PPQ
+        );
     }
 
     #[test]
     fn stretch_double_then_half_is_identity_for_even_ticks() {
         let mut studio = midi_trim_studio(PPQ);
         let before = demo_clip(&studio);
-        let stretch = |num, den| ClipAction::Stretch { track: 1, clip: 2, factor_num: num, factor_den: den };
+        let stretch = |num, den| ClipAction::Stretch {
+            track: 1,
+            clip: 2,
+            factor_num: num,
+            factor_den: den,
+        };
         studio.apply_clip_action(stretch(2, 1));
         let doubled = demo_clip(&studio);
         assert_eq!(doubled.start, before.start, "clip start is kept");
@@ -2254,18 +2761,27 @@ mod clip_edit_tests {
     fn undo_after_midi_trim_restores_clip() {
         let mut studio = midi_trim_studio(2 * PPQ);
         let selection = studio.editor_selection();
-        studio.history.observe(&mut studio.project, selection, false);
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
         let before = studio.project.clone();
         studio.apply_clip_trim(2, ClipTrimEdge::Left, PPQ);
         let after_left = studio.editor_selection();
-        studio.history.observe(&mut studio.project, after_left, false);
+        studio
+            .history
+            .observe(&mut studio.project, after_left, false);
         studio.apply_clip_trim(2, ClipTrimEdge::Right, -3 * PPQ);
         let after_right = studio.editor_selection();
-        studio.history.observe(&mut studio.project, after_right, false);
+        studio
+            .history
+            .observe(&mut studio.project, after_right, false);
         let trimmed = studio.project.clone();
         studio.history_step(false);
         studio.history_step(false);
-        assert_eq!(studio.project, before, "notes, controllers and edges restored exactly");
+        assert_eq!(
+            studio.project, before,
+            "notes, controllers and edges restored exactly"
+        );
         studio.history_step(true);
         studio.history_step(true);
         assert_eq!(studio.project, trimmed);
@@ -2279,8 +2795,8 @@ mod clip_edit_tests {
         assert_eq!(frame(140.0), Some(3_000));
         // A left-trim preview moves the rect's left edge to 140: the column
         // there still shows frame 3000, so the waveform does not slide.
-        let (left, width) = clip_preview_bounds(100.0, 400.0, 0.0,
-            Some((ClipTrimEdge::Left, 40.0)), 14.0);
+        let (left, width) =
+            clip_preview_bounds(100.0, 400.0, 0.0, Some((ClipTrimEdge::Left, 40.0)), 14.0);
         assert_eq!(frame(left), Some(3_000));
         // The right edge column is the same frame with or without the preview.
         assert_eq!(frame(left + width - 1.0), frame(499.0));
@@ -2295,26 +2811,37 @@ mod clip_edit_tests {
     fn midi_preview_window_follows_the_dragged_edge() {
         // 4 beats at 40 px per beat; content anchored at x = 100.
         let clip = 4 * PPQ;
-        assert_eq!(clip_preview_tick_window(clip, false, 100.0, 100.0, 160.0, 40.0), (0, clip));
-        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
-            Some((ClipTrimEdge::Left, 40.0)), 14.0);
-        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (PPQ, clip));
-        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
-            Some((ClipTrimEdge::Left, -40.0)), 14.0);
-        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (-PPQ, clip));
-        let (left, width) = clip_preview_bounds(100.0, 160.0, 0.0,
-            Some((ClipTrimEdge::Right, 80.0)), 14.0);
-        assert_eq!(clip_preview_tick_window(clip, true, 100.0, left, width, 40.0), (0, 6 * PPQ));
+        assert_eq!(
+            clip_preview_tick_window(clip, false, 100.0, 100.0, 160.0, 40.0),
+            (0, clip)
+        );
+        let (left, width) =
+            clip_preview_bounds(100.0, 160.0, 0.0, Some((ClipTrimEdge::Left, 40.0)), 14.0);
+        assert_eq!(
+            clip_preview_tick_window(clip, true, 100.0, left, width, 40.0),
+            (PPQ, clip)
+        );
+        let (left, width) =
+            clip_preview_bounds(100.0, 160.0, 0.0, Some((ClipTrimEdge::Left, -40.0)), 14.0);
+        assert_eq!(
+            clip_preview_tick_window(clip, true, 100.0, left, width, 40.0),
+            (-PPQ, clip)
+        );
+        let (left, width) =
+            clip_preview_bounds(100.0, 160.0, 0.0, Some((ClipTrimEdge::Right, 80.0)), 14.0);
+        assert_eq!(
+            clip_preview_tick_window(clip, true, 100.0, left, width, 40.0),
+            (0, 6 * PPQ)
+        );
     }
 
     #[test]
     fn clip_preview_bounds_keep_right_edge_fixed_for_left_trim() {
-        let (x, w) = clip_preview_bounds(100.0, 200.0, 0.0,
-            Some((ClipTrimEdge::Left, 40.0)), 14.0);
+        let (x, w) = clip_preview_bounds(100.0, 200.0, 0.0, Some((ClipTrimEdge::Left, 40.0)), 14.0);
         assert_eq!((x, w), (140.0, 160.0));
         assert_eq!(x + w, 300.0);
-        let (x, w) = clip_preview_bounds(100.0, 200.0, 0.0,
-            Some((ClipTrimEdge::Right, 30.0)), 14.0);
+        let (x, w) =
+            clip_preview_bounds(100.0, 200.0, 0.0, Some((ClipTrimEdge::Right, 30.0)), 14.0);
         assert_eq!((x, w), (100.0, 230.0));
         let (x, w) = clip_preview_bounds(100.0, 200.0, -25.0, None, 14.0);
         assert_eq!((x, w), (75.0, 200.0));
@@ -2327,8 +2854,10 @@ mod clip_edit_tests {
                 let ticks = 7 * PPQ + 123;
                 let frames = frames_for_ticks(ticks, bpm, rate);
                 let back = ticks_for_frames(frames, bpm, rate);
-                assert!((back - ticks).abs() <= 1,
-                    "rate {rate} bpm {bpm}: {ticks} -> {frames} -> {back}");
+                assert!(
+                    (back - ticks).abs() <= 1,
+                    "rate {rate} bpm {bpm}: {ticks} -> {frames} -> {back}"
+                );
             }
         }
     }
@@ -2339,37 +2868,70 @@ mod clip_edit_tests {
         install_midnight_ember_theme(&ctx);
         let mut track_action = None;
         let mut clip_action = None;
-        let output = ctx.run(egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
-            ..Default::default()
-        }, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                clip_context_menu(ui, ClipMenuTarget {
-                    track: 1, clip: 2, kind: TrackKind::Midi, parent: None,
-                    can_split: true, can_paste_channel: false, audio_reversed: None,
-                    color: None, crossfade_curve: None,
-                }, &[], &mut track_action, &mut clip_action);
-            });
-        });
-        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
-            _ => None,
-        }).collect::<Vec<_>>();
-        let at = |label: &str| labels.iter().position(|text| text == label)
-            .unwrap_or_else(|| panic!("{label} missing from {labels:?}"));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 700.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    clip_context_menu(
+                        ui,
+                        ClipMenuTarget {
+                            track: 1,
+                            clip: 2,
+                            kind: TrackKind::Midi,
+                            parent: None,
+                            can_split: true,
+                            can_paste_channel: false,
+                            audio_reversed: None,
+                            color: None,
+                            crossfade_curve: None,
+                        },
+                        &[],
+                        &mut track_action,
+                        &mut clip_action,
+                    );
+                });
+            },
+        );
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let at = |label: &str| {
+            labels
+                .iter()
+                .position(|text| text == label)
+                .unwrap_or_else(|| panic!("{label} missing from {labels:?}"))
+        };
         assert!(at("CLIP ACTIONS") < at("copy clip"));
         assert!(at("copy clip") < at("duplicate clip"));
         assert!(at("duplicate clip") < at("delete clip…"));
-        assert!(at("delete clip…") < at("track"),
-            "track operations are a submenu after clip actions");
+        assert!(
+            at("delete clip…") < at("track"),
+            "track operations are a submenu after clip actions"
+        );
     }
 
     #[test]
     fn track_compatibility_separates_audio_and_midi() {
         let audio = ClipKind::Audio(AudioClip {
-            source: "a.wav".into(), warped: false, warp: None, source_offset_frames: 0,
+            source: "a.wav".into(),
+            warped: false,
+            warp: None,
+            source_offset_frames: 0,
             placement_offset_ns: 0,
-            gain: 1.0, fade_in_ms: 0, fade_out_ms: 0, reversed: false, pitch_semitones: 0.0, fine_cents: 0.0,
+            gain: 1.0,
+            fade_in_ms: 0,
+            fade_out_ms: 0,
+            reversed: false,
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
             crossfade_in_ms: None,
             crossfade_curve: daw_core::model::CrossfadeCurve::EqualPower,
         });
@@ -2395,8 +2957,11 @@ mod consolidate_tests {
         second.id = 8;
         second.start = MusicalTime::from_ticks(8 * PPQ);
         second.duration = MusicalTime::from_ticks(2 * PPQ);
-        let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
-        midi.notes = vec![MidiNote { expression: None,
+        let ClipKind::Midi(midi) = &mut second.kind else {
+            panic!("demo is MIDI")
+        };
+        midi.notes = vec![MidiNote {
+            expression: None,
             step: Default::default(),
             pitch: 72,
             velocity: 90,
@@ -2413,10 +2978,16 @@ mod consolidate_tests {
         let merged = &clips[0];
         assert_eq!(merged.start.ticks(), 0);
         assert_eq!(merged.duration.ticks(), 10 * PPQ, "exact combined range");
-        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        let ClipKind::Midi(midi) = &merged.kind else {
+            panic!("merged is MIDI")
+        };
         assert_eq!(midi.notes.len(), 9);
-        assert!(midi.notes.iter().any(|note| note.pitch == 72
-            && note.start.ticks() == 8 * PPQ), "the second clip's note is rebased");
+        assert!(
+            midi.notes
+                .iter()
+                .any(|note| note.pitch == 72 && note.start.ticks() == 8 * PPQ),
+            "the second clip's note is rebased"
+        );
         assert_eq!(studio.arrangement_selection, vec![merged.id]);
     }
 }
@@ -2433,14 +3004,29 @@ mod consolidate_window_tests {
         second.id = 8;
         second.start = MusicalTime::from_ticks(4 * PPQ);
         second.duration = MusicalTime::from_ticks(2 * PPQ);
-        let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
+        let ClipKind::Midi(midi) = &mut second.kind else {
+            panic!("demo is MIDI")
+        };
         midi.notes = vec![
-            MidiNote { expression: None, step: Default::default(), pitch: 72, velocity: 90, muted: false,
-                start: MusicalTime::ZERO, duration: MusicalTime::from_ticks(PPQ) },
+            MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 72,
+                velocity: 90,
+                muted: false,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(PPQ),
+            },
             // A trim hid this note past the clip's end; it must not reappear.
-            MidiNote { expression: None, step: Default::default(), pitch: 74, velocity: 90, muted: false,
+            MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 74,
+                velocity: 90,
+                muted: false,
                 start: MusicalTime::from_ticks(3 * PPQ),
-                duration: MusicalTime::from_ticks(PPQ) },
+                duration: MusicalTime::from_ticks(PPQ),
+            },
         ];
         studio.project.tracks[0].clips.push(second);
         studio.arrangement_selection = vec![2, 8];
@@ -2453,11 +3039,18 @@ mod consolidate_window_tests {
         let mut studio = merge_studio();
         studio.consolidate_midi_selection(1).unwrap();
         let merged = &studio.project.tracks[0].clips[0];
-        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
-        assert!(midi.notes.iter().all(|note| note.pitch != 74),
-            "the note after the second clip's window stays hidden");
-        assert!(midi.notes.iter().any(|note| note.pitch == 72
-            && note.start.ticks() == 4 * PPQ));
+        let ClipKind::Midi(midi) = &merged.kind else {
+            panic!("merged is MIDI")
+        };
+        assert!(
+            midi.notes.iter().all(|note| note.pitch != 74),
+            "the note after the second clip's window stays hidden"
+        );
+        assert!(
+            midi.notes
+                .iter()
+                .any(|note| note.pitch == 72 && note.start.ticks() == 4 * PPQ)
+        );
     }
 
     #[test]
@@ -2471,26 +3064,40 @@ mod consolidate_window_tests {
         let lane = midi.controller_mut(ControllerTarget::Cc(1));
         // Hidden points before tick 0 still set the value the clip starts at.
         lane.points.push(ControllerPoint {
-            time: MusicalTime::from_ticks(-100), value: 0.2, step: false });
+            time: MusicalTime::from_ticks(-100),
+            value: 0.2,
+            step: false,
+            discontinuity: false,
+        });
         lane.points.push(ControllerPoint {
-            time: MusicalTime::from_ticks(500), value: 0.8, step: false });
+            time: MusicalTime::from_ticks(500),
+            value: 0.8,
+            step: false,
+            discontinuity: false,
+        });
         lane.sort();
         studio.arrangement_selection = vec![2];
         studio.selected_clip = Some(2);
         studio.consolidate_midi_selection(1).unwrap();
         let merged = &studio.project.tracks[0].clips[0];
-        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        let ClipKind::Midi(midi) = &merged.kind else {
+            panic!("merged is MIDI")
+        };
         let lane = midi.controller(ControllerTarget::Cc(1)).unwrap();
         let start = lane.value_at(0).unwrap();
-        assert!((start - 0.3).abs() < 0.01,
-            "the merged clip keeps the trimmed start value, got {start}");
+        assert!(
+            (start - 0.3).abs() < 0.01,
+            "the merged clip keeps the trimmed start value, got {start}"
+        );
     }
 
     #[test]
     fn midi_consolidate_keeps_imported_channel_and_lane_timing() {
         let mut studio = merge_studio();
         for clip in &mut studio.project.tracks[0].clips {
-            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
             midi.notes.clear();
             midi.midi_channel = Some(2);
             let lane = midi.controller_mut(ControllerTarget::PitchBend);
@@ -2509,10 +3116,15 @@ mod consolidate_window_tests {
         }
         studio.consolidate_midi_selection(1).unwrap();
         let merged = &studio.project.tracks[0].clips[0];
-        let ClipKind::Midi(midi) = &merged.kind else { panic!("merged is MIDI") };
+        let ClipKind::Midi(midi) = &merged.kind else {
+            panic!("merged is MIDI")
+        };
         assert_eq!(midi.midi_channel, Some(2));
         let lane = midi.controller(ControllerTarget::PitchBend).unwrap();
-        assert!(lane.start_at_first, "imported lane timing mode survived consolidation");
+        assert!(
+            lane.start_at_first,
+            "imported lane timing mode survived consolidation"
+        );
         assert_eq!(lane.points.first().unwrap().time.ticks(), 290);
         let events = studio.compiled_midi_events();
         let at_290 = studio.tick_to_frame(290);
@@ -2558,8 +3170,7 @@ mod consolidate_window_tests {
             merged.duration.ticks()
         );
         assert!(!lane.points.iter().any(|point| {
-            point.time.ticks() == 0
-                && ControllerTarget::PitchBend.to_raw(point.value) == 10_000
+            point.time.ticks() == 0 && ControllerTarget::PitchBend.to_raw(point.value) == 10_000
         }));
     }
 
@@ -2570,20 +3181,30 @@ mod consolidate_window_tests {
         let second_duration = 2 * daw_core::PPQ;
         for (index, clip) in studio.project.tracks[0].clips.iter_mut().enumerate() {
             clip.start = MusicalTime::from_ticks(index as i64 * first_duration);
-            clip.duration = MusicalTime::from_ticks(if index == 0 { first_duration } else { second_duration });
-            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            clip.duration = MusicalTime::from_ticks(if index == 0 {
+                first_duration
+            } else {
+                second_duration
+            });
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
             midi.notes.clear();
             midi.midi_channel = Some(2);
             midi.controllers.clear();
         }
-        let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else { panic!() };
+        let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+            panic!()
+        };
         let first_bend = first.controller_mut(ControllerTarget::PitchBend);
         first_bend.start_at_first = true;
         first_bend.set_point(0, ControllerTarget::PitchBend.from_raw(12_288), true);
         let first_sustain = first.controller_mut(ControllerTarget::Cc(64));
         first_sustain.start_at_first = true;
         first_sustain.set_point(0, ControllerTarget::Cc(64).from_raw(127), true);
-        let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else { panic!() };
+        let ClipKind::Midi(second) = &mut studio.project.tracks[0].clips[1].kind else {
+            panic!()
+        };
         let second_bend = second.controller_mut(ControllerTarget::PitchBend);
         second_bend.start_at_first = true;
         second_bend.set_point(290, ControllerTarget::PitchBend.from_raw(7_000), true);
@@ -2602,12 +3223,12 @@ mod consolidate_window_tests {
             let mut pitch = Vec::new();
             let mut sustain = Vec::new();
             for clip in clips {
-                let ClipKind::Midi(midi) = &clip.kind else { continue };
-                for event in daw_core::clip_controller_events(
-                    &midi.controllers,
-                    clip.duration.ticks(),
-                    true,
-                ) {
+                let ClipKind::Midi(midi) = &clip.kind else {
+                    continue;
+                };
+                for event in
+                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
+                {
                     let at = clip.start.ticks().saturating_add(event.tick);
                     let target = match event.target {
                         ControllerTarget::PitchBend => &mut pitch,
@@ -2624,7 +3245,12 @@ mod consolidate_window_tests {
         let before = trajectory(&studio);
         assert_eq!(
             before.0,
-            vec![(0, 12_288), (first_duration, 8192), (first_duration + 290, 7_000), (6 * daw_core::PPQ, 8192)],
+            vec![
+                (0, 12_288),
+                (first_duration, 8192),
+                (first_duration + 290, 7_000),
+                (6 * daw_core::PPQ, 8192)
+            ],
             "fixture begins with an internal clip-end reset"
         );
         assert_eq!(
@@ -2649,14 +3275,14 @@ mod consolidate_window_tests {
         // of its own so the authored lane's hold and reset must survive.
         let first_duration = 4 * daw_core::PPQ;
         studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
-        studio.project.tracks[0].clips[0].duration =
-            MusicalTime::from_ticks(first_duration);
+        studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(first_duration);
         studio.project.tracks[0].clips[1].start =
             MusicalTime::from_ticks(first_duration + 2 * daw_core::PPQ);
-        studio.project.tracks[0].clips[1].duration =
-            MusicalTime::from_ticks(2 * daw_core::PPQ);
+        studio.project.tracks[0].clips[1].duration = MusicalTime::from_ticks(2 * daw_core::PPQ);
         for clip in &mut studio.project.tracks[0].clips {
-            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
             midi.controllers.clear();
             midi.midi_channel = None;
         }
@@ -2681,27 +3307,28 @@ mod consolidate_window_tests {
             clips.sort_by_key(|clip| clip.start.ticks());
             let mut events = Vec::new();
             for clip in clips {
-                let ClipKind::Midi(midi) = &clip.kind else { continue };
-                for event in daw_core::clip_controller_events(
-                    &midi.controllers,
-                    clip.duration.ticks(),
-                    true,
-                ) {
+                let ClipKind::Midi(midi) = &clip.kind else {
+                    continue;
+                };
+                for event in
+                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
+                {
                     if event.target == ControllerTarget::PitchBend {
-                        events.push((
-                            clip.start.ticks().saturating_add(event.tick),
-                            event.raw,
-                        ));
+                        events.push((clip.start.ticks().saturating_add(event.tick), event.raw));
                     }
                 }
             }
             events
         };
         let before = trajectory(&studio);
-        assert!(before.iter().any(|&(tick, raw)| tick == first_duration && raw == 8192));
-        assert!(before
-            .iter()
-            .any(|&(tick, raw)| tick >= first_duration / 2 && tick < first_duration && raw == 10_000));
+        assert!(
+            before
+                .iter()
+                .any(|&(tick, raw)| tick == first_duration && raw == 8192)
+        );
+        assert!(before.iter().any(|&(tick, raw)| tick >= first_duration / 2
+            && tick < first_duration
+            && raw == 10_000));
         studio.arrangement_selection = vec![2, 8];
         studio.selected_clip = Some(8);
         studio.consolidate_midi_selection(1).unwrap();
@@ -2714,7 +3341,9 @@ mod consolidate_window_tests {
             panic!("merged is MIDI")
         };
         let bend = merged.controller(ControllerTarget::PitchBend).unwrap();
-        let mid = bend.value_at(first_duration / 2 + first_duration / 4).unwrap();
+        let mid = bend
+            .value_at(first_duration / 2 + first_duration / 4)
+            .unwrap();
         assert_eq!(
             ControllerTarget::PitchBend.to_raw(mid),
             10_000,
@@ -2731,7 +3360,9 @@ mod consolidate_window_tests {
         studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(duration);
         studio.project.tracks[0].clips[1].duration = MusicalTime::from_ticks(240);
         for clip in &mut studio.project.tracks[0].clips {
-            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
             midi.notes.clear();
             midi.controllers.clear();
             midi.midi_channel = None;
@@ -2742,24 +3373,25 @@ mod consolidate_window_tests {
             };
             let bend = first.controller_mut(ControllerTarget::PitchBend);
             bend.set_point(0, ControllerTarget::PitchBend.from_raw(6_000), false);
-            bend.set_point(duration, ControllerTarget::PitchBend.from_raw(10_000), false);
+            bend.set_point(
+                duration,
+                ControllerTarget::PitchBend.from_raw(10_000),
+                false,
+            );
         }
         let trajectory = |studio: &Studio| {
             let mut clips: Vec<_> = studio.project.tracks[0].clips.iter().collect();
             clips.sort_by_key(|clip| clip.start.ticks());
             let mut events = Vec::new();
             for clip in clips {
-                let ClipKind::Midi(midi) = &clip.kind else { continue };
-                for event in daw_core::clip_controller_events(
-                    &midi.controllers,
-                    clip.duration.ticks(),
-                    true,
-                ) {
+                let ClipKind::Midi(midi) = &clip.kind else {
+                    continue;
+                };
+                for event in
+                    daw_core::clip_controller_events(&midi.controllers, clip.duration.ticks(), true)
+                {
                     if event.target == ControllerTarget::PitchBend {
-                        events.push((
-                            clip.start.ticks().saturating_add(event.tick),
-                            event.raw,
-                        ));
+                        events.push((clip.start.ticks().saturating_add(event.tick), event.raw));
                     }
                 }
             }
@@ -2779,8 +3411,11 @@ mod consolidate_window_tests {
     #[test]
     fn midi_consolidate_refuses_mismatched_groove_or_scale() {
         let mut studio = merge_studio();
-        studio.project.tracks[0].clips[1].groove = Some(
-            daw_core::groove::ClipGroove::new(daw_core::groove::GrooveTemplate::Swing16, 60.0, 1));
+        studio.project.tracks[0].clips[1].groove = Some(daw_core::groove::ClipGroove::new(
+            daw_core::groove::GrooveTemplate::Swing16,
+            60.0,
+            1,
+        ));
         let before = studio.project.clone();
         let error = studio.consolidate_midi_selection(1).unwrap_err();
         assert!(error.contains("same groove"), "{error}");
@@ -2808,8 +3443,11 @@ mod consolidate_window_tests {
         studio.selected_clip = Some(11);
         studio.move_arrangement_selection(-3 * PPQ);
         assert_eq!(demo_crossfade(&studio, 10), None);
-        assert_eq!(demo_crossfade(&studio, 11), Some(0),
-            "the clip moved into the overlap gets the default whole-overlap fade");
+        assert_eq!(
+            demo_crossfade(&studio, 11),
+            Some(0),
+            "the clip moved into the overlap gets the default whole-overlap fade"
+        );
 
         // A legacy overlap untouched by the edit must keep the plain sum.
         studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(2 * PPQ);
@@ -2821,7 +3459,9 @@ mod consolidate_window_tests {
     }
 
     fn demo_crossfade(studio: &Studio, id: u64) -> Option<u32> {
-        studio.project.tracks[0].clips.iter()
+        studio.project.tracks[0]
+            .clips
+            .iter()
             .find(|clip| clip.id == id)
             .and_then(|clip| match &clip.kind {
                 ClipKind::Audio(audio) => audio.crossfade_in_ms,
@@ -2924,11 +3564,9 @@ mod consolidate_window_tests {
             let second_duration = 240;
             let second_start = first_duration + if gap { 240 } else { 0 };
             studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
-            studio.project.tracks[0].clips[0].duration =
-                MusicalTime::from_ticks(first_duration);
+            studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(first_duration);
             studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(second_start);
-            studio.project.tracks[0].clips[1].duration =
-                MusicalTime::from_ticks(second_duration);
+            studio.project.tracks[0].clips[1].duration = MusicalTime::from_ticks(second_duration);
             for clip in &mut studio.project.tracks[0].clips {
                 let ClipKind::Midi(midi) = &mut clip.kind else {
                     panic!("demo is MIDI")
@@ -3035,12 +3673,9 @@ mod consolidate_window_tests {
             let second_duration = 240;
             let second_start = first_duration + if gap { 240 } else { 0 };
             studio.project.tracks[0].clips[0].start = MusicalTime::ZERO;
-            studio.project.tracks[0].clips[0].duration =
-                MusicalTime::from_ticks(first_duration);
-            studio.project.tracks[0].clips[1].start =
-                MusicalTime::from_ticks(second_start);
-            studio.project.tracks[0].clips[1].duration =
-                MusicalTime::from_ticks(second_duration);
+            studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(first_duration);
+            studio.project.tracks[0].clips[1].start = MusicalTime::from_ticks(second_start);
+            studio.project.tracks[0].clips[1].duration = MusicalTime::from_ticks(second_duration);
             for clip in &mut studio.project.tracks[0].clips {
                 let ClipKind::Midi(midi) = &mut clip.kind else {
                     panic!("demo is MIDI")
@@ -3071,9 +3706,8 @@ mod consolidate_window_tests {
                     .filter_map(|(frame, command)| match command {
                         daw_engine::EngineCommand::LiveMidi {
                             channel: 2,
-                            message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(
-                                74, value,
-                            ),
+                            message:
+                                daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, value),
                             ..
                         } => Some((frame, value)),
                         _ => None,
@@ -3095,7 +3729,6 @@ mod consolidate_window_tests {
             );
         }
     }
-
 }
 
 #[cfg(test)]
@@ -3111,7 +3744,9 @@ mod consolidation_equivalence_tests {
         second.id = 8;
         second.start = MusicalTime::from_ticks(480);
         second.duration = MusicalTime::from_ticks(240);
-        let ClipKind::Midi(midi) = &mut second.kind else { panic!("demo is MIDI") };
+        let ClipKind::Midi(midi) = &mut second.kind else {
+            panic!("demo is MIDI")
+        };
         midi.notes.clear();
         midi.controllers.clear();
         midi.midi_channel = None;
@@ -3119,7 +3754,9 @@ mod consolidation_equivalence_tests {
         let first = &mut studio.project.tracks[0].clips[0];
         first.start = MusicalTime::ZERO;
         first.duration = MusicalTime::from_ticks(480);
-        let ClipKind::Midi(midi) = &mut first.kind else { panic!("demo is MIDI") };
+        let ClipKind::Midi(midi) = &mut first.kind else {
+            panic!("demo is MIDI")
+        };
         midi.notes.clear();
         midi.controllers.clear();
         midi.midi_channel = None;
@@ -3146,8 +3783,14 @@ mod consolidation_equivalence_tests {
                 expression: Some(NoteExpression {
                     channel: Some(2),
                     timbre: vec![
-                        NoteExpressionPoint { tick: 0, value: 110 },
-                        NoteExpressionPoint { tick: 120, value: 64 },
+                        NoteExpressionPoint {
+                            tick: 0,
+                            value: 110,
+                        },
+                        NoteExpressionPoint {
+                            tick: 120,
+                            value: 64,
+                        },
                     ],
                     ..Default::default()
                 }),
@@ -3192,7 +3835,10 @@ mod consolidation_equivalence_tests {
             trajectory
         };
         let before = trajectory(&studio);
-        assert!(before.len() > 4, "fixture must contain a densified ramp and reset: {before:?}");
+        assert!(
+            before.len() > 4,
+            "fixture must contain a densified ramp and reset: {before:?}"
+        );
         assert!(before.iter().any(|&(_, value)| value == 68));
         studio.consolidate_midi_selection(1).unwrap();
         let after = trajectory(&studio);
@@ -3236,7 +3882,10 @@ mod consolidation_equivalence_tests {
             let before = studio.project.clone();
             let error = studio.consolidate_midi_selection(1).unwrap_err();
             assert!(error.contains(expected), "{label}: {error}");
-            assert_eq!(studio.project, before, "{label}: rejected merge must mutate nothing");
+            assert_eq!(
+                studio.project, before,
+                "{label}: rejected merge must mutate nothing"
+            );
         }
         // Even matching active groove metadata cannot preserve internal clip
         // boundary clamping, so consolidation rejects until committed.
@@ -3267,7 +3916,9 @@ mod consolidation_neutral_lane_note_reset_tests {
         second.duration = MusicalTime::from_ticks(240);
         studio.project.tracks[0].clips = vec![source, second];
         for clip in &mut studio.project.tracks[0].clips {
-            let ClipKind::Midi(midi) = &mut clip.kind else { panic!("demo is MIDI") };
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
             midi.notes.clear();
             midi.controllers.clear();
             midi.midi_channel = None;
@@ -3285,7 +3936,10 @@ mod consolidation_neutral_lane_note_reset_tests {
             first.notes.push(MidiNote {
                 expression: Some(NoteExpression {
                     channel: Some(2),
-                    timbre: vec![NoteExpressionPoint { tick: 0, value: 110 }],
+                    timbre: vec![NoteExpressionPoint {
+                        tick: 0,
+                        value: 110,
+                    }],
                     ..Default::default()
                 }),
                 step: Default::default(),
@@ -3343,6 +3997,111 @@ mod consolidation_neutral_lane_note_reset_tests {
         assert_eq!(
             after, before,
             "boundary reset must survive neutral authored lane dedup and nonneutral note"
+        );
+    }
+
+    #[test]
+    fn consolidation_boundary_reset_preserves_following_second_clip_ramp() {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.view = View::Arrangement;
+        let source = studio.project.tracks[0].clips[0].clone();
+        let mut second = source.clone();
+        second.id = 8;
+        second.start = MusicalTime::from_ticks(480);
+        second.duration = MusicalTime::from_ticks(240);
+        studio.project.tracks[0].clips = vec![source, second];
+        for clip in &mut studio.project.tracks[0].clips {
+            let ClipKind::Midi(midi) = &mut clip.kind else {
+                panic!("demo is MIDI")
+            };
+            midi.notes.clear();
+            midi.controllers.clear();
+            midi.midi_channel = None;
+        }
+        studio.project.tracks[0].clips[0].duration = MusicalTime::from_ticks(480);
+        {
+            let ClipKind::Midi(first) = &mut studio.project.tracks[0].clips[0].kind else {
+                panic!("demo is MIDI")
+            };
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+            lane.midi_channel = Some(2);
+            lane.start_at_first = false;
+            lane.set_point(0, ControllerTarget::Cc(74).from_raw(64), false);
+            first.controllers.push(lane);
+            first.notes.push(MidiNote {
+                expression: Some(NoteExpression {
+                    channel: Some(2),
+                    timbre: vec![NoteExpressionPoint {
+                        tick: 0,
+                        value: 110,
+                    }],
+                    ..Default::default()
+                }),
+                step: Default::default(),
+                pitch: 60,
+                start: MusicalTime::from_ticks(120),
+                duration: MusicalTime::from_ticks(120),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        {
+            let ClipKind::Midi(later) = &mut studio.project.tracks[0].clips[1].kind else {
+                panic!("demo is MIDI")
+            };
+            let mut lane = ControllerLane::new(ControllerTarget::Cc(74));
+            lane.midi_channel = Some(2);
+            lane.start_at_first = false;
+            lane.set_point(0, ControllerTarget::Cc(74).from_raw(64), false);
+            lane.set_point(120, ControllerTarget::Cc(74).from_raw(100), false);
+            later.controllers.push(lane);
+            later.notes.push(MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 64,
+                start: MusicalTime::ZERO,
+                duration: MusicalTime::from_ticks(240),
+                velocity: 100,
+                muted: false,
+            });
+        }
+        let trajectory = |studio: &Studio| {
+            let mut values = studio
+                .compiled_midi_events()
+                .into_iter()
+                .filter_map(|(frame, command)| match command {
+                    daw_engine::EngineCommand::LiveMidi {
+                        channel: 2,
+                        message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, value),
+                        ..
+                    } => Some((frame, value)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            values.dedup_by(|later, earlier| later.1 == earlier.1);
+            values
+        };
+        let before = trajectory(&studio);
+        assert!(
+            before.iter().any(|&(_, value)| value == 110),
+            "fixture must emit the nonneutral note timbre: {before:?}"
+        );
+        studio.arrangement_selection = vec![2, 8];
+        studio.selected_clip = Some(8);
+        studio.consolidate_midi_selection(1).unwrap();
+        let after = trajectory(&studio);
+        assert_eq!(
+            after, before,
+            "boundary reset must not step the incoming start point and suppress the following ramp"
+        );
+        let boundary = studio.tick_to_frame(480);
+        let ramp_end = studio.tick_to_frame(600);
+        assert!(
+            after.iter().any(|&(frame, value)| {
+                frame >= boundary && frame < ramp_end && value > 64 && value < 100
+            }),
+            "second clip CC74 ramp missing after boundary reset: {after:?}"
         );
     }
 }

@@ -16,15 +16,30 @@ fn preset_for_program(program: u8, drums: bool) -> Option<InstrumentPreset> {
     if drums {
         return PRESETS.iter().copied().find(|p| p.is_drum());
     }
-    PRESETS.iter().copied().find(|p| !p.is_drum() && p.program == program)
-        .or_else(|| PRESETS.iter().copied().find(|p| !p.is_drum() && p.program / 8 == program / 8))
+    PRESETS
+        .iter()
+        .copied()
+        .find(|p| !p.is_drum() && p.program == program)
+        .or_else(|| {
+            PRESETS
+                .iter()
+                .copied()
+                .find(|p| !p.is_drum() && p.program / 8 == program / 8)
+        })
 }
 
 impl Studio {
     fn pick_midi_path(save: bool, default_name: &str) -> Option<PathBuf> {
         let filename = format!("--filename={default_name}");
-        let mut args = vec!["--file-selection", "--title",
-            if save { "export midi file" } else { "import a midi file" }];
+        let mut args = vec![
+            "--file-selection",
+            "--title",
+            if save {
+                "export midi file"
+            } else {
+                "import a midi file"
+            },
+        ];
         if save {
             args.extend(["--save", "--confirm-overwrite", filename.as_str()]);
         }
@@ -45,7 +60,12 @@ impl Studio {
 
     /// A Session drop may name an empty slot. Other Session imports use the
     /// first empty slot, never replacing an existing clip.
-    fn import_midi_file_to_scene(&mut self, path: &Path, target: Option<u64>, preferred_scene: Option<u64>) {
+    fn import_midi_file_to_scene(
+        &mut self,
+        path: &Path,
+        target: Option<u64>,
+        preferred_scene: Option<u64>,
+    ) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before importing midi".into();
             return;
@@ -53,35 +73,68 @@ impl Studio {
         if !self.arrangement_tracks_editable(target) {
             return;
         }
-        let imported = match fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
-            .and_then(|bytes| daw_core::import_midi(&bytes)) {
+        let imported = match fs::read(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|bytes| daw_core::import_midi(&bytes))
+        {
             Ok(imported) => imported,
             Err(err) => {
                 self.error = Some(format!("midi import failed: {err}"));
                 return;
             }
         };
-        let target = target.filter(|id| self.project.tracks.iter()
-            .any(|t| t.id == *id && t.kind == TrackKind::Midi));
-        let target_scene = if self.view == View::Session && let Some(id) = target {
+        let target = target.filter(|id| {
+            self.project
+                .tracks
+                .iter()
+                .any(|t| t.id == *id && t.kind == TrackKind::Midi)
+        });
+        let target_scene = if self.view == View::Session
+            && let Some(id) = target
+        {
             let scene = preferred_scene.or_else(|| self.first_empty_scene(id));
-            let valid = scene.is_some_and(|scene| self.project.session.as_ref()
-                .is_some_and(|session| session.scenes.contains(&scene))
-                && self.project.tracks.iter().find(|track| track.id == id)
-                    .is_some_and(|track| !track.session_slots.contains_key(&scene)));
+            let valid = scene.is_some_and(|scene| {
+                self.project
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.scenes.contains(&scene))
+                    && self
+                        .project
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == id)
+                        .is_some_and(|track| !track.session_slots.contains_key(&scene))
+            });
             if !valid {
                 self.error = Some("choose an empty session slot before importing midi".into());
                 return;
             }
             scene
-        } else { None };
-        let scene = (self.view == View::Session).then(|| target_scene.or_else(||
-            self.project.session.as_ref().and_then(|session| session.scenes.first().copied())
-        )).flatten();
-        let room = self.visible_clip_limit().saturating_sub(self.visible_clip_count())
-            .min(MAX_TRACKS.saturating_sub(self.project.tracks.len()) + usize::from(target.is_some()));
+        } else {
+            None
+        };
+        let scene = (self.view == View::Session)
+            .then(|| {
+                target_scene.or_else(|| {
+                    self.project
+                        .session
+                        .as_ref()
+                        .and_then(|session| session.scenes.first().copied())
+                })
+            })
+            .flatten();
+        let room = self
+            .visible_clip_limit()
+            .saturating_sub(self.visible_clip_count())
+            .min(
+                MAX_TRACKS.saturating_sub(self.project.tracks.len())
+                    + usize::from(target.is_some()),
+            );
         if room == 0 {
-            self.error = Some(format!("limit: at most {} clips and {MAX_TRACKS} tracks", self.visible_clip_limit()));
+            self.error = Some(format!(
+                "limit: at most {} clips and {MAX_TRACKS} tracks",
+                self.visible_clip_limit()
+            ));
             return;
         }
         let bar = self.bar_ticks().max(1);
@@ -92,7 +145,8 @@ impl Studio {
                 self.project.tempo_map = daw_core::TempoMap::new(tempo);
             }
             if let Some((numerator, denominator)) = imported.time_signature
-                && let Ok(signature) = TimeSignature::new(numerator, denominator) {
+                && let Ok(signature) = TimeSignature::new(numerator, denominator)
+            {
                 self.project.time_signature = signature;
             }
             0
@@ -163,49 +217,84 @@ impl Studio {
     /// A fitting instrument for an imported track: GM drums or the GM
     /// program's preset when a SoundFont is installed, the DRUM RACK for drums
     /// without one, otherwise the track's default voice.
-    fn instrument_for_file_track(&self, track: &daw_core::ImportedMidiTrack) -> Option<BuiltinInstrument> {
+    fn instrument_for_file_track(
+        &self,
+        track: &daw_core::ImportedMidiTrack,
+    ) -> Option<BuiltinInstrument> {
         if let Some(bank) = self.default_bank_name()
-            && let Some(preset) = preset_for_program(track.program.unwrap_or(0), track.is_drums()) {
+            && let Some(preset) = preset_for_program(track.program.unwrap_or(0), track.is_drums())
+        {
             return Some(BuiltinInstrument::new(&bank, preset.name));
         }
-        track.is_drums().then(|| BuiltinInstrument::drum_rack(default_drum_rack()))
+        track
+            .is_drums()
+            .then(|| BuiltinInstrument::drum_rack(default_drum_rack()))
     }
 
     /// The MIDI channel each exported track plays on: drum racks and GM
     /// drum presets on channel 10, the rest on 1..16 in order, skipping 10.
     fn export_channels(&self, tracks: &[&Track]) -> Vec<u8> {
         let mut next = 0_u8;
-        tracks.iter().map(|track| {
-            let drums = track.instrument.as_ref().is_some_and(|i| i.bank == DRUM_RACK_BANK
-                || (i.native_device().is_none() && i.resolve().is_drum()));
-            if drums {
-                return daw_core::midi_file::GM_DRUM_CHANNEL;
-            }
-            let channel = next;
-            next = (next + 1) % 16;
-            if next == daw_core::midi_file::GM_DRUM_CHANNEL { next += 1; }
-            channel
-        }).collect()
+        tracks
+            .iter()
+            .map(|track| {
+                let drums = track.instrument.as_ref().is_some_and(|i| {
+                    i.bank == DRUM_RACK_BANK
+                        || (i.native_device().is_none() && i.resolve().is_drum())
+                });
+                if drums {
+                    return daw_core::midi_file::GM_DRUM_CHANNEL;
+                }
+                let channel = next;
+                next = (next + 1) % 16;
+                if next == daw_core::midi_file::GM_DRUM_CHANNEL {
+                    next += 1;
+                }
+                channel
+            })
+            .collect()
     }
 
     /// Bytes of a Type 1 file with the selected MIDI clip (at bar 1) or every
     /// MIDI track's Arrangement clips (at their song positions).
     fn midi_export_bytes(&self, all: bool) -> Result<(Vec<u8>, String), String> {
-        let bpm = self.project.tempo_map.tempo_at(MusicalTime::ZERO).map_or(120.0, |t| t.bpm());
-        let signature = (self.project.time_signature.numerator, self.project.time_signature.denominator);
+        let bpm = self
+            .project
+            .tempo_map
+            .tempo_at(MusicalTime::ZERO)
+            .map_or(120.0, |t| t.bpm());
+        let signature = (
+            self.project.time_signature.numerator,
+            self.project.time_signature.denominator,
+        );
         if all {
-            let tracks: Vec<&Track> = self.project.tracks.iter()
-                .filter(|t| t.kind == TrackKind::Midi).collect();
+            let tracks: Vec<&Track> = self
+                .project
+                .tracks
+                .iter()
+                .filter(|t| t.kind == TrackKind::Midi)
+                .collect();
             let channels = self.export_channels(&tracks);
-            let export: Vec<daw_core::ExportMidiTrack> = tracks.iter().zip(channels).map(|(track, channel)| {
-                daw_core::ExportMidiTrack {
-                    name: &track.name, channel, pitch_bend_range: track.pitch_bend_range,
-                    clips: track.clips.iter().filter_map(|clip| match &clip.kind {
-                        ClipKind::Midi(midi) => Some((clip.start.ticks(), clip.duration.ticks(), midi)),
-                        ClipKind::Audio(_) => None,
-                    }).collect(),
-                }
-            }).filter(|t| !t.clips.is_empty()).collect();
+            let export: Vec<daw_core::ExportMidiTrack> = tracks
+                .iter()
+                .zip(channels)
+                .map(|(track, channel)| daw_core::ExportMidiTrack {
+                    name: &track.name,
+                    channel,
+                    pitch_bend_range: track.pitch_bend_range,
+                    clips: track
+                        .clips
+                        .iter()
+                        .filter_map(|clip| match &clip.kind {
+                            ClipKind::Midi(midi) => {
+                                Some((clip.start.ticks(), clip.duration.ticks(), midi))
+                            }
+                            ClipKind::Audio(_) => None,
+                        })
+                        .collect(),
+                })
+                .filter(|t| !t.clips.is_empty())
+                .collect();
             if export.is_empty() {
                 return Err("there are no midi clips in the arrangement to export".into());
             }
@@ -220,21 +309,36 @@ impl Studio {
             };
             let channel = self.export_channels(&[track])[0];
             let export = [daw_core::ExportMidiTrack {
-                name: &track.name, channel, pitch_bend_range: track.pitch_bend_range,
+                name: &track.name,
+                channel,
+                pitch_bend_range: track.pitch_bend_range,
                 clips: vec![(0, clip.duration.ticks(), midi)],
             }];
-            Ok((daw_core::export_midi(bpm, signature, &export)?, format!("{}.mid", track.name)))
+            Ok((
+                daw_core::export_midi(bpm, signature, &export)?,
+                format!("{}.mid", track.name),
+            ))
         }
     }
 
     fn export_midi_file(&mut self, all: bool) {
         let (bytes, name) = match self.midi_export_bytes(all) {
             Ok(result) => result,
-            Err(err) => { self.error = Some(err); return; }
+            Err(err) => {
+                self.error = Some(err);
+                return;
+            }
         };
-        let safe: String = name.chars().map(|c| if c == '/' { '-' } else { c }).collect();
-        let Some(mut path) = Self::pick_midi_path(true, &safe) else { return };
-        if !is_midi_path(&path) { path.set_extension("mid"); }
+        let safe: String = name
+            .chars()
+            .map(|c| if c == '/' { '-' } else { c })
+            .collect();
+        let Some(mut path) = Self::pick_midi_path(true, &safe) else {
+            return;
+        };
+        if !is_midi_path(&path) {
+            path.set_extension("mid");
+        }
         match fs::write(&path, bytes) {
             Ok(()) => self.status = format!("midi exported: {}", path.display()),
             Err(err) => self.error = Some(format!("midi export failed: {err}")),
@@ -286,7 +390,8 @@ mod midi_file_ui_tests {
         track.extend_from_slice(&[0x82, 60, 0]);
         test_delta(&mut track, 0);
         track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
-        let path = std::env::temp_dir().join(format!("rusty-discrete-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-discrete-import-{}.mid", std::process::id()));
         fs::write(&path, test_smf(track)).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Discrete Import", Tempo::default());
@@ -308,10 +413,22 @@ mod midi_file_ui_tests {
                     )
             })
         };
-        assert!(live(tick_frame(300), daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000)));
-        assert!(live(tick_frame(360), daw_engine::live_plugin::LiveMidiMessage::PitchBend(11_000)));
-        assert!(live(tick_frame(300), daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 20)));
-        assert!(live(tick_frame(370), daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 110)));
+        assert!(live(
+            tick_frame(300),
+            daw_engine::live_plugin::LiveMidiMessage::PitchBend(10_000)
+        ));
+        assert!(live(
+            tick_frame(360),
+            daw_engine::live_plugin::LiveMidiMessage::PitchBend(11_000)
+        ));
+        assert!(live(
+            tick_frame(300),
+            daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 20)
+        ));
+        assert!(live(
+            tick_frame(370),
+            daw_engine::live_plugin::LiveMidiMessage::ControlChange(74, 110)
+        ));
         for (frame, command) in &events {
             if let daw_engine::EngineCommand::LiveMidi {
                 channel: 2,
@@ -364,7 +481,8 @@ mod midi_file_ui_tests {
         track.extend_from_slice(&[0x82, 60, 0]);
         test_delta(&mut track, 0);
         track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
-        let path = std::env::temp_dir().join(format!("rusty-range-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-range-import-{}.mid", std::process::id()));
         fs::write(&path, test_smf(track)).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Range Import", Tempo::default());
@@ -374,9 +492,14 @@ mod midi_file_ui_tests {
         assert!(studio.error.is_none(), "{:?}", studio.error);
         let track = &studio.project.tracks[0];
         assert_eq!(track.pitch_bend_range, 12);
-        let ClipKind::Midi(midi) = &track.clips[0].kind else { panic!("midi clip") };
+        let ClipKind::Midi(midi) = &track.clips[0].kind else {
+            panic!("midi clip")
+        };
         assert_eq!(midi.midi_channel, Some(2));
-        assert!(note_expression_channels(track)[2], "imported channel 2 must be configured");
+        assert!(
+            note_expression_channels(track)[2],
+            "imported channel 2 must be configured"
+        );
         let setup = studio.pitch_bend_range_setup();
         let node = Studio::track_midi_node(track.id).unwrap();
         for (controller, value) in daw_core::pitch_bend_range_rpn(12) {
@@ -407,10 +530,12 @@ mod midi_file_ui_tests {
         }));
         let (bytes, _) = studio.midi_export_bytes(true).unwrap();
         let exported = daw_core::import_midi(&bytes).unwrap();
-        assert!(exported
-            .tracks
-            .iter()
-            .any(|track| track.channel == 2 && track.pitch_bend_range == Some(12)));
+        assert!(
+            exported
+                .tracks
+                .iter()
+                .any(|track| track.channel == 2 && track.pitch_bend_range == Some(12))
+        );
         let _ = fs::remove_file(path);
     }
 
@@ -438,13 +563,18 @@ mod midi_file_ui_tests {
         track.extend_from_slice(&[0x82, 64, 0]);
         test_delta(&mut track, 0);
         track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
-        let path = std::env::temp_dir().join(format!("rusty-cc121-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-cc121-import-{}.mid", std::process::id()));
         fs::write(&path, test_smf(track)).unwrap();
         let mut imported_studio = Studio::with_sample_rate(48_000);
         imported_studio.project = Project::new("CC121 import", Tempo::default());
         imported_studio.view = View::Arrangement;
         imported_studio.import_midi_file(&path, None);
-        assert!(imported_studio.error.is_none(), "{:?}", imported_studio.error);
+        assert!(
+            imported_studio.error.is_none(),
+            "{:?}",
+            imported_studio.error
+        );
         let _ = fs::remove_file(path);
         let imported_track = &imported_studio.project.tracks[0];
         assert_eq!(imported_track.pitch_bend_range, 12);
@@ -455,7 +585,10 @@ mod midi_file_ui_tests {
 
         let mut recorded_studio = Studio::with_sample_rate(48_000);
         recorded_studio.project = Project::new("CC121 recorded", Tempo::default());
-        recorded_studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        recorded_studio
+            .project
+            .tracks
+            .push(Track::new(1, "Keys", TrackKind::Midi));
         recorded_studio.selected_track = Some(1);
         recorded_studio.midi_mpe_recording = true;
         recorded_studio.next_id = 10;
@@ -469,20 +602,71 @@ mod midi_file_ui_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            delivery_id: 0,
         };
         for (tick, event) in [
-            (0, MidiInputEvent::NoteOn { channel: 2, note: 60, velocity: 100 }),
-            (60, MidiInputEvent::PitchBend { channel: 2, value: 12_288 }),
-            (90, MidiInputEvent::PolyPressure { channel: 2, note: 60, value: 90 }),
-            (120, MidiInputEvent::ControlChange { channel: 2, controller: 121, value: 0 }),
-            (240, MidiInputEvent::NoteOff { channel: 2, note: 60 }),
-            (300, MidiInputEvent::NoteOn { channel: 2, note: 64, velocity: 100 }),
-            (420, MidiInputEvent::NoteOff { channel: 2, note: 64 }),
+            (
+                0,
+                MidiInputEvent::NoteOn {
+                    channel: 2,
+                    note: 60,
+                    velocity: 100,
+                },
+            ),
+            (
+                60,
+                MidiInputEvent::PitchBend {
+                    channel: 2,
+                    value: 12_288,
+                },
+            ),
+            (
+                90,
+                MidiInputEvent::PolyPressure {
+                    channel: 2,
+                    note: 60,
+                    value: 90,
+                },
+            ),
+            (
+                120,
+                MidiInputEvent::ControlChange {
+                    channel: 2,
+                    controller: 121,
+                    value: 0,
+                },
+            ),
+            (
+                240,
+                MidiInputEvent::NoteOff {
+                    channel: 2,
+                    note: 60,
+                },
+            ),
+            (
+                300,
+                MidiInputEvent::NoteOn {
+                    channel: 2,
+                    note: 64,
+                    velocity: 100,
+                },
+            ),
+            (
+                420,
+                MidiInputEvent::NoteOff {
+                    channel: 2,
+                    note: 64,
+                },
+            ),
         ] {
             recorded_studio.playhead_frame = recorded_studio.tick_to_frame(tick);
             recorded_studio.apply_routed_midi(routed(event));
         }
-        let (_, recorded_clip, _) = recorded_studio.midi_take.take().unwrap().finish(recorded_studio.tick_to_frame(420));
+        let (_, recorded_clip, _) = recorded_studio
+            .midi_take
+            .take()
+            .unwrap()
+            .finish(recorded_studio.tick_to_frame(420));
         let value_at = |expression: &daw_core::model::NoteExpression,
                         duration: i64,
                         wanted: i64,
@@ -511,67 +695,153 @@ mod midi_file_ui_tests {
             NoteExpressionKind::Timbre(value) => Some(u16::from(*value)),
             _ => None,
         };
-        let imported_first = imported_clip.notes.iter().find(|note| note.pitch == 60).unwrap();
-        let recorded_first = recorded_clip.notes.iter().find(|note| note.pitch == 60).unwrap();
+        let imported_first = imported_clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 60)
+            .unwrap();
+        let recorded_first = recorded_clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 60)
+            .unwrap();
         let imported_expr = imported_first.expression.as_ref().unwrap();
         let recorded_expr = recorded_first.expression.as_ref().unwrap();
         for tick in [0, 60, 119, 120, 121, 239] {
             assert_eq!(
-                value_at(imported_expr, imported_first.duration.ticks(), tick, pitch_pick),
-                value_at(recorded_expr, recorded_first.duration.ticks(), tick, pitch_pick),
+                value_at(
+                    imported_expr,
+                    imported_first.duration.ticks(),
+                    tick,
+                    pitch_pick
+                ),
+                value_at(
+                    recorded_expr,
+                    recorded_first.duration.ticks(),
+                    tick,
+                    pitch_pick
+                ),
                 "pitch trajectory differs at tick {tick}"
             );
         }
         for tick in [0, 90, 119, 120, 121, 239] {
             assert_eq!(
-                value_at(imported_expr, imported_first.duration.ticks(), tick, pressure_pick),
-                value_at(recorded_expr, recorded_first.duration.ticks(), tick, pressure_pick),
+                value_at(
+                    imported_expr,
+                    imported_first.duration.ticks(),
+                    tick,
+                    pressure_pick
+                ),
+                value_at(
+                    recorded_expr,
+                    recorded_first.duration.ticks(),
+                    tick,
+                    pressure_pick
+                ),
                 "pressure trajectory differs at tick {tick}"
             );
         }
         for tick in [0, 120, 121, 239] {
             assert_eq!(
-                value_at(imported_expr, imported_first.duration.ticks(), tick, timbre_pick),
-                value_at(recorded_expr, recorded_first.duration.ticks(), tick, timbre_pick),
+                value_at(
+                    imported_expr,
+                    imported_first.duration.ticks(),
+                    tick,
+                    timbre_pick
+                ),
+                value_at(
+                    recorded_expr,
+                    recorded_first.duration.ticks(),
+                    tick,
+                    timbre_pick
+                ),
                 "timbre trajectory differs at tick {tick}"
             );
         }
         assert_eq!(
-            value_at(imported_expr, imported_first.duration.ticks(), 119, pitch_pick),
+            value_at(
+                imported_expr,
+                imported_first.duration.ticks(),
+                119,
+                pitch_pick
+            ),
             Some(12_288)
         );
         assert_eq!(
-            value_at(recorded_expr, recorded_first.duration.ticks(), 119, pitch_pick),
+            value_at(
+                recorded_expr,
+                recorded_first.duration.ticks(),
+                119,
+                pitch_pick
+            ),
             Some(12_288)
         );
         assert_eq!(
-            value_at(imported_expr, imported_first.duration.ticks(), 120, pitch_pick),
+            value_at(
+                imported_expr,
+                imported_first.duration.ticks(),
+                120,
+                pitch_pick
+            ),
             Some(8192)
         );
         assert_eq!(
-            value_at(recorded_expr, recorded_first.duration.ticks(), 120, pitch_pick),
+            value_at(
+                recorded_expr,
+                recorded_first.duration.ticks(),
+                120,
+                pitch_pick
+            ),
             Some(8192)
         );
-        let imported_next = imported_clip.notes.iter().find(|note| note.pitch == 64).unwrap();
-        let recorded_next = recorded_clip.notes.iter().find(|note| note.pitch == 64).unwrap();
+        let imported_next = imported_clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .unwrap();
+        let recorded_next = recorded_clip
+            .notes
+            .iter()
+            .find(|note| note.pitch == 64)
+            .unwrap();
         let imported_next_expr = imported_next.expression.as_ref().unwrap();
         let recorded_next_expr = recorded_next.expression.as_ref().unwrap();
         assert_eq!(
-            value_at(imported_next_expr, imported_next.duration.ticks(), 0, pitch_pick),
+            value_at(
+                imported_next_expr,
+                imported_next.duration.ticks(),
+                0,
+                pitch_pick
+            ),
             Some(8192),
             "imported note after CC121 starts at neutral pitch"
         );
         assert_eq!(
-            value_at(recorded_next_expr, recorded_next.duration.ticks(), 0, pitch_pick),
+            value_at(
+                recorded_next_expr,
+                recorded_next.duration.ticks(),
+                0,
+                pitch_pick
+            ),
             Some(8192),
             "recorded note after CC121 starts at neutral pitch"
         );
         assert_eq!(
-            value_at(imported_next_expr, imported_next.duration.ticks(), 0, pressure_pick),
+            value_at(
+                imported_next_expr,
+                imported_next.duration.ticks(),
+                0,
+                pressure_pick
+            ),
             Some(0)
         );
         assert_eq!(
-            value_at(recorded_next_expr, recorded_next.duration.ticks(), 0, pressure_pick),
+            value_at(
+                recorded_next_expr,
+                recorded_next.duration.ticks(),
+                0,
+                pressure_pick
+            ),
             Some(0)
         );
     }
@@ -589,7 +859,8 @@ mod midi_file_ui_tests {
         track.extend_from_slice(&[0x82, 60, 0]);
         test_delta(&mut track, 0);
         track.extend_from_slice(&[0xFF, 0x2F, 0x00]);
-        let path = std::env::temp_dir().join(format!("rusty-same-tick-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-same-tick-import-{}.mid", std::process::id()));
         fs::write(&path, test_smf(track)).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.project = Project::new("Same tick", Tempo::default());
@@ -610,7 +881,11 @@ mod midi_file_ui_tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(bends.last().copied(), Some(12_288), "effective arrangement bend: {bends:?}");
+        assert_eq!(
+            bends.last().copied(),
+            Some(12_288),
+            "effective arrangement bend: {bends:?}"
+        );
         let lane_index = bends.iter().position(|value| *value == 8192);
         let expression_index = bends.iter().rposition(|value| *value == 12_288);
         assert!(
@@ -623,27 +898,55 @@ mod midi_file_ui_tests {
     fn session_midi_import_never_replaces_an_occupied_slot() {
         let mut studio = Studio::with_sample_rate(48_000);
         let (bytes, _) = studio.midi_export_bytes(true).unwrap();
-        let path = std::env::temp_dir().join(format!("rusty-session-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-session-import-{}.mid", std::process::id()));
         fs::write(&path, bytes).unwrap();
         studio.view = View::Session;
-        let (track, occupied, original) = studio.project.tracks.iter()
-            .find_map(|track| track.session_slots.iter().next()
-                .filter(|_| track.kind == TrackKind::Midi)
-                .map(|(&scene, clip)| (track.id, scene, clip.clone()))).unwrap();
+        let (track, occupied, original) = studio
+            .project
+            .tracks
+            .iter()
+            .find_map(|track| {
+                track
+                    .session_slots
+                    .iter()
+                    .next()
+                    .filter(|_| track.kind == TrackKind::Midi)
+                    .map(|(&scene, clip)| (track.id, scene, clip.clone()))
+            })
+            .unwrap();
         let empty = studio.first_empty_scene(track).unwrap();
         let before = studio.project.clone();
         studio.import_midi_file_to_scene(&path, Some(track), Some(occupied));
         assert_eq!(studio.project, before);
-        assert!(studio.error.as_deref().unwrap().contains("empty session slot"));
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("empty session slot")
+        );
         studio.error = None;
         studio.import_midi_file_to_scene(&path, Some(track), Some(empty));
-        let track = studio.project.tracks.iter().find(|t| t.id == track).unwrap();
+        let track = studio
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == track)
+            .unwrap();
         assert_eq!(track.session_slots.get(&occupied), Some(&original));
         assert_eq!(studio.selected_track, Some(track.id));
         assert_eq!(studio.selected_clip, Some(track.session_slots[&empty].id));
         let extra_tracks = &studio.project.tracks[before.tracks.len()..];
-        assert!(!extra_tracks.is_empty(), "the fixture imports multiple MIDI tracks");
-        assert!(extra_tracks.iter().all(|track| track.session_slots.contains_key(&empty)));
+        assert!(
+            !extra_tracks.is_empty(),
+            "the fixture imports multiple MIDI tracks"
+        );
+        assert!(
+            extra_tracks
+                .iter()
+                .all(|track| track.session_slots.contains_key(&empty))
+        );
         fs::remove_file(path).unwrap();
     }
 
@@ -652,20 +955,44 @@ mod midi_file_ui_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
         // Give the first MIDI clip a bend lane so the file carries it.
-        let (track_id, clip_id) = studio.project.tracks.iter()
-            .find_map(|t| t.clips.iter().find(|c| matches!(c.kind, ClipKind::Midi(_)))
-                .map(|c| (t.id, c.id))).unwrap();
+        let (track_id, clip_id) = studio
+            .project
+            .tracks
+            .iter()
+            .find_map(|t| {
+                t.clips
+                    .iter()
+                    .find(|c| matches!(c.kind, ClipKind::Midi(_)))
+                    .map(|c| (t.id, c.id))
+            })
+            .unwrap();
         for clip in studio.project.track_mut(track_id).unwrap().clips.iter_mut() {
-            if clip.id == clip_id && let ClipKind::Midi(midi) = &mut clip.kind {
+            if clip.id == clip_id
+                && let ClipKind::Midi(midi) = &mut clip.kind
+            {
                 let lane = midi.controller_mut(ControllerTarget::PitchBend);
                 lane.set_point(0, 0.5, false);
                 lane.set_point(PPQ, 1.0, false);
             }
         }
-        let midi_tracks = studio.project.tracks.iter().filter(|t| t.kind == TrackKind::Midi
-            && t.clips.iter().any(|c| matches!(c.kind, ClipKind::Midi(_)))).count();
-        let note_total: usize = studio.project.tracks.iter().flat_map(|t| &t.clips)
-            .map(|c| match &c.kind { ClipKind::Midi(m) => m.notes.iter().filter(|n| !n.muted).count(), _ => 0 })
+        let midi_tracks = studio
+            .project
+            .tracks
+            .iter()
+            .filter(|t| {
+                t.kind == TrackKind::Midi
+                    && t.clips.iter().any(|c| matches!(c.kind, ClipKind::Midi(_)))
+            })
+            .count();
+        let note_total: usize = studio
+            .project
+            .tracks
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(|c| match &c.kind {
+                ClipKind::Midi(m) => m.notes.iter().filter(|n| !n.muted).count(),
+                _ => 0,
+            })
             .sum();
         let (bytes, _) = studio.midi_export_bytes(true).unwrap();
         let dir = std::env::temp_dir().join(format!("rusty-midi-{}", std::process::id()));
@@ -677,11 +1004,22 @@ mod midi_file_ui_tests {
         assert!(studio.error.is_none(), "{:?}", studio.error);
         let added = &studio.project.tracks[before..];
         assert_eq!(added.len(), midi_tracks);
-        let imported_notes: usize = added.iter().flat_map(|t| &t.clips)
-            .map(|c| match &c.kind { ClipKind::Midi(m) => m.notes.len(), _ => 0 }).sum();
+        let imported_notes: usize = added
+            .iter()
+            .flat_map(|t| &t.clips)
+            .map(|c| match &c.kind {
+                ClipKind::Midi(m) => m.notes.len(),
+                _ => 0,
+            })
+            .sum();
         assert_eq!(imported_notes, note_total);
-        assert!(added.iter().flat_map(|t| &t.clips).any(|c| matches!(&c.kind,
-            ClipKind::Midi(m) if m.controller(ControllerTarget::PitchBend).is_some())));
+        assert!(
+            added
+                .iter()
+                .flat_map(|t| &t.clips)
+                .any(|c| matches!(&c.kind,
+            ClipKind::Midi(m) if m.controller(ControllerTarget::PitchBend).is_some()))
+        );
         // The selected clip alone exports too.
         studio.selected_track = Some(track_id);
         studio.selected_clip = Some(clip_id);
@@ -722,7 +1060,8 @@ mod midi_file_ui_tests {
         ];
         bytes.extend_from_slice(&(track.len() as u32).to_be_bytes());
         bytes.extend_from_slice(&track);
-        let path = std::env::temp_dir().join(format!("rusty-mixed-import-{}.mid", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("rusty-mixed-import-{}.mid", std::process::id()));
         fs::write(&path, bytes).unwrap();
         let mut studio = Studio::with_sample_rate(48_000);
         studio.view = View::Arrangement;
@@ -1021,10 +1360,14 @@ mod midi_file_ui_tests {
     }
     #[test]
     fn arrangement_and_smf_resets_follow_effective_note_streams() {
-        use daw_core::model::{NoteExpression, NoteExpressionPoint};
         use daw_core::StepPerformance;
-        let note_with = |pitch: u8, start: i64, duration: i64, muted: bool,
-                         step: StepPerformance, expression: Option<NoteExpression>| {
+        use daw_core::model::{NoteExpression, NoteExpressionPoint};
+        let note_with = |pitch: u8,
+                         start: i64,
+                         duration: i64,
+                         muted: bool,
+                         step: StepPerformance,
+                         expression: Option<NoteExpression>| {
             daw_core::MidiNote {
                 expression,
                 step,
@@ -1035,11 +1378,13 @@ mod midi_file_ui_tests {
                 muted,
             }
         };
-        let bend = |value: u16| Some(NoteExpression {
-            channel: Some(2),
-            pitch: vec![NoteExpressionPoint { tick: 0, value }],
-            ..Default::default()
-        });
+        let bend = |value: u16| {
+            Some(NoteExpression {
+                channel: Some(2),
+                pitch: vec![NoteExpressionPoint { tick: 0, value }],
+                ..Default::default()
+            })
+        };
         let reset_at = |studio: &Studio, tick: i64| {
             let frame = studio.tick_to_frame(tick);
             studio.compiled_midi_events().iter().any(|(at, command)| {
@@ -1054,7 +1399,8 @@ mod midi_file_ui_tests {
                     )
             })
         };
-        let make_studio = |notes: Vec<daw_core::MidiNote>, len: i64,
+        let make_studio = |notes: Vec<daw_core::MidiNote>,
+                           len: i64,
                            groove: Option<daw_core::groove::ClipGroove>| {
             let mut studio = Studio::with_sample_rate(48_000);
             studio.view = View::Arrangement;
@@ -1091,7 +1437,10 @@ mod midi_file_ui_tests {
             960,
             None,
         );
-        assert!(reset_at(&muted, 960), "muted neutral curve hid the bend reset");
+        assert!(
+            reset_at(&muted, 960),
+            "muted neutral curve hid the bend reset"
+        );
         assert!(!muted.compiled_midi_events().iter().any(|(_, command)| {
             matches!(
                 command,
@@ -1109,26 +1458,31 @@ mod midi_file_ui_tests {
             .iter()
             .find(|track| track.channel == 2)
             .expect("exported channel 2");
-        let has_reset = exported_track.clip.controllers.iter().any(|lane| {
-            lane.target == ControllerTarget::PitchBend
-                && lane.points.iter().any(|point| {
-                    point.time.ticks() == 960
-                        && ControllerTarget::PitchBend.to_raw(point.value) == 8192
-                })
-        }) || daw_core::clip_controller_events(&exported_track.clip.controllers, 961, false)
-            .iter()
-            .any(|event| {
-                event.tick >= 960
-                    && event.target == ControllerTarget::PitchBend
-                    && event.raw == 8192
-            });
+        let has_reset =
+            exported_track.clip.controllers.iter().any(|lane| {
+                lane.target == ControllerTarget::PitchBend
+                    && lane.points.iter().any(|point| {
+                        point.time.ticks() == 960
+                            && ControllerTarget::PitchBend.to_raw(point.value) == 8192
+                    })
+            }) || daw_core::clip_controller_events(&exported_track.clip.controllers, 961, false)
+                .iter()
+                .any(|event| {
+                    event.tick >= 960
+                        && event.target == ControllerTarget::PitchBend
+                        && event.raw == 8192
+                });
         assert!(
             has_reset,
             "SMF export lost the bend reset: {:?}",
             exported_track.clip.controllers
         );
         assert!(
-            !exported_track.clip.notes.iter().any(|note| note.pitch == 62),
+            !exported_track
+                .clip
+                .notes
+                .iter()
+                .any(|note| note.pitch == 62),
             "muted note was exported"
         );
 
@@ -1141,7 +1495,10 @@ mod midi_file_ui_tests {
                     480,
                     240,
                     false,
-                    StepPerformance { probability: 0, ..Default::default() },
+                    StepPerformance {
+                        probability: 0,
+                        ..Default::default()
+                    },
                     bend(8192),
                 ),
                 note_with(64, 480, 240, false, Default::default(), None),
@@ -1149,17 +1506,25 @@ mod midi_file_ui_tests {
             960,
             None,
         );
-        assert!(reset_at(&probability, 960), "probability-zero neutral curve hid reset");
-        assert!(!probability.compiled_midi_events().iter().any(|(_, command)| {
-            matches!(
-                command,
-                daw_engine::EngineCommand::LiveMidi {
-                    channel: 2,
-                    message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(62, _),
-                    ..
-                }
-            )
-        }));
+        assert!(
+            reset_at(&probability, 960),
+            "probability-zero neutral curve hid reset"
+        );
+        assert!(
+            !probability
+                .compiled_midi_events()
+                .iter()
+                .any(|(_, command)| {
+                    matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::NoteOn(62, _),
+                            ..
+                        }
+                    )
+                })
+        );
 
         // Offset displaces the expression emission while preserving its reset.
         let offset = make_studio(
@@ -1168,29 +1533,46 @@ mod midi_file_ui_tests {
                 0,
                 480,
                 false,
-                StepPerformance { offset_ticks: 120, ..Default::default() },
+                StepPerformance {
+                    offset_ticks: 120,
+                    ..Default::default()
+                },
                 bend(12_288),
             )],
             960,
             None,
         );
         let offset_frame = offset.tick_to_frame(120);
-        assert!(offset.compiled_midi_events().iter().any(|(frame, command)| {
-            *frame == offset_frame
-                && matches!(
-                    command,
-                    daw_engine::EngineCommand::LiveMidi {
-                        channel: 2,
-                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(12_288),
-                        ..
-                    }
-                )
-        }));
+        assert!(
+            offset
+                .compiled_midi_events()
+                .iter()
+                .any(|(frame, command)| {
+                    *frame == offset_frame
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(
+                                    12_288
+                                ),
+                                ..
+                            }
+                        )
+                })
+        );
         assert!(reset_at(&offset, 960), "offset note lost its reset");
 
         // Groove moves the emission and still resets on the retained channel.
         let grooved = make_studio(
-            vec![note_with(60, PPQ / 4, 240, false, Default::default(), bend(12_288))],
+            vec![note_with(
+                60,
+                PPQ / 4,
+                240,
+                false,
+                Default::default(),
+                bend(12_288),
+            )],
             960,
             Some(daw_core::groove::ClipGroove::new(
                 daw_core::groove::GrooveTemplate::Swing16,
@@ -1199,17 +1581,22 @@ mod midi_file_ui_tests {
             )),
         );
         assert!(
-            grooved.compiled_midi_events().iter().any(|(frame, command)| {
-                *frame != grooved.tick_to_frame(PPQ / 4)
-                    && matches!(
-                        command,
-                        daw_engine::EngineCommand::LiveMidi {
-                            channel: 2,
-                            message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(12_288),
-                            ..
-                        }
-                    )
-            }),
+            grooved
+                .compiled_midi_events()
+                .iter()
+                .any(|(frame, command)| {
+                    *frame != grooved.tick_to_frame(PPQ / 4)
+                        && matches!(
+                            command,
+                            daw_engine::EngineCommand::LiveMidi {
+                                channel: 2,
+                                message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(
+                                    12_288
+                                ),
+                                ..
+                            }
+                        )
+                }),
             "groove did not move the expression"
         );
         assert!(reset_at(&grooved, 960), "grooved note lost its reset");
@@ -1219,20 +1606,36 @@ mod midi_file_ui_tests {
         let shortened_expression = NoteExpression {
             channel: Some(2),
             pitch: vec![
-                NoteExpressionPoint { tick: 0, value: 12_288 },
-                NoteExpressionPoint { tick: 200, value: 8192 },
+                NoteExpressionPoint {
+                    tick: 0,
+                    value: 12_288,
+                },
+                NoteExpressionPoint {
+                    tick: 200,
+                    value: 8192,
+                },
             ],
             ..Default::default()
         };
         let shortened = make_studio(
             vec![
-                note_with(60, 0, 480, false, Default::default(), Some(shortened_expression)),
+                note_with(
+                    60,
+                    0,
+                    480,
+                    false,
+                    Default::default(),
+                    Some(shortened_expression),
+                ),
                 note_with(
                     60,
                     100,
                     200,
                     false,
-                    StepPerformance { offset_ticks: 1, ..Default::default() },
+                    StepPerformance {
+                        offset_ticks: 1,
+                        ..Default::default()
+                    },
                     bend(12_288),
                 ),
             ],
@@ -1243,21 +1646,23 @@ mod midi_file_ui_tests {
             reset_at(&shortened, 960),
             "overlap-shortened note lost its reset"
         );
-        let neutral_before_end = shortened.compiled_midi_events().iter().any(|(frame, command)| {
-            *frame < shortened.tick_to_frame(960)
-                && matches!(
-                    command,
-                    daw_engine::EngineCommand::LiveMidi {
-                        channel: 2,
-                        message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192),
-                        ..
-                    }
-                )
-        });
+        let neutral_before_end = shortened
+            .compiled_midi_events()
+            .iter()
+            .any(|(frame, command)| {
+                *frame < shortened.tick_to_frame(960)
+                    && matches!(
+                        command,
+                        daw_engine::EngineCommand::LiveMidi {
+                            channel: 2,
+                            message: daw_engine::live_plugin::LiveMidiMessage::PitchBend(8192),
+                            ..
+                        }
+                    )
+            });
         assert!(
             !neutral_before_end,
             "shortened note leaked a muted neutral endpoint before clip end"
         );
     }
-
 }
