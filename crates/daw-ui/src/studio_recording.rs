@@ -22172,6 +22172,59 @@ mod recorder_tests {
     }
 
     #[test]
+    fn live_refresh_cannot_rewind_a_newer_cursor_when_the_clock_changes() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        for (seek, deferred) in [(true, false), (true, true), (false, false)] {
+            let (mut studio, dir, _devices) = two_armed_audio_studio(48_000, "refresh-seek-rate");
+            add_streamed_test_clip(
+                &mut studio, &dir.dir, 48_000, "refresh.wav", 160_000, 0, 8 * PPQ, None,
+            );
+            studio.settings.media_budget_mb = 512;
+            studio.settings.config_dir = Some(dir.dir.join("config"));
+            install_private_alsa_driver(&mut studio);
+            studio.playhead_frame = 48_000;
+            studio.start_playback();
+            assert!(studio.playing, "{:?}", studio.error);
+            // The UI alone consumes the result. Hold off polling until both
+            // the cursor and output clock have changed.
+            studio.schedule_publication_live_rebuild(None);
+            let worker = studio.publication_rebuild_job.as_ref().unwrap();
+            assert_eq!(worker.purpose, PublicationRebuildPurpose::LiveRefresh);
+            assert!(worker.tempo_map_is_playback);
+            assert_ne!(worker.expected_playhead, 72_000);
+            if deferred {
+                studio.deferred_publication_refresh = Some(DeferredPublicationRefresh::FullRestart);
+            }
+            if seek {
+                studio.seek_to_frame(72_000);
+            } else {
+                // Ordinary playback can also advance while the graph is prepared.
+                studio.playhead_frame = 72_000;
+            }
+            assert_eq!(studio.playhead_frame, 72_000);
+            studio.settings.preferred_sample_rate = Some(96_000);
+            studio.drop_all_drivers();
+            studio.switch_sample_rate(96_000);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while studio.publication_rebuild_job.as_ref().is_some_and(|job|
+                job.purpose == PublicationRebuildPurpose::LiveRefresh
+                    && job.expected_sample_rate == 48_000)
+            {
+                studio.poll_publication_live_rebuild();
+                assert!(Instant::now() < deadline, "old refresh did not retire");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(studio.playhead_frame, 144_000, "seek={seek}, deferred={deferred}");
+            if deferred {
+                let retry = studio.publication_rebuild_job.as_ref().expect("deferred restart");
+                assert_eq!(retry.purpose, PublicationRebuildPurpose::FullRestart);
+                assert_eq!(retry.expected_playhead, 144_000);
+            }
+            studio.stop_playback();
+        }
+    }
+
+    #[test]
     fn blocked_restart_rebases_newer_seek_on_rate_change() {
         check_blocked_restart_rebases_for_explicit_rate_change(false, true);
     }

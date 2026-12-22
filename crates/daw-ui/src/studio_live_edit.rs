@@ -689,9 +689,9 @@ impl Studio {
         let expected_playhead = snapshot_playhead;
         let expected_playback_instance = (!matches!(purpose, PublicationRebuildPurpose::QueuedMedia))
             .then_some(self.playback_instance);
-        let expected_transport_revision = expected_restart_origin
-            .as_ref()
-            .map(|_| self.transport_context_revision);
+        let expected_transport_revision = (expected_restart_origin.is_some()
+            || matches!(purpose, PublicationRebuildPurpose::LiveRefresh))
+        .then_some(self.transport_context_revision);
         let expected_external_clock_revision = (expected_restart_origin.is_some()
             && expected_destination.is_none())
         .then_some(self.external_clock.revision);
@@ -1701,7 +1701,13 @@ impl Studio {
                 && view_valid;
             if transport_replaced {
                 self.pending_restart_origin = None;
-            } else if origin_owned {
+            } else if origin_owned
+                && !(matches!(job.purpose, PublicationRebuildPurpose::LiveRefresh)
+                    && job.tempo_map_is_playback)
+            {
+                // Arrangement refreshes snapshot a running cursor. The output
+                // clock switch already converted its current position. A late
+                // result must never restore the older snapshot over it.
                 let source = job.expected_restart_origin.clone().unwrap_or_else(|| {
                     RestartOrigin::new(
                         job.expected_playhead,

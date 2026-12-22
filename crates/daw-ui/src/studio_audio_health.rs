@@ -613,6 +613,19 @@ impl Studio {
             let frame = origin.resolve(&map, rate);
             self.playhead_frame = frame;
             self.pending_restart_origin = Some(RestartOrigin::new(frame, rate, &map));
+        } else if self.playing
+            && self.playback_view == View::Arrangement
+            && self.publication_rebuild_job.as_ref().is_some_and(|job| {
+                matches!(job.purpose, PublicationRebuildPurpose::LiveRefresh)
+                    && job.tempo_map_is_playback
+                    && job.expected_playback_instance == Some(self.playback_instance)
+            })
+        {
+            // A live refresh does not own the transport. Convert the latest
+            // cursor at the clock boundary, even when it advanced without a seek.
+            let map = self.playback_tempo_map();
+            self.playhead_frame = RestartOrigin::new(self.playhead_frame, old, map)
+                .resolve(map, rate);
         }
     }
 
