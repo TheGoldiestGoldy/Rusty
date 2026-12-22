@@ -3382,14 +3382,28 @@ impl Studio {
                     );
                 }
             },
-            RawFallbackResult::MissingSource(path) => {
-                self.report_raw_fallback_failure(
-                    &name,
-                    &generated,
-                    manifest_error.as_deref(),
-                    format!("source file is missing: {}", path.display()),
-                    true,
-                );
+            RawFallbackResult::MissingSource(path) => match generated {
+                GeneratedPreviewState::Ready(generated_path) => {
+                    let tempo_match = self.preview_tempo_request_for(hint);
+                    self.start_presented_preview(
+                        generated_path,
+                        None,
+                        &id,
+                        &name,
+                        tempo_match,
+                        hint,
+                        generated_preview_presentation(&name),
+                    );
+                }
+                other => {
+                    self.report_raw_fallback_failure(
+                        &name,
+                        &other,
+                        manifest_error.as_deref(),
+                        format!("source file is missing: {}", path.display()),
+                        true,
+                    );
+                }
             }
             RawFallbackResult::Error(message) => {
                 self.report_raw_fallback_failure(
@@ -5974,6 +5988,58 @@ mod factory_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn missing_raw_source_uses_ready_generated_preview() {
+        let root = q18_temp_dir("missing-source-generated");
+        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
+        let generated = root.join("previews/ganjo-custom.wav");
+        fs::create_dir_all(generated.parent().unwrap()).unwrap();
+        q18_test_wav(&generated);
+        let sfz = ganjo_dir.join("ganjo.sfz");
+        fs::remove_file(&sfz).unwrap();
+
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.factory.library = Some(Arc::new(library));
+        studio.factory.previews = Some(Arc::new(PreviewManifest {
+            items: vec![PreviewItem {
+                id: "ganjo:instrument:ganjo.sfz".into(),
+                path: "previews/ganjo-custom.wav".into(),
+                fingerprint: "0123456789abcdef".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+        studio.factory.previewer.test_stream_ready = true;
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(RawFallbackResult::MissingSource(sfz))
+            .unwrap();
+        studio.factory.previewer.raw_fallback = Some(RawFallbackPending {
+            id: "ganjo:instrument:ganjo.sfz".into(),
+            name: "Ganjo ganjo".into(),
+            hint: PreviewSoundHint {
+                loop_kind: Some(true),
+                bpm: None,
+            },
+            receiver,
+            cancel: Arc::new(PreviewAtomicBool::new(false)),
+            presentation: PreviewPresentation {
+                loading_status: "resolving raw source for Ganjo ganjo".into(),
+                playing_status: "playing raw preview for Ganjo ganjo".into(),
+                failure_prefix: "Ganjo ganjo: raw preview lookup failed".into(),
+                diagnostics: None,
+            },
+        });
+
+        assert!(studio.poll_preview_fallback());
+        let track = studio.factory.previewer.track().expect("generated preview");
+        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
+        assert_eq!(track.path, generated);
+        assert!(studio.factory.previewer.error.is_none());
+        assert!(studio.status.contains("loading preview"), "{}", studio.status);
+        drop(studio);
+        let _ = fs::remove_dir_all(&root);
+    }
     #[test]
     fn broken_generated_preview_diagnostic_survives_raw_mapping_error() {
         let root = q18_temp_dir("combined-diagnostics");
