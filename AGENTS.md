@@ -1,8 +1,10 @@
-# Rusty development progress
+# Rusty development progress: historical audit
+
+This 65-task audit is historical evidence. Use the [Launch Queue on GitHub main](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/README.md) for the current [chart](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/Rusty-Launch-Progress.png) and [scores](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/SCORES.md). Do not carry historical percentages over to Launch Queue briefs.
 
 Read [the verified 65-row snapshot](progress.json) and [the chart](chart.jpg) or [vector PDF](chart.pdf). These are dated engineering estimates. Release readiness requires a separate decision.
 
-## For Dot, Codex and other agents
+## For agents consulting this historical audit only
 
 1. Resolve the current tip of **TheGoldiestGoldy/Rusty** branch **codex/rusty-progress**. Load `progress.json` and the assets from that same commit. Check the audit time, source revision and snapshot ID in your answer. Read the branch again on each request. Files from an earlier conversation can be stale.
 2. Check the current main SHA against `main`. On mismatch, an unavailable branch, an invalid file, or newer unrecorded evidence, report the last verified date and the gap. If no verified file is available, say so. Never invent zeroes, start from a December seed or infer percentages from PR counts. A matching main alone cannot prove current hardware acceptance.
