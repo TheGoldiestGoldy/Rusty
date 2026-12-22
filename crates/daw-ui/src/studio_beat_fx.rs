@@ -3046,6 +3046,9 @@ mod beat_fx_panel_tests {
         live.iter().take(STEREO_SETTLE_FRAMES).enumerate().find_map(
             |(index, (frame, actual))| {
                 let reference = exported[*frame as usize][reference_channel] as f64;
+                if !reference.is_finite() {
+                    return Some((index, reference_channel));
+                }
                 let decay = (-((index + 1) as f64) / 96.0).exp();
                 (0..2).find_map(|channel| {
                     let gain = target[channel] + (initial[channel] - target[channel]) * decay;
@@ -3077,14 +3080,23 @@ mod beat_fx_panel_tests {
         {
             panic!("{label}: smoothing mismatch at project frame {}, {index} frames after jump, channel {channel}", live[index].0);
         }
-        let mut silent = live[..STEREO_SETTLE_FRAMES].to_vec();
-        for (_, pcm) in silent.iter_mut().take(100) {
-            *pcm = [0.0; 2];
+        for channel in 0..2 {
+            let mut silent = live[..STEREO_SETTLE_FRAMES].to_vec();
+            for (_, pcm) in silent.iter_mut().take(100) {
+                pcm[channel] = 0.0;
+            }
+            assert!(
+                first_smoothing_mismatch(&silent, exported, reference_channel, initial, target)
+                    .is_some_and(|(index, found)| index < 100 && found == channel),
+                "{label}: negative control must detect a silent interval on channel {channel}"
+            );
         }
-        assert!(
-            first_smoothing_mismatch(&silent, exported, reference_channel, initial, target)
-                .is_some_and(|(index, _)| index < 100),
-            "{label}: negative control must detect a silent post-jump interval"
+        let mut nonfinite = exported.to_vec();
+        nonfinite[live[0].0 as usize][reference_channel] = f32::NAN;
+        assert_eq!(
+            first_smoothing_mismatch(live, &nonfinite, reference_channel, initial, target),
+            Some((0, reference_channel)),
+            "{label}: negative control must reject a nonfinite reference"
         );
     }
 
