@@ -1246,6 +1246,9 @@ impl Studio {
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
         let loaded = pads.iter().filter(|pad| pad.audible_sample().is_some()).count();
+        // A Library drag owns the pointer through release, even if egui also
+        // reports a pad click from a second button in that input frame.
+        let library_drag_active = egui::DragAndDrop::has_payload_of_type::<LibraryItem>(ui.ctx());
 
         chassis_frame().fill(EG_VOID).stroke(Stroke::new(1.5_f32, EG_LINE2)).show(ui, |ui| {
             ui.visuals_mut().override_text_color = Some(EG_BONE);
@@ -1340,7 +1343,8 @@ impl Studio {
                     } else {
                         Rect::NOTHING
                     };
-                    if response.is_pointer_button_down_on() {
+                    let pressed = !library_drag_active && response.is_pointer_button_down_on();
+                    if pressed {
                         grid_response.request_focus();
                     }
                     // The seven pads outside the 3x3 map still play from the
@@ -1358,18 +1362,20 @@ impl Studio {
                         _ => format!("pad {} · {name} · note {}. click to play and edit it. right-click to clear or mute.", pad + 1, info.note),
                     };
                     let response = response.on_hover_text(hover);
-                    let pressed_now = response.is_pointer_button_down_on()
+                    let pressed_now = pressed
                         && ui.input(|input| {
                             input.pointer.button_pressed(egui::PointerButton::Primary)
                         });
-                    if response.is_pointer_button_down_on() {
+                    if pressed {
                         pad_down = true;
                         press = Some(pad);
                         if pressed_now {
                             press_nav = true;
                         }
                     }
-                    if response.clicked() {
+                    if response.clicked()
+                        && (!library_drag_active || !response.clicked_by(egui::PointerButton::Primary))
+                    {
                         select = Some(pad);
                         if !pressed_now
                             && self.drum_ui.pointer_nav_press_pad.take() != Some(pad)
@@ -1377,17 +1383,19 @@ impl Studio {
                             click_nav = true;
                         }
                     }
-                    response.context_menu(|ui| { eg_menu_body(ui);
-                        if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
-                            new_sample = Some((pad, None));
-                            ui.close();
-                        }
-                        let mute = if info.muted { "unmute pad" } else { "mute pad" };
-                        if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
-                            toggle_mute = Some(pad);
-                            ui.close();
-                        }
-                    });
+                    if !library_drag_active {
+                        response.context_menu(|ui| { eg_menu_body(ui);
+                            if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
+                                new_sample = Some((pad, None));
+                                ui.close();
+                            }
+                            let mute = if info.muted { "unmute pad" } else { "mute pad" };
+                            if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
+                                toggle_mute = Some(pad);
+                                ui.close();
+                            }
+                        });
+                    }
                     if let Some(sample) = library_sample_drop_on(ui, rect) {
                         new_sample = Some((pad, Some(sample)));
                         select = Some(pad);
@@ -1395,7 +1403,6 @@ impl Studio {
                     }
                     let painter = ui.painter_at(rect.expand(4.0));
                     let is_selected = pad == selected;
-                    let pressed = response.is_pointer_button_down_on();
                     let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
                     let fill = if pressed { EG_EMBER_LO } else if response.hovered() {
                         Color32::from_rgb(17, 17, 19)
@@ -2396,6 +2403,7 @@ mod drum_rack_ui_tests {
 
             let before = samples(&studio);
             let selected_before = studio.drum_ui.selected_pad;
+            let nav_before = studio.library.pad_load.selection_nav;
             let a = studio.drum_ui.pad_rects[FROM].center();
             let b = studio.drum_ui.pad_rects[TO].center();
             let events = match case {
@@ -2418,6 +2426,17 @@ mod drum_rack_ui_tests {
             }
             assert_eq!(studio.drum_ui.selected_pad, expected.unwrap_or(selected_before), "{case}");
             assert_eq!(samples(&studio), wanted, "{case}, covered {covered}");
+            assert_eq!(studio.library.pad_load.selection_nav, nav_before + u64::from(expected.is_some()), "{case}");
+            if case == "secondary then primary" {
+                let _ = draw(&mut studio, None, vec![
+                    Event::PointerMoved(b),
+                    button(b, PointerButton::Primary, true),
+                    button(b, PointerButton::Primary, false),
+                ]);
+                assert_eq!(studio.drum_ui.selected_pad, TO);
+                assert_eq!(studio.library.pad_load.selection_nav, nav_before + 1);
+                assert_eq!(samples(&studio), wanted);
+            }
         }
     }
 
