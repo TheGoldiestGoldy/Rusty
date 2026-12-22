@@ -14574,6 +14574,7 @@ mod library_dnd_tests {
                     time_ns: 0,
                     node: None,
                     delivered: false,
+                    retrigger_release: None,
                     delivery_id: 0,
                 })
                 .unwrap();
@@ -15006,6 +15007,7 @@ mod library_dnd_tests {
                 time_ns: 0,
                 node: None,
                 delivered: false,
+                retrigger_release: None,
                 delivery_id: 0,
             })
             .unwrap();
@@ -15550,6 +15552,7 @@ mod library_dnd_tests {
                     time_ns: 0,
                     node: None,
                     delivered: false,
+                    retrigger_release: None,
                     delivery_id: 0,
                 })
                 .unwrap();
@@ -15878,6 +15881,7 @@ mod library_dnd_tests {
                     time_ns: 0,
                     node: None,
                     delivered: false,
+                    retrigger_release: None,
                     delivery_id: 0,
                 })
                 .unwrap();

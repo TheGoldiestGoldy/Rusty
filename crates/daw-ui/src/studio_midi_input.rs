@@ -222,6 +222,9 @@ struct RoutedMidi {
     node: Option<u32>,
     /// False when no engine runs or its live MIDI queue was full.
     delivered: bool,
+    /// A retrigger releases its old node in the same delivery as its new
+    /// attack. The callback silences the old node if that group is rejected.
+    retrigger_release: Option<u32>,
     /// Route transaction identity shared with the engine live event so
     /// callback-side admission rejection can invalidate capture/take state.
     delivery_id: u64,
@@ -2086,6 +2089,7 @@ impl LiveMidiRouter {
             time_ns,
             node,
             delivered,
+            retrigger_release: None,
             delivery_id: sequence.saturating_add(1),
         };
         let slot =
@@ -2103,6 +2107,10 @@ impl LiveMidiRouter {
                 let old_node = std::mem::replace(&mut self.held[index], NO_MIDI_NODE);
                 let old_effective = std::mem::replace(&mut self.held_effective[index], 0);
                 let was_held = old_node != NO_MIDI_NODE;
+                let routed = |node, delivered| RoutedMidi {
+                    retrigger_release: was_held.then_some(old_node),
+                    ..routed(node, delivered)
+                };
                 let member = self.member_enabled(channel);
                 let same_group = was_held
                     && old_node == node
@@ -4664,6 +4672,7 @@ impl Studio {
             time_ns,
             node: Some(node),
             delivered,
+            retrigger_release: None,
             delivery_id: 0,
         });
     }
@@ -4699,6 +4708,7 @@ impl Studio {
             time_ns,
             node: Some(node),
             delivered,
+            retrigger_release: None,
             delivery_id: 0,
         });
     }
@@ -5128,19 +5138,20 @@ impl Studio {
         } else {
             self.live_delivery_rejections()
         };
-        let release_on_rejection = routed.delivered
-            && routed.delivery_id != 0
-            && take_route_matches
-            && matches!(
-                routed.event,
-                MidiInputEvent::NoteOff { .. }
-                    | MidiInputEvent::AllNotesOff { .. }
-                    | MidiInputEvent::Sustain { value: 0..=63, .. }
-                    | MidiInputEvent::ControlChange {
-                        controller: 121,
-                        ..
-                    }
-            );
+        let lost_release_targets_take = match routed.event {
+            MidiInputEvent::NoteOn { .. } => {
+                routed.retrigger_release.is_some() && routed.retrigger_release == take_node
+            }
+            MidiInputEvent::NoteOff { .. }
+            | MidiInputEvent::AllNotesOff { .. }
+            | MidiInputEvent::Sustain { value: 0..=63, .. }
+            | MidiInputEvent::ControlChange {
+                controller: 121, ..
+            } => take_route_matches,
+            _ => false,
+        };
+        let release_on_rejection =
+            routed.delivered && routed.delivery_id != 0 && lost_release_targets_take;
         if registry
             .as_ref()
             .is_some_and(|rejections| rejections.is_rejected(routed.delivery_id))
@@ -5178,7 +5189,9 @@ impl Studio {
                         .ok()
                         .is_some_and(|node| routed.node == Some(node)))
         });
-        let mut frame = if slot_event {
+        // The rejected release can target the recorded Session slot even
+        // when the new attack belongs to another track.
+        let mut frame = if slot_event || release_on_rejection {
             self.midi_take_frame_at(delivery_ns)
         } else {
             None
@@ -5198,6 +5211,9 @@ impl Studio {
             && !take.record_take_edit(routed.delivery_id, TakeEdit::ReleaseOnRejection(at))
         {
             self.midi_overflow.store(true, Ordering::Release);
+            frame = None;
+        }
+        if !slot_event {
             frame = None;
         }
         if !routed.delivered
@@ -6237,6 +6253,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         // Pre-record live snapshots now come through the persistent route/
@@ -6284,6 +6301,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: None,
             delivered: false,
+            retrigger_release: None,
             delivery_id: 0,
         });
         studio.apply_routed_midi(RoutedMidi {
@@ -6296,6 +6314,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: None,
             delivered: false,
+            retrigger_release: None,
             delivery_id: 0,
         });
         studio.apply_routed_midi(RoutedMidi {
@@ -6307,6 +6326,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: None,
             delivered: false,
+            retrigger_release: None,
             delivery_id: 0,
         });
         assert_eq!(studio.midi_mpe_pitch[1], 9000);
@@ -6358,6 +6378,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.apply_routed_midi(delivered(
@@ -6480,6 +6501,7 @@ mod midi_input_tests {
                 time_ns: 0,
                 node: Some(node),
                 delivered: true,
+                retrigger_release: None,
                 delivery_id: 0,
             };
             studio.playhead_frame = 0;
@@ -6569,6 +6591,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -6717,6 +6740,7 @@ mod midi_input_tests {
                 time_ns: 0,
                 node: Some(node),
                 delivered: true,
+                retrigger_release: None,
                 delivery_id: 0,
             };
             studio.playhead_frame = 0;
@@ -7058,6 +7082,7 @@ mod midi_input_tests {
                 time_ns: 0,
                 node: Some(node),
                 delivered: true,
+                retrigger_release: None,
                 delivery_id: 0,
             };
             studio.playhead_frame = 0;
@@ -7284,6 +7309,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -7457,6 +7483,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -7529,6 +7556,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -7675,6 +7703,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -7769,6 +7798,7 @@ mod midi_input_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         studio.playhead_frame = 0;
@@ -10481,6 +10511,7 @@ mod live_midi_router_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         for (port, bend, pressure, timbre) in
@@ -11723,6 +11754,7 @@ mod live_midi_router_tests {
                         time_ns: index as u64,
                         node: Some(node),
                         delivered: true,
+                        retrigger_release: None,
                         delivery_id: 0,
                     })
                     .unwrap();
@@ -16530,6 +16562,69 @@ mod followup_review_regression_tests {
             assert_eq!(fixture.studio.midi_mpe_pitch[1], 9_000);
             assert_eq!(fixture.studio.midi_mpe_pressure[1], 42);
             assert_eq!(fixture.studio.midi_mpe_timbre[1], 64);
+        }
+    }
+
+    #[test]
+    fn rejected_retrigger_closes_the_old_node_at_rejection_in_both_ui_orders() {
+        for cross_track in [false, true] {
+            for callback_first in [false, true] {
+                let mut fixture = controller_take_fixture();
+                let base = live_clock_ns();
+                let note = |note| MidiInputEvent::NoteOn {
+                    channel: 1,
+                    note,
+                    velocity: 100,
+                };
+                route_take_test_event(&mut fixture, note(60), base, 0);
+                route_take_test_event(&mut fixture, note(64), base + 1_000_000, 0);
+                process_local_at(&mut fixture, base + 20_000_000);
+                assert_eq!(fixture.studio.midi_take.as_ref().unwrap().held.len(), 2);
+                if cross_track {
+                    fixture
+                        .studio
+                        .project
+                        .tracks
+                        .push(Track::new(2, "B", TrackKind::Midi));
+                    fixture.port_a.targets.lock().unwrap()[1] =
+                        (Studio::track_midi_node(2).unwrap(), 2);
+                }
+                saturate_next_take_callback(&mut fixture);
+                fixture.studio.playhead_frame = 4_800;
+                let routed = fixture.port_a.route(note(60), base + 30_000_000);
+                assert!(routed.delivered);
+                assert_eq!(
+                    routed.node,
+                    Studio::track_midi_node(if cross_track { 2 } else { 1 }).ok()
+                );
+                let id = routed.delivery_id;
+                if callback_first {
+                    process_local_at(&mut fixture, base + 50_000_000);
+                    fixture.studio.apply_routed_midi(routed);
+                } else {
+                    fixture.studio.apply_routed_midi(routed);
+                    process_local_at(&mut fixture, base + 50_000_000);
+                }
+                assert!(
+                    fixture
+                        ._controller
+                        .live_midi_sender()
+                        .delivery_rejections()
+                        .is_rejected(id)
+                );
+                fixture.studio.rollback_rejected_deliveries();
+                let take = fixture.studio.midi_take.take().unwrap();
+                assert!(
+                    take.held.is_empty(),
+                    "old node still held, cross={cross_track}, callback first={callback_first}"
+                );
+                let end_tick = take.ticks_at(4_800);
+                let (_, clip, _) = take.finish(480_000);
+                assert_eq!(clip.notes.len(), 2);
+                for note in clip.notes {
+                    assert_eq!(note.duration.ticks(), end_tick);
+                }
+            }
         }
     }
 
