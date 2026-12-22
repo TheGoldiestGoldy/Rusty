@@ -88,6 +88,11 @@ pub enum EngineCommand {
         ticket: u32,
     },
     Stop,
+    /// Stop playback and publish `stop_ack` plus the next unrendered project
+    /// frame for a checked renderer handover boundary.
+    StopWithAck {
+        ticket: u32,
+    },
     /// Allow live instrument audition without advancing transport or samples.
     SetMonitoring(bool),
     /// Monitoring-only master comparison: play the chain's aligned dry
@@ -373,6 +378,11 @@ pub struct EngineTelemetry {
     pub stream_underruns: AtomicU64,
     /// Last Arrangement seek rendered; acquire after reading this before using position.
     pub arrangement_seek_revision: AtomicU64,
+    /// Last StopWithAck ticket applied by the callback. Read with Acquire
+    /// before reading `stop_ack_frame`.
+    pub stop_ack: AtomicU32,
+    /// Next unrendered project frame when the acknowledged stop took effect.
+    pub stop_ack_frame: AtomicU64,
     pub queue_overflows: AtomicU64,
     pub pending_overflows: AtomicU64,
     pub gain_ramp_overflows: AtomicU64,
@@ -1621,16 +1631,26 @@ impl RenderEngine {
                     continue;
                 }
             };
-            if !self.insert_pending(event, arrangement) {
+            if !arrangement && event.at_engine_frame == 0 {
                 match event.command {
-                    EngineCommand::LiveInputMidi { node, .. }
-                    | EngineCommand::NoteOn { node, .. }
-                    | EngineCommand::NoteOff { node, .. }
-                    | EngineCommand::AllNotesOff { node } => {
-                        self.fail_closed_live_node(node);
+                    // Apply at the ring position instead of the droppable
+                    // pending store. Due commands queued before this stop are
+                    // dispatched first; later commands are inserted after it.
+                    EngineCommand::Stop => {
+                        self.dispatch_due();
+                        self.apply_command(EngineCommand::Stop);
+                        continue;
+                    }
+                    EngineCommand::StopWithAck { ticket } => {
+                        self.dispatch_due();
+                        self.apply_command(EngineCommand::StopWithAck { ticket });
+                        continue;
                     }
                     _ => {}
                 }
+            }
+            if !self.insert_pending(event, arrangement) {
+                self.fail_closed_dropped_command(event.command);
             }
         }
     }
@@ -1718,14 +1738,51 @@ impl RenderEngine {
     }
 
     /// Add a command to the time-ordered pending store (stable for equal
-    /// frames). A full store counts an overflow and reports failure so live
-    /// input can fail closed instead of silently losing a release.
+    /// frames). A full store counts an overflow and reports failed admission.
+    /// A transport stop can evict an ordinary command, but never another stop.
     fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) -> bool {
         if self.pending_len == MAX_PENDING_COMMANDS {
+            let emergency = matches!(
+                event.command,
+                EngineCommand::Stop | EngineCommand::StopWithAck { .. }
+            );
+            if !emergency {
+                self.telemetry
+                    .pending_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            // Never evict another accepted stop: its acknowledgement may be
+            // the only boundary a handover is waiting for. Drop the farthest
+            // future ordinary command instead.
+            let victim = (0..self.pending_len).rev().find(|&index| {
+                self.pending[index].is_some_and(|entry| {
+                    !matches!(
+                        entry.event.command,
+                        EngineCommand::Stop | EngineCommand::StopWithAck { .. }
+                    )
+                })
+            });
+            let Some(victim) = victim else {
+                // Every slot already holds a stop; the transport is stopped
+                // and this redundant request is the one to drop.
+                self.telemetry
+                    .pending_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            };
+            let dropped = self.pending[victim].map(|entry| entry.event.command);
+            for index in victim + 1..self.pending_len {
+                self.pending[index - 1] = self.pending[index];
+            }
+            self.pending_len -= 1;
+            self.pending[self.pending_len] = None;
             self.telemetry
                 .pending_overflows
                 .fetch_add(1, Ordering::Relaxed);
-            return false;
+            if let Some(command) = dropped {
+                self.fail_closed_dropped_command(command);
+            }
         }
         let mut index = self.pending_len;
         while index > 0
@@ -1738,6 +1795,17 @@ impl RenderEngine {
         self.pending[index] = Some(PendingCommand { event, arrangement });
         self.pending_len += 1;
         true
+    }
+
+    /// Preserve the live-input safety rule for rejected and evicted commands.
+    fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
+        match command {
+            EngineCommand::LiveInputMidi { node, .. }
+            | EngineCommand::NoteOn { node, .. }
+            | EngineCommand::NoteOff { node, .. }
+            | EngineCommand::AllNotesOff { node } => self.fail_closed_live_node(node),
+            _ => {}
+        }
     }
 
     /// Pending-store admission failed for accepted live voice input. Drop all
@@ -1845,6 +1913,20 @@ impl RenderEngine {
         }
     }
 
+    fn stop_transport(&mut self) {
+        self.end_session_trace();
+        self.clear_count_in();
+        self.telemetry.recording_start.store(0, Ordering::Release);
+        self.playing = false;
+        self.graph.clear_native_effect_automation();
+        self.graph.retain_plugin_automation(None);
+        self.graph.release_session_mixer();
+        self.graph.reset();
+        if let Some(old) = &mut self.fading {
+            old.release_midi_fx_notes();
+        }
+    }
+
     /// Apply one engine command now (queued, scheduled or from the sequencer).
     fn apply_command(&mut self, command: EngineCommand) {
         match command {
@@ -1927,18 +2009,14 @@ impl RenderEngine {
                 self.telemetry.master_clip.store(false, Ordering::Relaxed);
                 self.graph.reset_clip_meters();
             }
-            EngineCommand::Stop => {
-                self.end_session_trace();
-                self.clear_count_in();
-                self.telemetry.recording_start.store(0, Ordering::Release);
-                self.playing = false;
-                self.graph.clear_native_effect_automation();
-                self.graph.retain_plugin_automation(None);
-                self.graph.release_session_mixer();
-                self.graph.reset();
-                if let Some(old) = &mut self.fading {
-                    old.release_midi_fx_notes();
-                }
+            EngineCommand::Stop => self.stop_transport(),
+            EngineCommand::StopWithAck { ticket } => {
+                self.stop_transport();
+                self.monitoring = false;
+                self.telemetry
+                    .stop_ack_frame
+                    .store(self.project_frame, Ordering::Relaxed);
+                self.telemetry.stop_ack.store(ticket, Ordering::Release);
             }
             EngineCommand::Seek { project_frame } => {
                 self.invalidate_session_trace();
@@ -3733,6 +3811,161 @@ mod tests {
     }
 
     #[test]
+    fn stop_with_ack_keeps_ring_order_and_reserves_pending_capacity() {
+        // Earlier Play before StopWithAck: the stop applies after it and the
+        // acknowledged boundary is the block start, with no rendered frames.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        ui.immediate(EngineCommand::StopWithAck { ticket: 7 })
+            .unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 7);
+        assert_eq!(ui.telemetry().stop_ack_frame.load(Ordering::Relaxed), 0);
+        assert_eq!(silent, [0.0; 8], "earlier Play must not run after the stop");
+        assert_eq!(ui.telemetry().project_frame.load(Ordering::Relaxed), 0);
+        assert!(!engine.playing());
+        // A later Play still starts after the acknowledged stop.
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.playing());
+
+        // Pending store saturated: a scheduled stop evicts the farthest
+        // future command instead of being dropped.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0; 8];
+        engine.process_interleaved(&mut drain, 2);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 11 },
+        })
+        .unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 11);
+        assert_eq!(ui.telemetry().stop_ack_frame.load(Ordering::Relaxed), 8);
+        assert_eq!(silent, [0.0; 8]);
+        assert!(!engine.playing());
+        assert_eq!(
+            ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+            1,
+            "evicting one future command must be counted"
+        );
+
+        // Command ring saturated: delivery is explicitly rejected, so the
+        // handover caller takes its bounded failure path instead of waiting.
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.playing());
+        for _ in 0..COMMAND_RING_CAPACITY {
+            ui.immediate(EngineCommand::ResetClipMeters).unwrap();
+        }
+        assert_eq!(
+            ui.immediate(EngineCommand::StopWithAck { ticket: 9 }),
+            Err(QueueError::Full)
+        );
+        assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn scheduled_stop_eviction_preserves_an_accepted_acknowledged_stop() {
+        let (mut ui, mut engine) = fixture();
+        for _ in 0..MAX_PENDING_COMMANDS - 1 {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 2_000_000,
+            command: EngineCommand::StopWithAck { ticket: 5 },
+        })
+        .unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 6 },
+        })
+        .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 6);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert!(
+            engine.pending.iter().flatten().any(|entry| matches!(
+                entry.event.command,
+                EngineCommand::StopWithAck { ticket: 5 }
+            )),
+            "an accepted acknowledged stop was evicted by a newer stop"
+        );
+    }
+
+    #[test]
+    fn immediate_stop_keeps_ring_order_with_later_commands() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Stop).unwrap();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            engine.playing(),
+            "a Stop before Play must not stop after it"
+        );
+        ui.immediate(EngineCommand::Play).unwrap();
+        ui.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            !engine.playing(),
+            "a Stop after Play must win in ring order"
+        );
+    }
+
+    #[test]
+    fn ordinary_stop_bypasses_full_pending_store() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::Play).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.playing());
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        let mut drain = [0.0; 8];
+        engine.process_interleaved(&mut drain, 2);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.immediate(EngineCommand::Stop).unwrap();
+        let mut silent = [1.0; 8];
+        engine.process_interleaved(&mut silent, 2);
+        assert_eq!(silent, [0.0; 8]);
+        assert!(!engine.playing());
+        assert_eq!(
+            ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+            0,
+            "ordinary stop must not be dropped by a full pending store"
+        );
+    }
+
+    #[test]
     fn gain_curve_is_sample_accurate_in_single_buffer() {
         let (mut ui, mut engine) = fixture();
         ui.immediate(EngineCommand::Play).unwrap();
@@ -5112,6 +5345,53 @@ mod followup_review2_engine_tests {
                 assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
             }
         }
+    }
+
+    #[test]
+    fn scheduled_stop_cannot_leave_an_evicted_live_release_hanging() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut audio = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut audio, 2, start);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+
+        for _ in 0..MAX_PENDING_COMMANDS - 1 {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1_000_001,
+            command: EngineCommand::LiveInputMidi {
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::NoteOff(60),
+                generation: 0,
+            },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 5_300_000);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 500_000,
+            command: EngineCommand::StopWithAck { ticket: 37 },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 10_600_000);
+        assert!(audio.iter().all(|sample| *sample == 0.0));
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
     }
 
     #[test]

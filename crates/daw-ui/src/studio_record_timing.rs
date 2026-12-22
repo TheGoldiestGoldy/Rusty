@@ -76,6 +76,21 @@ impl Studio {
         }
     }
 
+    /// Project inputs that feed the resolved recording plan. History
+    /// restoration compares these across every successful step so an
+    /// intermediate plan state cannot be skipped even when a later restore
+    /// returns to the original values.
+    fn recording_plan_inputs_differ(before: &Project, after: &Project) -> bool {
+        before.arrangement_loop != after.arrangement_loop
+            || before.punch_range != after.punch_range
+            || before.count_in_bars != after.count_in_bars
+            || before.tempo_map != after.tempo_map
+            || before.time_signature != after.time_signature
+            || before.meter_changes != after.meter_changes
+            || before.metronome_volume.to_bits() != after.metronome_volume.to_bits()
+            || before.metronome_enabled != after.metronome_enabled
+    }
+
     fn recording_plan(&self) -> Option<RecordingPlan> {
         let cursor = self.recording_cursor_on_saved_map(self.playhead_frame);
         self.recording_plan_for(cursor, &self.project.tempo_map)

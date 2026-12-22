@@ -809,12 +809,14 @@ impl Studio {
         }
         match target {
             NewProjectTarget::Blank => {
-                self.install_unsaved_project(Self::empty_project());
-                self.status = "new project · add a midi track to start".into();
+                if self.install_unsaved_project(Self::empty_project()) {
+                    self.status = "new project · add a midi track to start".into();
+                }
             }
             NewProjectTarget::Demo => {
-                self.install_unsaved_project(Self::demo_project());
-                self.status = "demo song · save as to keep your changes".into();
+                if self.install_unsaved_project(Self::demo_project()) {
+                    self.status = "demo song · save as to keep your changes".into();
+                }
             }
             NewProjectTarget::Template(template) => {
                 if let Err(error) = self.instantiate_template(&template) {
@@ -827,9 +829,12 @@ impl Studio {
     /// Install a fresh unsaved project through the same path as a saved one,
     /// then drop every gesture, job and meter that belonged to the project it
     /// replaced. Configuration (devices, settings, templates) is untouched.
-    fn install_unsaved_project(&mut self, project: Project) {
-        self.install_project_at(None, project, HashMap::new(), Vec::new());
+    fn install_unsaved_project(&mut self, project: Project) -> bool {
+        if !self.install_project_at(None, project, HashMap::new(), Vec::new()) {
+            return false;
+        }
         self.write_own_lock();
+        true
     }
 
     /// The unsaved-work prompt for New Project. Save waits for the real save
@@ -1071,7 +1076,12 @@ impl Studio {
                     }),
                 }
             }
-            self.install_project(template.project.clone(), project, media, missing);
+            if !self.install_project(template.project.clone(), project, media, missing) {
+                return Err(self
+                    .error
+                    .take()
+                    .unwrap_or_else(|| "could not install the template project".into()));
+            }
             Ok(())
         })();
         if let Err(error) = result {

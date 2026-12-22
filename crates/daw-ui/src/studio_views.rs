@@ -331,6 +331,9 @@ impl Studio {
         };
         if changed {
             self.dirty = true;
+            if !matches!(edit, TempoLaneEdit::Meter(0, _)) {
+                self.note_recording_plan_changed();
+            }
             if meter_edit {
                 self.live_meter_pending = true;
                 self.flush_live_meter();
@@ -730,6 +733,27 @@ impl Studio {
         }
     }
 
+    fn set_metronome_enabled(&mut self, enabled: bool) {
+        if self.project.metronome_enabled == enabled {
+            return;
+        }
+        self.project.metronome_enabled = enabled;
+        self.dirty = true;
+        self.note_recording_plan_changed();
+        self.ramp_metronome();
+    }
+
+    fn adjust_metronome_volume(&mut self, delta: f32) {
+        let next = (self.project.metronome_volume + delta).clamp(0.0, 1.0);
+        if next.to_bits() == self.project.metronome_volume.to_bits() {
+            return;
+        }
+        self.project.metronome_volume = next;
+        self.dirty = true;
+        self.note_recording_plan_changed();
+        self.ramp_metronome();
+    }
+
     fn studio_transport(&mut self, ctx: &egui::Context) {
         let mut action: Option<&'static str> = None;
         egui::TopBottomPanel::top("slate_main_transport")
@@ -871,15 +895,11 @@ impl Studio {
                         self.project.metronome_volume * 100.0));
                     if click.clicked() {
                         let click_on = self.project.metronome_enabled;
-                        self.project.metronome_enabled = !click_on;
-                        self.dirty = true;
-                        self.ramp_metronome();
+                        self.set_metronome_enabled(!click_on);
                     }
                     let scroll = if click.hovered() { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
                     if scroll != 0.0 {
-                        self.project.metronome_volume = (self.project.metronome_volume + scroll / 400.0).clamp(0.0, 1.0);
-                        self.dirty = true;
-                        self.ramp_metronome();
+                        self.adjust_metronome_volume(scroll / 400.0);
                     }
                     if let Some(loop_key) = block.loop_key {
                         let loop_key = loop_key.help("LOOP", "set whether the bracket repeats during arrangement playback.");
@@ -955,6 +975,7 @@ impl Studio {
                         if (next - opening).abs() > 1e-6 && let Ok(tempo) = Tempo::from_bpm((next * 20.0).round() / 20.0) {
                             let _ = self.project.tempo_map.insert(MusicalTime::ZERO, tempo);
                             self.dirty = true;
+                            self.note_recording_plan_changed();
                         }
                     }
                     if tempo_response.drag_stopped() { action = Some("refresh"); }
@@ -1395,6 +1416,7 @@ impl Studio {
         }
         self.project.time_signature = signature;
         self.dirty = true;
+        self.note_recording_plan_changed();
         true
     }
 

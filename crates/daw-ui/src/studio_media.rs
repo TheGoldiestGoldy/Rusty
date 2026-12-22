@@ -38,6 +38,32 @@ static TEST_HOLD_RETIREMENT_FLUSH: std::sync::atomic::AtomicBool =
 #[cfg(test)]
 static TEST_WAIT_FOR_WARP_READY: std::sync::Mutex<Option<PathBuf>> =
     std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_SNAPSHOT_SESSION_FLAGS: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn note_test_snapshot_session(session: bool) {
+    TEST_SNAPSHOT_SESSION_FLAGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .push(session);
+}
+
+#[cfg(test)]
+fn snapshot_session_flags() -> Vec<bool> {
+    TEST_SNAPSHOT_SESSION_FLAGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+fn clear_snapshot_session_flags() {
+    TEST_SNAPSHOT_SESSION_FLAGS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
 
 #[cfg(test)]
 struct HoldRetirementFlushGuard;
@@ -266,17 +292,149 @@ struct PreparedLiveMediaWork {
 
 type RetirementJob = Box<dyn FnOnce() + Send + 'static>;
 
-static RETIREMENT_PENDING: Mutex<Vec<RetirementJob>> = Mutex::new(Vec::new());
-static RETIREMENT_SENDER: Mutex<Option<std::sync::mpsc::Sender<RetirementJob>>> = Mutex::new(None);
+/// Hard bound on retired ownership waiting in or executing on the executor.
+const MAX_RETIREMENT_JOBS: usize = 64;
+/// Per-Studio bound across active publication preparations, deferred
+/// retirements and blocking media owners.
+const STUDIO_MEDIA_OWNERSHIP_LIMIT: usize = 4;
+
+struct RetirementState {
+    queue: std::collections::VecDeque<RetirementJob>,
+    /// Bounded jobs retained when executor dispatch/spawn failed; flushed
+    /// into `queue` once a worker is available.
+    pending: std::collections::VecDeque<RetirementJob>,
+    running: bool,
+    worker: bool,
+}
+
+static RETIREMENT_STATE: Mutex<RetirementState> = Mutex::new(RetirementState {
+    queue: std::collections::VecDeque::new(),
+    pending: std::collections::VecDeque::new(),
+    running: false,
+    worker: false,
+});
+static RETIREMENT_CVAR: std::sync::Condvar = std::sync::Condvar::new();
+/// Last-resort owners when a Studio is destroyed while the bounded executor is
+/// saturated and a detached cleanup thread cannot be spawned. Drained by later
+/// retirement flushes without touching blocking owners on the UI thread.
+static ORPHANED_RETIREMENTS: Mutex<std::collections::VecDeque<RetirementJob>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+/// Bounds one Studio's outstanding blocking media ownership: active
+/// publication jobs, deferred retirements and retired jobs share the limit.
+struct MediaOwnershipBudget {
+    used: std::sync::atomic::AtomicUsize,
+    limit: usize,
+}
+
+struct MediaOwnershipLease {
+    budget: Arc<MediaOwnershipBudget>,
+}
+
+impl Drop for MediaOwnershipLease {
+    fn drop(&mut self) {
+        self.budget.used.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+struct MediaOwnershipPermit {
+    _lease: Arc<MediaOwnershipLease>,
+}
+
+impl MediaOwnershipBudget {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            used: std::sync::atomic::AtomicUsize::new(0),
+            limit,
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<MediaOwnershipPermit> {
+        let mut current = self.used.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.used.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(MediaOwnershipPermit {
+                        _lease: Arc::new(MediaOwnershipLease {
+                            budget: Arc::clone(self),
+                        }),
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn outstanding(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+impl MediaOwnershipPermit {
+    fn shared_owners(&self) -> usize {
+        Arc::strong_count(&self._lease)
+    }
+}
 
 #[cfg(test)]
 thread_local! {
     static TEST_FAIL_RETIREMENT_SPAWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-fn ensure_retirement_executor() -> Option<std::sync::mpsc::Sender<RetirementJob>> {
-    #[cfg(test)]
-    if TEST_FAIL_RETIREMENT_SPAWNS.with(|remaining| {
+fn retirement_worker_loop() {
+    struct WorkerExitGuard;
+    impl Drop for WorkerExitGuard {
+        fn drop(&mut self) {
+            let mut state = RETIREMENT_STATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            state.running = false;
+            state.worker = false;
+            RETIREMENT_CVAR.notify_all();
+        }
+    }
+    let _exit = WorkerExitGuard;
+    loop {
+        let job = {
+            let mut state = RETIREMENT_STATE
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            loop {
+                if let Some(job) = state.queue.pop_front() {
+                    state.running = true;
+                    break job;
+                }
+                state = RETIREMENT_CVAR
+                    .wait(state)
+                    .unwrap_or_else(|error| error.into_inner());
+            }
+        };
+        // A panicking retirement must not strand the worker flag or the
+        // remaining queued ownership. The closure's captured owners unwind and
+        // release their permits; the worker stays available for later jobs.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+        let mut state = RETIREMENT_STATE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        state.running = false;
+        RETIREMENT_CVAR.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn retirement_spawn_failure_simulated() -> bool {
+    TEST_FAIL_RETIREMENT_SPAWNS.with(|remaining| {
         let count = remaining.get();
         if count > 0 {
             remaining.set(count - 1);
@@ -284,106 +442,164 @@ fn ensure_retirement_executor() -> Option<std::sync::mpsc::Sender<RetirementJob>
         } else {
             false
         }
-    }) {
-        return None;
+    })
+}
+
+fn ensure_retirement_worker(state: &mut RetirementState) -> bool {
+    if state.worker {
+        return true;
     }
-    let mut guard = RETIREMENT_SENDER
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if let Some(sender) = guard.as_ref() {
-        return Some(sender.clone());
+    #[cfg(test)]
+    if retirement_spawn_failure_simulated() {
+        return false;
     }
-    let (sender, receiver) = std::sync::mpsc::channel::<RetirementJob>();
-    let spawned = std::thread::Builder::new()
+    if std::thread::Builder::new()
         .name("rustie-media-retire".into())
-        .spawn(move || {
-            while let Ok(job) = receiver.recv() {
-                job();
-            }
-        });
-    if spawned.is_ok() {
-        *guard = Some(sender.clone());
-        Some(sender)
+        .spawn(retirement_worker_loop)
+        .is_ok()
+    {
+        state.worker = true;
+        RETIREMENT_CVAR.notify_all();
+        true
     } else {
-        None
+        false
     }
 }
 
-/// Retry retirement jobs whose executor dispatch previously failed. The
-/// pending queue owns them until a worker accepts or runs them.
+/// Retry retirement dispatch after an executor-spawn failure. Jobs stay in
+/// the bounded queue until a worker accepts and runs them.
 fn flush_pending_media_retirements() {
     #[cfg(test)]
     if TEST_HOLD_RETIREMENT_FLUSH.load(Ordering::Acquire) {
         return;
     }
-    let pending = std::mem::take(
-        &mut *RETIREMENT_PENDING
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()),
-    );
-    if pending.is_empty() {
-        return;
-    }
-    let Some(sender) = ensure_retirement_executor() else {
-        RETIREMENT_PENDING
+    loop {
+        let job = ORPHANED_RETIREMENTS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .extend(pending);
-        return;
-    };
-    let mut failed = Vec::new();
-    for job in pending {
-        if let Err(std::sync::mpsc::SendError(job)) = sender.send(job) {
-            failed.push(job);
+            .pop_front();
+        let Some(job) = job else {
+            break;
+        };
+        if let Err(job) = retire_off_ui_job(job) {
+            ORPHANED_RETIREMENTS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push_front(job);
+            break;
         }
     }
-    if !failed.is_empty() {
-        *RETIREMENT_SENDER
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = None;
-        RETIREMENT_PENDING
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .extend(failed);
+    let mut state = RETIREMENT_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.worker || (!state.pending.is_empty() || !state.queue.is_empty()) {
+        let _ = ensure_retirement_worker(&mut state);
     }
+    while let Some(job) = state.pending.pop_front() {
+        state.queue.push_back(job);
+    }
+    RETIREMENT_CVAR.notify_all();
 }
 
-fn retire_off_ui(job: impl FnOnce() + Send + 'static) {
-    flush_pending_media_retirements();
-    let job: RetirementJob = Box::new(job);
-    if let Some(sender) = ensure_retirement_executor() {
-        match sender.send(job) {
-            Ok(()) => return,
-            Err(std::sync::mpsc::SendError(job)) => {
-                *RETIREMENT_SENDER
+impl Drop for Studio {
+    fn drop(&mut self) {
+        let mut jobs: Vec<RetirementJob> = std::mem::take(&mut self.deferred_retirements);
+        if let Some((_, transport)) = self.media_transport.take() {
+            jobs.push(Box::new(move || drop(transport)));
+        }
+        if let Some(job) = self.publication_rebuild_job.take() {
+            jobs.push(publication_retirement_job(job));
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let mut rejected = Vec::new();
+        for job in jobs {
+            if let Err(job) = retire_off_ui_job(job) {
+                rejected.push(job);
+            }
+        }
+        if rejected.is_empty() {
+            return;
+        }
+        let shared = Arc::new(Mutex::new(rejected));
+        let worker_jobs = Arc::clone(&shared);
+        let spawned = std::thread::Builder::new()
+            .name("rustie-media-retire-drop".into())
+            .spawn(move || {
+                let jobs = std::mem::take(
+                    &mut *worker_jobs
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner()),
+                );
+                for job in jobs {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                }
+            });
+        if spawned.is_err() {
+            let jobs = std::mem::take(
+                &mut *shared
                     .lock()
-                    .unwrap_or_else(|error| error.into_inner()) = None;
-                RETIREMENT_PENDING
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push(job);
-                return;
+                    .unwrap_or_else(|error| error.into_inner()),
+            );
+            let mut orphaned = ORPHANED_RETIREMENTS
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            for job in jobs {
+                if orphaned.len() >= MAX_RETIREMENT_JOBS {
+                    // Last resort: never block the UI on a blocking owner and
+                    // never grow retention without bound. A later flush drains
+                    // the bounded orphan queue.
+                    std::mem::forget(job);
+                } else {
+                    orphaned.push_back(job);
+                }
             }
         }
     }
-    // Dispatch failed: retain ownership in the pending queue. It will be
-    // retried by a later flush rather than destroyed on the UI thread.
-    RETIREMENT_PENDING
+}
+
+/// Enqueue a retirement without blocking. Returns ownership to the caller
+/// when the bounded executor queue is full so no blocking owner is ever
+/// dropped on the UI/audio thread.
+fn retire_off_ui_job(job: RetirementJob) -> Result<(), RetirementJob> {
+    let mut state = RETIREMENT_STATE
         .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .push(job);
+        .unwrap_or_else(|error| error.into_inner());
+    let outstanding =
+        state.queue.len() + state.pending.len() + usize::from(state.running);
+    if outstanding >= MAX_RETIREMENT_JOBS {
+        return Err(job);
+    }
+    #[cfg(test)]
+    let failed = retirement_spawn_failure_simulated();
+    #[cfg(not(test))]
+    let failed = false;
+    if failed || (!state.worker && !ensure_retirement_worker(&mut state)) {
+        state.pending.push_back(job);
+    } else {
+        state.queue.push_back(job);
+        RETIREMENT_CVAR.notify_all();
+    }
+    Ok(())
+}
+
+fn retire_off_ui(job: impl FnOnce() + Send + 'static) -> Result<(), RetirementJob> {
+    retire_off_ui_job(Box::new(job))
 }
 
 /// Dropping a prepared work item can release the last `MediaTransport` owner,
 /// whose Drop joins the read-ahead thread (potentially blocked in disk I/O).
 /// Transfer ownership to the retirement executor without touching the object
 /// on the UI thread.
-fn retire_prepared_live_media_work(work: PreparedLiveMediaWork) {
-    retire_off_ui(move || drop(work));
-}
-
-fn retire_media_transport(transport: Arc<MediaTransport>) {
-    retire_off_ui(move || drop(transport));
+fn retire_media_transport(
+    transport: Arc<MediaTransport>,
+    ownership: Option<MediaOwnershipPermit>,
+) -> Result<(), RetirementJob> {
+    retire_off_ui(move || {
+        let _ownership = ownership;
+        drop(transport);
+    })
 }
 
 #[cfg(test)]
@@ -414,10 +630,26 @@ impl Drop for RetirementSpawnFailureGuard {
 
 #[cfg(test)]
 fn pending_retirement_count() -> usize {
-    RETIREMENT_PENDING
+    let state = RETIREMENT_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.pending.len()
+}
+
+#[cfg(test)]
+fn outstanding_retirement_count() -> usize {
+    let state = RETIREMENT_STATE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    state.queue.len() + state.pending.len() + usize::from(state.running)
+}
+
+#[cfg(test)]
+fn retirement_running() -> bool {
+    RETIREMENT_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .len()
+        .running
 }
 
 #[cfg(test)]
@@ -734,6 +966,8 @@ impl Studio {
         tempo_map: &daw_core::TempoMap,
         playhead_frame: u64,
     ) -> Result<LiveMediaSnapshot, String> {
+        #[cfg(test)]
+        note_test_snapshot_session(session);
         let mut clips = HashMap::<AssetId, Vec<LiveMediaClip>>::new();
         let mut unresolved_clips = HashMap::<PathBuf, Vec<LiveMediaClip>>::new();
         let mut unresolved_frozen = Vec::new();
@@ -1041,8 +1275,43 @@ impl Studio {
         })
     }
 
+    /// Retry deferred retirements first; they already hold Studio ownership
+    /// permits and never block the UI thread when dispatched.
+    fn flush_deferred_retirements(&mut self) {
+        if self.deferred_retirements.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.deferred_retirements.len());
+        for job in self.deferred_retirements.drain(..) {
+            if let Err(job) = retire_off_ui_job(job) {
+                remaining.push(job);
+            }
+        }
+        self.deferred_retirements = remaining;
+    }
+
+    /// Retain a retirement when the bounded executor queue is saturated.
+    /// Callers hold a Studio ownership permit, so this list is bounded by
+    /// `STUDIO_MEDIA_OWNERSHIP_LIMIT` in production.
+    fn defer_retirement_job(&mut self, job: RetirementJob) {
+        match retire_off_ui_job(job) {
+            Ok(()) => {}
+            Err(job) => {
+                debug_assert!(
+                    self.deferred_retirements.len() < STUDIO_MEDIA_OWNERSHIP_LIMIT * 2,
+                    "deferred retirement list exceeded its ownership bound"
+                );
+                self.deferred_retirements.push(job);
+            }
+        }
+    }
+
     /// Install a worker-prepared live-media result on the control thread.
-    fn apply_prepared_live_media(&mut self, work: PreparedLiveMediaWork) -> PreparedLiveMedia {
+    fn apply_prepared_live_media(
+        &mut self,
+        work: PreparedLiveMediaWork,
+        ownership: MediaOwnershipPermit,
+    ) -> PreparedLiveMedia {
         let PreparedLiveMediaWork {
             loader,
             prepared,
@@ -1056,7 +1325,10 @@ impl Studio {
             if let Some((old_rate, old)) = self.media_transport.take()
                 && (old_rate != rate || !Arc::ptr_eq(&old, &transport))
             {
-                retire_media_transport(old);
+                self.defer_retirement_job(Box::new(move || {
+                    let _ownership = ownership;
+                    drop(old);
+                }));
             }
             self.media_transport = Some((rate, transport));
         }
@@ -1088,10 +1360,15 @@ impl Studio {
     /// Prepare the current live graph's media synchronously. Publication uses
     /// `live_media_snapshot` + `prepare_live_media_work` on a worker instead.
     fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
+        // Synchronous replacements retire the previous read-ahead transport
+        // too, so they require the same bounded Studio admission as workers.
+        let ownership = self.media_ownership.try_acquire().ok_or_else(|| {
+            "audio cleanup is still running; wait and retry playback.".to_string()
+        })?;
         let tempo_map = self.project.tempo_map.clone();
         let snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
         let work = Self::prepare_live_media_work(snapshot)?;
-        Ok(self.apply_prepared_live_media(work))
+        Ok(self.apply_prepared_live_media(work, ownership))
     }
 
     fn candidate_media_memory(

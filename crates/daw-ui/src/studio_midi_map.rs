@@ -801,9 +801,8 @@ impl Studio {
                 self.tap_tempo(now);
             }
             TransportAction::Metronome => {
-                self.project.metronome_enabled = !self.project.metronome_enabled;
-                self.dirty = true;
-                self.ramp_metronome();
+                let enabled = self.project.metronome_enabled;
+                self.set_metronome_enabled(!enabled);
             }
             TransportAction::SceneLaunch(scene) => self.session_launch_scene(u64::from(scene)),
             TransportAction::ClipSlotLaunch(slot) => {

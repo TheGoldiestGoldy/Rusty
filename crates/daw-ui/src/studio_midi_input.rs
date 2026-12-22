@@ -6664,6 +6664,23 @@ mod live_midi_router_tests {
 
     type MidiLog = Arc<Mutex<Vec<(u8, u8, u8, u8)>>>;
 
+    struct TestTransportGuard {
+        previous: bool,
+    }
+
+    impl TestTransportGuard {
+        fn enable() -> Self {
+            let previous = TEST_TRANSPORT_ENABLED.with(|enabled| enabled.replace(true));
+            Self { previous }
+        }
+    }
+
+    impl Drop for TestTransportGuard {
+        fn drop(&mut self) {
+            TEST_TRANSPORT_ENABLED.with(|enabled| enabled.set(self.previous));
+        }
+    }
+
     #[derive(Debug, Default)]
     struct MidiRecorder {
         messages: MidiLog,
@@ -7905,6 +7922,7 @@ mod live_midi_router_tests {
 
         // Arrangement uses the actual Studio start path.
         studio.computer_keyboard = true;
+        let _transport = TestTransportGuard::enable();
         studio.playing = true;
         studio.playhead_frame = 0;
         studio.view = View::Arrangement;
