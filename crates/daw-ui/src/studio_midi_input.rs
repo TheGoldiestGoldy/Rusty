@@ -12554,7 +12554,7 @@ mod clock_input_route_tests {
         send.send((ClockMessage::Start, 0)).unwrap();
         send.send((ClockMessage::Pulse, 20_000_000)).unwrap();
         assert!(
-            send.send((ClockMessage::Stop, 40_000_000)).is_err(),
+            send.try_send((ClockMessage::Stop, 40_000_000)).is_err(),
             "fixture clock receiver must overflow on the trailing Stop"
         );
         studio.midi_overflow.store(true, Ordering::Release);
