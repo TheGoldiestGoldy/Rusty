@@ -3071,7 +3071,7 @@ impl Studio {
         self.finish_midi_take();
         self.midi_release_held_notes();
         if !self.playing && self.midi_connections.is_empty() {
-            self.park_driver();
+            let _ = self.park_driver();
         }
         self.status = if missing {
             format!("midi input disconnected: {label}")
@@ -3252,7 +3252,7 @@ impl Studio {
         if !self.midi_monitor_connections_present() || self.playing {
             return;
         }
-        self.park_driver();
+        let _ = self.park_driver();
         if self.publication_transaction_blocks_restart() {
             self.deferred_publication_refresh = Some(DeferredPublicationRefresh::Monitor);
             return;

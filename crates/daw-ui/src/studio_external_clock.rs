@@ -73,6 +73,7 @@ impl Studio {
         if let Some(take) = self.midi_take.as_mut() {
             take.tempo_map = map.clone();
         }
+        self.rendered_tempo_map = Some(map.clone());
         self.external_clock.applied = Some(map);
         self.external_clock.revision = self.external_clock.revision.wrapping_add(1);
     }

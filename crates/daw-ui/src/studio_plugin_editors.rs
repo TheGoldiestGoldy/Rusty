@@ -245,7 +245,7 @@ impl Studio {
         if self.playing {
             self.restart_stream();
         } else {
-            self.park_driver();
+            let _ = self.park_driver();
             self.start_monitor_driver();
         }
         self.status = "plug-in reloaded".into();

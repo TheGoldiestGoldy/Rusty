@@ -384,6 +384,9 @@ pub struct EngineTelemetry {
     pub stop_ack: AtomicU32,
     /// Next unrendered project frame when the acknowledged stop took effect.
     pub stop_ack_frame: AtomicU64,
+    /// A StopWithAck ticket that could not be admitted to the pending store.
+    /// The waiting handover must fail explicitly instead of timing out.
+    pub stop_ack_rejected: AtomicU32,
     pub queue_overflows: AtomicU64,
     pub pending_overflows: AtomicU64,
     pub gain_ramp_overflows: AtomicU64,
@@ -1809,9 +1812,15 @@ impl RenderEngine {
         true
     }
 
-    /// Preserve the live-input safety rule for rejected and evicted commands.
+    /// Preserve the live-input safety rule for rejected and evicted commands,
+    /// and report an acknowledged stop that could not be admitted.
     fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
         match command {
+            EngineCommand::StopWithAck { ticket } => {
+                self.telemetry
+                    .stop_ack_rejected
+                    .store(ticket, Ordering::Release);
+            }
             EngineCommand::LiveInputMidi { node, .. }
             | EngineCommand::NoteOn { node, .. }
             | EngineCommand::NoteOff { node, .. }
@@ -1959,6 +1968,9 @@ impl RenderEngine {
         self.clear_count_in();
         self.telemetry.recording_start.store(0, Ordering::Release);
         self.playing = false;
+        // One applied stop also ends live audition/monitoring, so parking
+        // never depends on a separate droppable SetMonitoring command.
+        self.monitoring = false;
         self.graph.clear_native_effect_automation();
         self.graph.retain_plugin_automation(None);
         self.graph.release_session_mixer();
@@ -2053,7 +2065,6 @@ impl RenderEngine {
             EngineCommand::Stop => self.stop_transport(),
             EngineCommand::StopWithAck { ticket } => {
                 self.stop_transport();
-                self.monitoring = false;
                 self.telemetry
                     .stop_ack_frame
                     .store(self.project_frame, Ordering::Relaxed);
@@ -3955,6 +3966,58 @@ mod tests {
             )),
             "an accepted acknowledged stop was evicted by a newer stop"
         );
+    }
+
+    #[test]
+    fn applied_stop_ends_monitoring_without_a_pending_slot() {
+        let (mut ui, mut engine) = fixture();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert!(engine.monitoring);
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        ui.immediate(EngineCommand::Stop).unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert!(
+            !engine.monitoring,
+            "stop left monitoring enabled under pending saturation"
+        );
+        assert!(!engine.playing());
+    }
+
+    #[test]
+    fn unadmittable_acknowledged_stop_is_reported() {
+        let (mut ui, mut engine) = fixture();
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::Stop,
+            })
+            .unwrap();
+        }
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 77 },
+        })
+        .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(
+            ui.telemetry().stop_ack_rejected.load(Ordering::Acquire),
+            77,
+            "unadmittable acknowledged stop was dropped silently"
+        );
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
     }
 
     #[test]

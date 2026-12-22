@@ -7,12 +7,19 @@
 // through the engine's lock-free graph swap. A silent stream is also opened at
 // startup so the first Play is fast too.
 
-/// An open output stream kept running silently between plays.
+/// Whether an open output stream is kept running silently between plays.
 struct ParkedDriver {
     driver: AudioDriver,
     parked_at: Instant,
     callbacks_at_park: u64,
     buffer_frames: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Force the next parking stop to be rejected, for the queued-take
+    /// cancellation regression without racing a real command ring.
+    static TEST_REJECT_PARK_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a parked stream is the requested route itself. A fallback that
@@ -32,20 +39,30 @@ impl Studio {
     }
 
     /// Stop the transport but keep the device stream open for the next Play.
-    fn park_driver(&mut self) {
+    /// Returns false when the renderer could not be sent the stop, in which
+    /// case the stream is closed and the error is reported.
+    fn park_driver(&mut self) -> bool {
         self.observe_clock_adoption();
         self.external_clock.pending = None;
         self.external_clock.last_queued = None;
         let Some(mut driver) = self.driver.take() else {
-            return;
+            return true;
         };
         let controller = driver.controller();
         controller.cancel_external_clock();
         if let Some(take) = &self.session_performance {
             controller.stop_session_capture(take.ticket);
         } else {
-            let stopped = controller.immediate(EngineCommand::Stop).is_ok()
-                && controller.immediate(EngineCommand::SetMonitoring(false)).is_ok();
+            // Stop also disables monitoring in the renderer, so one
+            // guaranteed command covers the whole parked state.
+            #[cfg(test)]
+            let stopped = if TEST_REJECT_PARK_STOP.with(|reject| reject.get()) {
+                false
+            } else {
+                controller.immediate(EngineCommand::Stop).is_ok()
+            };
+            #[cfg(not(test))]
+            let stopped = controller.immediate(EngineCommand::Stop).is_ok();
             if !stopped {
                 // Never retain a stream whose stop command was rejected: close
                 // the device instead and report the failed handover.
@@ -55,7 +72,7 @@ impl Studio {
                         .into(),
                 );
                 self.sync_live_midi();
-                return;
+                return false;
             }
         }
         controller.collect_retired();
@@ -67,6 +84,7 @@ impl Studio {
             buffer_frames: self.buffer_frames,
         });
         self.sync_live_midi();
+        true
     }
 
     /// Forget every open stream, e.g. after a stall or a device change.
