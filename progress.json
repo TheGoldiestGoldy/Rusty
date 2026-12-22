@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "1e8cb71995fff1c0d3716d27523d1e36eba1292c7770d7dd4b312f02288a2887",
-  "as_of": "2026-12-22T19:06:43+00:00",
+  "snapshot_sha256": "25a5cf91285f104cf8b31e49ee8559e662feadffd148a7ee3de67aa4bca3bf06",
+  "as_of": "2026-12-22T22:44:21+00:00",
   "main": "096436e0384e914c2114b023ac861d6a68698c57",
   "legend": [
     [
@@ -398,6 +398,10 @@
     ],
     [
       "Dec 22 19:06",
+      "#E3E094"
+    ],
+    [
+      "Dec 22 22:44",
       "#FF9B54"
     ]
   ],
@@ -441,7 +445,7 @@
       "title": "Measure and repair tracking clicks",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "15": 75
@@ -508,7 +512,7 @@
       "title": "Recover direct audio devices without losing a take",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "0": 50,
@@ -520,7 +524,7 @@
       "title": "Route physical channels in ALSA and JACK",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "1": 25,
@@ -682,7 +686,7 @@
       "title": "Record loop takes and comp a track",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "36": 70,
@@ -744,7 +748,7 @@
       "title": "Complete Arrangement editing and navigation",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "29": 25,
@@ -801,7 +805,7 @@
       "title": "Close desktop acceptance on merged early features",
       "now": 25,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "issue",
       "segments": {
         "63": 25
@@ -859,7 +863,7 @@
       "title": "Ship modulation effects",
       "now": 75,
       "delta": 0,
-      "updated": false,
+      "updated": true,
       "stage": "hardware",
       "segments": {
         "26": 25,
@@ -926,13 +930,14 @@
     {
       "id": "420",
       "title": "Qualify clock sync, Link and MPE",
-      "now": 50,
-      "delta": 0,
+      "now": 60,
+      "delta": 10,
       "updated": true,
-      "stage": "issue",
+      "stage": "draft",
       "segments": {
         "56": 25,
-        "66": 25
+        "66": 25,
+        "99": 10
       }
     },
     {
@@ -973,12 +978,13 @@
     {
       "id": "460",
       "title": "Finish cue preview and library hot-swap",
-      "now": 50,
-      "delta": 0,
-      "updated": false,
-      "stage": "partial",
+      "now": 60,
+      "delta": 10,
+      "updated": true,
+      "stage": "draft",
       "segments": {
-        "93": 50
+        "93": 50,
+        "99": 10
       }
     },
     {
