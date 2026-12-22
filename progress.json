@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "snapshot_sha256": "06c8e5388622da6cb1532c30fecc6fce4b7a01980736f229e4b382a9b6275fba",
-  "as_of": "2026-12-22T15:07:00+00:00",
-  "main": "a0870e9be41cd77f5e6f40e3a22a342d7ccbab9d",
+  "snapshot_sha256": "1e8cb71995fff1c0d3716d27523d1e36eba1292c7770d7dd4b312f02288a2887",
+  "as_of": "2026-12-22T19:06:43+00:00",
+  "main": "096436e0384e914c2114b023ac861d6a68698c57",
   "legend": [
     [
       "Earlier progress",
@@ -394,6 +394,10 @@
     ],
     [
       "Dec 22 15:07",
+      "#4FB0D1"
+    ],
+    [
+      "Dec 22 19:06",
       "#FF9B54"
     ]
   ],
@@ -678,7 +682,7 @@
       "title": "Record loop takes and comp a track",
       "now": 75,
       "delta": 0,
-      "updated": true,
+      "updated": false,
       "stage": "hardware",
       "segments": {
         "36": 70,
