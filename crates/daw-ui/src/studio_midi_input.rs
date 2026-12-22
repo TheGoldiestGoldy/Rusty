@@ -52,6 +52,30 @@ enum MidiInputEvent {
     },
 }
 
+#[derive(Clone, Copy)]
+enum MidiExpressionChange {
+    Pitch(u16),
+    Pressure(u8),
+    Timbre(u8),
+}
+
+impl MidiExpressionChange {
+    fn apply(self, state: &mut MidiSnapshotState) {
+        match self {
+            Self::Pitch(value) => state.0 = value.min(16_383),
+            Self::Pressure(value) => state.1 = value.min(127),
+            Self::Timbre(value) => state.2 = value.min(127),
+        }
+    }
+}
+
+struct PendingMidiExpression {
+    key: MidiSnapshotKey,
+    previous: Option<MidiSnapshotState>,
+    change: MidiExpressionChange,
+    status: Option<daw_engine::live_midi::TakeDeliveryStatus>,
+}
+
 /// No MIDI track selected.
 const NO_MIDI_NODE: u32 = u32::MAX;
 /// Sentinel note slot in midi_external_held for an external track's pedal.
@@ -2634,6 +2658,7 @@ impl Studio {
         self.midi_mpe_timbre = [64; 16];
         self.midi_mpe_route = None;
         self.midi_mpe_snapshots.clear();
+        self.pending_midi_expression.clear();
         self.midi_live.clear_member_expression();
     }
 
@@ -2673,31 +2698,89 @@ impl Studio {
         }
     }
 
+    // Keep an ordered suffix until the callback has accounted for each
+    // change. Store the field being changed, not a complete replacement:
+    // later pressure must not resurrect a rejected bend on the same port.
+    fn reconcile_live_midi_expression(&mut self) {
+        let mut pending = std::mem::take(&mut self.pending_midi_expression);
+        if pending.is_empty() {
+            return;
+        }
+        let mut prefix = 0;
+        let mut replay = false;
+        for (index, entry) in pending.iter_mut().enumerate() {
+            match entry.status.as_ref().map_or(Some(true), |status| status.outcome()) {
+                Some(true) => {
+                    entry.status = None;
+                    if index == prefix {
+                        prefix += 1;
+                    }
+                }
+                Some(false) => replay = true,
+                None => {}
+            }
+        }
+        pending.drain(..prefix);
+        if replay {
+            for entry in pending.iter().rev() {
+                if let Some(state) = entry.previous {
+                    self.midi_mpe_snapshots.insert(entry.key.clone(), state);
+                } else {
+                    self.midi_mpe_snapshots.remove(&entry.key);
+                }
+            }
+            pending.retain_mut(|entry| {
+                if entry.status.as_ref().is_some_and(|status| status.outcome() == Some(false)) {
+                    return false;
+                }
+                entry.previous = self.midi_mpe_snapshots.get(&entry.key).copied();
+                let state = self.midi_mpe_snapshots.entry(entry.key.clone()).or_insert((8192, 0, 64));
+                entry.change.apply(state);
+                true
+            });
+            if let Some((node, port)) = self.midi_mpe_route.take() {
+                self.show_live_midi_expression_route(node, &port);
+            }
+        }
+        self.pending_midi_expression = pending;
+    }
+
     fn update_live_midi_expression(
         &mut self,
         node: u32,
         port: &Arc<str>,
         channel: u8,
-        update: impl FnOnce(&mut (u16, u8, u8)),
+        delivery_id: u64,
+        change: MidiExpressionChange,
     ) {
         if channel >= 16 {
             return;
         }
+        if self.pending_midi_expression.len() >= TAKE_EDIT_LIMIT {
+            self.reconcile_live_midi_expression();
+            if self.pending_midi_expression.len() >= TAKE_EDIT_LIMIT {
+                self.midi_overflow.store(true, Ordering::Release);
+                return;
+            }
+        }
+        let status = if delivery_id == 0 {
+            None
+        } else {
+            self.live_delivery_rejections().map(|registry| registry.track_take(delivery_id))
+        };
         let key = (node, Arc::clone(port), channel);
-        let mut state = self
-            .midi_mpe_snapshots
-            .get(&key)
-            .copied()
-            .unwrap_or((8192, 0, 64));
-        update(&mut state);
+        let previous = self.midi_mpe_snapshots.get(&key).copied();
+        if status.is_some() || !self.pending_midi_expression.is_empty() {
+            self.pending_midi_expression.push(PendingMidiExpression {
+                key: key.clone(), previous, change, status,
+            });
+        }
+        let mut state = previous.unwrap_or((8192, 0, 64));
+        change.apply(&mut state);
         self.midi_mpe_snapshots.insert(key, state);
-        if self
-            .midi_mpe_route
-            .as_ref()
-            .is_some_and(|(owner, owner_port)| {
-                *owner == node && owner_port.as_ref() == port.as_ref()
-            })
-        {
+        if self.midi_mpe_route.as_ref().is_some_and(|(owner, owner_port)| {
+            *owner == node && owner_port.as_ref() == port.as_ref()
+        }) {
             let index = usize::from(channel);
             self.midi_mpe_pitch[index] = state.0;
             self.midi_mpe_pressure[index] = state.1;
@@ -2709,6 +2792,9 @@ impl Studio {
         if channel >= 16 {
             return;
         }
+        self.pending_midi_expression.retain(|entry| {
+            entry.key.1.as_ref() != port.as_ref() || entry.key.2 != channel
+        });
         self.midi_mpe_snapshots
             .retain(|(_, stored_port, stored_channel), _| {
                 stored_port.as_ref() != port.as_ref() || *stored_channel != channel
@@ -2727,6 +2813,12 @@ impl Studio {
     /// while preserving pre-record controller snapshots for Arrangement and
     /// Session takes and restoring the same live state.
     fn midi_reset_routing_preserving_expression(&mut self) {
+        // A monitor-to-record handover deliberately fences the old driver.
+        // Remove prior admission failures first, then carry the player's
+        // latest settings forward. Cancellation by our own barrier must not
+        // erase the expression that the replacement driver restores.
+        self.reconcile_live_midi_expression();
+        self.pending_midi_expression.clear();
         self.midi_reset_routing_impl(false);
     }
 
@@ -4509,6 +4601,7 @@ impl Studio {
     }
 
     fn rollback_rejected_deliveries(&mut self) {
+        self.reconcile_live_midi_expression();
         let Some(rejections) = self.live_delivery_rejections() else {
             return;
         };
@@ -4546,19 +4639,22 @@ impl Studio {
         }
         match message {
             LiveMidiMessage::PitchBend(value) => {
-                self.update_live_midi_expression(node, &port, source_channel, |state| {
-                    state.0 = value.min(16_383);
-                });
+                self.update_live_midi_expression(
+                    node, &port, source_channel, delivery_id,
+                    MidiExpressionChange::Pitch(value),
+                );
             }
             LiveMidiMessage::ChannelPressure(value) => {
-                self.update_live_midi_expression(node, &port, source_channel, |state| {
-                    state.1 = value.min(127);
-                });
+                self.update_live_midi_expression(
+                    node, &port, source_channel, delivery_id,
+                    MidiExpressionChange::Pressure(value),
+                );
             }
             LiveMidiMessage::ControlChange(74, value) => {
-                self.update_live_midi_expression(node, &port, source_channel, |state| {
-                    state.2 = value.min(127);
-                });
+                self.update_live_midi_expression(
+                    node, &port, source_channel, delivery_id,
+                    MidiExpressionChange::Timbre(value),
+                );
             }
             _ => {}
         }
@@ -5107,9 +5203,10 @@ impl Studio {
             MidiInputEvent::PitchBend { channel, value } => {
                 if routed.delivered {
                     if let Some(node) = routed.node {
-                        self.update_live_midi_expression(node, &routed.port, channel, |state| {
-                            state.0 = value.min(16_383);
-                        });
+                        self.update_live_midi_expression(
+                            node, &routed.port, channel, routed.delivery_id,
+                            MidiExpressionChange::Pitch(value),
+                        );
                     }
                     if let Some(take) = self.midi_take.as_mut()
                         && let Some(frame) = frame
@@ -5166,9 +5263,10 @@ impl Studio {
             MidiInputEvent::ChannelPressure { channel, value } => {
                 if routed.delivered {
                     if let Some(node) = routed.node {
-                        self.update_live_midi_expression(node, &routed.port, channel, |state| {
-                            state.1 = value.min(127);
-                        });
+                        self.update_live_midi_expression(
+                            node, &routed.port, channel, routed.delivery_id,
+                            MidiExpressionChange::Pressure(value),
+                        );
                     }
                     if let Some(take) = self.midi_take.as_mut()
                         && let Some(frame) = frame
@@ -5249,12 +5347,8 @@ impl Studio {
                             && let Some(node) = routed.node
                         {
                             self.update_live_midi_expression(
-                                node,
-                                &routed.port,
-                                channel,
-                                |state| {
-                                    state.2 = value.min(127);
-                                },
+                                node, &routed.port, channel, routed.delivery_id,
+                                MidiExpressionChange::Timbre(value),
                             );
                         }
                         if let Some(take) = self.midi_take.as_mut()
@@ -15811,6 +15905,41 @@ mod followup_review_regression_tests {
 
     fn test_control(value: u8) -> MidiInputEvent {
         MidiInputEvent::ControlChange { channel: 1, controller: 11, value }
+    }
+
+    #[test]
+    fn rejected_live_expression_cannot_seed_a_later_take() {
+        for event in [
+            MidiInputEvent::PitchBend { channel: 1, value: 12_000 },
+            MidiInputEvent::ChannelPressure { channel: 1, value: 63 },
+            MidiInputEvent::ControlChange { channel: 1, controller: 74, value: 100 },
+        ] {
+            let mut fixture = local_fixture();
+            let base = live_clock_ns();
+            let key = (1, Arc::<str>::from("Port A"));
+            let take = fixture.studio.initial_midi_take(1, 0, None);
+            fixture.studio.midi_take = Some(take);
+            let accepted = MidiInputEvent::PitchBend { channel: 1, value: 9_000 };
+            let first = route_take_test_event(&mut fixture, accepted, base, 0);
+            process_local_at(&mut fixture, base + 20_000_000);
+            saturate_next_take_callback(&mut fixture);
+            let lost = route_take_test_event(&mut fixture, event, base + 30_000_000, 960);
+            process_local_at(&mut fixture, base + 50_000_000);
+            let registry = fixture._controller.live_midi_sender().delivery_rejections();
+            assert!(!registry.is_rejected(first));
+            assert!(registry.is_rejected(lost), "{event:?}");
+            let later = MidiInputEvent::ChannelPressure { channel: 1, value: 42 };
+            let last = route_take_test_event(&mut fixture, later, base + 60_000_000, 1_440);
+            process_local_at(&mut fixture, base + 80_000_000);
+            assert!(!registry.is_rejected(last));
+            // No UI poll between the rejection and the next take.
+            let _ = fixture.studio.midi_take.take().unwrap().finish(2_400);
+            let next = fixture.studio.initial_midi_take(1, 2_400, None);
+            assert_eq!(next.port_states.get(&key), Some(&(9_000, 42, 64)), "{event:?}");
+            assert_eq!(fixture.studio.midi_mpe_pitch[1], 9_000);
+            assert_eq!(fixture.studio.midi_mpe_pressure[1], 42);
+            assert_eq!(fixture.studio.midi_mpe_timbre[1], 64);
+        }
     }
 
     #[test]

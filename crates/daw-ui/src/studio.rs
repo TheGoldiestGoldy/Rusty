@@ -550,6 +550,7 @@ pub struct Studio {
     /// Complete pre-record expression snapshots by destination route, input
     /// port and source channel. Multiple ports can hold state at once.
     midi_mpe_snapshots: HashMap<MidiSnapshotKey, MidiSnapshotState>,
+    pending_midi_expression: Vec<PendingMidiExpression>,
     /// Selected live-MIDI target node last advertised by sync_live_midi.
     midi_routed_node: Option<u32>,
     midi_overdub: bool,
@@ -1564,6 +1565,7 @@ impl Studio {
             midi_mpe_timbre: [64; 16],
             midi_mpe_route: None,
             midi_mpe_snapshots: HashMap::new(),
+            pending_midi_expression: Vec::new(),
             midi_routed_node: None,
             midi_overdub: false,
             soundfont_banks: Vec::new(),
@@ -5218,6 +5220,7 @@ impl Studio {
         self.midi_mpe_timbre = [64; 16];
         self.midi_mpe_route = None;
         self.midi_mpe_snapshots.clear();
+        self.pending_midi_expression.clear();
         self.midi_routed_node = None;
         self.new_project_prompt = None;
         self.pending_after_save = None;

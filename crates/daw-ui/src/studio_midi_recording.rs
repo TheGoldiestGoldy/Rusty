@@ -1517,7 +1517,7 @@ impl Studio {
     /// route/port/channel expression snapshot already seeded. Shared by
     /// Arrangement and Session recording start paths.
     fn initial_midi_take(
-        &self,
+        &mut self,
         track_id: u64,
         start: u64,
         timing: Option<RecordingPlan>,
@@ -1530,6 +1530,7 @@ impl Studio {
         );
         take.timing = timing;
         take.mpe_enabled = self.midi_mpe_recording;
+        self.reconcile_live_midi_expression();
         let snapshots = self.midi_expression_snapshots_for(track_id);
         take.seed_port_snapshots(snapshots);
         take
