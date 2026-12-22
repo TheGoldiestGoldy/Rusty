@@ -2347,6 +2347,7 @@ mod drum_rack_ui_tests {
             ("gone", false, Some(FROM)),
             ("move", true, None),
             ("secondary", false, None),
+            ("secondary then primary", false, None),
         ] {
             let ctx = eg_test_context();
             let mut studio = Studio::with_sample_rate(48_000);
@@ -2394,11 +2395,17 @@ mod drum_rack_ui_tests {
             assert_eq!(outlined, !covered, "hover outline: {case}, covered {covered}");
 
             let before = samples(&studio);
+            let selected_before = studio.drum_ui.selected_pad;
             let a = studio.drum_ui.pad_rects[FROM].center();
             let b = studio.drum_ui.pad_rects[TO].center();
             let events = match case {
                 "move" => vec![button(a, PointerButton::Primary, false), Event::PointerMoved(b)],
                 "gone" => vec![button(a, PointerButton::Primary, false), Event::PointerGone],
+                "secondary then primary" => vec![
+                    button(a, PointerButton::Secondary, true),
+                    button(a, PointerButton::Secondary, false),
+                    button(a, PointerButton::Primary, false),
+                ],
                 _ => vec![
                     button(a, PointerButton::Secondary, true),
                     button(a, PointerButton::Secondary, false),
@@ -2408,8 +2415,8 @@ mod drum_rack_ui_tests {
             let mut wanted = before;
             if let Some(pad) = expected {
                 wanted[pad] = Some(dropped.clone());
-                assert_eq!(studio.drum_ui.selected_pad, pad, "{case}");
             }
+            assert_eq!(studio.drum_ui.selected_pad, expected.unwrap_or(selected_before), "{case}");
             assert_eq!(samples(&studio), wanted, "{case}, covered {covered}");
         }
     }

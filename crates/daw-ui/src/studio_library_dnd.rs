@@ -1612,27 +1612,30 @@ fn library_drop_on_target(
 
 /// Hit test for a Library drag: `None` when it is not over the visible part
 /// of `rect`, otherwise whether the primary button lifted there this frame.
-/// Motion batched after the release must not retarget the drop, so the release
-/// event's own point wins over the latest pointer position.
+/// The first button release ends the drag, as in egui. For a primary release,
+/// its own point wins over any later motion in the frame.
 fn library_drop_hit(ui: &egui::Ui, rect: Rect) -> Option<bool> {
     let ctx = ui.ctx();
-    let (release, latest) = ctx.input(|input| {
+    let (point, released) = ctx.input(|input| {
         let release = input.events.iter().find_map(|event| match event {
             egui::Event::PointerButton {
                 pos,
-                button: egui::PointerButton::Primary,
+                button,
                 pressed: false,
                 ..
-            } => Some(*pos),
+            } => Some((*pos, *button)),
             _ => None,
         });
-        (release, input.pointer.latest_pos())
-    });
-    let point = release.or(latest)?;
+        match release {
+            Some((pos, egui::PointerButton::Primary)) => Some((pos, true)),
+            Some(_) => None,
+            None => input.pointer.latest_pos().map(|pos| (pos, false)),
+        }
+    })?;
     (rect.contains(point)
         && ui.clip_rect().contains(point)
         && ctx.layer_id_at(point) == Some(ui.layer_id()))
-    .then_some(release.is_some())
+    .then_some(released)
 }
 
 fn library_drop_payload_on(
@@ -5168,7 +5171,7 @@ mod library_dnd_tests {
         fn run(
             &self,
             events: Vec<egui::Event>,
-            mut draw: impl FnMut(&egui::Ui),
+            mut draw: impl FnMut(&mut egui::Ui),
         ) -> egui::FullOutput {
             self.ctx.run(
                 egui::RawInput {
@@ -5244,6 +5247,56 @@ mod library_dnd_tests {
 
     fn drop_release(pos: Pos2) -> egui::Event {
         drop_button(pos, egui::PointerButton::Primary, false)
+    }
+
+    #[test]
+    fn library_drop_does_not_use_the_next_drag_item() {
+        use egui::{Event, PointerButton};
+        let bench = DropBench::new();
+        let sources = [
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 28.0)),
+            Rect::from_min_size(Pos2::new(300.0, 10.0), Vec2::new(200.0, 28.0)),
+        ];
+        let items = [
+            LibraryItem::Sample("/nope/first.wav".into()),
+            LibraryItem::Sample("/nope/second.wav".into()),
+        ];
+        let frame = |events| {
+            let mut delivered = Vec::new();
+            let _ = bench.run(events, |ui| {
+                for (rect, item) in sources.into_iter().zip(&items) {
+                    let row = ui.put(rect, |ui: &mut egui::Ui| {
+                        eg_list_row(ui, EgGlyph::Wave, &item.label(), "DRAG", false, true)
+                    });
+                    row.dnd_set_drag_payload(item.clone());
+                }
+                for (index, rect) in bench.zones.into_iter().enumerate() {
+                    if let Some(item) = library_drop_on(ui, rect, Some(TrackKind::Audio)) {
+                        delivered.push((index, item));
+                    }
+                }
+            });
+            delivered
+        };
+        let first = sources[0].center();
+        let second = sources[1].center();
+        let [first_target, second_target] = bench.zones.map(|rect| rect.center());
+        frame(vec![Event::PointerMoved(first)]);
+        frame(vec![drop_button(first, PointerButton::Primary, true)]);
+        frame(vec![Event::PointerMoved(first_target)]);
+
+        assert_eq!(
+            frame(vec![
+                drop_release(first_target),
+                Event::PointerMoved(second),
+                drop_button(second, PointerButton::Primary, true),
+                Event::PointerMoved(second + Vec2::new(16.0, 0.0)),
+            ]),
+            [(0, items[0].clone())]
+        );
+        assert!(frame(vec![Event::PointerMoved(second_target)]).is_empty());
+        assert_eq!(frame(vec![drop_release(second_target)]), [(1, items[1].clone())]);
+        assert!(frame(vec![]).is_empty());
     }
 
     /// Motion batched after the release belongs to the next gesture. The
@@ -5394,6 +5447,25 @@ mod library_dnd_tests {
                 "nothing is left to drop after {cancel:?}"
             );
         }
+
+        // A release of another button ends the drag even if the primary
+        // release is delivered in the same frame.
+        let secondary_click = [
+            drop_button(over, PointerButton::Secondary, true),
+            drop_button(over, PointerButton::Secondary, false),
+        ];
+        bench.grab(&item);
+        assert_eq!(
+            bench.frame(vec![secondary_click[0].clone(), secondary_click[1].clone(), drop_release(over)]),
+            DropFrame::default()
+        );
+        bench.grab(&item);
+        let released = bench.frame(vec![
+            drop_release(over),
+            secondary_click[0].clone(),
+            secondary_click[1].clone(),
+        ]);
+        assert_eq!(released.delivered, [(0, item.clone())]);
 
         // Leaving the window only pauses the drag while the button is held.
         bench.grab(&item);
