@@ -5602,4 +5602,58 @@ mod followup_review2_engine_tests {
             );
         }
     }
+
+    #[test]
+    fn joint_stop_ack_rejection_fails_closed_live_release() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        ui.immediate(EngineCommand::LiveInputMidi {
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(60, 110),
+            generation: 0,
+        })
+        .unwrap();
+        let mut audio = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut audio, 2, start);
+        assert!(audio.iter().any(|sample| sample.abs() > 0.01));
+        for _ in 0..MAX_PENDING_COMMANDS {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::Stop,
+            })
+            .unwrap();
+        }
+        engine.process_interleaved_at(&mut audio, 2, start + 100_000);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        let sender = ui.live_midi_sender();
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: start + 200_000,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOff(60),
+            generation: 0,
+            delivery_id: 0,
+        }));
+        engine.process_interleaved_at(&mut audio, 2, start + 5_300_000);
+        assert!(
+            audio.iter().all(|sample| *sample == 0.0),
+            "a live release rejected by the full pending store must fail closed: {audio:?}"
+        );
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 77 },
+        })
+        .unwrap();
+        engine.process_interleaved_at(&mut audio, 2, start + 10_600_000);
+        assert_eq!(
+            ui.telemetry().stop_ack_rejected.load(Ordering::Acquire),
+            77,
+            "an unadmittable acknowledged stop must be reported"
+        );
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 0);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 2);
+    }
 }

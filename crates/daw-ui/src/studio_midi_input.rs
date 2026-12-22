@@ -15388,4 +15388,52 @@ mod followup_review_regression_tests {
         fixture.studio.midi_retry_output_panics();
         assert!(fixture.studio.midi_pending_output_panics.is_empty());
     }
+
+    #[test]
+    fn project_replacement_stop_keeps_monitor_quiet_and_retires_hardware_voice() {
+        let mut fixture = local_fixture();
+        fixture.studio.project.tracks[0].midi_out = Some(MidiOutRoute {
+            port: "Out A".into(),
+            channel: 2,
+            return_input: None,
+            return_offset_ms: 0.0,
+        });
+        TEST_FORCE_MIDI_CONNECTION.with(|forced| forced.set(true));
+        test_hardware_begin();
+        let base = live_clock_ns();
+        let on = fixture.port_a.route(
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 100,
+            },
+            base,
+        );
+        assert!(on.delivered);
+        fixture.studio.apply_routed_midi(on);
+        assert!(!fixture.studio.midi_external_held.is_empty());
+        let _ = test_hardware_take();
+        test_hardware_begin();
+        let compiles = fixture.studio.graph_compiles;
+        fixture.studio.stop_playback_inner(false);
+        assert_eq!(
+            fixture.studio.graph_compiles, compiles,
+            "project replacement rebuilt the outgoing monitor"
+        );
+        let sink = test_hardware_take();
+        assert!(
+            sink.iter().any(|(port, _, event)| {
+                port == "Out A"
+                    && matches!(
+                        event,
+                        MidiInputEvent::AllNotesOff { .. }
+                            | MidiInputEvent::Sustain { value: 0, .. }
+                    )
+            }),
+            "project replacement left an external voice hanging: {sink:?}"
+        );
+        assert!(fixture.studio.midi_external_held.is_empty());
+        assert!(fixture.studio.midi_pending_output_panics.is_empty());
+        TEST_FORCE_MIDI_CONNECTION.with(|forced| forced.set(false));
+    }
 }
