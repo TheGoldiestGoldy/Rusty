@@ -174,9 +174,21 @@ impl LiveDeliveryRejections {
         while let Ok(id) = consumer.pop() {
             fresh.push(id);
         }
-        if fresh.is_empty() {
-            return;
+        if !fresh.is_empty() {
+            self.record(fresh);
         }
+    }
+
+    /// Reject a transaction on the control side whose messages never reached
+    /// the ring, so capture and take edits already tagged with it are undone
+    /// exactly like after a callback rejection.
+    pub fn reject_unpublished(&self, delivery_id: u64) {
+        if delivery_id != 0 {
+            self.record(vec![delivery_id]);
+        }
+    }
+
+    fn record(&self, fresh: Vec<u64>) {
         if let Ok(mut state) = self.state.lock() {
             for id in &fresh {
                 if let Some(flag) = state.capture.get(id).and_then(Weak::upgrade) {
@@ -255,9 +267,85 @@ impl LiveDeliveryRejections {
 /// use it from any non-audio thread (it takes a short lock).
 #[derive(Clone)]
 pub struct LiveMidiSender {
-    producer: Arc<Mutex<Producer<TimedLiveMidi>>>,
+    producer: Arc<Mutex<LiveProducer>>,
     telemetry: Arc<EngineTelemetry>,
     rejections: Arc<LiveDeliveryRejections>,
+}
+
+struct LiveProducer {
+    ring: Producer<TimedLiveMidi>,
+    /// Slots promised to unpublished [`LiveMidiGroup`]s. The callback only
+    /// frees slots, so a promise holds as long as other sends respect it.
+    reserved: usize,
+}
+
+impl LiveProducer {
+    fn unreserved(&self) -> usize {
+        self.ring.slots().saturating_sub(self.reserved)
+    }
+}
+
+/// Messages of one route transaction, staged until [`Self::publish`] makes
+/// all of them visible to the callback at once. Dropping it publishes nothing.
+///
+/// Every message must carry the same nonzero `delivery_id`: the callback
+/// recognizes a group by its run of equal IDs in the ring.
+pub struct LiveMidiGroup {
+    sender: LiveMidiSender,
+    reserved: usize,
+    events: Vec<TimedLiveMidi>,
+}
+
+impl LiveMidiGroup {
+    /// Stage one message. Beyond the reserved length this needs another free
+    /// slot; false means the group is incomplete and must not be published.
+    pub fn push(&mut self, event: TimedLiveMidi) -> bool {
+        if self.events.len() == self.reserved {
+            if !self.sender.reserve(1) {
+                return false;
+            }
+            self.reserved += 1;
+        }
+        self.events.push(event);
+        true
+    }
+
+    /// Destination nodes of the staged messages, with repeats.
+    pub fn nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.events.iter().map(|event| event.node)
+    }
+
+    /// Publish every staged message with one ring update, or none of them.
+    pub fn publish(mut self) -> bool {
+        let reserved = std::mem::take(&mut self.reserved);
+        let Ok(mut producer) = self.sender.producer.lock() else {
+            return false;
+        };
+        producer.reserved = producer.reserved.saturating_sub(reserved);
+        if self.events.is_empty() {
+            return true;
+        }
+        if producer.ring.push_entire_slice(&self.events).is_err() {
+            // Unreachable while every sender respects the reservation.
+            self.sender.count_overflow();
+            return false;
+        }
+        self.sender
+            .rejections
+            .submitted
+            .fetch_add(self.events.len() as u64, Ordering::Release);
+        true
+    }
+}
+
+impl Drop for LiveMidiGroup {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Ok(mut producer) = self.sender.producer.lock()
+        {
+            producer.reserved = producer.reserved.saturating_sub(self.reserved);
+        }
+    }
 }
 
 impl LiveMidiSender {
@@ -267,10 +355,52 @@ impl LiveMidiSender {
         rejections: Arc<LiveDeliveryRejections>,
     ) -> Self {
         Self {
-            producer: Arc::new(Mutex::new(producer)),
+            producer: Arc::new(Mutex::new(LiveProducer {
+                ring: producer,
+                reserved: 0,
+            })),
             telemetry,
             rejections,
         }
+    }
+
+    fn count_overflow(&self) {
+        self.telemetry
+            .queue_overflows
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reserve(&self, len: usize) -> bool {
+        let reserved = self.producer.lock().is_ok_and(|mut producer| {
+            if producer.unreserved() < len {
+                return false;
+            }
+            producer.reserved += len;
+            true
+        });
+        if !reserved {
+            self.count_overflow();
+        }
+        reserved
+    }
+
+    /// Reserve room for one transaction of `len` messages before any of its
+    /// side effects happen. `None` when the queue cannot take all of them,
+    /// counted as one queue overflow.
+    pub fn reserve_group(&self, len: usize) -> Option<LiveMidiGroup> {
+        self.reserve(len).then(|| LiveMidiGroup {
+            sender: self.clone(),
+            reserved: len,
+            events: Vec::with_capacity(len),
+        })
+    }
+
+    /// Queue all of `events` (one transaction, see [`LiveMidiGroup`]) or none.
+    pub fn send_group(&self, events: &[TimedLiveMidi]) -> bool {
+        let Some(mut group) = self.reserve_group(events.len()) else {
+            return false;
+        };
+        events.iter().all(|&event| group.push(event)) && group.publish()
     }
 
     pub fn delivery_rejections(&self) -> Arc<LiveDeliveryRejections> {
@@ -278,19 +408,18 @@ impl LiveMidiSender {
     }
 
     /// Queue one event. False when the queue is full, which is counted as
-    /// a queue overflow (the status bar shows DROPPED).
+    /// a queue overflow (the status bar shows DROPPED). Messages sharing a
+    /// `delivery_id` must go through [`Self::send_group`] instead.
     pub fn send(&self, event: TimedLiveMidi) -> bool {
         let sent = self.producer.lock().is_ok_and(|mut producer| {
-            if producer.push(event).is_err() {
+            if producer.unreserved() == 0 || producer.ring.push(event).is_err() {
                 return false;
             }
             self.rejections.submitted.fetch_add(1, Ordering::Release);
             true
         });
         if !sent {
-            self.telemetry
-                .queue_overflows
-                .fetch_add(1, Ordering::Relaxed);
+            self.count_overflow();
         }
         sent
     }
@@ -435,6 +564,97 @@ mod tests {
         let mut clock = LiveClock::new(48_000);
         clock.update(1_000_000_000, 48_000, 256);
         assert_eq!(clock.frame_at(0, 256), 48_000);
+    }
+
+    fn test_sender(capacity: usize) -> (LiveMidiSender, Consumer<TimedLiveMidi>) {
+        let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+        let (_, rejections) = rtrb::RingBuffer::new(4);
+        let sender = LiveMidiSender::new(
+            producer,
+            Arc::new(EngineTelemetry::default()),
+            Arc::new(LiveDeliveryRejections::new(rejections)),
+        );
+        (sender, consumer)
+    }
+
+    fn message(delivery_id: u64, note: u8) -> TimedLiveMidi {
+        TimedLiveMidi {
+            time_ns: 0,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(note, 100),
+            generation: 0,
+            delivery_id,
+        }
+    }
+
+    #[test]
+    fn a_group_is_published_whole_or_not_at_all_at_the_ring_boundary() {
+        for occupied in [1, 2] {
+            let (sender, mut ring) = test_sender(4);
+            for _ in 0..occupied {
+                assert!(sender.send(message(0, 1)));
+            }
+            let group = [message(7, 60), message(7, 61), message(7, 62)];
+            let fits = occupied == 1;
+            assert_eq!(sender.send_group(&group), fits);
+            let submitted = sender.rejections.submitted.load(Ordering::Acquire);
+            assert_eq!(submitted, if fits { 4 } else { 2 });
+            assert_eq!(ring.slots(), submitted as usize);
+            assert_eq!(
+                sender.telemetry.queue_overflows.load(Ordering::Relaxed),
+                u64::from(!fits)
+            );
+            for _ in 0..occupied {
+                assert_eq!(ring.pop().unwrap().delivery_id, 0);
+            }
+            if fits {
+                for expected in group {
+                    assert_eq!(ring.pop().unwrap(), expected);
+                }
+            } else {
+                // The failed reservation left nothing behind.
+                assert!(sender.send_group(&[message(8, 1); 4]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_staged_group_is_invisible_and_keeps_its_slots_until_published_or_dropped() {
+        let (sender, ring) = test_sender(4);
+        let mut group = sender.reserve_group(3).unwrap();
+        assert!(group.push(message(7, 60)));
+        assert_eq!(ring.slots(), 0);
+        assert!(sender.send(message(0, 1)), "one slot is not reserved");
+        assert!(!sender.send(message(0, 1)), "reserved slots are taken");
+        assert!(group.push(message(7, 61)));
+        assert!(group.push(message(7, 62)));
+        assert!(
+            !group.push(message(7, 63)),
+            "no room beyond the reservation"
+        );
+        assert!(group.publish());
+        assert_eq!(ring.slots(), 4);
+        assert_eq!(sender.rejections.submitted.load(Ordering::Acquire), 4);
+
+        let (sender, ring) = test_sender(2);
+        let mut group = sender.reserve_group(2).unwrap();
+        assert!(group.push(message(7, 60)));
+        drop(group);
+        assert_eq!(ring.slots(), 0, "a dropped group publishes nothing");
+        assert!(sender.send(message(0, 1)) && sender.send(message(0, 2)));
+    }
+
+    #[test]
+    fn rejecting_an_unpublished_group_invalidates_its_tagged_edits() {
+        let (sender, _ring) = test_sender(2);
+        let registry = sender.delivery_rejections();
+        let status = registry.track_take(7);
+        registry.reject_unpublished(7);
+        registry.reject_unpublished(0);
+        assert_eq!(status.outcome(), Some(false));
+        assert_eq!(registry.take_newly_rejected(), vec![7]);
+        assert!(!registry.is_rejected(0));
     }
 
     #[test]

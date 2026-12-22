@@ -3518,6 +3518,101 @@ fn timestamped_live_midi_and_the_live_clock_do_not_allocate() {
     );
 }
 
+/// Admission, whole-group rejection with fail-closed cleanup across nodes,
+/// eviction by a stop and fencing of grouped live MIDI, all in the callback.
+#[test]
+fn grouped_live_midi_admission_rejection_eviction_and_fences_do_not_allocate() {
+    use daw_engine::engine::MAX_PENDING_COMMANDS;
+    use daw_engine::{TimedLiveMidi, live_plugin::LiveMidiMessage};
+    const BLOCK_NS: u64 = 2_666_667;
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::midi(2))
+        .add_node(NodeSpec::midi(3))
+        .add_node(NodeSpec::master(9))
+        .route(2, 9, 1.0)
+        .route(3, 9, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    controller
+        .immediate(EngineCommand::SetMonitoring(true))
+        .unwrap();
+    let sender = controller.live_midi_sender();
+    let registry = sender.delivery_rejections();
+    let mut output = [0.0_f32; 256];
+    let mut now = 1_000_000_000_u64;
+    // One delivery spanning both nodes, with a release on each.
+    let retrigger = |delivery_id, time_ns| {
+        [
+            (2, LiveMidiMessage::NoteOff(60)),
+            (3, LiveMidiMessage::Sustain(0)),
+            (3, LiveMidiMessage::PitchBend(8_192)),
+            (2, LiveMidiMessage::NoteOn(60, 100)),
+        ]
+        .map(|(node, message)| TimedLiveMidi {
+            time_ns,
+            node,
+            channel: 0,
+            message,
+            generation: 0,
+            delivery_id,
+        })
+    };
+    let far = now + 100_000_000_000;
+
+    // Admitted: one plays, two wait far in the future.
+    for (id, time_ns) in [(1, now), (2, far), (3, far)] {
+        assert!(sender.send_group(&retrigger(id, time_ns)));
+    }
+    for _ in 0..3 {
+        assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+        now += BLOCK_NS;
+    }
+    assert!(output.iter().any(|sample| sample.abs() > 0.01));
+
+    // Fill the store exactly, then lose the last delivery to a stop.
+    for _ in 0..MAX_PENDING_COMMANDS - 8 {
+        controller
+            .schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+    }
+    assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    now += BLOCK_NS;
+    controller
+        .schedule(ScheduledCommand {
+            at_engine_frame: 900_000,
+            command: EngineCommand::Stop,
+        })
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    now += BLOCK_NS;
+    // Its releases fail closed on both nodes, taking delivery 2 along.
+    for (id, rejected) in [(1, false), (2, true), (3, true)] {
+        assert_eq!(registry.is_rejected(id), rejected, "delivery {id}");
+    }
+
+    // Seven slots are free: one delivery fits, the next is rejected whole and
+    // discards the first with it.
+    for id in [4, 5] {
+        assert!(sender.send_group(&retrigger(id, far)));
+    }
+    assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    now += BLOCK_NS;
+    assert!(registry.is_rejected(4) && registry.is_rejected(5));
+
+    // Fenced both in the pending store and in the ring.
+    assert!(sender.send_group(&retrigger(6, far)));
+    assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    now += BLOCK_NS;
+    assert!(!registry.is_rejected(6));
+    assert!(sender.send_group(&retrigger(7, now)));
+    controller.recovery_barrier(1).unwrap();
+    assert_no_alloc(|| engine.process_interleaved_at(&mut output, 2, now));
+    assert!(registry.is_rejected(6) && registry.is_rejected(7));
+}
+
 #[test]
 fn gain_and_pan_ramps_on_64_nodes_render_in_blocks_on_workers_without_allocation() {
     let mut builder = GraphBuilder::new(48_000);

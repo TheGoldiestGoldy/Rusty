@@ -667,6 +667,57 @@ struct PendingCommand {
     delivery_id: u64,
     /// One-based FIFO position, independent of routing IDs and frame order.
     live_position: u64,
+    /// A release already discarded with its delivery, kept only until
+    /// `fail_closed_live_nodes` has silenced its node. Never dispatched.
+    lost_release: bool,
+}
+
+/// Node whose queued voice input `command` belongs to.
+fn live_voice_node(command: EngineCommand) -> Option<u32> {
+    match command {
+        EngineCommand::LiveInputMidi { node, .. }
+        | EngineCommand::NoteOn { node, .. }
+        | EngineCommand::MidiFxNoteOn { node, .. }
+        | EngineCommand::MidiFxMemberNoteOn { node, .. }
+        | EngineCommand::NoteOff { node, .. }
+        | EngineCommand::AllNotesOff { node }
+        | EngineCommand::LiveMidi { node, .. } => Some(node),
+        _ => None,
+    }
+}
+
+/// Node that must be silenced when `command` is lost. Losing expression is
+/// audible but cannot strand a voice; losing a release or reset can. Every
+/// node returned here is also reported by [`live_voice_node`].
+fn lost_release_node(command: EngineCommand) -> Option<u32> {
+    match command {
+        EngineCommand::LiveInputMidi {
+            node,
+            message:
+                LiveMidiMessage::NoteOff(_)
+                | LiveMidiMessage::NoteOn(_, 0)
+                | LiveMidiMessage::Sustain(0..=63)
+                | LiveMidiMessage::ControlChange(64, 0..=63)
+                | LiveMidiMessage::ControlChange(120 | 121 | 123, _)
+                | LiveMidiMessage::ChannelPanic
+                | LiveMidiMessage::Panic,
+            ..
+        }
+        | EngineCommand::NoteOn { node, .. }
+        | EngineCommand::NoteOff { node, .. }
+        | EngineCommand::AllNotesOff { node } => Some(node),
+        _ => None,
+    }
+}
+
+/// The messages at the front of the live ring that share one delivery ID.
+struct LiveGroup {
+    len: usize,
+    delivery_id: u64,
+    /// Newest stamp and oldest generation, applied to every member so the
+    /// whole group plays, waits or is fenced together.
+    time_ns: u64,
+    generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1805,22 +1856,16 @@ impl RenderEngine {
                     .fetch_add(1, Ordering::Relaxed);
                 return false;
             };
-            let dropped = self.pending[victim].map(|entry| entry.event.command);
-            let dropped_delivery = self.pending[victim].map_or(0, |entry| entry.delivery_id);
-            for index in victim + 1..self.pending_len {
-                self.pending[index - 1] = self.pending[index];
+            // A live delivery leaves as a whole. Its members are adjacent (see
+            // `drain_live_midi`), and the victim is the last of them.
+            let mut start = victim;
+            while start > 0 && self.same_pending_delivery(start - 1, victim) {
+                start -= 1;
             }
-            self.pending_len -= 1;
-            self.pending[self.pending_len] = None;
             self.telemetry
                 .pending_overflows
-                .fetch_add(1, Ordering::Relaxed);
-            if dropped_delivery != 0 {
-                self.report_live_rejection(dropped_delivery);
-            }
-            if let Some(command) = dropped {
-                self.fail_closed_dropped_command(command);
-            }
+                .fetch_add((victim + 1 - start) as u64, Ordering::Relaxed);
+            self.evict_pending_delivery(start, victim + 1);
         }
         let mut index = self.pending_len;
         while index > 0
@@ -1835,125 +1880,206 @@ impl RenderEngine {
             arrangement,
             delivery_id,
             live_position,
+            lost_release: false,
         });
         self.pending_len += 1;
         true
     }
 
-    /// Preserve the live-input safety rule for rejected and evicted commands,
-    /// and report an acknowledged stop that could not be admitted.
-    fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
-        match command {
-            EngineCommand::StopWithAck { ticket } => {
-                self.telemetry
-                    .stop_ack_rejected
-                    .store(ticket, Ordering::Release);
-            }
-            // Losing expression is audible but cannot strand a voice. Only
-            // silence the node when a release or reset was lost.
-            EngineCommand::LiveInputMidi {
-                node,
-                message:
-                    LiveMidiMessage::NoteOff(_)
-                    | LiveMidiMessage::NoteOn(_, 0)
-                    | LiveMidiMessage::Sustain(0..=63)
-                    | LiveMidiMessage::ControlChange(64, 0..=63)
-                    | LiveMidiMessage::ControlChange(120 | 121 | 123, _)
-                    | LiveMidiMessage::ChannelPanic
-                    | LiveMidiMessage::Panic,
-                ..
-            }
-            | EngineCommand::NoteOn { node, .. }
-            | EngineCommand::NoteOff { node, .. }
-            | EngineCommand::AllNotesOff { node } => self.fail_closed_live_node(node),
-            _ => {}
+    /// Whether two pending entries belong to the same tagged live delivery.
+    fn same_pending_delivery(&self, a: usize, b: usize) -> bool {
+        match (self.pending[a], self.pending[b]) {
+            (Some(a), Some(b)) => a.delivery_id != 0 && a.delivery_id == b.delivery_id,
+            _ => false,
         }
     }
 
-    /// Pending-store admission failed for accepted live voice input. Drop all
-    /// queued voice commands for that destination (timestamped live input,
-    /// ordinary note commands and scheduled live messages) so no earlier onset
-    /// can run after the lost release, then silence the destination
-    /// immediately.
-    fn fail_closed_live_node(&mut self, node: u32) {
-        let mut keep = 0;
-        for index in 0..self.pending_len {
-            let drop = self.pending[index].is_some_and(|pending| {
-                matches!(
-                    pending.event.command,
-                    EngineCommand::LiveInputMidi {
-                        node: pending_node,
-                        ..
-                    } | EngineCommand::NoteOn {
-                        node: pending_node,
-                        ..
-                    } | EngineCommand::MidiFxNoteOn {
-                        node: pending_node,
-                        ..
-                    } | EngineCommand::MidiFxMemberNoteOn {
-                        node: pending_node,
-                        ..
-                    } | EngineCommand::NoteOff {
-                        node: pending_node,
-                        ..
-                    } | EngineCommand::AllNotesOff {
-                        node: pending_node,
-                    } | EngineCommand::LiveMidi {
-                        node: pending_node,
-                        ..
-                    } if pending_node == node
-                )
-            });
-            if drop {
-                if let Some(pending) = self.pending[index] {
-                    self.report_live_rejection(pending.delivery_id);
-                }
-            } else {
-                self.pending[keep] = self.pending[index];
+    /// Remove `pending[start..end]`, one complete delivery or one untagged
+    /// command, and silence every node that loses a release with it.
+    fn evict_pending_delivery(&mut self, start: usize, end: usize) {
+        self.report_live_rejection(self.pending[start].map_or(0, |entry| entry.delivery_id));
+        let mut keep = start;
+        let mut failing = None;
+        for index in start..end {
+            if let Some(entry) = self.pending[index]
+                && let Some(node) = lost_release_node(entry.event.command)
+            {
+                self.pending[keep] = Some(PendingCommand {
+                    delivery_id: 0,
+                    lost_release: true,
+                    ..entry
+                });
                 keep += 1;
+                failing.get_or_insert(node);
             }
+        }
+        for index in end..self.pending_len {
+            self.pending[keep] = self.pending[index];
+            keep += 1;
         }
         self.pending[keep..self.pending_len].fill(None);
         self.pending_len = keep;
-        self.apply_command(EngineCommand::AllNotesOff { node });
+        self.fail_closed_live_nodes(failing);
+    }
+
+    /// Preserve the live-input safety rule for rejected and evicted commands,
+    /// and report an acknowledged stop that could not be admitted.
+    fn fail_closed_dropped_command(&mut self, command: EngineCommand) {
+        if let EngineCommand::StopWithAck { ticket } = command {
+            self.telemetry
+                .stop_ack_rejected
+                .store(ticket, Ordering::Release);
+        }
+        self.fail_closed_live_nodes(lost_release_node(command));
+    }
+
+    /// Accepted live voice input was lost. Drop all queued voice commands for
+    /// its destination (timestamped live input, ordinary note commands and
+    /// scheduled live messages) so no earlier onset can run after the lost
+    /// release, then silence the destination immediately.
+    ///
+    /// Dropping one message drops its whole delivery, which can lose a release
+    /// on a further node; that node is then silenced too. Each further pass
+    /// removes at least one flagged entry, so there are at most as many passes
+    /// as pending entries (in practice, as nodes played by one route).
+    fn fail_closed_live_nodes(&mut self, mut failing: Option<u32>) {
+        while let Some(node) = failing {
+            failing = self.discard_live_node(node);
+            self.apply_command(EngineCommand::AllNotesOff { node });
+        }
+    }
+
+    /// One in-place pass dropping every delivery that touches `node`. Returns
+    /// another node whose release was dropped with one of them, if any.
+    fn discard_live_node(&mut self, node: u32) -> Option<u32> {
+        let mut failing = None;
+        let mut keep = 0;
+        let mut start = 0;
+        while start < self.pending_len {
+            let mut end = start + 1;
+            while end < self.pending_len && self.same_pending_delivery(start, end) {
+                end += 1;
+            }
+            let discard = self.pending[start..end]
+                .iter()
+                .flatten()
+                .any(|entry| live_voice_node(entry.event.command) == Some(node));
+            if discard {
+                self.report_live_rejection(self.pending[start].map_or(0, |e| e.delivery_id));
+            }
+            for index in start..end {
+                let Some(mut entry) = self.pending[index] else {
+                    continue;
+                };
+                if discard {
+                    match lost_release_node(entry.event.command) {
+                        Some(other) if other != node => {
+                            entry.delivery_id = 0;
+                            entry.lost_release = true;
+                        }
+                        _ => continue,
+                    }
+                }
+                if entry.lost_release && failing.is_none() {
+                    failing = lost_release_node(entry.event.command);
+                }
+                self.pending[keep] = Some(entry);
+                keep += 1;
+            }
+            start = end;
+        }
+        self.pending[keep..self.pending_len].fill(None);
+        self.pending_len = keep;
+        failing
+    }
+
+    /// The delivery at the front of the live ring, looking no further than
+    /// `available` messages. Untagged messages stand alone.
+    fn next_live_group(&mut self, available: usize) -> Option<LiveGroup> {
+        // Dropping the chunk uncommitted leaves the messages in the ring.
+        let chunk = self.live_midi.read_chunk(available).ok()?;
+        let (head, tail) = chunk.as_slices();
+        let mut events = head.iter().chain(tail);
+        let first = events.next()?;
+        let mut group = LiveGroup {
+            len: 1,
+            delivery_id: first.delivery_id,
+            time_ns: first.time_ns,
+            generation: first.generation,
+        };
+        if group.delivery_id != 0 {
+            for event in events.take_while(|event| event.delivery_id == first.delivery_id) {
+                group.len += 1;
+                group.time_ns = group.time_ns.max(event.time_ns);
+                group.generation = group.generation.min(event.generation);
+            }
+        }
+        Some(group)
     }
 
     /// Move timestamped live MIDI into the pending store at the frame its
     /// stamp maps to, one buffer (`latency` frames) later; late events play
     /// at the start of this buffer.
+    ///
+    /// A delivery is admitted or rejected as a whole, decided before its first
+    /// message. Admitted members share one frame and generation, so they stay
+    /// adjacent in the store, are dispatched together and are fenced together.
     fn drain_live_midi(&mut self, latency: u64) {
-        for _ in 0..LIVE_MIDI_CAPACITY {
-            let Ok(event) = self.live_midi.pop() else {
+        // Groups are published with one ring update, so this snapshot (at most
+        // LIVE_MIDI_CAPACITY messages) never ends inside one.
+        let mut available = self.live_midi.slots();
+        while available > 0 {
+            let Some(group) = self.next_live_group(available) else {
                 break;
             };
-            self.live_consumed = self.live_consumed.saturating_add(1);
-            if event.generation < self.live_midi_fence {
-                self.report_live_rejection(event.delivery_id);
-                continue;
+            available -= group.len;
+            let stale = group.generation < self.live_midi_fence;
+            // Decided once: failing closed below frees slots, which must not
+            // let the rest of this delivery in.
+            let full = !stale && self.pending_len + group.len > MAX_PENDING_COMMANDS;
+            if full {
+                self.telemetry
+                    .pending_overflows
+                    .fetch_add(group.len as u64, Ordering::Relaxed);
             }
             let at_engine_frame = self
                 .live_clock
-                .frame_at(event.time_ns, latency)
+                .frame_at(group.time_ns, latency)
                 .max(self.engine_frame);
-            let command = EngineCommand::LiveInputMidi {
-                node: event.node,
-                channel: event.channel,
-                message: event.message,
-                generation: event.generation,
-            };
-            if !self.insert_pending(
-                ScheduledCommand {
-                    at_engine_frame,
-                    command,
-                },
-                false,
-                event.delivery_id,
-                self.live_consumed,
-            ) {
-                // A lost release must not execute ahead of an earlier pending
-                // onset; drop that node's pending live work and fail closed.
-                self.fail_closed_dropped_command(command);
-                self.report_live_rejection(event.delivery_id);
+            for _ in 0..group.len {
+                let Ok(event) = self.live_midi.pop() else {
+                    break;
+                };
+                self.live_consumed = self.live_consumed.saturating_add(1);
+                if stale {
+                    continue;
+                }
+                let command = EngineCommand::LiveInputMidi {
+                    node: event.node,
+                    channel: event.channel,
+                    message: event.message,
+                    generation: group.generation,
+                };
+                if full {
+                    // A lost release must not execute ahead of an earlier
+                    // pending onset; drop that node's pending live work and
+                    // fail closed.
+                    self.fail_closed_dropped_command(command);
+                } else {
+                    let admitted = self.insert_pending(
+                        ScheduledCommand {
+                            at_engine_frame,
+                            command,
+                        },
+                        false,
+                        group.delivery_id,
+                        self.live_consumed,
+                    );
+                    debug_assert!(admitted, "capacity was checked for the whole group");
+                }
+            }
+            if stale || full {
+                self.report_live_rejection(group.delivery_id);
             }
         }
     }
@@ -5750,6 +5876,254 @@ mod followup_review2_engine_tests {
             rejections.is_rejected(12),
             "the release that failed admission must be reported"
         );
+    }
+
+    const BLOCK_NS: u64 = 2_666_667;
+
+    /// Three separate instruments, so deliveries can span destinations.
+    fn three_node_engine() -> (Controller, RenderEngine) {
+        let mut builder = GraphBuilder::new(48_000);
+        for node in 2..=4 {
+            builder.add_node(NodeSpec::midi(node));
+        }
+        builder.add_node(NodeSpec::master(9));
+        for node in 2..=4 {
+            builder.route(node, 9, 1.0);
+        }
+        create_engine(builder.build().unwrap())
+    }
+
+    fn tagged(id: u64, node: u32, time_ns: u64, message: LiveMidiMessage) -> TimedLiveMidi {
+        TimedLiveMidi {
+            time_ns,
+            node,
+            channel: 0,
+            message,
+            generation: 0,
+            delivery_id: id,
+        }
+    }
+
+    fn fill_pending(ui: &mut Controller, count: usize, at_engine_frame: u64) {
+        for _ in 0..count {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+    }
+
+    fn audible(audio: &[f32]) -> bool {
+        audio.iter().any(|sample| sample.abs() > 0.01)
+    }
+
+    #[test]
+    fn retrigger_delivery_is_admitted_whole_or_fails_closed_at_the_pending_boundary() {
+        for free in 0..=2 {
+            let (mut ui, mut engine) = engine_fixture();
+            let sender = ui.live_midi_sender();
+            let registry = sender.delivery_rejections();
+            let mut now = live_clock_ns();
+            let mut audio = [0.0_f32; 256];
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            assert!(sender.send(tagged(4, 2, now, LiveMidiMessage::NoteOn(60, 110))));
+            // Failing closed on this node discards this note and frees its
+            // slot, which must not let the rest of the retrigger in.
+            let future = now + 1_000_000_000;
+            assert!(sender.send(tagged(5, 2, future, LiveMidiMessage::NoteOn(72, 110))));
+            // A stamp plays one block later: let the held note leave the store.
+            for _ in 0..2 {
+                engine.process_interleaved_at(&mut audio, 2, now);
+                now += BLOCK_NS;
+            }
+            fill_pending(&mut ui, MAX_PENDING_COMMANDS - 1 - free, 1_000_000);
+            engine.process_interleaved_at(&mut audio, 2, now);
+            assert!(audible(&audio), "free={free}: the held note sounds");
+            assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS - free);
+
+            assert!(sender.send_group(&[
+                tagged(9, 2, now, LiveMidiMessage::NoteOff(60)),
+                tagged(9, 2, now, LiveMidiMessage::NoteOn(60, 110)),
+            ]));
+            let status = registry.track_take(9);
+            assert_eq!(status.outcome(), None);
+            let fits = free == 2;
+            for _ in 0..4 {
+                now += BLOCK_NS;
+                engine.process_interleaved_at(&mut audio, 2, now);
+                assert!(
+                    fits || audio.iter().all(|sample| *sample == 0.0),
+                    "free={free}: a rejected retrigger must neither sound nor hang"
+                );
+            }
+            assert_eq!(audible(&audio), fits, "free={free}");
+            assert_eq!(registry.is_rejected(9), !fits, "free={free}");
+            assert_eq!(registry.is_rejected(5), !fits, "free={free}");
+            assert!(!registry.is_rejected(4));
+            assert_eq!(
+                ui.telemetry().pending_overflows.load(Ordering::Relaxed),
+                if fits { 0 } else { 2 }
+            );
+            assert_eq!(
+                engine.pending_len,
+                MAX_PENDING_COMMANDS - free - usize::from(!fits)
+            );
+            // The note discarded with a rejected retrigger is resolved too;
+            // an admitted one leaves it pending after the retrigger.
+            assert_eq!(status.outcome(), if fits { None } else { Some(false) });
+        }
+    }
+
+    #[test]
+    fn restore_delivery_without_a_release_is_dropped_whole_and_keeps_held_notes() {
+        for free in [3, 4] {
+            let (mut ui, mut engine) = engine_fixture();
+            let sender = ui.live_midi_sender();
+            let mut now = live_clock_ns();
+            let mut audio = [0.0_f32; 256];
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            assert!(sender.send(tagged(4, 2, now, LiveMidiMessage::NoteOn(60, 110))));
+            engine.process_interleaved_at(&mut audio, 2, now);
+            fill_pending(&mut ui, MAX_PENDING_COMMANDS - free, 1_000_000);
+            now += BLOCK_NS;
+            engine.process_interleaved_at(&mut audio, 2, now);
+            let future = now + 1_000_000_000;
+            assert!(sender.send_group(&[
+                tagged(9, 2, future, LiveMidiMessage::PitchBend(8_192)),
+                tagged(9, 2, future, LiveMidiMessage::ChannelPressure(0)),
+                tagged(9, 2, future, LiveMidiMessage::ControlChange(74, 64)),
+                tagged(9, 2, future, LiveMidiMessage::NoteOn(67, 110)),
+            ]));
+            now += BLOCK_NS;
+            engine.process_interleaved_at(&mut audio, 2, now);
+            assert!(audible(&audio), "free={free}: the held note keeps sounding");
+            assert_eq!(sender.delivery_rejections().is_rejected(9), free == 3);
+            assert_eq!(
+                engine.pending_len,
+                MAX_PENDING_COMMANDS - if free == 3 { 3 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn stop_eviction_removes_a_whole_delivery_across_destinations() {
+        let (mut ui, mut engine) = three_node_engine();
+        let sender = ui.live_midi_sender();
+        let mut now = live_clock_ns();
+        let mut audio = [0.0_f32; 256];
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        assert!(sender.send(tagged(4, 2, now, LiveMidiMessage::NoteOn(60, 110))));
+        let future = now + 10_000_000_000;
+        assert!(sender.send_group(&[
+            tagged(21, 2, future, LiveMidiMessage::NoteOff(60)),
+            tagged(21, 3, future, LiveMidiMessage::NoteOn(64, 110)),
+        ]));
+        // A stamp plays one block later: let the held note leave the store.
+        for _ in 0..2 {
+            engine.process_interleaved_at(&mut audio, 2, now);
+            now += BLOCK_NS;
+        }
+        fill_pending(&mut ui, MAX_PENDING_COMMANDS - 2, 100_000);
+        engine.process_interleaved_at(&mut audio, 2, now);
+        assert!(audible(&audio));
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 90_000,
+            command: EngineCommand::Stop,
+        })
+        .unwrap();
+        now += BLOCK_NS;
+        engine.process_interleaved_at(&mut audio, 2, now);
+        assert!(audio.iter().all(|sample| *sample == 0.0));
+        assert!(sender.delivery_rejections().is_rejected(21));
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS - 1);
+        assert!(
+            engine.pending[..engine.pending_len]
+                .iter()
+                .flatten()
+                .all(|entry| entry.delivery_id == 0 && !entry.lost_release)
+        );
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn failing_closed_follows_deliveries_to_every_node_that_loses_a_release() {
+        let (mut ui, mut engine) = three_node_engine();
+        let sender = ui.live_midi_sender();
+        let mut now = live_clock_ns();
+        let mut audio = [0.0_f32; 256];
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        // Only node 3 sounds; its release is part of a delivery with node 2.
+        assert!(sender.send(tagged(4, 3, now, LiveMidiMessage::NoteOn(64, 110))));
+        let future = now + 1_000_000_000;
+        for group in [
+            [
+                tagged(31, 2, future, LiveMidiMessage::NoteOn(60, 110)),
+                tagged(31, 3, future, LiveMidiMessage::NoteOff(64)),
+            ],
+            [
+                tagged(32, 3, future, LiveMidiMessage::NoteOn(67, 110)),
+                tagged(32, 4, future, LiveMidiMessage::PitchBend(9_000)),
+            ],
+        ] {
+            assert!(sender.send_group(&group));
+        }
+        assert!(sender.send(tagged(33, 4, future, LiveMidiMessage::PitchBend(9_500))));
+        // A stamp plays one block later: let the held note leave the store.
+        for _ in 0..2 {
+            engine.process_interleaved_at(&mut audio, 2, now);
+            now += BLOCK_NS;
+        }
+        fill_pending(&mut ui, MAX_PENDING_COMMANDS - 5, 1_000_000);
+        engine.process_interleaved_at(&mut audio, 2, now);
+        assert!(audible(&audio));
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+
+        assert!(sender.send(tagged(34, 2, now, LiveMidiMessage::NoteOff(60))));
+        now += BLOCK_NS;
+        engine.process_interleaved_at(&mut audio, 2, now);
+        assert!(
+            audio.iter().all(|sample| *sample == 0.0),
+            "node 3 lost its release with delivery 31 and must be silenced"
+        );
+        let registry = sender.delivery_rejections();
+        for (id, rejected) in [(4, false), (31, true), (32, true), (33, false), (34, true)] {
+            assert_eq!(registry.is_rejected(id), rejected, "delivery {id}");
+        }
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS - 4);
+    }
+
+    #[test]
+    fn a_fence_rejects_a_mixed_generation_delivery_whole_in_ring_and_pending() {
+        for pending in [false, true] {
+            let (mut ui, mut engine) = engine_fixture();
+            let sender = ui.live_midi_sender();
+            let now = live_clock_ns();
+            let mut audio = [0.0_f32; 256];
+            ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+            engine.process_interleaved_at(&mut audio, 2, now);
+            // Different stamps too: members still have to move together.
+            assert!(sender.send_group(&[
+                tagged(9, 2, now, LiveMidiMessage::NoteOff(60)),
+                TimedLiveMidi {
+                    generation: 1,
+                    ..tagged(9, 2, now + 50_000_000, LiveMidiMessage::NoteOn(60, 110))
+                },
+            ]));
+            if pending {
+                engine.process_interleaved_at(&mut audio, 2, now + BLOCK_NS);
+                assert_eq!(engine.pending_len, 2, "both wait for the later stamp");
+            }
+            ui.recovery_barrier(1).unwrap();
+            for block in 2..30 {
+                engine.process_interleaved_at(&mut audio, 2, now + block * BLOCK_NS);
+                assert!(!audible(&audio), "pending={pending}");
+                assert_eq!(engine.pending_len, 0);
+            }
+            assert!(sender.delivery_rejections().is_rejected(9));
+        }
     }
 
     #[test]
