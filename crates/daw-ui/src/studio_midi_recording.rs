@@ -77,6 +77,38 @@ impl MidiTake {
         }
     }
 
+    fn recorded_controller_rest(target: ControllerTarget) -> u16 {
+        match target {
+            ControllerTarget::PitchBend => 8192,
+            ControllerTarget::ChannelPressure => 0,
+            ControllerTarget::Cc(7) => 100,
+            ControllerTarget::Cc(10) => 64,
+            ControllerTarget::Cc(11) => 127,
+            ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN) => 0,
+            ControllerTarget::Cc(74) => 64,
+            ControllerTarget::Cc(_) => 0,
+        }
+    }
+
+    fn reset_member_controller_lanes_for(&mut self, effective: u8, tick: i64) {
+        let targets: Vec<ControllerTarget> = self
+            .member_controllers
+            .keys()
+            .filter(|(channel, _)| *channel == effective)
+            .map(|(_, target)| *target)
+            .collect();
+        for target in targets {
+            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
+                Self::reset_lane_at(
+                    lane,
+                    target,
+                    Self::recorded_controller_rest(target),
+                    tick,
+                );
+            }
+        }
+    }
+
     fn reset_controller_lanes(&mut self, frame: u64, channel: u8, effective: Option<u8>) {
         if self.timing.is_some_and(|plan| {
             !plan.includes(frame)
@@ -91,30 +123,46 @@ impl MidiTake {
             (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
             (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
             (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
+            (ControllerTarget::Cc(7), 100),
+            (ControllerTarget::Cc(10), 64),
         ];
         if channel == 0 || !self.mpe_enabled {
             if channel > 0 {
                 resets.push((ControllerTarget::Cc(74), 64));
             }
-            for (target, rest) in resets {
+            for &(target, rest) in &resets {
                 if let Some(lane) = self.controllers.get_mut(&target) {
                     Self::reset_lane_at(lane, target, rest, tick);
+                }
+            }
+            let extras: Vec<ControllerTarget> = self
+                .controllers
+                .keys()
+                .filter(|target| {
+                    !resets.iter().any(|(listed, _)| listed == *target)
+                        && **target != ControllerTarget::Cc(74)
+                })
+                .copied()
+                .collect();
+            for target in extras {
+                if let Some(lane) = self.controllers.get_mut(&target) {
+                    Self::reset_lane_at(
+                        lane,
+                        target,
+                        Self::recorded_controller_rest(target),
+                        tick,
+                    );
                 }
             }
             return;
         }
         // MPE member CC121 resets that member's ordinary lanes (including
-        // sustain captured on its effective channel), never master lanes.
+        // sustain and every tracked CC7/CC10/other controller), never master lanes.
         let effective = effective.unwrap_or(channel);
         if !(1..16).contains(&effective) {
             return;
         }
-        resets.push((ControllerTarget::Cc(74), 64));
-        for (target, rest) in resets {
-            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
-                Self::reset_lane_at(lane, target, rest, tick);
-            }
-        }
+        self.reset_member_controller_lanes_for(effective, tick);
     }
 
     fn reset_member_lanes_effective(&mut self, effective: u8, frame: u64) {
@@ -129,25 +177,29 @@ impl MidiTake {
             return;
         }
         let tick = self.ticks_at(frame);
-        let resets = [
-            (ControllerTarget::PitchBend, 8192_u16),
-            (ControllerTarget::ChannelPressure, 0),
-            (ControllerTarget::Cc(daw_core::controllers::CC_MOD_WHEEL), 0),
-            (ControllerTarget::Cc(daw_core::controllers::CC_EXPRESSION), 127),
-            (ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN), 0),
-            (ControllerTarget::Cc(74), 64),
-        ];
-        for (target, rest) in resets {
-            if let Some(lane) = self.member_controllers.get_mut(&(effective, target)) {
-                Self::reset_lane_at(lane, target, rest, tick);
-            }
-        }
+        self.reset_member_controller_lanes_for(effective, tick);
     }
 
     /// Record one controller message at its arrival frame. Repeats of the
     /// same value are dropped; switches (sustain) hold as steps, continuous
     /// controllers ramp between the recorded points.
     fn controller(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        self.controller_internal(target, raw, frame, false);
+    }
+
+    /// Synthetic ownership restoration is instantaneous: hold the previous
+    /// value at its existing breakpoint until the transition tick, then step.
+    fn controller_discontinuous(&mut self, target: ControllerTarget, raw: u16, frame: u64) {
+        self.controller_internal(target, raw, frame, true);
+    }
+
+    fn controller_internal(
+        &mut self,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+        discontinuous: bool,
+    ) {
         if self.timing.is_some_and(|plan| !plan.includes(frame) || plan.end.is_some_and(|end| self.ticks_at(frame) >= self.ticks_at(end))) { return; }
         if let ControllerTarget::Cc(cc) = target
             && matches!(cc, 0 | 6 | 32 | 38 | 96..=101 | 120..=127)
@@ -162,11 +214,25 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if Self::controller_duplicate(lane, tick, value) {
+        if !discontinuous && Self::controller_duplicate(lane, tick, value) {
             return;
         }
-        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        if discontinuous {
+            Self::hold_before_discontinuity(lane, tick);
+        }
+        let step = discontinuous || target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
         lane.set_point(tick, value, step);
+    }
+
+    fn hold_before_discontinuity(lane: &mut ControllerLane, tick: i64) {
+        if let Some(previous) = lane
+            .points
+            .iter_mut()
+            .rev()
+            .find(|point| point.time.ticks() < tick)
+        {
+            previous.step = true;
+        }
     }
 
     /// True when inserting `value` at `tick` changes no sample. A delayed
@@ -190,7 +256,17 @@ impl MidiTake {
         raw: u16,
         frame: u64,
     ) {
-        self.member_controller_with(channel, target, raw, frame, false);
+        self.member_controller_with(channel, target, raw, frame, false, false);
+    }
+
+    fn member_controller_restore(
+        &mut self,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        self.member_controller_with(channel, target, raw, frame, false, true);
     }
 
     /// `preserve_ownership_tail` keeps post-key-release expression as a
@@ -204,9 +280,14 @@ impl MidiTake {
         raw: u16,
         frame: u64,
         preserve_ownership_tail: bool,
+        discontinuous: bool,
     ) {
         if !self.mpe_enabled || !(1..16).contains(&channel) {
-            self.controller(target, raw, frame);
+            if discontinuous {
+                self.controller_discontinuous(target, raw, frame);
+            } else {
+                self.controller(target, raw, frame);
+            }
             return;
         }
         if self.timing.is_some_and(|plan| {
@@ -231,10 +312,17 @@ impl MidiTake {
                 lane
             });
         let value = target.from_raw(raw);
-        if !preserve_ownership_tail && Self::controller_duplicate(lane, tick, value) {
+        if !preserve_ownership_tail
+            && !discontinuous
+            && Self::controller_duplicate(lane, tick, value)
+        {
             return;
         }
-        let step = target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
+        if discontinuous {
+            Self::hold_before_discontinuity(lane, tick);
+        }
+        let step = discontinuous
+            || target == ControllerTarget::Cc(daw_core::controllers::CC_SUSTAIN);
         lane.set_point(tick, value, step);
     }
 
@@ -726,7 +814,7 @@ impl MidiTake {
             1 => ControllerTarget::ChannelPressure,
             _ => ControllerTarget::Cc(74),
         };
-        self.member_controller_with(effective, target, value, frame, true);
+        self.member_controller_with(effective, target, value, frame, true, false);
     }
 
     fn note_off_key(&mut self, key: &NoteKey, frame: u64) {
@@ -812,6 +900,16 @@ impl MidiTake {
         self.held
             .keys()
             .any(|(ch, p, _)| *ch == channel && *p == pitch)
+    }
+
+    fn release_all_held(&mut self, frame: u64) {
+        let frame = self.timing.map_or(frame, |plan| plan.clamp_end(frame));
+        let keys = self.held.keys().cloned().collect::<Vec<_>>();
+        for key in keys {
+            self.note_off_key(&key, frame);
+        }
+        self.group_sustain.clear();
+        self.group_channels.clear();
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
@@ -987,7 +1085,7 @@ impl Studio {
                     destination.anchor_before_overdub(earliest);
                 }
                 for point in lane.points {
-                    destination.set_point(
+                    destination.set_overdub_point(
                         offset.saturating_add(point.time.ticks()),
                         point.value,
                         point.step,
@@ -1464,6 +1562,7 @@ mod midi_recording_late_event_tests {
             port: Arc::clone(&port),
             effective_channel: effective,
             sequence: 0,
+            restore: false,
         };
         assert!(replay.capture_message(
             captured(frame_at(&studio, 0), LiveMidiMessage::NoteOn(60, 90), Some(1)),
@@ -1909,6 +2008,72 @@ mod equal_tick_overdub_regression_tests {
         assert!(
             events.iter().any(|event| event.tick == 960 && event.raw == 127),
             "equal-tick replacement missing: {events:?}"
+        );
+    }
+
+    #[test]
+    fn arrangement_overdub_restoration_steps_from_existing_unstepped_hold() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.project = Project::new("Restoration overdub", Tempo::from_bpm(120.0).unwrap());
+        let mut track = Track::new(1, "Keys", TrackKind::Midi);
+        let mut existing = MidiClip::new(Vec::new());
+        let mut lane = ControllerLane::new(ControllerTarget::Cc(11));
+        lane.midi_channel = Some(1);
+        lane.start_at_first = false;
+        lane.set_point(0, ControllerTarget::Cc(11).from_raw(0), false);
+        existing.controllers.push(lane);
+        track.clips.push(Clip {
+            id: 7,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Midi(existing),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks = vec![track];
+        studio.selected_track = Some(1);
+        studio.selected_clip = Some(7);
+        studio.next_id = 10;
+        studio.view = View::Arrangement;
+        studio.midi_overdub = true;
+        let mut take = MidiTake::new(1, 0, 48_000, studio.project.tempo_map.clone());
+        take.mpe_enabled = true;
+        take.overdub_clip = Some(7);
+        take.member_controller_restore(
+            1,
+            ControllerTarget::Cc(11),
+            127,
+            studio.tick_to_frame(480),
+        );
+        studio.midi_take = Some(take);
+        studio.playhead_frame = studio.tick_to_frame(960);
+        studio.finish_midi_take();
+        let ClipKind::Midi(merged) = &studio.project.tracks[0].clips[0].kind else {
+            panic!("expected MIDI clip")
+        };
+        let lane = merged
+            .controllers
+            .iter()
+            .find(|lane| {
+                lane.target == ControllerTarget::Cc(11) && lane.midi_channel == Some(1)
+            })
+            .expect("merged expression lane");
+        let events =
+            daw_core::clip_controller_events(std::slice::from_ref(lane), 1920, false);
+        assert!(
+            events
+                .iter()
+                .filter(|event| event.tick < 480)
+                .all(|event| event.raw == 0),
+            "overdub restoration must not ramp toward 127 before its tick: {events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.tick == 480 && event.raw == 127),
+            "overdub restoration missing at tick 480: {events:?}"
         );
     }
 }

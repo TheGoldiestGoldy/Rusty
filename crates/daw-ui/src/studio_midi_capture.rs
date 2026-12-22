@@ -89,6 +89,7 @@ impl MidiTake {
         let port = event.port;
         let channel = event.channel;
         let effective_hint = event.effective_channel;
+        let restore = event.restore;
         match event.message {
             LiveMidiMessage::NoteOn(note, velocity) => {
                 return self.note_on_from_port_with_channel(
@@ -215,6 +216,8 @@ impl MidiTake {
             LiveMidiMessage::PitchBend(value) => {
                 if self.mpe_enabled && channel > 0 {
                     self.member_expression_from_port(channel, 0, value, frame, &port);
+                } else if restore {
+                    self.controller_discontinuous(ControllerTarget::PitchBend, value, frame);
                 } else {
                     self.controller(ControllerTarget::PitchBend, value, frame);
                 }
@@ -253,8 +256,23 @@ impl MidiTake {
                     else {
                         return false;
                     };
-                    self.member_controller(
-                        effective,
+                    if restore {
+                        self.member_controller_restore(
+                            effective,
+                            ControllerTarget::Cc(cc),
+                            u16::from(value),
+                            frame,
+                        );
+                    } else {
+                        self.member_controller(
+                            effective,
+                            ControllerTarget::Cc(cc),
+                            u16::from(value),
+                            frame,
+                        );
+                    }
+                } else if restore {
+                    self.controller_discontinuous(
                         ControllerTarget::Cc(cc),
                         u16::from(value),
                         frame,
@@ -269,6 +287,12 @@ impl MidiTake {
             LiveMidiMessage::ChannelPressure(value) => {
                 if self.mpe_enabled && channel > 0 {
                     self.member_expression_from_port(channel, 1, u16::from(value), frame, &port);
+                } else if restore {
+                    self.controller_discontinuous(
+                        ControllerTarget::ChannelPressure,
+                        u16::from(value),
+                        frame,
+                    );
                 } else {
                     self.controller(ControllerTarget::ChannelPressure, u16::from(value), frame);
                 }
@@ -901,6 +925,7 @@ mod midi_capture_tests {
             port: Arc::from("Test"),
             effective_channel: None,
             sequence: 0,
+            restore: false,
         };
         let events = [event(1, 200, 0), event(2, 220, 0), event(3, 250, -1000)];
         let passage = recent_midi_passage(&events);
