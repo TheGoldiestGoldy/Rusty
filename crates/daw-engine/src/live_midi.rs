@@ -59,6 +59,18 @@ pub struct TimedLiveMidi {
     pub delivery_id: u64,
 }
 
+impl TimedLiveMidi {
+    /// Use the same recovery rule before and after live-ring admission.
+    pub fn release_node(&self) -> Option<u32> {
+        crate::engine::lost_release_node(crate::engine::EngineCommand::LiveInputMidi {
+            node: self.node,
+            channel: self.channel,
+            message: self.message,
+            generation: self.generation,
+        })
+    }
+}
+
 /// Callback-to-control notifications of live events rejected by the engine's
 /// pending store after ring admission succeeded. The callback only pushes a
 /// `u64` into the preallocated walkie-talkie ring; readers drain it under a
@@ -330,14 +342,7 @@ impl LiveMidiGroup {
     /// Destinations the callback will silence if admission fails. Reuse
     /// the engine's exact release policy, including synthetic releases.
     pub fn release_nodes(&self) -> impl Iterator<Item = u32> + '_ {
-        self.events.iter().filter_map(|event| {
-            crate::engine::lost_release_node(crate::engine::EngineCommand::LiveInputMidi {
-                node: event.node,
-                channel: event.channel,
-                message: event.message,
-                generation: event.generation,
-            })
-        })
+        self.events.iter().filter_map(TimedLiveMidi::release_node)
     }
 
     /// Publish every staged message with one ring update, or none of them.
