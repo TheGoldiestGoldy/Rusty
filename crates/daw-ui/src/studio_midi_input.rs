@@ -2958,7 +2958,7 @@ impl Studio {
                 // other transport message. Discard the incomplete external
                 // clock stream until fresh synchronization arrives. Manual
                 // All Notes Off leaves these independent messages queued.
-                for (_, receiver) in &self.clock_receivers {
+                for receiver in self.clock_receivers.values() {
                     while receiver.try_recv().is_ok() {}
                 }
             }
