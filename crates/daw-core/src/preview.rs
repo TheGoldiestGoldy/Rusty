@@ -292,6 +292,17 @@ impl PreviewManifest {
         Ok(manifest)
     }
 
+    /// Canonical on-disk JSON used by `save` and transaction journals.
+    pub fn serialized(&self) -> Result<String, String> {
+        let mut copy = self.clone();
+        copy.format = 1;
+        copy.renderer = RENDERER_VERSION.into();
+        copy.phrase = PHRASE_VERSION.into();
+        copy.codec = CODEC_ID.into();
+        copy.items.sort_by(|a, b| a.id.cmp(&b.id));
+        serde_json::to_string_pretty(&copy).map_err(|error| format!("Serialise manifest: {error}"))
+    }
+
     /// Atomically replace the manifest through an exclusively created fresh
     /// temporary file in the same directory. A pre-existing temporary path,
     /// symlink or hard link is never opened or truncated.
@@ -302,14 +313,7 @@ impl PreviewManifest {
         fs::create_dir_all(&directory)
             .map_err(|error| format!("Create {}: {error}", directory.display()))?;
         let path = directory.join("manifest.json");
-        let mut copy = self.clone();
-        copy.format = 1;
-        copy.renderer = RENDERER_VERSION.into();
-        copy.phrase = PHRASE_VERSION.into();
-        copy.codec = CODEC_ID.into();
-        copy.items.sort_by(|a, b| a.id.cmp(&b.id));
-        let json = serde_json::to_string_pretty(&copy)
-            .map_err(|error| format!("Serialise manifest: {error}"))?;
+        let json = self.serialized()?;
         let (temporary, mut file) = {
             let mut created = None;
             for _ in 0..1024 {

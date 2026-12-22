@@ -11,6 +11,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+/// Bounds for SFZ expansion supplied by `#include` callbacks.
+const MAX_SFZ_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SFZ_INCLUDES: usize = 2_048;
+
+struct ExpansionBudget {
+    includes: usize,
+}
+
 /// Opcodes the multisampler plays. Anything else is reported as unsupported.
 pub const SUPPORTED_OPCODES: &[&str] = &[
     "sample",
@@ -347,9 +355,15 @@ pub fn parse_sfz(
     text: &str,
     include: &mut dyn FnMut(&str) -> Option<String>,
 ) -> Result<SfzInstrument, SfzError> {
+    if text.len() > MAX_SFZ_EXPANSION_BYTES {
+        return Err(SfzError(format!(
+            "SFZ input exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+        )));
+    }
     let mut defines = HashMap::new();
     let mut expanded = String::new();
-    expand(text, include, &mut defines, &mut expanded, 0)?;
+    let mut budget = ExpansionBudget { includes: 0 };
+    expand(text, include, &mut defines, &mut expanded, 0, &mut budget)?;
     Ok(parse_expanded(&expanded))
 }
 
@@ -377,6 +391,7 @@ fn expand(
     defines: &mut HashMap<String, String>,
     out: &mut String,
     depth: usize,
+    budget: &mut ExpansionBudget,
 ) -> Result<(), SfzError> {
     if depth > 16 {
         return Err(SfzError("#include nested too deeply".into()));
@@ -393,11 +408,22 @@ fn expand(
         let line = substitute(line, defines);
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#include") {
+            budget.includes += 1;
+            if budget.includes > MAX_SFZ_INCLUDES {
+                return Err(SfzError(format!(
+                    "#include expansion exceeds {MAX_SFZ_INCLUDES} include limit"
+                )));
+            }
             let name = rest.trim().trim_matches('"');
             if let Some(body) = include(name) {
-                expand(&body, include, defines, out, depth + 1)?;
+                expand(&body, include, defines, out, depth + 1, budget)?;
             }
             continue;
+        }
+        if out.len().saturating_add(line.len()).saturating_add(1) > MAX_SFZ_EXPANSION_BYTES {
+            return Err(SfzError(format!(
+                "expanded SFZ exceeds {MAX_SFZ_EXPANSION_BYTES} byte limit"
+            )));
         }
         out.push_str(&line);
         out.push('\n');
@@ -883,6 +909,18 @@ mod tests {
         assert_eq!(inst.regions.len(), 1, "generator regions are skipped");
         assert_eq!(inst.regions[0].sample, "kick.wav");
         assert_eq!(inst.unsupported.get("cutoff"), Some(&1));
+    }
+
+    #[test]
+    fn include_expansion_budget_is_bounded() {
+        let text = "#include \"inc.sfz\"\n".repeat(MAX_SFZ_INCLUDES + 1);
+        let mut include = |_name: &str| Some("<region> sample=a.wav".to_string());
+        let error = parse_sfz(&text, &mut include).unwrap_err();
+        assert!(error.to_string().contains("include limit"), "{error}");
+        let mut huge = String::from("//");
+        huge.push_str(&"x".repeat(MAX_SFZ_EXPANSION_BYTES));
+        let error = parse_sfz(&huge, &mut |_| None).unwrap_err();
+        assert!(error.to_string().contains("byte limit"), "{error}");
     }
 
     #[test]

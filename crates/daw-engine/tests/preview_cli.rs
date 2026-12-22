@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,6 +24,10 @@ fn preview_root(label: &str) -> PathBuf {
 }
 
 fn write_tone_wav(path: &Path) {
+    write_tone_wav_step(path, 0.1);
+}
+
+fn write_tone_wav_step(path: &Path, step: f32) {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate: 48_000,
@@ -32,7 +37,7 @@ fn write_tone_wav(path: &Path) {
     let mut writer = hound::WavWriter::create(path, spec).unwrap();
     for frame in 0..4_800 {
         writer
-            .write_sample(((frame as f32 * 0.1).sin() * 20_000.0) as i16)
+            .write_sample(((frame as f32 * step).sin() * 20_000.0) as i16)
             .unwrap();
     }
     writer.finalize().unwrap();
@@ -138,11 +143,19 @@ fn rejected_catalogue_row() -> daw_core::recorded::RecordedPatch {
 }
 
 fn owned_item(id: &str, pack: &str, name: &str, kind: &str, fingerprint: &str) -> PreviewItem {
+    let source = match kind {
+        "instrument" | "kit" => id
+            .strip_prefix(&format!("{pack}:{kind}:"))
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    };
     PreviewItem {
         id: id.into(),
         name: name.into(),
         kind: kind.into(),
         pack: pack.into(),
+        source,
         path: preview_rel_path(kind, pack, name, fingerprint),
         fingerprint: fingerprint.into(),
         ..Default::default()
@@ -155,6 +168,36 @@ fn write_item_file(root: &Path, item: &PreviewItem, bytes: &[u8]) {
         fs::create_dir_all(parent).unwrap();
     }
     fs::write(path, bytes).unwrap();
+}
+
+fn preview_ogg_paths(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, root: &Path, out: &mut BTreeSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            if path.is_dir() {
+                if !name.starts_with(".rusty-preview-txn-") {
+                    walk(&path, root, out);
+                }
+            } else if name.to_ascii_lowercase().ends_with(".ogg")
+                && let Ok(relative) = path.strip_prefix(root)
+            {
+                out.insert(
+                    relative
+                        .components()
+                        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                );
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    walk(&root.join("previews"), root, &mut out);
+    out
 }
 
 fn stale_rejected_item(rejected: &daw_core::recorded::RecordedPatch) -> PreviewItem {
@@ -345,7 +388,8 @@ fn stale_cleanup_verifies_generated_ownership_and_protects_reserved_paths() {
                 && (stderr.contains("unsafe preview path")
                     || stderr.contains("does not match expected generated preview")
                     || stderr.contains("reference the same preview path")
-                    || stderr.contains("not a regular file")),
+                    || stderr.contains("not a regular file")
+                    || stderr.contains("installed pack/kind/source identity")),
             "{label}: {stderr}"
         );
         assert_eq!(
@@ -478,6 +522,11 @@ fn replacing_a_candidate_removes_only_owned_old_paths() {
             .success()
     );
     let manifest = PreviewManifest::load(&root).unwrap();
+    let current_ganjo = manifest
+        .item("ganjo:instrument:ganjo.sfz")
+        .expect("ganjo item")
+        .clone();
+    fs::remove_file(root.join(&current_ganjo.path)).unwrap();
     let kit = manifest
         .item("octal-house-core:kit:Octal House 1")
         .expect("kit item")
@@ -659,9 +708,9 @@ fn exclusion_only_pack_is_checked_pruned_and_corrupt_manifest_fails() {
         "ixox-flute",
         &serde_json::json!({
             "id": "ixox-flute",
-            "name": "Ixox Flute",
+            "name": "Rejected",
             "instruments": [{
-                "name": "Flute",
+                "name": "rejected",
                 "sfz": rejected.sfz_path.clone(),
                 "family": "Winds"
             }]
@@ -802,9 +851,9 @@ fn accepted_pack_filter_rejects_out_of_navigation_exclusions() {
         "ixox-flute",
         &serde_json::json!({
             "id": "ixox-flute",
-            "name": "Ixox Flute",
+            "name": "Rejected",
             "instruments": [{
-                "name": "Flute",
+                "name": "rejected",
                 "sfz": rejected.sfz_path.clone(),
                 "family": "Winds"
             }]
@@ -861,10 +910,62 @@ fn accepted_pack_filter_rejects_out_of_navigation_exclusions() {
 }
 
 #[test]
-fn partial_cleanup_failure_rolls_back_and_remains_retryable() {
-    use std::os::unix::fs::PermissionsExt;
+fn failed_exact_render_preserves_previous_package_byte_identical() {
+    let root = preview_root("exact-render-failure");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest_path = root.join("previews/manifest.json");
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
+    let kit = manifest
+        .item("octal-house-core:kit:Octal House 1")
+        .unwrap()
+        .clone();
+    let old_manifest = fs::read(&manifest_path).unwrap();
+    let old_ganjo = fs::read(root.join(&ganjo.path)).unwrap();
+    let old_kit = fs::read(root.join(&kit.path)).unwrap();
+    // Break Ganjo's mapping while the kit gets a new fingerprint (new staged file).
+    fs::write(
+        root.join("ganjo/ganjo.sfz"),
+        "<region> sample=missing-sample.wav key=60\n",
+    )
+    .unwrap();
+    let kit_pack_json = root.join("octal-house-core/pack.json");
+    let mut kit_pack: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&kit_pack_json).unwrap()).unwrap();
+    kit_pack["version"] = serde_json::Value::String("2".into());
+    fs::write(
+        &kit_pack_json,
+        serde_json::to_string_pretty(&kit_pack).unwrap(),
+    )
+    .unwrap();
 
-    let root = preview_root("cleanup-partial");
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("FAILED ganjo:instrument:ganjo.sfz"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
+    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), old_ganjo);
+    assert_eq!(fs::read(root.join(&kit.path)).unwrap(), old_kit);
+    assert_eq!(
+        preview_ogg_paths(&root),
+        BTreeSet::from([ganjo.path.clone(), kit.path.clone()])
+    );
+    assert!(!root.join(".rusty-preview-transaction.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn exact_render_refuses_unowned_selected_destination() {
+    let root = preview_root("unowned-destination");
     write_ganjo_pack(&root, false);
     write_kit_pack(&root);
     assert!(
@@ -874,70 +975,227 @@ fn partial_cleanup_failure_rolls_back_and_remains_retryable() {
     );
     let manifest_path = root.join("previews/manifest.json");
     let mut manifest = PreviewManifest::load(&root).unwrap();
-    assert_eq!(manifest.items.len(), 2);
-    let mut old_files = Vec::new();
-    for (index, old_pack) in ["old-pack-a", "old-pack-b"].iter().enumerate() {
-        let item = &mut manifest.items[index];
-        let old_path = root.join(&item.path);
-        let relocated = preview_rel_path(&item.kind, old_pack, &item.name, &item.fingerprint);
-        let new_path = root.join(&relocated);
-        fs::create_dir_all(new_path.parent().unwrap()).unwrap();
-        fs::rename(&old_path, &new_path).unwrap();
-        item.pack = (*old_pack).into();
-        item.path = relocated;
-        old_files.push(new_path);
-    }
+    let kit = manifest
+        .item("octal-house-core:kit:Octal House 1")
+        .unwrap()
+        .clone();
+    manifest.items.retain(|item| item.id != kit.id);
     manifest.save(&root).unwrap();
-    let old_manifest_bytes = fs::read(&manifest_path).unwrap();
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let sentinel = b"unowned sentinel bytes that must not be overwritten";
+    fs::write(root.join(&kit.path), sentinel).unwrap();
 
-    let readonly = root.join("previews/old-pack-b");
-    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o555)).unwrap();
     let output = run_previews(&root, &["--set", "accepted", "--yes"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
     assert!(
-        !output.status.success(),
-        "partial cleanup failure must exit nonzero: stdout {}\nstderr {stderr}",
-        String::from_utf8_lossy(&output.stdout)
+        stderr.contains("not owned by this manifest record"),
+        "{stderr}"
     );
-    assert!(stderr.contains("FAILED cleanup staging"), "{stderr}");
-    fs::set_permissions(&readonly, fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(
-        fs::read(&manifest_path).unwrap(),
-        old_manifest_bytes,
-        "failed cleanup must preserve the published manifest"
-    );
-    for old in &old_files {
-        assert!(
-            old.is_file(),
-            "published old file must be restored: {}",
-            old.display()
-        );
-    }
-    for actual_pack in ["ganjo", "octal-house-core"] {
-        let dir = root.join("previews").join(actual_pack);
-        if dir.is_dir() {
-            assert_eq!(
-                fs::read_dir(&dir).unwrap().count(),
-                0,
-                "newly rendered files must roll back on cleanup failure"
-            );
-        }
-    }
-    let retry = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert_eq!(fs::read(root.join(&kit.path)).unwrap(), sentinel);
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn same_path_replacement_rolls_back_when_manifest_save_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = preview_root("same-path-rollback");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
     assert!(
-        retry.status.success(),
-        "stdout {}\nstderr {}",
-        String::from_utf8_lossy(&retry.stdout),
-        String::from_utf8_lossy(&retry.stderr)
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
     );
-    for old in &old_files {
-        assert!(!old.exists(), "retry removes old published file");
-    }
+    let manifest_path = root.join("previews/manifest.json");
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
+    let old_manifest = fs::read(&manifest_path).unwrap();
+    let old_audio = fs::read(root.join(&ganjo.path)).unwrap();
+    // No-index Ganjo hashes only its SFZ/pack metadata, so changing the WAV
+    // keeps the same fingerprint/path while forcing --force to replace it.
+    write_tone_wav_step(&root.join("ganjo/tone.wav"), 0.13);
+    let previews = root.join("previews");
+    fs::set_permissions(&previews, fs::Permissions::from_mode(0o555)).unwrap();
+    let output = run_previews(&root, &["--set", "accepted", "--yes", "--force"]);
+    fs::set_permissions(&previews, fs::Permissions::from_mode(0o755)).unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("FAILED writing manifest"), "{stderr}");
+    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
+    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), old_audio);
+    assert!(!root.join(".rusty-preview-transaction.json").exists());
     assert!(
         run_previews(&root, &["--set", "accepted", "--check"])
             .status
             .success()
     );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn corrupted_same_length_member_is_regenerated_and_retained_damage_is_refused() {
+    let root = preview_root("same-length-corruption");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest_path = root.join("previews/manifest.json");
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
+    let kit = manifest
+        .item("octal-house-core:kit:Octal House 1")
+        .unwrap()
+        .clone();
+    let ganjo_path = root.join(&ganjo.path);
+    let corrupted = vec![b'x'; ganjo.bytes as usize];
+    fs::write(&ganjo_path, &corrupted).unwrap();
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(
+        output.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_ne!(fs::read(&ganjo_path).unwrap(), corrupted);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--check"])
+            .status
+            .success()
+    );
+
+    // Damage to a retained, non-selected member must not let an exact render
+    // claim success.
+    let kit_path = root.join(&kit.path);
+    let corrupted_kit = vec![b'y'; kit.bytes as usize];
+    fs::write(&kit_path, &corrupted_kit).unwrap();
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+    let output = run_previews(&root, &["--set", "accepted", "--pack", "ganjo", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(stderr.contains("preview audio is invalid"), "{stderr}");
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+    assert_eq!(fs::read(&kit_path).unwrap(), corrupted_kit);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn interrupted_transaction_restarts_and_restores_previous_package() {
+    let root = preview_root("interrupted-txn");
+    write_ganjo_pack(&root, false);
+    write_kit_pack(&root);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest_path = root.join("previews/manifest.json");
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
+    let old_manifest = fs::read(&manifest_path).unwrap();
+    let old_ganjo = fs::read(root.join(&ganjo.path)).unwrap();
+    let staging_rel = "previews/ganjo/.rusty-preview-txn-interrupted";
+    let orphan_rel = "previews/ganjo/interrupted-orphan.ogg";
+    fs::create_dir_all(root.join(staging_rel)).unwrap();
+    fs::write(root.join(staging_rel).join("backup-0"), &old_ganjo).unwrap();
+    fs::write(root.join(&ganjo.path), b"interrupted replacement bytes").unwrap();
+    fs::write(root.join(orphan_rel), b"new-file-before-manifest-publish").unwrap();
+    let journal = serde_json::json!({
+        "version": 1,
+        "new_manifest_digest": "0".repeat(64),
+        "staging_dir_relative": staging_rel,
+        "targets": [
+            {
+                "relative": ganjo.path,
+                "backup_relative": format!("{staging_rel}/backup-0")
+            },
+            {
+                "relative": orphan_rel,
+                "backup_relative": null
+            }
+        ],
+        "pending_removals": []
+    });
+    fs::write(
+        root.join(".rusty-preview-transaction.json"),
+        serde_json::to_string_pretty(&journal).unwrap(),
+    )
+    .unwrap();
+    // A stale staging directory with no journal is also cleaned on restart.
+    let stale_dir = root.join("previews/ganjo/.rusty-preview-txn-stale");
+    fs::create_dir_all(&stale_dir).unwrap();
+    fs::write(stale_dir.join("partial"), b"partial").unwrap();
+
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    assert!(
+        output.status.success(),
+        "stdout {}\nstderr {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fs::read(root.join(&ganjo.path)).unwrap(), old_ganjo);
+    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest);
+    assert!(!root.join(orphan_rel).exists());
+    assert!(!root.join(staging_rel).exists());
+    assert!(!stale_dir.exists());
+    assert!(!root.join(".rusty-preview-transaction.json").exists());
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--check"])
+            .status
+            .success()
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cross_pack_cleanup_identity_is_refused_and_file_preserved() {
+    let root = preview_root("cross-pack-identity");
+    write_ganjo_pack(&root, false);
+    let rejected = rejected_catalogue_row();
+    write_rejected_pack(&root, &rejected);
+    assert!(
+        run_previews(&root, &["--set", "accepted", "--yes"])
+            .status
+            .success()
+    );
+    let manifest_path = root.join("previews/manifest.json");
+    let manifest = PreviewManifest::load(&root).unwrap();
+    let ganjo = manifest.item("ganjo:instrument:ganjo.sfz").unwrap().clone();
+    let ganjo_path = root.join(&ganjo.path);
+    let ganjo_bytes = fs::read(&ganjo_path).unwrap();
+    let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
+    let mut attack = ganjo.clone();
+    attack.id = rejected_id;
+    let attack_manifest = PreviewManifest {
+        items: vec![attack],
+        ..Default::default()
+    };
+    attack_manifest.save(&root).unwrap();
+    let manifest_bytes = fs::read(&manifest_path).unwrap();
+
+    let output = run_previews(&root, &["--set", "accepted", "--yes"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("destination manifest is invalid"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&ganjo_path).unwrap(), ganjo_bytes);
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_bytes);
+
+    // Ordinary selection cleanup must also preserve the inconsistent file.
+    let ordinary = run_previews(&root, &["--set", "factory", "--pack", &rejected.pack_id]);
+    assert!(
+        ordinary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ordinary.stderr)
+    );
+    assert_eq!(fs::read(&ganjo_path).unwrap(), ganjo_bytes);
     let _ = fs::remove_dir_all(&root);
 }
 

@@ -974,7 +974,7 @@ impl Studio {
         let hint = PreviewSoundHint::default();
         let tempo_match = self.preview_tempo_request_for(hint);
         self.factory.previewer.set_volume(self.factory.volume);
-        self.factory.previewer.play_track(path, None, id, name, tempo_match, hint);
+        self.factory.previewer.play_track(path, None, id, name, tempo_match, hint, None);
     }
 
     /// Toggle the cue for the selected Library sample, factory row or

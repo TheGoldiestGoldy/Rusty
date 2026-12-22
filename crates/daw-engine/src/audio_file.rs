@@ -156,7 +156,7 @@ pub fn decode_to_chunks(
     decode_open_file_to_chunks(File::open(path)?, path, project_sample_rate, consume)
 }
 
-pub(crate) fn decode_open_file_to_chunks(
+pub fn decode_open_file_to_chunks(
     file: File,
     path: &Path,
     project_sample_rate: u32,
