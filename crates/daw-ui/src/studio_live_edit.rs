@@ -574,6 +574,8 @@ impl Studio {
                 origin
             } else if let Some((frame, _)) = expected_destination {
                 RestartOrigin::new(frame, self.sample_rate, &self.project.tempo_map)
+            } else if let Some(origin) = self.pending_restart_origin.take() {
+                origin
             } else {
                 RestartOrigin::new(
                     self.recording_cursor_on_saved_map(self.playhead_frame),
@@ -1704,24 +1706,20 @@ impl Studio {
                         &job.expected_tempo_map,
                     )
                 });
-                let rebased = if self.sample_rate != job.expected_sample_rate {
-                    // Rate-only change: keep the coordinate system, scale time.
-                    let map = source.tempo_map.clone();
-                    Some(RestartOrigin::new(
-                        source.resolve(&map, self.sample_rate),
-                        self.sample_rate,
-                        &map,
-                    ))
-                } else if !tempo_valid && !job.tempo_map_is_playback {
-                    // The saved map changed: same musical position, new map.
-                    Some(RestartOrigin::new(
-                        source.resolve(&self.project.tempo_map, self.sample_rate),
-                        self.sample_rate,
-                        &self.project.tempo_map,
-                    ))
+                let rate_changed = self.sample_rate != job.expected_sample_rate;
+                let tempo_changed = !tempo_valid && !job.tempo_map_is_playback;
+                let destination_map = if tempo_changed {
+                    &self.project.tempo_map
                 } else {
-                    None
+                    &source.tempo_map
                 };
+                let rebased = rebased_restart_origin(
+                    &source,
+                    destination_map,
+                    self.sample_rate,
+                    rate_changed,
+                    tempo_changed,
+                );
                 if let Some(rebased) = rebased {
                     self.playhead_frame = rebased.frame;
                     self.pending_restart_origin = Some(rebased);
@@ -1996,6 +1994,26 @@ impl Studio {
     }
 }
 
+/// Rebind a retained restart coordinate when the destination clock or tempo
+/// map changed. The source origin is resolved once against the destination
+/// map and rate; a rate-only change keeps the source map while a tempo change
+/// uses the destination map. Returns None when neither changed.
+fn rebased_restart_origin(
+    source: &RestartOrigin,
+    destination_map: &daw_core::TempoMap,
+    destination_rate: u32,
+    rate_changed: bool,
+    tempo_changed: bool,
+) -> Option<RestartOrigin> {
+    (rate_changed || tempo_changed).then(|| {
+        RestartOrigin::new(
+            source.resolve(destination_map, destination_rate),
+            destination_rate,
+            destination_map,
+        )
+    })
+}
+
 #[cfg(test)]
 mod live_edit_tests {
     use super::*;
@@ -2116,5 +2134,33 @@ mod live_edit_tests {
         assert_eq!(fold(200, 0, Some((100, 200))), 100);
         assert_eq!(fold(450, 0, Some((100, 200))), 150);
         assert_eq!(fold(450, 250, Some((100, 200))), 450, "started past the loop");
+    }
+
+    #[test]
+    fn combined_rate_and_tempo_change_resolves_the_bound_origin_once() {
+        use daw_core::time::{Tempo, TempoMap};
+        let source_map = TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        let mut destination_map = source_map.clone();
+        let _ = destination_map.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        let source = RestartOrigin::new(48_000, 48_000, &source_map);
+        // 48,000 frames at 48 kHz/120 BPM is one second. At 96 kHz/60 BPM the
+        // same musical position is four seconds, i.e. 192,000 frames.
+        let rebased = rebased_restart_origin(&source, &destination_map, 96_000, true, true)
+            .expect("a changed rate and map must rebase");
+        assert_eq!(rebased.frame, 192_000);
+        assert_eq!(rebased.sample_rate, 96_000);
+        assert_eq!(rebased.resolve(&destination_map, 96_000), 192_000);
+        // Rate-only keeps the source map and scales elapsed time.
+        let rate_only = rebased_restart_origin(&source, &source_map, 96_000, true, false)
+            .expect("a rate change must rebase");
+        assert_eq!(rate_only.resolve(&source_map, 96_000), 96_000);
+        // Tempo-only keeps the rate and moves to the destination map.
+        let tempo_only = rebased_restart_origin(&source, &destination_map, 48_000, false, true)
+            .expect("a tempo change must rebase");
+        assert_eq!(tempo_only.resolve(&destination_map, 48_000), 96_000);
+        assert!(
+            rebased_restart_origin(&source, &source_map, 48_000, false, false).is_none(),
+            "no change must retain the existing origin"
+        );
     }
 }

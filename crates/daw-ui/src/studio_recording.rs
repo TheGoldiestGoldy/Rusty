@@ -4830,6 +4830,10 @@ impl Studio {
     fn note_explicit_transport_change(&mut self) -> bool {
         self.transport_context_revision = self.transport_context_revision.wrapping_add(1);
         self.explicit_restart_destination = None;
+        // An explicit seek/Return owns the cursor now; a retained restart
+        // origin from before it must not convert over the newer position when
+        // the sample rate changes.
+        self.pending_restart_origin = None;
         let mut canceled = self.pending_queued_resume.take().is_some();
         if let Some(recording) = self.recorder.as_ref() {
             let mut control = recording.preview.control.lock().unwrap();
@@ -22159,6 +22163,15 @@ mod recorder_tests {
 
     #[test]
     fn blocked_restart_rebases_for_explicit_rate_change() {
+        check_blocked_restart_rebases_for_explicit_rate_change(false);
+    }
+
+    #[test]
+    fn blocked_restart_rebases_for_explicit_rate_change_and_saved_tempo() {
+        check_blocked_restart_rebases_for_explicit_rate_change(true);
+    }
+
+    fn check_blocked_restart_rebases_for_explicit_rate_change(change_tempo: bool) {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let rate = 48_000_u32;
         let (mut studio, dir, _devices) =
@@ -22206,6 +22219,9 @@ mod recorder_tests {
             .expected_restart_origin
             .clone()
             .expect("bound restart origin");
+        if change_tempo {
+            let _ = studio.project.tempo_map.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        }
         studio.set_preferred_sample_rate(Some(96_000));
         assert_eq!(studio.sample_rate, 96_000, "settings did not switch the clock");
         drop(gate);
@@ -22249,6 +22265,7 @@ mod recorder_tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(studio.error.is_none(), "{:?}", studio.error);
+        assert_eq!(studio.play_project_start, expected, "reopen must use the converted position once");
         studio.stop_playback();
         drop(studio);
     }
@@ -22495,6 +22512,15 @@ mod recorder_tests {
 
     #[test]
     fn saturated_reacquisition_stays_requested_until_a_worker_owns_it() {
+        check_saturated_reacquisition(false);
+    }
+
+    #[test]
+    fn saturated_reacquisition_preserves_newer_explicit_seek() {
+        check_saturated_reacquisition(true);
+    }
+
+    fn check_saturated_reacquisition(seek_first: bool) {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let rate = 48_000_u32;
         let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "saturated-reacquire");
@@ -22535,7 +22561,17 @@ mod recorder_tests {
         }
         // A rate change after deferred admission goes through the actual
         // Settings setter; the retained bound origin converts the cursor.
-        let expected = RestartOrigin::new(acknowledged, rate, &studio.project.tempo_map)
+        let source = if seek_first {
+            let seek_frame = acknowledged + 24_000;
+            assert!(studio.driver.is_none());
+            studio.seek_to_frame(seek_frame);
+            assert_eq!(studio.playhead_frame, seek_frame);
+            assert!(studio.publication_rebuild_job.is_none());
+            seek_frame
+        } else {
+            acknowledged
+        };
+        let expected = RestartOrigin::new(source, rate, &studio.project.tempo_map)
             .resolve(&studio.project.tempo_map, 96_000);
         studio.set_preferred_sample_rate(Some(96_000));
         assert_eq!(studio.sample_rate, 96_000);
@@ -22543,7 +22579,7 @@ mod recorder_tests {
             studio.playhead_frame, expected,
             "deferred admission discarded the converted restart destination"
         );
-        assert_ne!(studio.playhead_frame, acknowledged);
+        assert_ne!(studio.playhead_frame, source);
         drop(permits);
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.publication_rebuild_job.is_some()
@@ -22563,6 +22599,7 @@ mod recorder_tests {
         }
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.playing && studio.driver.is_some(), "output was not reacquired");
+        assert_eq!(studio.play_project_start, expected, "output reacquired at the wrong cursor");
         assert_eq!(
             studio.driver.as_ref().unwrap().info().sample_rate,
             96_000,

@@ -662,6 +662,11 @@ struct SessionMixerUpdate {
 struct PendingCommand {
     event: ScheduledCommand,
     arrangement: bool,
+    /// Live delivery transaction that produced this command, retained so a
+    /// dropped or evicted command can invalidate capture/take state.
+    delivery_id: u64,
+    /// One-based FIFO position, independent of routing IDs and frame order.
+    live_position: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1148,6 +1153,8 @@ pub struct RenderEngine {
     recovery: Consumer<RecoveryItem>,
     live_midi: Consumer<TimedLiveMidi>,
     live_midi_rejections: Producer<u64>,
+    live_consumed: u64,
+    live_settled: Arc<AtomicU64>,
     live_rejection_overflow: Arc<std::sync::atomic::AtomicBool>,
     live_midi_fence: u64,
     live_clock: LiveClock,
@@ -1289,6 +1296,8 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         recovery,
         live_midi,
         live_midi_rejections: rejection_queue,
+        live_consumed: 0,
+        live_settled: rejections.settled_counter(),
         live_rejection_overflow: rejection_overflow,
         live_midi_fence: 0,
         live_clock,
@@ -1664,7 +1673,7 @@ impl RenderEngine {
                     _ => {}
                 }
             }
-            if !self.insert_pending(event, arrangement) {
+            if !self.insert_pending(event, arrangement, 0, 0) {
                 self.fail_closed_dropped_command(event.command);
             }
         }
@@ -1755,7 +1764,13 @@ impl RenderEngine {
     /// Add a command to the time-ordered pending store (stable for equal
     /// frames). A full store counts an overflow and reports failed admission.
     /// A transport stop can evict an ordinary command, but never another stop.
-    fn insert_pending(&mut self, event: ScheduledCommand, arrangement: bool) -> bool {
+    fn insert_pending(
+        &mut self,
+        event: ScheduledCommand,
+        arrangement: bool,
+        delivery_id: u64,
+        live_position: u64,
+    ) -> bool {
         if self.pending_len == MAX_PENDING_COMMANDS {
             let emergency = matches!(
                 event.command,
@@ -1787,6 +1802,7 @@ impl RenderEngine {
                 return false;
             };
             let dropped = self.pending[victim].map(|entry| entry.event.command);
+            let dropped_delivery = self.pending[victim].map_or(0, |entry| entry.delivery_id);
             for index in victim + 1..self.pending_len {
                 self.pending[index - 1] = self.pending[index];
             }
@@ -1795,6 +1811,9 @@ impl RenderEngine {
             self.telemetry
                 .pending_overflows
                 .fetch_add(1, Ordering::Relaxed);
+            if dropped_delivery != 0 {
+                self.report_live_rejection(dropped_delivery);
+            }
             if let Some(command) = dropped {
                 self.fail_closed_dropped_command(command);
             }
@@ -1807,7 +1826,12 @@ impl RenderEngine {
             self.pending[index] = self.pending[index - 1];
             index -= 1;
         }
-        self.pending[index] = Some(PendingCommand { event, arrangement });
+        self.pending[index] = Some(PendingCommand {
+            event,
+            arrangement,
+            delivery_id,
+            live_position,
+        });
         self.pending_len += 1;
         true
     }
@@ -1863,7 +1887,11 @@ impl RenderEngine {
                     } if pending_node == node
                 )
             });
-            if !drop {
+            if drop {
+                if let Some(pending) = self.pending[index] {
+                    self.report_live_rejection(pending.delivery_id);
+                }
+            } else {
                 self.pending[keep] = self.pending[index];
                 keep += 1;
             }
@@ -1881,6 +1909,7 @@ impl RenderEngine {
             let Ok(event) = self.live_midi.pop() else {
                 break;
             };
+            self.live_consumed = self.live_consumed.saturating_add(1);
             if event.generation < self.live_midi_fence {
                 continue;
             }
@@ -1900,6 +1929,8 @@ impl RenderEngine {
                     command,
                 },
                 false,
+                event.delivery_id,
+                self.live_consumed,
             ) {
                 // A lost release must not execute ahead of an earlier pending
                 // onset; drop that node's pending live work and fail closed.
@@ -1916,6 +1947,21 @@ impl RenderEngine {
         if self.live_midi_rejections.push(delivery_id).is_err() {
             self.live_rejection_overflow.store(true, Ordering::Release);
         }
+    }
+
+    /// A later frame may still be evicted even after earlier frames played.
+    /// Publish only the contiguous resolved prefix, once per active buffer.
+    fn publish_settled_live_input(&self) {
+        if self.live_consumed == self.live_settled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut through = self.live_consumed;
+        for entry in self.pending[..self.pending_len].iter().flatten() {
+            if entry.live_position != 0 {
+                through = through.min(entry.live_position - 1);
+            }
+        }
+        self.live_settled.store(through, Ordering::Release);
     }
 
     fn dispatch_due(&mut self) {
@@ -3167,6 +3213,7 @@ impl RenderEngine {
             }
         }
         chunks.into_remainder().fill(0.0);
+        self.publish_settled_live_input();
         let correlation = if corr_l2 > 0.0 && corr_r2 > 0.0 {
             let value = (corr_lr / (corr_l2 * corr_r2).sqrt()).clamp(-1.0, 1.0) as f32;
             if value == 0.0 { -0.0 } else { value }
@@ -5551,6 +5598,102 @@ mod followup_review2_engine_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn take_delivery_waits_for_dispatch_or_late_stop_eviction() {
+        for evict in [false, true] {
+            let (mut ui, mut engine) = engine_fixture();
+            let sender = ui.live_midi_sender();
+            let registry = sender.delivery_rejections();
+            let start = live_clock_ns();
+            let mut audio = [0.0_f32; 256];
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 5_000_000,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::PitchBend(9_000),
+                generation: 0,
+                delivery_id: 47,
+            }));
+            let first = registry.track_take(47);
+            assert_eq!(first.outcome(), None);
+            // A later submission can execute sooner. Its completion must not
+            // authorize retirement of the earlier, still evictable message.
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start,
+                node: 2,
+                channel: 0,
+                message: LiveMidiMessage::ControlChange(11, 96),
+                generation: 0,
+                delivery_id: 52,
+            }));
+            let second = registry.track_take(52);
+            engine.process_interleaved_at(&mut audio, 2, start);
+            engine.process_interleaved_at(&mut audio, 2, start + 2_666_667);
+            assert_eq!(engine.pending_len, 1);
+            assert_eq!(first.outcome(), None);
+            if evict {
+                for _ in 0..MAX_PENDING_COMMANDS - 1 {
+                    ui.schedule(ScheduledCommand {
+                        at_engine_frame: 300,
+                        command: EngineCommand::ResetClipMeters,
+                    })
+                    .unwrap();
+                }
+                ui.schedule(ScheduledCommand {
+                    at_engine_frame: 280,
+                    command: EngineCommand::Stop,
+                })
+                .unwrap();
+            }
+            engine.process_interleaved_at(&mut audio, 2, start + 5_333_333);
+            assert_eq!(first.outcome(), Some(!evict));
+            assert_eq!(second.outcome(), Some(true));
+        }
+    }
+
+    #[test]
+    fn pending_rejection_reports_every_discarded_live_delivery() {
+        let (mut ui, mut engine) = engine_fixture();
+        let start = live_clock_ns();
+        ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+        let mut audio = [0.0_f32; 256];
+        engine.process_interleaved_at(&mut audio, 2, start);
+        for _ in 0..MAX_PENDING_COMMANDS - 1 {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        engine.process_interleaved_at(&mut audio, 2, start + 100_000);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS - 1);
+        let sender = ui.live_midi_sender();
+        for (delivery_id, message) in [
+            (11, LiveMidiMessage::NoteOn(60, 110)),
+            (12, LiveMidiMessage::NoteOff(60)),
+        ] {
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 200_000,
+                node: 2,
+                channel: 0,
+                message,
+                generation: 0,
+                delivery_id,
+            }));
+        }
+        engine.process_interleaved_at(&mut audio, 2, start + 5_300_000);
+        assert!(audio.iter().all(|sample| *sample == 0.0));
+        let rejections = sender.delivery_rejections();
+        assert!(
+            rejections.is_rejected(11),
+            "the onset discarded by fail-closed cleanup must be reported"
+        );
+        assert!(
+            rejections.is_rejected(12),
+            "the release that failed admission must be reported"
+        );
     }
 
     #[test]

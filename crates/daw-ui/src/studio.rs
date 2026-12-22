@@ -532,6 +532,9 @@ pub struct Studio {
     /// Barrier generation that could not yet be admitted to the engine's
     /// recovery ring and must be republished before panics.
     midi_pending_barrier: Option<u64>,
+    /// Ordered-notice sequence superseded by the latest routing reset. Notices
+    /// extracted before a clock-driven stop must not be applied afterwards.
+    midi_notice_floor: u64,
     /// External output ports whose emergency silence failed and must retry.
     midi_pending_output_panics: std::collections::BTreeSet<String>,
     midi_output_panic_retry_at: Option<Instant>,
@@ -1147,6 +1150,7 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
+        let parked_restart = self.driver.is_none() && self.pending_restart_origin.is_some();
         let queued_canceled = self.note_explicit_transport_change();
         if self.playing
             && self.playback_view == View::Arrangement
@@ -1169,6 +1173,13 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
+            if parked_restart {
+                self.pending_restart_origin = Some(RestartOrigin::new(
+                    self.recording_cursor_on_saved_map(frame),
+                    self.sample_rate,
+                    &self.project.tempo_map,
+                ));
+            }
             // A draining take has already handed its writers to the
             // background finalizer; update the cursor without rebuilding the
             // output/monitor stream on the UI thread.
@@ -1531,6 +1542,7 @@ impl Studio {
             midi_pending_panics: std::collections::BTreeSet::new(),
             midi_panics_sent: BTreeMap::new(),
             midi_pending_barrier: None,
+            midi_notice_floor: 0,
             midi_pending_output_panics: std::collections::BTreeSet::new(),
             midi_output_panic_retry_at: None,
             midi_overflow: Arc::default(),

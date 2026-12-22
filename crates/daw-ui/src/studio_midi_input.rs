@@ -304,11 +304,7 @@ impl MidiCaptureInput {
             return;
         }
         let position = self.position(time_ns, sender);
-        if let Some(sender) = sender {
-            self.history
-                .set_rejections(Some(sender.delivery_rejections()));
-        }
-        self.history.push_routed(
+        self.history.push_routed_with_rejections(
             CapturedMidi {
                 time_ns,
                 channel: 0,
@@ -321,6 +317,7 @@ impl MidiCaptureInput {
                 delivery_id: 0,
             },
             Arc::from(targets),
+            sender.map(LiveMidiSender::delivery_rejections),
         );
     }
 
@@ -339,10 +336,6 @@ impl MidiCaptureInput {
         delivery_id: u64,
     ) {
         let position = self.position(time_ns, sender);
-        if let Some(sender) = sender {
-            self.history
-                .set_rejections(Some(sender.delivery_rejections()));
-        }
         let mut targets: std::collections::BTreeMap<u32, CaptureTarget> =
             std::collections::BTreeMap::new();
         if broadcast_to_targets {
@@ -365,7 +358,7 @@ impl MidiCaptureInput {
                 delivered: true,
             },
         );
-        self.history.push_routed(
+        self.history.push_routed_with_rejections(
             CapturedMidi {
                 time_ns,
                 channel: source_channel,
@@ -378,6 +371,7 @@ impl MidiCaptureInput {
                 delivery_id,
             },
             Arc::from(targets.into_values().collect::<Vec<_>>()),
+            sender.map(LiveMidiSender::delivery_rejections),
         );
     }
 
@@ -397,10 +391,6 @@ impl MidiCaptureInput {
             return;
         };
         let position = self.position(delivery_ns, sender);
-        if let Some(sender) = sender {
-            self.history
-                .set_rejections(Some(sender.delivery_rejections()));
-        }
         let mut targets: std::collections::BTreeMap<u32, CaptureTarget> = self
             .targets
             .iter()
@@ -432,7 +422,7 @@ impl MidiCaptureInput {
                 );
             }
         }
-        self.history.push_routed(
+        self.history.push_routed_with_rejections(
             CapturedMidi {
                 time_ns: delivery_ns,
                 channel,
@@ -445,6 +435,7 @@ impl MidiCaptureInput {
                 delivery_id,
             },
             Arc::from(targets.into_values().collect::<Vec<_>>()),
+            sender.map(LiveMidiSender::delivery_rejections),
         );
     }
 }
@@ -678,6 +669,15 @@ impl LiveMidiShared {
         };
         let count = notices.len().min(limit);
         notices.drain(..count).collect()
+    }
+
+    /// Next ordered-notice sequence. Everything stamped below it has already
+    /// been produced and is superseded by a routing reset.
+    fn current_sequence(&self) -> u64 {
+        self.notice_clock
+            .lock()
+            .map(|clock| clock.1)
+            .unwrap_or_default()
     }
 
     fn clear_ordered_routes(&self, port: Option<&str>) {
@@ -2740,6 +2740,7 @@ impl Studio {
         }
         self.midi_sustain_node.clear();
         self.midi_held.clear();
+        self.midi_notice_floor = self.midi_live.current_sequence();
         let generation = self
             .midi_live
             .reset
@@ -2807,8 +2808,10 @@ impl Studio {
 
     fn midi_close_recording_after_reset(&mut self) {
         let frame = self.midi_transport_frame();
-        if let Some(take) = self.midi_take.as_mut() {
-            take.release_all_held(frame);
+        if let Some(take) = self.midi_take.as_mut()
+            && !take.record_take_edit(0, TakeEdit::ReleaseAll(frame))
+        {
+            self.midi_overflow.store(true, Ordering::Release);
         }
         let time_ns = live_clock_ns();
         let sender = self
@@ -2963,6 +2966,7 @@ impl Studio {
                 }
             }
             self.midi_live.clear_ordered_routes(None);
+            self.midi_notice_floor = self.midi_live.current_sequence();
             panic_nodes.extend(self.midi_live.take_failed_destinations());
             panic_nodes.extend(self.midi_pending_panics.iter().copied());
             panic_nodes.extend(self.midi_held.values().copied());
@@ -3541,10 +3545,15 @@ impl Studio {
             PolledMidi::Routed(None, routed) => (routed.time_ns, u64::MAX),
             PolledMidi::Restore(restore) => (restore.stamp.delivery_ns, restore.stamp.sequence),
         });
+        let floor_before_clock = self.midi_notice_floor;
         self.poll_incoming_clock();
         self.follow_incoming_tempo();
+        let floor = self.midi_notice_floor;
         for event in events {
             match event {
+                PolledMidi::Routed(Some(stamp), _) if stamp.sequence < floor => continue,
+                PolledMidi::Routed(None, _) if floor != floor_before_clock => continue,
+                PolledMidi::Restore(restore) if restore.stamp.sequence < floor => continue,
                 PolledMidi::Routed(stamp, routed) => {
                     let port = routed.port.clone();
                     let event = routed.event;
@@ -4370,6 +4379,74 @@ impl Studio {
             })
     }
 
+    /// Release external-instrument obligations for a live event the engine
+    /// rejected. Admission rejection must not strand a hardware voice or pedal.
+    fn release_rejected_hardware(&mut self, routed: &RoutedMidi) {
+        match routed.event {
+            MidiInputEvent::NoteOn { channel, note, .. } => {
+                let key = (Arc::clone(&routed.port), channel, note);
+                if let Some((port, output_channel)) = self.midi_external_held.get(&key).cloned() {
+                    if !self.midi_send_to(
+                        &port,
+                        output_channel,
+                        MidiInputEvent::NoteOff { channel, note },
+                    ) {
+                        self.midi_schedule_output_panic(&port);
+                    }
+                    self.midi_external_held.remove(&key);
+                }
+                if self.session_record_target.is_none() {
+                    self.midi_held.remove(&key);
+                }
+            }
+            MidiInputEvent::NoteOff { channel, note } => {
+                let key = (Arc::clone(&routed.port), channel, note);
+                if let Some((port, output_channel)) = self.midi_external_held.get(&key).cloned() {
+                    if self.midi_send_to(
+                        &port,
+                        output_channel,
+                        MidiInputEvent::NoteOff { channel, note },
+                    ) {
+                        self.midi_external_held.remove(&key);
+                    } else {
+                        self.midi_schedule_output_panic(&port);
+                    }
+                }
+            }
+            MidiInputEvent::Sustain { channel, value } if value < 64 => {
+                let key = (
+                    Arc::clone(&routed.port),
+                    channel,
+                    EXTERNAL_SUSTAIN_KEY,
+                );
+                if let Some((port, output_channel)) = self.midi_external_held.get(&key).cloned() {
+                    if self.midi_send_to(
+                        &port,
+                        output_channel,
+                        MidiInputEvent::Sustain { channel, value: 0 },
+                    ) {
+                        self.midi_external_held.remove(&key);
+                    } else {
+                        self.midi_schedule_output_panic(&port);
+                    }
+                } else if let Some(track_id) = self.midi_track_for_node(routed.node)
+                    && let Some(route) = self.midi_track_out(track_id)
+                    && !self.midi_send_hardware(
+                        &route,
+                        MidiInputEvent::Sustain { channel, value: 0 },
+                    )
+                {
+                    self.midi_schedule_output_panic(&route.port);
+                }
+            }
+            MidiInputEvent::AllNotesOff { .. }
+            | MidiInputEvent::ControlChange {
+                controller: 121, ..
+            } => self.midi_close_outputs(),
+            _ => {}
+        }
+    }
+
     fn rollback_rejected_deliveries(&mut self) {
         let Some(rejections) = self.live_delivery_rejections() else {
             return;
@@ -4379,9 +4456,7 @@ impl Studio {
             return;
         }
         if let Some(take) = self.midi_take.as_mut() {
-            for delivery_id in rejected {
-                let _ = take.rollback_delivery(delivery_id);
-            }
+            take.rollback_deliveries(&rejected);
         }
         self.error = Some("audio engine queue rejected live midi input".into());
     }
@@ -4400,9 +4475,11 @@ impl Studio {
             node,
             message,
         } = notice;
-        if self
-            .live_delivery_rejections()
-            .is_some_and(|rejections| rejections.is_rejected(stamp.sequence.saturating_add(1)))
+        let registry = self.live_delivery_rejections();
+        let delivery_id = stamp.sequence.saturating_add(1);
+        if registry
+            .as_ref()
+            .is_some_and(|rejections| rejections.is_rejected(delivery_id))
         {
             return;
         }
@@ -4434,7 +4511,11 @@ impl Studio {
             return;
         };
         if let Some(take) = self.midi_take.as_mut() {
-            let _ = take.capture_message(
+            if !take.begin_take_delivery(delivery_id, registry.as_ref()) {
+                self.midi_overflow.store(true, Ordering::Release);
+                return;
+            }
+            let _ = take.capture_message_tracked(
                 CapturedMidi {
                     time_ns: stamp.delivery_ns,
                     channel: source_channel,
@@ -4444,9 +4525,10 @@ impl Studio {
                     effective_channel: Some(effective),
                     sequence: stamp.sequence,
                     restore: true,
-                    delivery_id: 0,
+                    delivery_id,
                 },
                 frame,
+                delivery_id,
             );
         }
     }
@@ -4571,27 +4653,24 @@ impl Studio {
         } else {
             routed.node.is_none() || take_node.is_none_or(|target| routed.node == Some(target))
         };
-        if routed.delivery_id != 0
-            && self
-                .live_delivery_rejections()
-                .is_some_and(|rejections| rejections.is_rejected(routed.delivery_id))
+        let registry = if routed.delivery_id == 0 {
+            None
+        } else {
+            self.live_delivery_rejections()
+        };
+        if registry
+            .as_ref()
+            .is_some_and(|rejections| rejections.is_rejected(routed.delivery_id))
         {
             self.error = Some("audio engine queue rejected live midi input".into());
-            if let MidiInputEvent::NoteOn { channel, note, .. } = routed.event {
-                let key = (Arc::clone(&routed.port), channel, note);
-                if let Some((port, output_channel)) = self.midi_external_held.get(&key).cloned() {
-                    if !self.midi_send_to(
-                        &port,
-                        output_channel,
-                        MidiInputEvent::NoteOff { channel, note },
-                    ) {
-                        self.midi_schedule_output_panic(&port);
-                    }
-                    self.midi_external_held.remove(&key);
-                }
-                if self.session_record_target.is_none() {
-                    self.midi_held.remove(&key);
-                }
+            self.release_rejected_hardware(&routed);
+            if let Some(node) = routed.node
+                && !matches!(
+                    routed.event,
+                    MidiInputEvent::NoteOn { .. } | MidiInputEvent::ProgramChange { .. }
+                )
+            {
+                self.midi_pending_panics.insert(node);
             }
             if let Some(take) = self.midi_take.as_mut() {
                 let _ = take.rollback_delivery(routed.delivery_id);
@@ -4611,11 +4690,20 @@ impl Studio {
                         .ok()
                         .is_some_and(|node| routed.node == Some(node)))
         });
-        let frame = if slot_event {
+        let mut frame = if slot_event {
             self.midi_take_frame_at(delivery_ns)
         } else {
             None
         };
+        if frame.is_some()
+            && let Some(take) = self.midi_take.as_mut()
+            && !take.begin_take_delivery(routed.delivery_id, registry.as_ref())
+        {
+            // Stop admitting recording edits, but still process hardware
+            // releases below. The next poll performs normal overflow recovery.
+            self.midi_overflow.store(true, Ordering::Release);
+            frame = None;
+        }
         if !routed.delivered
             && self.driver.is_some()
             && let Some(node) = routed.node
@@ -4874,19 +4962,38 @@ impl Studio {
                     && take_route_matches
                 {
                     if channel > 0 {
-                        take.reset_member_expression_from_port(channel, frame, &routed.port);
+                        take.reset_member_expression_from_port_tracked(
+                            routed.delivery_id,
+                            channel,
+                            frame,
+                            &routed.port,
+                        );
                     }
                     if routed_controls.is_empty() {
                         if channel == 0 || !take.mpe_enabled {
-                            take.reset_panic_lanes(frame, channel, None);
+                            take.reset_panic_lanes_tracked(
+                                routed.delivery_id,
+                                frame,
+                                channel,
+                                None,
+                            );
                         }
                     } else {
                         for effective in &routed_controls {
-                            take.reset_panic_lanes(frame, channel, Some(*effective));
+                            take.reset_panic_lanes_tracked(
+                                routed.delivery_id,
+                                frame,
+                                channel,
+                                Some(*effective),
+                            );
                         }
                     }
                     if channel > 0 {
-                        take.clear_member_sustain_port(channel, &routed.port);
+                        take.clear_member_sustain_port_tracked(
+                            routed.delivery_id,
+                            channel,
+                            &routed.port,
+                        );
                     }
                 }
                 if let Some(take) = self.midi_take.as_mut()
@@ -4895,7 +5002,13 @@ impl Studio {
                 {
                     for note in 0..128u8 {
                         if take.holds_port_note(&routed.port, channel, note) {
-                            take.note_off_from_port(channel, note, frame, &routed.port);
+                            take.note_off_from_port_tracked(
+                                channel,
+                                note,
+                                frame,
+                                &routed.port,
+                                routed.delivery_id,
+                            );
                             if !take.has_note(channel, note) {
                                 self.midi_held
                                     .remove(&(Arc::clone(&routed.port), channel, note));
@@ -4934,16 +5047,28 @@ impl Studio {
                 {
                     if take.mpe_enabled && channel > 0 {
                         if let Some(effective) = routed_controls.first().copied() {
-                            take.member_controller(
+                            take.member_controller_tracked(
+                                routed.delivery_id,
                                 effective,
                                 ControllerTarget::Cc(64),
                                 u16::from(value),
                                 frame,
                             );
-                            take.set_member_sustain(channel, &routed.port, Some(effective), value);
+                            take.set_member_sustain_tracked(
+                                routed.delivery_id,
+                                channel,
+                                &routed.port,
+                                Some(effective),
+                                value,
+                            );
                         }
                     } else {
-                        take.controller(ControllerTarget::Cc(64), u16::from(value), frame);
+                        take.controller_tracked(
+                            routed.delivery_id,
+                            ControllerTarget::Cc(64),
+                            u16::from(value),
+                            frame,
+                        );
                     }
                 }
             }
@@ -4958,7 +5083,8 @@ impl Studio {
                         && let Some(frame) = frame
                     {
                         if take.mpe_enabled && channel > 0 {
-                            take.member_expression_from_port(
+                            take.member_expression_from_port_tracked(
+                                routed.delivery_id,
                                 channel,
                                 0,
                                 value,
@@ -4966,8 +5092,17 @@ impl Studio {
                                 &routed.port,
                             );
                         } else {
-                            take.prepare_expression_port(channel, &routed.port);
-                            take.controller(ControllerTarget::PitchBend, value, frame);
+                            take.prepare_expression_port_tracked(
+                                routed.delivery_id,
+                                channel,
+                                &routed.port,
+                            );
+                            take.controller_tracked(
+                                routed.delivery_id,
+                                ControllerTarget::PitchBend,
+                                value,
+                                frame,
+                            );
                         }
                     }
                 }
@@ -4981,8 +5116,19 @@ impl Studio {
                     && let Some(take) = self.midi_take.as_mut()
                     && let Some(frame) = frame
                 {
-                    take.prepare_expression_port(channel, &routed.port);
-                    take.poly_pressure_from_port(channel, note, value, frame, &routed.port);
+                    take.prepare_expression_port_tracked(
+                        routed.delivery_id,
+                        channel,
+                        &routed.port,
+                    );
+                    take.poly_pressure_from_port_tracked(
+                        routed.delivery_id,
+                        channel,
+                        note,
+                        value,
+                        frame,
+                        &routed.port,
+                    );
                 }
             }
             MidiInputEvent::ChannelPressure { channel, value } => {
@@ -4996,7 +5142,8 @@ impl Studio {
                         && let Some(frame) = frame
                     {
                         if take.mpe_enabled && channel > 0 {
-                            take.member_expression_from_port(
+                            take.member_expression_from_port_tracked(
+                                routed.delivery_id,
                                 channel,
                                 1,
                                 u16::from(value),
@@ -5004,8 +5151,13 @@ impl Studio {
                                 &routed.port,
                             );
                         } else {
-                            take.prepare_expression_port(channel, &routed.port);
-                            take.controller(
+                            take.prepare_expression_port_tracked(
+                                routed.delivery_id,
+                                channel,
+                                &routed.port,
+                            );
+                            take.controller_tracked(
+                                routed.delivery_id,
                                 ControllerTarget::ChannelPressure,
                                 u16::from(value),
                                 frame,
@@ -5025,18 +5177,37 @@ impl Studio {
                         if let Some(take) = self.midi_take.as_mut()
                             && let Some(frame) = frame
                         {
-                            take.reset_member_expression_from_port(channel, frame, &routed.port);
+                            take.reset_member_expression_from_port_tracked(
+                                routed.delivery_id,
+                                channel,
+                                frame,
+                                &routed.port,
+                            );
                             if routed_controls.is_empty() {
                                 if channel == 0 || !take.mpe_enabled {
-                                    take.reset_cc121_lanes(frame, channel, None);
+                                    take.reset_cc121_lanes_tracked(
+                                        routed.delivery_id,
+                                        frame,
+                                        channel,
+                                        None,
+                                    );
                                 }
                             } else {
                                 for effective in &routed_controls {
-                                    take.reset_cc121_lanes(frame, channel, Some(*effective));
+                                    take.reset_cc121_lanes_tracked(
+                                        routed.delivery_id,
+                                        frame,
+                                        channel,
+                                        Some(*effective),
+                                    );
                                 }
                             }
                             if channel > 0 {
-                                take.clear_member_sustain_port(channel, &routed.port);
+                                take.clear_member_sustain_port_tracked(
+                                    routed.delivery_id,
+                                    channel,
+                                    &routed.port,
+                                );
                             }
                         }
                         self.midi_sustain_node
@@ -5057,9 +5228,14 @@ impl Studio {
                         if let Some(take) = self.midi_take.as_mut()
                             && let Some(frame) = frame
                         {
-                            take.prepare_expression_port(channel, &routed.port);
+                            take.prepare_expression_port_tracked(
+                                routed.delivery_id,
+                                channel,
+                                &routed.port,
+                            );
                             if take.mpe_enabled && channel > 0 && controller == 74 {
-                                take.member_expression_from_port(
+                                take.member_expression_from_port_tracked(
+                                    routed.delivery_id,
                                     channel,
                                     2,
                                     u16::from(value),
@@ -5068,7 +5244,8 @@ impl Studio {
                                 );
                             } else if take.mpe_enabled && channel > 0 {
                                 if let Some(effective) = routed_controls.first().copied() {
-                                    take.member_controller(
+                                    take.member_controller_tracked(
+                                        routed.delivery_id,
                                         effective,
                                         ControllerTarget::Cc(controller),
                                         u16::from(value),
@@ -5076,7 +5253,8 @@ impl Studio {
                                     );
                                 }
                             } else {
-                                take.controller(
+                                take.controller_tracked(
+                                    routed.delivery_id,
                                     ControllerTarget::Cc(controller),
                                     u16::from(value),
                                     frame,
@@ -12539,8 +12717,66 @@ mod clock_input_route_tests {
     }
 
     #[test]
-    fn clock_overflow_recovery_drains_stale_start_and_stop_stream() {
+    fn clock_stop_supersedes_routes_extracted_in_the_same_poll() {
         let mut studio = Studio::with_sample_rate(48_000);
+        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(1);
+        studio.project.tracks[0].midi_out = Some(MidiOutRoute {
+            port: "Out A".into(),
+            channel: 2,
+            return_input: None,
+            return_offset_ms: 0.0,
+        });
+        let port = String::from("clock");
+        let (send, receive) = std::sync::mpsc::sync_channel(8);
+        studio.clock_receivers.insert(port.clone(), receive);
+        studio.midi_ports.insert(
+            port,
+            MidiPortSetting {
+                sync: true,
+                ..Default::default()
+            },
+        );
+        studio.playing = true;
+        let node = Studio::track_midi_node(1).unwrap();
+        let targets = Arc::new(Mutex::new([(NO_MIDI_NODE, 0u64); 16]));
+        targets.lock().unwrap()[1] = (node, 1);
+        let mut router = LiveMidiRouter::with_port(
+            studio.midi_live.clone(),
+            "Port A".into(),
+            targets,
+            Arc::new(AtomicBool::new(true)),
+        );
+        test_hardware_begin();
+        assert!(router.route_ordered(
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 60,
+                velocity: 100,
+            },
+            live_clock_ns(),
+        ));
+        // The clock Stop is processed after the ordered notice is extracted
+        // but before it is applied to hardware.
+        send.send((ClockMessage::Stop, 0)).unwrap();
+        studio.poll_midi_events();
+        let sink = test_hardware_take();
+        assert!(
+            !sink.iter().any(|(_, _, event)| matches!(
+                event,
+                MidiInputEvent::NoteOn { note: 60, .. }
+            )),
+            "a Stop in the same poll must invalidate the extracted onset: {sink:?}"
+        );
+        assert!(
+            studio.midi_held.is_empty(),
+            "superseded notice must not leave a held hardware note"
+        );
+        assert!(!studio.playing);
+    }
+
+    #[test]
+    fn clock_overflow_recovery_drains_stale_start_and_stop_stream() {        let mut studio = Studio::with_sample_rate(48_000);
         let port = String::from("clock");
         let (send, receive) = std::sync::mpsc::sync_channel(2);
         studio.clock_receivers.insert(port.clone(), receive);
@@ -15240,6 +15476,41 @@ mod followup_review_regression_tests {
         take.mpe_enabled = true;
         fixture.studio.midi_take = Some(take);
         let base = live_clock_ns();
+        fixture
+            ._controller
+            .immediate(EngineCommand::SetMonitoring(true))
+            .unwrap();
+        // An independently accepted note must survive the rejection rollback.
+        // Let it execute before filling the pending store, which the callback
+        // drains before the live ring.
+        for event in [
+            MidiInputEvent::NoteOn {
+                channel: 1,
+                note: 48,
+                velocity: 90,
+            },
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 48,
+            },
+        ] {
+            let routed = fixture.port_a.route(event, base + 1_000_000);
+            assert!(routed.delivered, "{event:?}");
+            fixture.studio.apply_routed_midi(routed);
+        }
+        assert_eq!(fixture.studio.midi_take.as_ref().unwrap().notes.len(), 1);
+        process_local_at(&mut fixture, base + 20_000_000);
+        let accepted = fixture.messages.lock().unwrap().clone();
+        assert!(
+            accepted
+                .iter()
+                .any(|&(_, cmd, pitch, _)| cmd == 0x90 && pitch == 48)
+        );
+        assert!(
+            accepted
+                .iter()
+                .any(|&(_, cmd, pitch, _)| cmd == 0x80 && pitch == 48)
+        );
         for _ in 0..MAX_PENDING_COMMANDS {
             fixture
                 ._controller
@@ -15249,16 +15520,21 @@ mod followup_review_regression_tests {
                 })
                 .unwrap();
         }
-        process_local_at(&mut fixture, base);
-        let routed_time = base + 5_000_000;
-        assert!(fixture.port_a.route_ordered(
+        process_local_at(&mut fixture, base + 40_000_000);
+        let routed_time = base + 45_000_000;
+        for event in [
             MidiInputEvent::NoteOn {
                 channel: 1,
                 note: 60,
                 velocity: 100,
             },
-            routed_time,
-        ));
+            MidiInputEvent::NoteOff {
+                channel: 1,
+                note: 60,
+            },
+        ] {
+            assert!(fixture.port_a.route_ordered(event, routed_time));
+        }
         fixture.studio.playhead_frame = 0;
         fixture.studio.poll_midi_events();
         assert!(
@@ -15267,7 +15543,10 @@ mod followup_review_regression_tests {
                 .midi_take
                 .as_ref()
                 .unwrap()
-                .holds_port_note("Port A", 1, 60,)
+                .notes
+                .iter()
+                .any(|note| note.pitch == 60),
+            "optimistic UI mirror should have completed the rejected pair"
         );
         let before = fixture
             .studio
@@ -15283,7 +15562,7 @@ mod followup_review_regression_tests {
                 daw_engine::live_plugin::LiveMidiMessage::NoteOn(60, 100)
             )
         }));
-        process_local_at(&mut fixture, base + 20_000_000);
+        process_local_at(&mut fixture, base + 65_000_000);
         let after = fixture
             .studio
             .midi_live
@@ -15291,7 +15570,11 @@ mod followup_review_regression_tests {
             .lock()
             .unwrap()
             .history
-            .for_node(node, base + 30_000_000);
+            .for_node(node, base + 75_000_000);
+        assert!(after.iter().any(|event| matches!(
+            event.message,
+            daw_engine::live_plugin::LiveMidiMessage::NoteOn(48, 90)
+        )));
         assert!(
             !after.iter().any(|event| {
                 matches!(
@@ -15313,6 +15596,13 @@ mod followup_review_regression_tests {
             "callback-side rejection must roll back active-take mirror"
         );
         assert!(fixture.studio.midi_take.as_ref().unwrap().held.is_empty());
+        let (_, clip, _) = fixture.studio.midi_take.take().unwrap().finish(24_000);
+        let pitches: Vec<u8> = clip.notes.iter().map(|note| note.pitch).collect();
+        assert_eq!(
+            pitches,
+            vec![48],
+            "rollback must keep the independent note and remove only the rejected pair"
+        );
     }
 
     #[test]
@@ -15435,5 +15725,304 @@ mod followup_review_regression_tests {
         assert!(fixture.studio.midi_external_held.is_empty());
         assert!(fixture.studio.midi_pending_output_panics.is_empty());
         TEST_FORCE_MIDI_CONNECTION.with(|forced| forced.set(false));
+    }
+
+    #[test]
+    fn rejected_release_events_still_release_hardware() {
+        for kind in ["note_off", "sustain_up", "panic"] {
+            check_hardware_release(kind, false, false);
+            check_hardware_release(kind, true, false);
+            check_hardware_release(kind, true, true);
+        }
+    }
+
+    fn route_take_test_event(
+        fixture: &mut LocalFixture,
+        event: MidiInputEvent,
+        time_ns: u64,
+        frame: u64,
+    ) -> u64 {
+        fixture.studio.playhead_frame = frame;
+        let routed = fixture.port_a.route(event, time_ns);
+        assert!(routed.delivered, "{event:?} must reach the live ring");
+        let id = routed.delivery_id;
+        fixture.studio.apply_routed_midi(routed);
+        id
+    }
+
+    fn controller_take_fixture() -> LocalFixture {
+        let mut fixture = local_fixture();
+        fixture.studio.midi_mpe_recording = false;
+        fixture.studio.sync_live_midi();
+        *fixture.studio.midi_live.sender.lock().unwrap() =
+            Some(fixture._controller.live_midi_sender());
+        fixture.studio.midi_take = Some(MidiTake::new(
+            1,
+            0,
+            48_000,
+            fixture.studio.project.tempo_map.clone(),
+        ));
+        fixture
+    }
+
+    fn saturate_next_take_callback(fixture: &mut LocalFixture) {
+        for _ in 0..daw_engine::engine::MAX_PENDING_COMMANDS {
+            fixture._controller.schedule(daw_engine::ScheduledCommand {
+                // The fixture renders 512 frames per callback. The first
+                // callback has already run, so these commands fill the store
+                // during admission and execute at the start of the second.
+                at_engine_frame: 512,
+                command: daw_engine::EngineCommand::ResetClipMeters,
+            }).unwrap();
+        }
+    }
+
+    fn test_control(value: u8) -> MidiInputEvent {
+        MidiInputEvent::ControlChange { channel: 1, controller: 11, value }
+    }
+
+    #[test]
+    fn take_rejection_preserves_later_accepted_controller_and_pitch_bend() {
+        let mut outcomes = Vec::new();
+        for bend in [false, true] {
+            let (target, values) = if bend {
+                (ControllerTarget::PitchBend, [7_000, 10_000, 13_000])
+            } else {
+                (ControllerTarget::Cc(11), [32, 64, 96])
+            };
+            let event = |value| {
+                if bend {
+                    MidiInputEvent::PitchBend { channel: 1, value }
+                } else {
+                    test_control(value as u8)
+                }
+            };
+            for saturated in [false, true] {
+                let mut fixture = controller_take_fixture();
+                let base = live_clock_ns();
+                let rejections = fixture._controller.live_midi_sender().delivery_rejections();
+                let before = route_take_test_event(&mut fixture, event(values[0]), base, 480);
+                process_local_at(&mut fixture, base + 20_000_000);
+                if saturated {
+                    saturate_next_take_callback(&mut fixture);
+                }
+                let middle = route_take_test_event(
+                    &mut fixture, event(values[1]), base + 30_000_000, 960,
+                );
+                process_local_at(&mut fixture, base + 50_000_000);
+                let later = route_take_test_event(
+                    &mut fixture, event(values[2]), base + 60_000_000, 1_440,
+                );
+                process_local_at(&mut fixture, base + 80_000_000);
+                assert!(!rejections.is_rejected(before));
+                assert_eq!(rejections.is_rejected(middle), saturated);
+                assert!(!rejections.is_rejected(later));
+                fixture.studio.rollback_rejected_deliveries();
+                let take = fixture.studio.midi_take.as_ref().unwrap();
+                let recorded: Vec<_> = take.controllers[&target].points.iter()
+                    .map(|point| target.to_raw(point.value))
+                    .collect();
+                let expected = if saturated {
+                    vec![values[0], values[2]]
+                } else {
+                    values.to_vec()
+                };
+                outcomes.push((target, saturated, recorded, expected));
+            }
+        }
+        let failures: Vec<_> = outcomes.into_iter()
+            .filter(|(_, _, recorded, expected)| recorded != expected)
+            .collect();
+        assert!(failures.is_empty(), "wrong lane values (target, saturated, actual, expected): {failures:?}");
+    }
+
+    #[test]
+    fn take_finalization_consumes_rejection_before_next_ui_poll() {
+        for saturated in [false, true] {
+            let mut fixture = controller_take_fixture();
+            let base = live_clock_ns();
+            route_take_test_event(&mut fixture, test_control(32), base, 480);
+            process_local_at(&mut fixture, base + 20_000_000);
+            if saturated {
+                saturate_next_take_callback(&mut fixture);
+            }
+            let id = route_take_test_event(
+                &mut fixture, test_control(64), base + 30_000_000, 960,
+            );
+            process_local_at(&mut fixture, base + 50_000_000);
+            assert_eq!(fixture._controller.live_midi_sender().delivery_rejections().is_rejected(id), saturated);
+            fixture.studio.playhead_frame = 4_800;
+            fixture.studio.finish_midi_take();
+            let ClipKind::Midi(clip) = &fixture.studio.project.tracks[0].clips[0].kind else {
+                panic!("expected recorded controller clip");
+            };
+            let target = ControllerTarget::Cc(11);
+            let lane = clip.controllers.iter().find(|lane| lane.target == target).unwrap();
+            assert_eq!(lane.points.last().map(|point| target.to_raw(point.value)), Some(if saturated { 32 } else { 64 }));
+        }
+    }
+
+    #[test]
+    fn take_journal_churn_does_not_forget_a_queued_rejection() {
+        let mut fixture = controller_take_fixture();
+        let base = live_clock_ns();
+        process_local_at(&mut fixture, base);
+        saturate_next_take_callback(&mut fixture);
+        let rejected = route_take_test_event(&mut fixture, test_control(127), base + 1_000_000, 480);
+        process_local_at(&mut fixture, base + 20_000_000);
+        let rejections = fixture._controller.live_midi_sender().delivery_rejections();
+        assert!(rejections.is_rejected(rejected));
+        for batch in 0..10_u64 {
+            let time = base + (batch + 3) * 20_000_000;
+            for index in 0..64 {
+                let event = MidiInputEvent::ControlChange {
+                    channel: 1, controller: 7, value: (32 + index) as u8,
+                };
+                let id = route_take_test_event(
+                    &mut fixture, event, time - 1_000_000, 960 + (batch * 64 + index) * 48,
+                );
+                assert!(!rejections.is_rejected(id));
+            }
+            process_local_at(&mut fixture, time);
+        }
+        fixture.studio.rollback_rejected_deliveries();
+        let take = fixture.studio.midi_take.as_ref().unwrap();
+        assert!(take.controllers.contains_key(&ControllerTarget::Cc(7)));
+        assert!(!take.controllers.contains_key(&ControllerTarget::Cc(11)), "an unread callback rejection must survive journal churn");
+    }
+
+    #[test]
+    fn take_journal_pressure_preserves_an_unresolved_delivery_until_callback() {
+        for saturated in [false, true] {
+            let mut fixture = controller_take_fixture();
+            let base = live_clock_ns();
+            process_local_at(&mut fixture, base);
+            if saturated {
+                saturate_next_take_callback(&mut fixture);
+            }
+            let id = route_take_test_event(
+                &mut fixture,
+                test_control(127),
+                base + 1_000_000,
+                480,
+            );
+            let registry = fixture._controller.live_midi_sender().delivery_rejections();
+            let status = registry.track_take(id);
+            assert_eq!(status.outcome(), None);
+            // Delay the callback beyond the ordinary compaction interval.
+            // Untagged edits are independent of the saturated live ring.
+            let take = fixture.studio.midi_take.as_mut().unwrap();
+            let other = ControllerTarget::Cc(7);
+            for _ in 0..(TAKE_EDIT_LIMIT - TAKE_ROUTE_RESERVE) {
+                assert!(take.begin_take_delivery(0, None));
+                take.controller_tracked(0, other, 93, 960);
+            }
+            assert!(!take.begin_take_delivery(0, None));
+            let journal = take.journal.as_ref().unwrap();
+            assert_eq!(journal.edits.front().unwrap().id, id);
+            assert!(journal.edits.len() <= TAKE_EDIT_LIMIT);
+
+            process_local_at(&mut fixture, base + 20_000_000);
+            assert_eq!(status.outcome(), Some(!saturated));
+            let notifications = registry.take_newly_rejected();
+            assert_eq!(notifications.contains(&id), saturated);
+            let take = fixture.studio.midi_take.as_mut().unwrap();
+            assert!(take.begin_take_delivery(0, None));
+            assert!(take.journal.as_ref().unwrap().edits.is_empty());
+            assert_eq!(
+                take.controllers.contains_key(&ControllerTarget::Cc(11)),
+                !saturated
+            );
+            assert_eq!(other.to_raw(take.controllers[&other].points[0].value), 93);
+        }
+    }
+
+    fn check_hardware_release(kind: &str, saturated: bool, fail_first_send: bool) {
+        use daw_engine::engine::MAX_PENDING_COMMANDS;
+        let mut fixture = local_fixture();
+        fixture.studio.project.tracks[0].midi_out = Some(MidiOutRoute {
+            port: "Out A".into(),
+            channel: 2,
+            return_input: None,
+            return_offset_ms: 0.0,
+        });
+        test_hardware_begin();
+        let base = live_clock_ns();
+        let setup = if kind == "sustain_up" {
+            MidiInputEvent::Sustain { channel: 1, value: 127 }
+        } else {
+            MidiInputEvent::NoteOn { channel: 1, note: 60, velocity: 100 }
+        };
+        route_take_test_event(&mut fixture, setup, base, 0);
+        assert!(!fixture.studio.midi_external_held.is_empty(), "{kind}");
+        process_local_at(&mut fixture, base + 50_000_000);
+        // Change the configured destination without discharging the original
+        // destination's obligation first.
+        fixture.studio.project.tracks[0].midi_out.as_mut().unwrap().port = "Out B".into();
+        let occupied = if saturated { MAX_PENDING_COMMANDS } else { 0 };
+        for _ in 0..occupied {
+            fixture
+                ._controller
+                .schedule(daw_engine::ScheduledCommand {
+                    at_engine_frame: 1_000_000,
+                    command: daw_engine::EngineCommand::ResetClipMeters,
+                })
+                .unwrap();
+        }
+        process_local_at(&mut fixture, base + 100_000_000);
+        let release = match kind {
+            "note_off" => MidiInputEvent::NoteOff { channel: 1, note: 60 },
+            "sustain_up" => MidiInputEvent::Sustain { channel: 1, value: 0 },
+            _ => MidiInputEvent::AllNotesOff { channel: 1 },
+        };
+        let rejections = fixture._controller.live_midi_sender().delivery_rejections();
+        assert!(fixture.port_a.route_ordered(release, base + 200_000_000));
+        let delivery_id = fixture.port_a.last_stamp.unwrap().sequence + 1;
+        process_local_at(&mut fixture, base + 300_000_000);
+        assert_eq!(
+            rejections.is_rejected(delivery_id),
+            saturated,
+            "{kind}: unexpected callback delivery outcome"
+        );
+        test_hardware_fail_port("Out A", fail_first_send);
+        fixture.studio.playhead_frame = 4_800;
+        fixture.studio.poll_midi_events();
+        if fail_first_send {
+            assert!(fixture.studio.midi_pending_output_panics.contains("Out A"), "{kind}");
+            assert!(!fixture.studio.midi_external_held.is_empty(), "{kind}");
+            test_hardware_fail_port("Out A", false);
+            fixture.studio.midi_output_panic_retry_at = None;
+            fixture.studio.poll_midi_events();
+        }
+        let sink = test_hardware_take();
+        assert!(sink.iter().all(|(port, _, _)| port == "Out A"), "{kind}: {sink:?}");
+        assert!(
+            sink.iter().any(|(_, channel, event)| *channel == 2 && match kind {
+                "note_off" => matches!(event, MidiInputEvent::NoteOff { note: 60, .. }),
+                "sustain_up" => matches!(event, MidiInputEvent::Sustain { value: 0, .. }),
+                _ => matches!(event, MidiInputEvent::AllNotesOff { .. }),
+            }),
+            "{kind}: external release was not sent: {sink:?}"
+        );
+        assert!(fixture.studio.midi_external_held.is_empty(), "{kind}");
+        assert!(fixture.studio.midi_pending_output_panics.is_empty(), "{kind}");
+    }
+
+    #[test]
+    fn explicit_seek_invalidates_a_retained_restart_origin() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.pending_restart_origin =
+            Some(RestartOrigin::new(48_000, 48_000, &studio.project.tempo_map));
+        studio.playhead_frame = 12_345;
+        let _ = studio.note_explicit_transport_change();
+        assert!(
+            studio.pending_restart_origin.is_none(),
+            "an explicit seek/Return must take transport ownership from a retained origin"
+        );
+        studio.switch_sample_rate(96_000);
+        assert_eq!(
+            studio.playhead_frame, 12_345,
+            "a later rate change must not convert the superseded origin over the seek"
+        );
     }
 }

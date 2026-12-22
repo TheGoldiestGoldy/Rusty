@@ -4,17 +4,105 @@
 // (`Studio::midi_event_frame`), so UI frame timing does not move notes.
 type NoteKey = (u8, u8, Option<Arc<str>>);
 
+// A route may generate several edits. Reserve space for the largest reset
+// (128 releases, all effective member lanes and expression/sustain cleanup)
+// before admitting any part of the route.
+const TAKE_EDIT_LIMIT: usize = 8192;
+const TAKE_ROUTE_RESERVE: usize = 160;
+const TAKE_COMPACT_INTERVAL: usize = 512;
+
+/// Keep inputs, including apparent duplicates. Removing a rejected predecessor
+/// can turn a duplicate into a real point or change a same-tick replacement.
 #[derive(Clone)]
-struct TakeDeliveryUndo {
-    key: NoteKey,
-    previous_held: Option<(u64, u8, u8)>,
-    previous_expression: Option<daw_core::model::NoteExpression>,
-    group_key: (u8, Option<Arc<str>>),
-    previous_group_channel: Option<u8>,
-    previous_group_sustain: bool,
-    notes_len: usize,
+enum TakeEdit {
+    NoteOn(u8, u8, u8, u64, Arc<str>, Option<u8>),
+    NoteOff(u8, u8, u64, Option<Arc<str>>),
+    Controller(Option<u8>, ControllerTarget, u16, u64),
+    Expression(u8, u8, u16, u64, Arc<str>),
+    Prepare(u8, Arc<str>),
+    Pressure(u8, u8, u8, u64, Arc<str>),
+    Sustain(u8, Arc<str>, Option<u8>, u8),
+    ClearSustain(u8, Arc<str>),
+    ResetExpression(u8, u64, Arc<str>),
+    ResetControllers(u64, u8, Option<u8>),
+    Panic(u64, u8, Option<u8>),
+    Restore(CapturedMidi, u64),
+    ReleaseAll(u64),
 }
 
+impl TakeEdit {
+    fn apply(&self, take: &mut MidiTake) -> bool {
+        match *self {
+            Self::NoteOn(ch, note, velocity, frame, ref port, effective) => {
+                return take.note_on_from_port_with_channel(
+                    ch,
+                    note,
+                    velocity,
+                    frame,
+                    Arc::clone(port),
+                    effective,
+                );
+            }
+            Self::NoteOff(ch, note, frame, Some(ref port)) => {
+                take.note_off_from_port(ch, note, frame, port);
+            }
+            Self::NoteOff(ch, note, frame, None) => take.note_off(ch, note, frame),
+            Self::Controller(Some(ch), target, raw, frame) => {
+                take.member_controller(ch, target, raw, frame);
+            }
+            Self::Controller(None, target, raw, frame) => take.controller(target, raw, frame),
+            Self::Expression(ch, kind, value, frame, ref port) => {
+                take.member_expression_from_port(ch, kind, value, frame, port);
+            }
+            Self::Prepare(ch, ref port) => take.prepare_expression_port(ch, port),
+            Self::Pressure(ch, note, value, frame, ref port) => {
+                take.poly_pressure_from_port(ch, note, value, frame, port);
+            }
+            Self::Sustain(ch, ref port, effective, value) => {
+                take.set_member_sustain(ch, port, effective, value);
+            }
+            Self::ClearSustain(ch, ref port) => take.clear_member_sustain_port(ch, port),
+            Self::ResetExpression(ch, frame, ref port) => {
+                take.reset_member_expression_from_port(ch, frame, port);
+            }
+            Self::ResetControllers(frame, ch, effective) => {
+                take.reset_cc121_lanes(frame, ch, effective);
+            }
+            Self::Panic(frame, ch, effective) => take.reset_panic_lanes(frame, ch, effective),
+            Self::Restore(ref event, frame) => return take.capture_message(event.clone(), frame),
+            Self::ReleaseAll(frame) => take.release_all_held(frame),
+        }
+        true
+    }
+}
+
+#[derive(Clone)]
+struct RecordedEdit {
+    id: u64,
+    status: Option<daw_engine::live_midi::TakeDeliveryStatus>,
+    map: Arc<daw_core::TempoMap>,
+    edit: TakeEdit,
+}
+
+impl RecordedEdit {
+    fn replay(&self, take: &mut MidiTake) {
+        if take.tempo_map != *self.map {
+            take.tempo_map.clone_from(&self.map);
+        }
+        self.edit.apply(take);
+    }
+}
+
+#[derive(Clone)]
+struct TakeJournal {
+    // One settled prefix for the take. It never has a journal of its own.
+    settled: MidiTake,
+    edits: std::collections::VecDeque<RecordedEdit>,
+    since_compaction: usize,
+    overflowed: bool,
+}
+
+#[derive(Clone)]
 struct MidiTake {
     track_id: u64,
     start_tick: i64,
@@ -48,9 +136,8 @@ struct MidiTake {
     /// Recorded member-channel ordinary controllers (notably sustain) kept
     /// on their effective playback channel instead of collapsing to master.
     member_controllers: std::collections::BTreeMap<(u8, ControllerTarget), ControllerLane>,
-    /// Recent note-event mutations keyed by engine delivery transaction so a
-    /// callback-side admission rejection can roll the active mirror back.
-    delivery_undos: std::collections::VecDeque<(u64, TakeDeliveryUndo)>,
+    journal: Option<Box<TakeJournal>>,
+    delivery_status: Option<daw_engine::live_midi::TakeDeliveryStatus>,
 }
 
 impl MidiTake {
@@ -83,78 +170,133 @@ impl MidiTake {
             notes: Vec::new(),
             controllers: Default::default(),
             member_controllers: Default::default(),
-            delivery_undos: std::collections::VecDeque::new(),
+            journal: None,
+            delivery_status: None,
         }
     }
 
-    fn snapshot_delivery(
-        &self,
-        channel: u8,
-        pitch: u8,
-        port: Option<&Arc<str>>,
-    ) -> TakeDeliveryUndo {
-        let key: NoteKey = (channel, pitch, port.cloned());
-        let group_key = (channel, port.cloned());
-        TakeDeliveryUndo {
-            previous_held: self.held.get(&key).copied(),
-            previous_expression: self.expression.get(&key).cloned(),
-            previous_group_channel: self.group_channels.get(&group_key).copied(),
-            previous_group_sustain: self.group_sustain.contains(&group_key),
-            notes_len: self.notes.len(),
-            key,
-            group_key,
+    fn begin_take_delivery(
+        &mut self,
+        id: u64,
+        registry: Option<&Arc<daw_engine::live_midi::LiveDeliveryRejections>>,
+    ) -> bool {
+        self.delivery_status = None;
+        if self.journal.as_ref().is_some_and(|journal| {
+            journal.since_compaction >= TAKE_COMPACT_INTERVAL
+                || journal.edits.len() + TAKE_ROUTE_RESERVE > TAKE_EDIT_LIMIT
+        }) {
+            // A delayed callback can still reject the oldest edit. Never
+            // overwrite it to make room; use the existing input-overflow path.
+            self.rollback_deliveries(&[]);
+            if self.journal.as_ref().is_some_and(|journal| {
+                journal.overflowed || journal.edits.len() + TAKE_ROUTE_RESERVE > TAKE_EDIT_LIMIT
+            }) {
+                return false;
+            }
         }
-    }
-
-    fn restore_delivery(&mut self, undo: TakeDeliveryUndo) {
-        self.notes.truncate(undo.notes_len);
-        if let Some(held) = undo.previous_held {
-            self.held.insert(undo.key.clone(), held);
-        } else {
-            self.held.remove(&undo.key);
+        if id != 0 {
+            self.delivery_status = registry.map(|registry| registry.track_take(id));
         }
-        if let Some(expression) = undo.previous_expression {
-            self.expression.insert(undo.key.clone(), expression);
-        } else {
-            self.expression.remove(&undo.key);
-        }
-        if let Some(channel) = undo.previous_group_channel {
-            self.group_channels.insert(undo.group_key.clone(), channel);
-        } else {
-            self.group_channels.remove(&undo.group_key);
-        }
-        if undo.previous_group_sustain {
-            self.group_sustain.insert(undo.group_key);
-        } else {
-            self.group_sustain.remove(&undo.group_key);
-        }
-    }
-
-    fn push_delivery_undo(&mut self, delivery_id: u64, undo: TakeDeliveryUndo) {
-        if delivery_id == 0 {
-            return;
-        }
-        self.delivery_undos.push_back((delivery_id, undo));
-        while self.delivery_undos.len() > 512 {
-            self.delivery_undos.pop_front();
-        }
-    }
-
-    /// Undo optimistic active-take recording for a delivery the engine later
-    /// rejected at callback admission.
-    fn rollback_delivery(&mut self, delivery_id: u64) -> bool {
-        let Some(index) = self
-            .delivery_undos
-            .iter()
-            .position(|(id, _)| *id == delivery_id)
-        else {
-            return false;
-        };
-        let Some((_, undo)) = self.delivery_undos.remove(index) else {
-            return false;
-        };
-        self.restore_delivery(undo);
         true
+    }
+
+    fn record_take_edit(&mut self, id: u64, edit: TakeEdit) -> bool {
+        if self.journal.is_none() {
+            if id == 0 {
+                return edit.apply(self);
+            }
+            let mut settled = self.clone();
+            settled.delivery_status = None;
+            self.journal = Some(Box::new(TakeJournal {
+                settled,
+                edits: Default::default(),
+                since_compaction: 0,
+                overflowed: false,
+            }));
+        }
+        // Include untagged keyboard and recovery changes in the suffix so
+        // replaying an older rejection cannot lose them.
+        let journal = self.journal.as_mut().expect("initialized above");
+        if journal.edits.len() == TAKE_EDIT_LIMIT {
+            // Defensive guard for recovery edits outside normal route admission.
+            journal.overflowed = true;
+            return false;
+        }
+        let map = journal
+            .edits
+            .back()
+            .filter(|previous| *previous.map == self.tempo_map)
+            .map_or_else(
+                || Arc::new(self.tempo_map.clone()),
+                |previous| Arc::clone(&previous.map),
+            );
+        let status = if id == 0 {
+            None
+        } else {
+            self.delivery_status.clone()
+        };
+        journal.edits.push_back(RecordedEdit {
+            id,
+            status,
+            map,
+            edit: edit.clone(),
+        });
+        journal.since_compaction += 1;
+        edit.apply(self)
+    }
+
+    fn rollback_delivery(&mut self, delivery_id: u64) -> bool {
+        self.rollback_deliveries(&[delivery_id])
+    }
+
+    fn rollback_deliveries(&mut self, delivery_ids: &[u64]) -> bool {
+        let Some(mut journal) = self.journal.take() else {
+            return false;
+        };
+        let rejected: std::collections::HashSet<_> = delivery_ids.iter().copied().collect();
+        let before = journal.edits.len();
+        journal.since_compaction = 0;
+        let mut settled_prefix = 0;
+        let mut pending = false;
+        let mut outcomes = HashMap::new();
+        journal.edits.retain(|entry| {
+            let outcome = if entry.id == 0 {
+                Some(true)
+            } else if rejected.contains(&entry.id) {
+                Some(false)
+            } else {
+                // A rejection arriving during reconciliation must not split
+                // a transaction into a retained half and a discarded half.
+                *outcomes.entry(entry.id).or_insert_with(|| {
+                    entry.status.as_ref().and_then(|status| status.outcome())
+                })
+            };
+            match outcome {
+                Some(false) => return false,
+                None => pending = true,
+                Some(true) if !pending => settled_prefix += 1,
+                Some(true) => {}
+            }
+            true
+        });
+        let changed = journal.edits.len() != before;
+        // Only a contiguous accepted prefix may become irreversible. Preserve
+        // subsequent inputs in their original order, even after a later ID
+        // settled first or several updates collapsed onto the same point.
+        for entry in journal.edits.drain(..settled_prefix) {
+            entry.replay(&mut journal.settled);
+        }
+        if changed {
+            let mut rebuilt = journal.settled.clone();
+            for entry in &journal.edits {
+                entry.replay(&mut rebuilt);
+            }
+            rebuilt.tempo_map = self.tempo_map.clone();
+            rebuilt.delivery_status = self.delivery_status.take();
+            *self = rebuilt;
+        }
+        self.journal = Some(journal);
+        changed
     }
 
     /// A CC121 Reset All Controllers is an instantaneous return of every
@@ -1057,28 +1199,14 @@ impl MidiTake {
         routed_channel: Option<u8>,
         delivery_id: u64,
     ) -> bool {
-        let undo = self.snapshot_delivery(channel, pitch, Some(&port));
-        let accepted = self.note_on_from_port_with_channel(
-            channel,
-            pitch,
-            velocity,
-            frame,
-            port,
-            routed_channel,
-        );
-        if accepted {
-            self.push_delivery_undo(delivery_id, undo);
-        }
-        accepted
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::NoteOn(channel, pitch, velocity, frame, port, routed_channel),
+        )
     }
 
     fn note_off_tracked(&mut self, channel: u8, pitch: u8, frame: u64, delivery_id: u64) {
-        let existed = self.held.contains_key(&(channel, pitch, None));
-        let undo = existed.then(|| self.snapshot_delivery(channel, pitch, None));
-        self.note_off(channel, pitch, frame);
-        if let Some(undo) = undo {
-            self.push_delivery_undo(delivery_id, undo);
-        }
+        self.record_take_edit(delivery_id, TakeEdit::NoteOff(channel, pitch, frame, None));
     }
 
     fn note_off_from_port_tracked(
@@ -1089,12 +1217,146 @@ impl MidiTake {
         port: &Arc<str>,
         delivery_id: u64,
     ) {
-        let existed = self.holds_port_note(port, channel, pitch);
-        let undo = existed.then(|| self.snapshot_delivery(channel, pitch, Some(port)));
-        self.note_off_from_port(channel, pitch, frame, port);
-        if let Some(undo) = undo {
-            self.push_delivery_undo(delivery_id, undo);
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::NoteOff(channel, pitch, frame, Some(Arc::clone(port))),
+        );
+    }
+
+    fn controller_tracked(
+        &mut self,
+        delivery_id: u64,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        self.record_take_edit(delivery_id, TakeEdit::Controller(None, target, raw, frame));
+    }
+
+    fn member_controller_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        target: ControllerTarget,
+        raw: u16,
+        frame: u64,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::Controller(Some(channel), target, raw, frame),
+        );
+    }
+
+    fn member_expression_from_port_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        kind: u8,
+        value: u16,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::Expression(channel, kind, value, frame, Arc::clone(port)),
+        );
+    }
+
+    fn prepare_expression_port_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        port: &Arc<str>,
+    ) {
+        if self.mpe_enabled && (1..16).contains(&channel) {
+            self.record_take_edit(delivery_id, TakeEdit::Prepare(channel, Arc::clone(port)));
         }
+    }
+
+    fn poly_pressure_from_port_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        note: u8,
+        value: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::Pressure(channel, note, value, frame, Arc::clone(port)),
+        );
+    }
+
+    fn set_member_sustain_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        port: &Arc<str>,
+        effective: Option<u8>,
+        value: u8,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::Sustain(channel, Arc::clone(port), effective, value),
+        );
+    }
+
+    fn clear_member_sustain_port_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        port: &Arc<str>,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::ClearSustain(channel, Arc::clone(port)),
+        );
+    }
+
+    fn reset_member_expression_from_port_tracked(
+        &mut self,
+        delivery_id: u64,
+        channel: u8,
+        frame: u64,
+        port: &Arc<str>,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::ResetExpression(channel, frame, Arc::clone(port)),
+        );
+    }
+
+    fn reset_cc121_lanes_tracked(
+        &mut self,
+        delivery_id: u64,
+        frame: u64,
+        channel: u8,
+        effective: Option<u8>,
+    ) {
+        self.record_take_edit(
+            delivery_id,
+            TakeEdit::ResetControllers(frame, channel, effective),
+        );
+    }
+
+    fn reset_panic_lanes_tracked(
+        &mut self,
+        delivery_id: u64,
+        frame: u64,
+        channel: u8,
+        effective: Option<u8>,
+    ) {
+        self.record_take_edit(delivery_id, TakeEdit::Panic(frame, channel, effective));
+    }
+
+    fn capture_message_tracked(
+        &mut self,
+        event: CapturedMidi,
+        frame: u64,
+        delivery_id: u64,
+    ) -> bool {
+        self.record_take_edit(delivery_id, TakeEdit::Restore(event, frame))
     }
 
     fn holds_port_note(&self, port: &str, channel: u8, pitch: u8) -> bool {
@@ -1172,6 +1434,9 @@ impl MidiTake {
     }
 
     fn finish(mut self, frame: u64) -> (u64, MidiClip, i64) {
+        // A sender change or an earlier consumer may have drained the wakeup
+        // batch already. Consult the originating flags before closing notes.
+        self.rollback_deliveries(&[]);
         let frame = self.timing.map_or(frame, |plan| plan.clamp_end(frame));
         let keys = self.held.keys().cloned().collect::<Vec<_>>();
         for key in keys {
@@ -1316,6 +1581,9 @@ impl Studio {
 
     fn finish_midi_take(&mut self) {
         self.observe_clock_adoption();
+        if self.midi_take.is_some() {
+            self.rollback_rejected_deliveries();
+        }
         let Some(take) = self.midi_take.take() else {
             return;
         };
@@ -2575,5 +2843,138 @@ mod overdub_ramp_trajectory_tests {
             "restoration holds previous value until its tick"
         );
         assert_eq!(raw_at(480), 127);
+    }
+}
+
+#[cfg(test)]
+mod delivery_reconciliation_tests {
+    use super::*;
+
+    #[test]
+    fn replay_keeps_accepted_duplicates_and_same_tick_replacements() {
+        let target = ControllerTarget::Cc(11);
+        for (frame, value) in [(960, 96), (1_440, 64)] {
+            let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+            take.controller_tracked(1, target, 32, 480);
+            take.controller_tracked(2, target, 64, 960);
+            // Either overwrite the rejected point or repeat its value later.
+            // In the latter case the optimistic lane suppresses the repeat.
+            take.controller_tracked(3, target, value, frame);
+            take.controller_tracked(4, target, 70, 1_920);
+            take.controller_tracked(5, target, 100, 2_400);
+            assert!(take.rollback_delivery(2));
+            assert!(take.rollback_delivery(4));
+            assert!(!take.rollback_delivery(2));
+
+            let mut control = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+            control.controller(target, 32, 480);
+            control.controller(target, value, frame);
+            control.controller(target, 100, 2_400);
+            assert_eq!(take.controllers, control.controllers);
+        }
+    }
+
+    #[test]
+    fn replay_preserves_accepted_expression_after_note_closes() {
+        let port: Arc<str> = Arc::from("P");
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        assert!(take.note_on_from_port_with_channel(1, 60, 90, 0, Arc::clone(&port), Some(1)));
+        let mut control = take.clone();
+        let target = ControllerTarget::Cc(11);
+        take.member_controller_tracked(2, 1, target, 30, 480);
+        take.member_expression_from_port_tracked(2, 1, 0, 12_000, 480, &port);
+        take.member_controller_tracked(3, 1, target, 95, 960);
+        take.member_expression_from_port_tracked(3, 1, 0, 9_000, 960, &port);
+        take.note_off_from_port_tracked(1, 60, 1_440, &port, 4);
+        assert!(take.rollback_delivery(2));
+        control.member_controller(1, target, 95, 960);
+        control.member_expression_from_port(1, 0, 9_000, 960, &port);
+        control.note_off_from_port(1, 60, 1_440, &port);
+        assert_eq!(take.notes, control.notes);
+        assert_eq!(take.member_controllers, control.member_controllers);
+        assert_eq!(take.port_states, control.port_states);
+        assert!(take.held.is_empty());
+    }
+
+    #[test]
+    fn rejected_note_pair_leaves_later_accepted_note_intact() {
+        for reject in [false, true] {
+            let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+            let port: Arc<str> = Arc::from("P");
+            for (pitch, start, id) in [(60, 480, 1), (48, 1_440, 3)] {
+                assert!(take.note_on_from_port_with_channel_tracked(
+                    1,
+                    pitch,
+                    100,
+                    start,
+                    Arc::clone(&port),
+                    Some(1),
+                    id,
+                ));
+                take.note_off_from_port_tracked(1, pitch, start + 480, &port, id + 1);
+            }
+            if reject {
+                // A collateral discard may be reported after the failing
+                // release, so rejection order can't drive the unwind.
+                assert!(take.rollback_deliveries(&[2, 1]));
+            }
+            assert!(take.held.is_empty());
+            let (_, clip, _) = take.finish(4_800);
+            let pitches: Vec<_> = clip.notes.iter().map(|note| note.pitch).collect();
+            assert_eq!(pitches, if reject { vec![48] } else { vec![60, 48] });
+        }
+    }
+
+    #[test]
+    fn rollback_restores_controller_expression_sustain_and_synthetic_restore() {
+        let port: Arc<str> = Arc::from("P");
+        let mut take = MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default());
+        take.mpe_enabled = true;
+        assert!(take.note_on_from_port_with_channel(
+            1,
+            60,
+            100,
+            0,
+            Arc::clone(&port),
+            Some(1),
+        ));
+        let controllers = take.controllers.clone();
+        let member_controllers = take.member_controllers.clone();
+        let expression = take.expression.clone();
+        let before = take.clone();
+        let id = 77;
+        take.member_controller_tracked(id, 1, ControllerTarget::Cc(7), 0, 480);
+        take.member_expression_from_port_tracked(id, 1, 0, 12_000, 480, &port);
+        take.set_member_sustain_tracked(id, 1, &port, Some(1), 127);
+        take.prepare_expression_port_tracked(id, 1, &port);
+        take.reset_cc121_lanes_tracked(id, 960, 1, Some(1));
+        take.capture_message_tracked(
+            CapturedMidi {
+                time_ns: 960,
+                channel: 1,
+                message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(11, 127),
+                position: daw_engine::midi_capture::CapturePosition::Stopped,
+                port,
+                effective_channel: Some(1),
+                sequence: 5,
+                restore: true,
+                delivery_id: id,
+            },
+            960,
+            id,
+        );
+        assert_ne!(take.member_controllers, member_controllers);
+        assert!(take.rollback_delivery(id));
+        assert_eq!(take.controllers, controllers);
+        assert_eq!(take.member_controllers, member_controllers);
+        assert_eq!(take.expression, expression);
+        assert_eq!(take.group_channels, before.group_channels);
+        assert_eq!(take.group_sustain, before.group_sustain);
+        assert_eq!(take.mpe_pitch, before.mpe_pitch);
+        assert_eq!(take.mpe_pressure, before.mpe_pressure);
+        assert_eq!(take.mpe_timbre, before.mpe_timbre);
+        assert_eq!(take.mpe_port, before.mpe_port);
+        assert_eq!(take.port_states, before.port_states);
     }
 }
