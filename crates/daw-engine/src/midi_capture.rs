@@ -152,14 +152,33 @@ impl MidiCaptureHistory {
             if !(oldest..=now_ns).contains(&event.time_ns) {
                 continue;
             }
-            if rejections
+            let target = targets.iter().find(|target| target.node == node).copied();
+            let targeted = target.is_some_and(|target| target.delivered);
+            let recovered;
+            let event = if rejections
                 .as_ref()
                 .is_some_and(CaptureDeliveryStatus::is_rejected)
             {
-                continue;
-            }
-            let target = targets.iter().find(|target| target.node == node).copied();
-            let targeted = target.is_some_and(|target| target.delivered);
+                if !event.is_release() || event.restore {
+                    continue;
+                }
+                if targeted {
+                    // The callback silenced this node. Preserve that boundary
+                    // at the original position, including all held channels.
+                    recovered = CapturedMidi {
+                        message: LiveMidiMessage::Panic,
+                        delivery_id: 0,
+                        ..event.clone()
+                    };
+                    &recovered
+                } else {
+                    // A capture-only copy still owes its original release,
+                    // but must not silence an unrelated destination.
+                    event
+                }
+            } else {
+                event
+            };
             let copy_target = target.is_some();
             let targeted_effective = target.and_then(|target| target.effective);
             let port = &event.port;
@@ -393,6 +412,33 @@ mod routed_capture_tests {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn rejected_release_retains_node_silence_at_the_original_time() {
+        for (start, end) in [
+            (
+                LiveMidiMessage::NoteOn(60, 100),
+                LiveMidiMessage::NoteOff(60),
+            ),
+            (LiveMidiMessage::Sustain(127), LiveMidiMessage::Sustain(0)),
+        ] {
+            let (mut tx, rx) = rtrb::RingBuffer::<u64>::new(4);
+            let authority = Arc::new(LiveDeliveryRejections::new(rx));
+            let mut history = MidiCaptureHistory::default();
+            let destination = targets(&[(1, Some(1))]);
+            history.push_routed(captured(10, start, 1), Arc::clone(&destination));
+            let mut release = captured(20, end, 2);
+            release.delivery_id = 5;
+            history.push_routed_with_rejections(release, destination, Some(authority));
+            tx.push(5).unwrap();
+            let events = history.for_node(1, 100);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].message, LiveMidiMessage::Panic);
+            assert_eq!(events[1].time_ns, 20);
+            assert_eq!(events[1].delivery_id, 0);
+            assert!(history.for_node(2, 100).is_empty());
+        }
     }
 
     #[test]

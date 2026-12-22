@@ -1150,7 +1150,23 @@ impl Studio {
             return;
         }
         self.seek_preview_frame = None;
-        let parked_restart = self.driver.is_none() && self.pending_restart_origin.is_some();
+        // A worker owns the old origin after admission. An empty-lane
+        // click may also have cleared it before the click deadline. Either
+        // way a newer seek needs its own clock until the restart completes.
+        let restart_outstanding = self.pending_restart_origin.is_some()
+            || self.pending_driver_handover.is_some()
+            || self.deferred_publication_refresh == Some(DeferredPublicationRefresh::FullRestart)
+            || self
+                .publication_rebuild_job
+                .as_ref()
+                .is_some_and(|job| matches!(job.purpose, PublicationRebuildPurpose::FullRestart));
+        let seek_origin = restart_outstanding.then(|| {
+            RestartOrigin::new(
+                self.recording_cursor_on_saved_map(frame),
+                self.sample_rate,
+                &self.project.tempo_map,
+            )
+        });
         let queued_canceled = self.note_explicit_transport_change();
         if self.playing
             && self.playback_view == View::Arrangement
@@ -1166,6 +1182,7 @@ impl Studio {
                     Some("audio command queue is full; seek was not applied. try again.".into());
                 return;
             }
+            self.pending_restart_origin = seek_origin;
             self.arrangement_seek_revision = revision;
             self.pending_arrangement_seek = Some(frame);
             self.playhead_frame = frame;
@@ -1173,13 +1190,7 @@ impl Studio {
             self.rebase_display(frame);
         } else {
             self.playhead_frame = frame;
-            if parked_restart {
-                self.pending_restart_origin = Some(RestartOrigin::new(
-                    self.recording_cursor_on_saved_map(frame),
-                    self.sample_rate,
-                    &self.project.tempo_map,
-                ));
-            }
+            self.pending_restart_origin = seek_origin;
             // A draining take has already handed its writers to the
             // background finalizer; update the cursor without rebuilding the
             // output/monitor stream on the UI thread.

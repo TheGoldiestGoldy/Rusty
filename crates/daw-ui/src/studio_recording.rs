@@ -22163,15 +22163,39 @@ mod recorder_tests {
 
     #[test]
     fn blocked_restart_rebases_for_explicit_rate_change() {
-        check_blocked_restart_rebases_for_explicit_rate_change(false);
+        check_blocked_restart_rebases_for_explicit_rate_change(false, false);
     }
 
     #[test]
     fn blocked_restart_rebases_for_explicit_rate_change_and_saved_tempo() {
-        check_blocked_restart_rebases_for_explicit_rate_change(true);
+        check_blocked_restart_rebases_for_explicit_rate_change(true, false);
     }
 
-    fn check_blocked_restart_rebases_for_explicit_rate_change(change_tempo: bool) {
+    #[test]
+    fn blocked_restart_rebases_newer_seek_on_rate_change() {
+        check_blocked_restart_rebases_for_explicit_rate_change(false, true);
+    }
+
+    #[test]
+    fn deferred_restart_rebases_delayed_lane_seek_on_rate_change() {
+        let mut studio = Studio::with_sample_rate(48_000);
+        studio.playing = true;
+        studio.publication_rebuild_needed = true;
+        studio.deferred_publication_refresh = Some(DeferredPublicationRefresh::FullRestart);
+        studio.pending_restart_origin =
+            Some(RestartOrigin::new(48_000, 48_000, &studio.project.tempo_map));
+        // The empty-lane click invalidates the old origin before the double-click
+        // deadline resolves. There is no driver or admitted worker yet.
+        let _ = studio.note_explicit_transport_change();
+        assert!(studio.pending_restart_origin.is_none());
+        studio.seek_to_frame(72_000);
+        studio.switch_sample_rate(96_000);
+        assert_eq!(studio.playhead_frame, 144_000);
+        studio.switch_sample_rate(48_000);
+        assert_eq!(studio.playhead_frame, 72_000);
+    }
+
+    fn check_blocked_restart_rebases_for_explicit_rate_change(change_tempo: bool, seek: bool) {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let rate = 48_000_u32;
         let (mut studio, dir, _devices) =
@@ -22219,6 +22243,13 @@ mod recorder_tests {
             .expected_restart_origin
             .clone()
             .expect("bound restart origin");
+        let origin = if seek {
+            assert!(studio.driver.is_none() && studio.pending_restart_origin.is_none());
+            studio.seek_to_frame(72_000);
+            RestartOrigin::new(72_000, rate, &studio.project.tempo_map)
+        } else {
+            origin
+        };
         if change_tempo {
             let _ = studio.project.tempo_map.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
         }

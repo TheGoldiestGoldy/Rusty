@@ -28,6 +28,9 @@ enum TakeEdit {
     Panic(u64, u8, Option<u8>),
     Restore(CapturedMidi, u64),
     ReleaseAll(u64),
+    // Ordered placeholder for the callback's emergency silence. Inert on
+    // normal delivery, turned into ReleaseAll only if this release is lost.
+    ReleaseOnRejection(u64),
 }
 
 impl TakeEdit {
@@ -71,6 +74,7 @@ impl TakeEdit {
             Self::Panic(frame, ch, effective) => take.reset_panic_lanes(frame, ch, effective),
             Self::Restore(ref event, frame) => return take.capture_message(event.clone(), frame),
             Self::ReleaseAll(frame) => take.release_all_held(frame),
+            Self::ReleaseOnRejection(_) => {}
         }
         true
     }
@@ -259,7 +263,8 @@ impl MidiTake {
         let mut settled_prefix = 0;
         let mut pending = false;
         let mut outcomes = HashMap::new();
-        journal.edits.retain(|entry| {
+        let mut recovered_release = false;
+        journal.edits.retain_mut(|entry| {
             let outcome = if entry.id == 0 {
                 Some(true)
             } else if rejected.contains(&entry.id) {
@@ -271,6 +276,18 @@ impl MidiTake {
                     entry.status.as_ref().and_then(|status| status.outcome())
                 })
             };
+            if outcome == Some(false)
+                && let TakeEdit::ReleaseOnRejection(frame) = entry.edit
+            {
+                entry.edit = TakeEdit::ReleaseAll(frame);
+                entry.status = None;
+                entry.id = 0;
+                recovered_release = true;
+                if !pending {
+                    settled_prefix += 1;
+                }
+                return true;
+            }
             match outcome {
                 Some(false) => return false,
                 None => pending = true,
@@ -279,7 +296,7 @@ impl MidiTake {
             }
             true
         });
-        let changed = journal.edits.len() != before;
+        let changed = recovered_release || journal.edits.len() != before;
         // Only a contiguous accepted prefix may become irreversible. Preserve
         // subsequent inputs in their original order, even after a later ID
         // settled first or several updates collapsed onto the same point.

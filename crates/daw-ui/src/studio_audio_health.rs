@@ -597,6 +597,11 @@ impl Studio {
             _ => HashMap::new(),
         };
         self.media_other_rate = Some((old, current));
+        // The click may still be waiting for the double-click deadline.
+        if let Some(seek) = &mut self.pending_empty_lane_seek {
+            let map = &self.project.tempo_map;
+            seek.frame = RestartOrigin::new(seek.frame, old, map).resolve(map, rate);
+        }
         // A restart that is still waiting for admission or a worker carries
         // the only trustworthy position across this rate change. Convert it
         // exactly once and rebind it to the new clock.

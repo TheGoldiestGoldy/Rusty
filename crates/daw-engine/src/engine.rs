@@ -1573,7 +1573,11 @@ impl RenderEngine {
                     EngineCommand::LiveInputMidi { generation, .. } if generation < fence
                 )
             });
-            if !stale {
+            if stale {
+                if let Some(pending) = self.pending[index] {
+                    self.report_live_rejection(pending.delivery_id);
+                }
+            } else {
                 self.pending[keep] = self.pending[index];
                 keep += 1;
             }
@@ -1845,7 +1849,20 @@ impl RenderEngine {
                     .stop_ack_rejected
                     .store(ticket, Ordering::Release);
             }
-            EngineCommand::LiveInputMidi { node, .. }
+            // Losing expression is audible but cannot strand a voice. Only
+            // silence the node when a release or reset was lost.
+            EngineCommand::LiveInputMidi {
+                node,
+                message:
+                    LiveMidiMessage::NoteOff(_)
+                    | LiveMidiMessage::NoteOn(_, 0)
+                    | LiveMidiMessage::Sustain(0..=63)
+                    | LiveMidiMessage::ControlChange(64, 0..=63)
+                    | LiveMidiMessage::ControlChange(120 | 121 | 123, _)
+                    | LiveMidiMessage::ChannelPanic
+                    | LiveMidiMessage::Panic,
+                ..
+            }
             | EngineCommand::NoteOn { node, .. }
             | EngineCommand::NoteOff { node, .. }
             | EngineCommand::AllNotesOff { node } => self.fail_closed_live_node(node),
@@ -1911,6 +1928,7 @@ impl RenderEngine {
             };
             self.live_consumed = self.live_consumed.saturating_add(1);
             if event.generation < self.live_midi_fence {
+                self.report_live_rejection(event.delivery_id);
                 continue;
             }
             let at_engine_frame = self
@@ -1934,7 +1952,7 @@ impl RenderEngine {
             ) {
                 // A lost release must not execute ahead of an earlier pending
                 // onset; drop that node's pending live work and fail closed.
-                self.fail_closed_live_node(event.node);
+                self.fail_closed_dropped_command(command);
                 self.report_live_rejection(event.delivery_id);
             }
         }
@@ -5289,6 +5307,17 @@ mod ownership_recovery_regression_tests {
         ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
         let _ = block(&mut engine, now);
         let sender = ui.live_midi_sender();
+        // A future note has already entered the pending store.
+        assert!(sender.send(TimedLiveMidi {
+            time_ns: now + 50_000_000,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(67, 110),
+            generation: 0,
+            delivery_id: 17,
+        }));
+        let _ = block(&mut engine, now + 500_000);
+        assert_eq!(engine.pending_len, 1);
         // A live note already in the ordinary command ring and one in the live
         // ring both belong to generation zero.
         ui.immediate(EngineCommand::LiveInputMidi {
@@ -5304,7 +5333,7 @@ mod ownership_recovery_regression_tests {
             channel: 0,
             message: LiveMidiMessage::NoteOn(64, 110),
             generation: 0,
-            delivery_id: 0,
+            delivery_id: 18,
         }));
         let mut filled = 0usize;
         while ui.immediate(EngineCommand::ResetClipMeters).is_ok() {
@@ -5328,6 +5357,8 @@ mod ownership_recovery_regression_tests {
             out.iter().all(|sample| *sample == 0.0),
             "fenced generation-zero notes must not sound after recovery: {out:?}"
         );
+        assert!(sender.delivery_rejections().is_rejected(17));
+        assert!(sender.delivery_rejections().is_rejected(18));
         assert!(ui.recovery_applied() >= silence && barrier < silence);
         assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
     }
@@ -5421,11 +5452,36 @@ mod followup_review2_engine_tests {
         let mut drain = [0.0_f32; 256];
         engine.process_interleaved_at(&mut drain, 2, start + 1_000_000);
         assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        let sender = ui.live_midi_sender();
+        for (index, message) in [
+            LiveMidiMessage::ControlChange(11, 90),
+            LiveMidiMessage::ChannelPressure(65),
+            LiveMidiMessage::PolyPressure(60, 65),
+            LiveMidiMessage::PitchBend(10_000),
+            LiveMidiMessage::Sustain(127),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let delivery_id = index as u64 + 1;
+            assert!(sender.send(TimedLiveMidi {
+                time_ns: start + 2_000_000,
+                node: 2,
+                channel: 0,
+                message,
+                generation: 0,
+                delivery_id,
+            }));
+        }
+        engine.process_interleaved_at(&mut sounding, 2, start + 2_500_000);
+        for id in 1..=5 {
+            assert!(sender.delivery_rejections().is_rejected(id));
+        }
+        assert!(sounding.iter().any(|sample| sample.abs() > 0.01));
         // A normal timestamped release accepted by the live ring must not be
         // silently discarded by insert_pending when the store is full.
-        let sender = ui.live_midi_sender();
         assert!(sender.send(TimedLiveMidi {
-            time_ns: start + 2_000_000,
+            time_ns: start + 2_800_000,
             node: 2,
             channel: 0,
             message: LiveMidiMessage::NoteOff(60),
@@ -5434,7 +5490,7 @@ mod followup_review2_engine_tests {
         }));
         let mut released = [0.0_f32; 256];
         engine.process_interleaved_at(&mut released, 2, start + 3_000_000);
-        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 6);
         assert!(
             released.iter().all(|sample| *sample == 0.0),
             "callback pending-store loss must fail closed and release the voice"

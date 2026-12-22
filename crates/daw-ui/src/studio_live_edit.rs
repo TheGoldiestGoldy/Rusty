@@ -903,6 +903,9 @@ impl Studio {
                     &pending.source_tempo_map,
                 )
             }
+        } else if let Some(origin) = self.pending_restart_origin.take() {
+            // A newer seek has already been translated to the saved map.
+            origin
         } else {
             // An explicit seek/Return superseded the transaction. Still park
             // the acknowledged stop, then restart at the new destination.
