@@ -2753,9 +2753,16 @@ mod beat_fx_panel_tests {
     }
 
     fn render_export_graph(graph: daw_engine::AudioGraph, frames: usize) -> Vec<f32> {
+        render_export_stereo(graph, frames)
+            .into_iter()
+            .map(|[left, _]| left)
+            .collect()
+    }
+
+    fn render_export_stereo(graph: daw_engine::AudioGraph, frames: usize) -> Vec<[f32; 2]> {
         let mut samples = Vec::with_capacity(frames);
         daw_engine::render_offline(graph, frames as u64, &[], |chunk| {
-            samples.extend(chunk.chunks_exact(2).map(|frame| frame[0]));
+            samples.extend(chunk.chunks_exact(2).map(|frame| [frame[0], frame[1]]));
             Ok::<(), String>(())
         })
         .unwrap();
@@ -2879,6 +2886,329 @@ mod beat_fx_panel_tests {
                 (1.0 + (frame - 96_000) as f64 / 72_000.0).rem_euclid(1.0)
             }
         });
+    }
+
+    /// Frames of the stereo song below that both renderers cover.
+    const STEREO_SONG_FRAMES: usize = 216_000;
+    /// A seek resets the auto-pan gain smoother and a wrap jumps its target.
+    /// The 2 ms one-pole then needs about 1,100 frames to land exactly on its
+    /// target again. Only this window after a jump is not compared to export.
+    const STEREO_SETTLE_FRAMES: usize = 2_048;
+    /// Half cycles of the bar-synced square LFO, worked out by hand:
+    /// `(first project frame, right channel is the loud one)`.
+    ///
+    /// Bar 0 is 4/4 at 120 BPM (24,000 frames per quarter). 3/4 starts at
+    /// tick 3,840 = frame 96,000, and 160 BPM (18,000 frames per quarter) at
+    /// tick 4,800 = frame 120,000, inside bar 1.
+    const STEREO_HALF_CYCLES: [(u64, bool); 7] = [
+        (0, true),
+        (48_000, false),
+        (96_000, true),
+        (129_000, false),
+        (156_000, true),
+        (183_000, false),
+        (210_000, true),
+    ];
+
+    /// One output frame with the project frame it was rendered for.
+    type PlacedStereo = (u64, [f32; 2]);
+
+    fn stereo_song_map() -> daw_core::TempoMap {
+        let mut map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        map.insert(
+            MusicalTime::from_ticks(5 * PPQ),
+            Tempo::from_bpm(160.0).unwrap(),
+        )
+        .unwrap();
+        map
+    }
+
+    fn stereo_song_meters() -> [(u32, TimeSignature); 1] {
+        [(1, TimeSignature::new(3, 4).unwrap())]
+    }
+
+    /// `tempo_synced_studio` with opposed left/right modulation and one note
+    /// per quarter. Every note has its own pitch, so PCM from a wrong song
+    /// position cannot match. The sine voice restarts at phase zero and has no
+    /// release, so playback entering on a quarter must equal linear export.
+    fn stereo_synced_studio(
+        map: daw_core::TempoMap,
+        meters: &[(u32, TimeSignature)],
+    ) -> Studio {
+        let mut studio = tempo_synced_studio(map, meters, daw_core::LfoSync::Bar);
+        studio.view = View::Arrangement;
+        studio.playback_view = View::Arrangement;
+        let track = &mut studio.project.tracks[0];
+        let pan = &mut track.effects[0].beat.auto_pan;
+        pan.mode = daw_core::AutoPanMode::Pan;
+        // Below full depth, so the quiet channel still carries signal.
+        pan.depth = 0.8;
+        let ClipKind::Midi(midi) = &mut track.clips[0].kind else {
+            unreachable!()
+        };
+        midi.notes = (0..12_u8)
+            .map(|quarter| MidiNote {
+                expression: None,
+                step: Default::default(),
+                pitch: 57 + quarter,
+                start: MusicalTime::from_ticks(i64::from(quarter) * PPQ),
+                duration: MusicalTime::from_ticks(PPQ * 3 / 4),
+                velocity: 100,
+                muted: false,
+            })
+            .collect();
+        studio
+    }
+
+    fn export_stereo_song(
+        map: daw_core::TempoMap,
+        meters: &[(u32, TimeSignature)],
+    ) -> Vec<[f32; 2]> {
+        let mut studio = stereo_synced_studio(map, meters);
+        let schedule = studio.compiled_arrangement_schedule();
+        let mut compiled = studio.compiled_plugin_export_graph().unwrap();
+        compiled
+            .graph
+            .set_sequencer(ArrangementSequencer::new(&schedule));
+        render_export_stereo(compiled.graph, STEREO_SONG_FRAMES)
+    }
+
+    /// Index into `live` of the first frame that is not exactly the exported
+    /// frame at the same project position.
+    fn first_stereo_divergence(live: &[PlacedStereo], exported: &[[f32; 2]]) -> Option<usize> {
+        live.iter()
+            .position(|(frame, pcm)| exported.get(*frame as usize) != Some(pcm))
+    }
+
+    /// Check audible frames against the hand-computed half cycles, so live and
+    /// export cannot pass by agreeing on the same wrong phase, on silence or
+    /// on a mono signal.
+    fn assert_stereo_half_cycles(label: &str, frames: &[PlacedStereo]) {
+        let (mut left_loud, mut right_loud) = (0, 0);
+        for &(frame, [left, right]) in frames {
+            let &(start, expect_right) = STEREO_HALF_CYCLES
+                .iter()
+                .rev()
+                .find(|(start, _)| *start <= frame)
+                .unwrap();
+            let (left, right) = (left.abs(), right.abs());
+            // Skip note gaps, zero crossings and the smoothed LFO edge.
+            if left.max(right) < 1e-3 || frame < start + 1_024 {
+                continue;
+            }
+            let (loud, quiet) = if expect_right {
+                right_loud += 1;
+                (right, left)
+            } else {
+                left_loud += 1;
+                (left, right)
+            };
+            assert!(
+                loud > quiet * 3.0,
+                "{label}: project frame {frame} is on the wrong LFO half: |L| {left}, |R| {right}, expected {} louder",
+                if expect_right { "right" } else { "left" }
+            );
+        }
+        assert!(
+            left_loud > 1_000 && right_loud > 1_000,
+            "{label}: both LFO halves must be audible, got {left_loud} left and {right_loud} right frames"
+        );
+    }
+
+    fn assert_live_stereo_matches_export(
+        label: &str,
+        live: &[PlacedStereo],
+        exported: &[[f32; 2]],
+    ) {
+        let settled = &live[STEREO_SETTLE_FRAMES..];
+        if let Some(index) = first_stereo_divergence(settled, exported) {
+            let (frame, pcm) = settled[index];
+            panic!(
+                "{label}: first divergence at project frame {frame}, {} frames into the segment: live [L, R] {pcm:?}, export {:?}",
+                STEREO_SETTLE_FRAMES + index,
+                exported.get(frame as usize)
+            );
+        }
+        assert_stereo_half_cycles(label, settled);
+    }
+
+    /// Drives the real engine and sequencer the way Arrangement playback does
+    /// and places every stereo output frame on the project timeline.
+    struct StereoPlayback {
+        controller: daw_engine::Controller,
+        engine: daw_engine::RenderEngine,
+        position: u64,
+        loop_range: Option<(u64, u64)>,
+        revision: u64,
+    }
+
+    impl StereoPlayback {
+        fn start(studio: &mut Studio) -> Self {
+            let schedule = studio.compiled_arrangement_schedule();
+            let mut graph = studio.compiled_graph_with_live(true).unwrap();
+            graph.set_sequencer(ArrangementSequencer::new(&schedule));
+            let (controller, engine) = daw_engine::create_engine(graph);
+            let mut playback = Self {
+                controller,
+                engine,
+                position: 0,
+                loop_range: None,
+                revision: 0,
+            };
+            playback.seek(0);
+            playback.controller.immediate(EngineCommand::Play).unwrap();
+            playback
+        }
+
+        /// The command `Studio::seek_to_frame` sends during playback.
+        fn seek(&mut self, frame: u64) {
+            self.revision += 1;
+            self.controller
+                .seek_arrangement(frame, self.revision)
+                .unwrap();
+            self.position = frame;
+        }
+
+        /// Install the studio's own loop bracket in the running engine.
+        fn enable_loop(&mut self, studio: &Studio) {
+            self.loop_range = studio.playback_loop_frames();
+            self.controller
+                .immediate(studio.arrangement_loop_command())
+                .unwrap();
+        }
+
+        /// Render `frames` in uneven callbacks and return them. The engine's
+        /// own transport must confirm the position after every callback.
+        fn play(&mut self, frames: usize) -> Vec<PlacedStereo> {
+            const CALLBACKS: [usize; 5] = [128, 37, 256, 1, 441];
+            let mut played = Vec::with_capacity(frames);
+            let mut buffer = [0.0_f32; 512 * 2];
+            let mut left = frames;
+            for size in CALLBACKS.into_iter().cycle() {
+                if left == 0 {
+                    break;
+                }
+                let take = size.min(left);
+                self.engine
+                    .process_interleaved(&mut buffer[..take * 2], 2);
+                for frame in buffer[..take * 2].chunks_exact(2) {
+                    played.push((self.position, [frame[0], frame[1]]));
+                    self.position += 1;
+                    if let Some((start, end)) = self.loop_range
+                        && self.position == end
+                    {
+                        self.position = start;
+                    }
+                }
+                left -= take;
+                let telemetry = self.controller.telemetry();
+                assert_eq!(
+                    (
+                        telemetry.project_frame.load(Ordering::Acquire),
+                        telemetry.arrangement_seek_revision.load(Ordering::Acquire),
+                    ),
+                    (self.position, self.revision),
+                    "engine transport position and applied seek"
+                );
+            }
+            played
+        }
+    }
+
+    #[test]
+    fn studio_stereo_lfo_matches_export_across_tempo_meter_seek_and_loop_wrap() {
+        let map = stereo_song_map();
+        let meters = stereo_song_meters();
+        let exported = export_stereo_song(map.clone(), &meters);
+        assert_eq!(exported.len(), STEREO_SONG_FRAMES);
+        let placed: Vec<PlacedStereo> = (0_u64..).zip(exported.iter().copied()).collect();
+        assert_stereo_half_cycles("export", &placed);
+
+        let mut studio = stereo_synced_studio(map, &meters);
+        // Quarter-note positions, where the comparison can be exact.
+        let loop_start = studio.tick_to_frame(3 * PPQ);
+        let tempo_change = studio.tick_to_frame(5 * PPQ);
+        let loop_end = studio.tick_to_frame(8 * PPQ);
+        assert_eq!(
+            (loop_start, tempo_change, loop_end),
+            (72_000, 120_000, 174_000)
+        );
+
+        let mut playback = StereoPlayback::start(&mut studio);
+        let opening = playback.play(56_000);
+        assert_live_stereo_matches_export("linear start", &opening, &exported);
+        // Nothing jumped yet, so the settling window must match as well.
+        assert_eq!(first_stereo_divergence(&opening, &exported), None);
+
+        // Forward over both changes, into 3/4 at 160 BPM.
+        playback.seek(loop_end);
+        let forward = playback.play(42_000);
+        assert_live_stereo_matches_export("forward seek", &forward, &exported);
+
+        // Loop from 4/4 at 120 BPM to 3/4 at 160 BPM. The bracket's end is on
+        // the right-loud half and its start on the left-loud half, so a clock
+        // that missed the wrap is on the wrong side at once.
+        studio.project.arrangement_loop = Some(daw_core::ArrangementLoop {
+            start: MusicalTime::from_ticks(3 * PPQ),
+            end: MusicalTime::from_ticks(8 * PPQ),
+            enabled: true,
+        });
+        assert_eq!(studio.playback_loop_frames(), Some((loop_start, loop_end)));
+        playback.enable_loop(&studio);
+        playback.seek(tempo_change);
+        let backward = playback.play((loop_end - tempo_change) as usize);
+        assert_live_stereo_matches_export("backward seek", &backward, &exported);
+        assert_eq!(playback.position, loop_start);
+
+        // A whole lap crosses the meter and the tempo change after a wrap.
+        let first_lap = playback.play((loop_end - loop_start) as usize);
+        assert_live_stereo_matches_export("first wrap", &first_lap, &exported);
+        let second_lap = playback.play(30_000);
+        assert_live_stereo_matches_export("second wrap", &second_lap, &exported);
+        assert_eq!(
+            playback
+                .controller
+                .telemetry()
+                .loop_wraps
+                .load(Ordering::Acquire),
+            2
+        );
+        // Both wraps start from the same settled state, so laps must also
+        // agree inside the settling window that export cannot check.
+        if let Some(index) = first_lap
+            .iter()
+            .zip(&second_lap)
+            .position(|(first, second)| first != second)
+        {
+            panic!(
+                "loop laps first diverge {index} frames after the wrap: {:?} then {:?}",
+                first_lap[index], second_lap[index]
+            );
+        }
+    }
+
+    /// The comparison above must see a stale meter or a stale tempo on the
+    /// very frame where the LFO takes the wrong branch.
+    #[test]
+    fn studio_stereo_comparison_pinpoints_stale_meter_and_tempo() {
+        let exported = export_stereo_song(stereo_song_map(), &stereo_song_meters());
+        let constant_tempo = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
+        for (label, stale) in [
+            ("4/4 kept", export_stereo_song(stereo_song_map(), &[])),
+            (
+                "120 BPM kept",
+                export_stereo_song(constant_tempo, &stereo_song_meters()),
+            ),
+        ] {
+            let stale: Vec<PlacedStereo> = (0_u64..).zip(stale).collect();
+            // The middle of the first 3/4 bar, 9,000 frames into a note that
+            // both versions start on the same frame.
+            assert_eq!(
+                first_stereo_divergence(&stale, &exported),
+                Some(129_000),
+                "{label}"
+            );
+        }
     }
 
     #[test]
