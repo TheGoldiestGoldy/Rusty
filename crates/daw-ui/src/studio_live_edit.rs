@@ -29,6 +29,7 @@ thread_local! {
     static TEST_PUBLICATION_CLOCK_RACE: std::cell::RefCell<Option<(u32, daw_core::TempoMap)>> =
         const { std::cell::RefCell::new(None) };
     static TEST_FAIL_PUBLICATION_SPAWNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static TEST_FORCED_DRIVER_RATE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -115,8 +116,16 @@ impl RestartOrigin {
 
     fn resolve(&self, tempo_map: &daw_core::TempoMap, sample_rate: u32) -> u64 {
         let sample_rate = sample_rate.max(1);
-        if self.sample_rate == sample_rate && &self.tempo_map == tempo_map {
-            return self.frame;
+        if &self.tempo_map == tempo_map {
+            if self.sample_rate == sample_rate {
+                return self.frame;
+            }
+            // Same map: scale by elapsed time exactly instead of quantizing
+            // through integer musical ticks. Round to the nearest frame.
+            let numerator = u128::from(self.frame) * u128::from(sample_rate);
+            let denominator = u128::from(self.sample_rate);
+            let rounded = (numerator + denominator / 2) / denominator;
+            return u64::try_from(rounded).unwrap_or(u64::MAX);
         }
         let tick = tick_at_project_frame(&self.tempo_map, self.sample_rate, self.frame);
         tempo_map
@@ -165,6 +174,9 @@ struct PendingDriverHandover {
     playback_instance: u64,
     transport_revision: u64,
     sample_rate: u32,
+    /// Tempo map the source renderer used when it produced the acknowledged
+    /// frame. The frame is meaningless in another map without this.
+    source_tempo_map: daw_core::TempoMap,
     started_at: Instant,
     warning: Option<String>,
     preserve_error: Option<String>,
@@ -187,10 +199,14 @@ fn discard_publication_job(
     result: Result<PreparedLiveMediaWork, String>,
 ) -> RetirementJob {
     Box::new(move || {
-        drop(job);
+        // Keep the Studio admission permit until blocking destruction of the
+        // prepared work finishes; otherwise another preparation could be
+        // admitted while this owner still exists.
+        let ownership = job.ownership;
         if let Ok(work) = result {
             drop(work);
         }
+        drop(ownership);
     })
 }
 
@@ -577,6 +593,42 @@ impl Studio {
                 self.switch_sample_rate(effective);
             }
         }
+        // Resolve the restart coordinate into the destination clock before
+        // admission. A saturated admission must retain the converted
+        // destination instead of discarding it and reinterpreting the old
+        // cursor at a later rate.
+        let expected_queued_origin = if matches!(purpose, PublicationRebuildPurpose::QueuedMedia) {
+            self.pending_queued_resume
+                .as_ref()
+                .map(|intent| intent.plan.play_from)
+        } else {
+            None
+        };
+        let expected_restart_origin = match purpose {
+            PublicationRebuildPurpose::FullRestart => {
+                let origin = raw_restart_origin.expect("full restart origin exists");
+                let resolved = origin.resolve(&self.project.tempo_map, self.sample_rate);
+                if handover_origin_present
+                    || origin.sample_rate != self.sample_rate
+                    || origin.tempo_map != self.project.tempo_map
+                {
+                    self.playhead_frame = resolved;
+                }
+                Some(if origin.sample_rate == self.sample_rate
+                    && origin.tempo_map == self.project.tempo_map
+                {
+                    origin
+                } else {
+                    RestartOrigin::new(resolved, self.sample_rate, &self.project.tempo_map)
+                })
+            }
+            PublicationRebuildPurpose::LiveRefresh if !tempo_map_is_playback => Some(RestartOrigin::new(
+                self.recording_cursor_on_saved_map(self.playhead_frame),
+                self.sample_rate,
+                &self.project.tempo_map,
+            )),
+            _ => None,
+        };
         // Bound active preparation and retirement ownership together. When
         // saturated, coalesce/defer instead of allocating another worker and
         // snapshot; polling retries once ownership drains.
@@ -594,35 +646,6 @@ impl Studio {
             }
             self.restore_publication_presentation(preserve_error, warning, preserve_status);
             return PublicationSpawnOutcome::Deferred;
-        };
-        let expected_queued_origin = if matches!(purpose, PublicationRebuildPurpose::QueuedMedia) {
-            self.pending_queued_resume
-                .as_ref()
-                .map(|intent| intent.plan.play_from)
-        } else {
-            None
-        };
-        let expected_restart_origin = match purpose {
-            PublicationRebuildPurpose::FullRestart => {
-                let origin = raw_restart_origin.expect("full restart origin exists");
-                let resolved = origin.resolve(&self.project.tempo_map, self.sample_rate);
-                if handover_origin_present || origin.sample_rate != self.sample_rate {
-                    self.playhead_frame = resolved;
-                }
-                Some(if origin.sample_rate == self.sample_rate
-                    && origin.tempo_map == self.project.tempo_map
-                {
-                    origin
-                } else {
-                    RestartOrigin::new(resolved, self.sample_rate, &self.project.tempo_map)
-                })
-            }
-            PublicationRebuildPurpose::LiveRefresh if !tempo_map_is_playback => Some(RestartOrigin::new(
-                self.recording_cursor_on_saved_map(self.playhead_frame),
-                self.sample_rate,
-                &self.project.tempo_map,
-            )),
-            _ => None,
         };
         let snapshot_playhead = expected_queued_origin
             .or_else(|| {
@@ -729,6 +752,9 @@ impl Studio {
         preserve_status: Option<String>,
     ) -> bool {
         let ticket = self.handover_ticket.wrapping_add(1).max(1);
+        // The renderer's acknowledged frame belongs to this tempo map. A later
+        // map edit must convert from it, not reinterpret the frame.
+        let source_tempo_map = self.playback_tempo_map().clone();
         let (sample_rate, telemetry, delivered) = {
             let Some(driver) = self.driver.as_mut() else {
                 return false;
@@ -758,6 +784,7 @@ impl Studio {
                     playback_instance: self.playback_instance,
                     transport_revision: self.transport_context_revision,
                     sample_rate,
+                    source_tempo_map,
                     started_at: Instant::now(),
                     warning,
                     preserve_error,
@@ -853,19 +880,15 @@ impl Studio {
                 && revision == self.transport_context_revision
             {
                 RestartOrigin::new(frame, self.sample_rate, &self.project.tempo_map)
-            } else if let Some(applied) = self.external_clock.applied.as_ref() {
-                let tick = tick_at_project_frame(applied, pending.sample_rate, stopped_frame);
-                let frame = self
-                    .project
-                    .tempo_map
-                    .sample_frame_at(MusicalTime::from_ticks(tick), self.sample_rate)
-                    .unwrap_or(stopped_frame);
-                RestartOrigin::new(frame, self.sample_rate, &self.project.tempo_map)
             } else {
-                // The acknowledged frame belongs to the old driver's rate. Keep
-                // that source clock bound so a later rate change converts it
-                // exactly once from its musical position.
-                RestartOrigin::new(stopped_frame, pending.sample_rate, &self.project.tempo_map)
+                // The acknowledged frame belongs to the source renderer's rate
+                // and tempo map. Keep both bound so a map or rate edit between
+                // submission and acknowledgement cannot reinterpret it.
+                RestartOrigin::new(
+                    stopped_frame,
+                    pending.sample_rate,
+                    &pending.source_tempo_map,
+                )
             }
         } else {
             // An explicit seek/Return superseded the transaction. Still park
@@ -1649,8 +1672,18 @@ impl Studio {
             // A replacement clock or saved tempo map changes the coordinate
             // system of a bound restart origin. Convert it once from its own
             // source clock/map before the deferred retry reads the raw playhead.
+            // Only a job that still owns the transport may move the cursor:
+            // a newer Stop, seek or destination supersedes it.
+            let origin_owned = playback_instance_valid
+                && transport_valid
+                && destination_valid
+                && view_valid;
+            let coordinate_changed = self.sample_rate != job.expected_sample_rate
+                || effective_clock_changed
+                || (!tempo_valid && !job.tempo_map_is_playback);
             let rebased_restart_origin = if matches!(purpose, PublicationRebuildPurpose::FullRestart)
-                && (effective_clock_changed || (!tempo_valid && !job.tempo_map_is_playback))
+                && origin_owned
+                && coordinate_changed
             {
                 job.expected_restart_origin.as_ref().map(|origin| {
                     let frame = origin.resolve(&self.project.tempo_map, self.sample_rate);

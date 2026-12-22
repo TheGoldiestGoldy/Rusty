@@ -9498,6 +9498,23 @@ mod recorder_tests {
         }
     }
 
+    struct ForcedDriverRateGuard {
+        previous: Option<u32>,
+    }
+
+    impl ForcedDriverRateGuard {
+        fn enable(rate: u32) -> Self {
+            let previous = TEST_FORCED_DRIVER_RATE.with(|slot| slot.replace(Some(rate)));
+            Self { previous }
+        }
+    }
+
+    impl Drop for ForcedDriverRateGuard {
+        fn drop(&mut self) {
+            TEST_FORCED_DRIVER_RATE.with(|slot| slot.set(self.previous));
+        }
+    }
+
     fn read_mono_bits(path: &Path, rate: u32) -> Vec<u32> {
         let mut wav = hound::WavReader::open(path).unwrap();
         let spec = wav.spec();
@@ -21744,6 +21761,7 @@ mod recorder_tests {
             playback_instance: studio.playback_instance,
             transport_revision: studio.transport_context_revision,
             sample_rate: rate,
+            source_tempo_map: studio.project.tempo_map.clone(),
             started_at: Instant::now(),
             warning: None,
             preserve_error: None,
@@ -21841,6 +21859,7 @@ mod recorder_tests {
             playback_instance: studio.playback_instance,
             transport_revision: studio.transport_context_revision,
             sample_rate: rate,
+            source_tempo_map: studio.project.tempo_map.clone(),
             started_at: Instant::now(),
             warning: None,
             preserve_error: None,
@@ -21865,6 +21884,16 @@ mod recorder_tests {
         assert_eq!(origin.resolve(&map, 96_000), 192_000, "upward rate doubles frames");
         let downward = RestartOrigin::new(192_000, 96_000, &map);
         assert_eq!(downward.resolve(&map, 48_000), 96_000, "downward rate halves frames");
+        assert_eq!(
+            RestartOrigin::new(96_012, 48_000, &map).resolve(&map, 96_000),
+            192_024,
+            "rate-only conversion scales elapsed time instead of quantizing to ticks"
+        );
+        assert_eq!(
+            RestartOrigin::new(96_013, 48_000, &map).resolve(&map, 48_000),
+            96_013,
+            "same-rate identity keeps the exact frame"
+        );
         let mut slower = map.clone();
         let _ = slower.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
         assert_eq!(
@@ -21916,19 +21945,23 @@ mod recorder_tests {
     #[test]
     fn aborted_opening_rate_rebases_bound_restart_origin() {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
-        let rate = 48_000_u32;
+        let rate = 96_000_u32;
+        let actual_rate = 48_000_u32;
         let (mut studio, _dir, _devices) =
-            two_armed_audio_studio(rate, "opening-abort-origin");
+            two_armed_audio_studio(actual_rate, "opening-abort-origin");
         studio.backend = Backend::Alsa;
         studio.settings.preferred_sample_rate = None;
-        install_private_alsa_driver(&mut studio);
+        studio.switch_sample_rate(rate);
         studio.playing = true;
-        let origin = RestartOrigin::new(192_000, 96_000, &studio.project.tempo_map);
-        let expected_at_48k = origin.resolve(&studio.project.tempo_map, rate);
+        let origin = RestartOrigin::new(192_000, rate, &studio.project.tempo_map);
+        let expected_at_48k = origin.resolve(&studio.project.tempo_map, actual_rate);
         assert_eq!(expected_at_48k, 96_000);
-        let applied = studio.apply_full_restart_with_rate(96_000, Some(origin));
+        // The driver really opens at 48 kHz although 96 kHz was requested:
+        // exercise the post-acquisition abort, not the early preference check.
+        let _forced = ForcedDriverRateGuard::enable(actual_rate);
+        let applied = studio.apply_full_restart_with_rate(rate, Some(origin));
         assert!(!applied, "96 kHz opening must abort against the 48 kHz stream");
-        assert_eq!(studio.sample_rate, rate);
+        assert_eq!(studio.sample_rate, actual_rate);
         assert_eq!(
             studio.playhead_frame, expected_at_48k,
             "aborted opening kept the 96 kHz frame as 48 kHz coordinates"
@@ -21937,7 +21970,6 @@ mod recorder_tests {
             studio.deferred_publication_refresh,
             Some(DeferredPublicationRefresh::FullRestart)
         );
-        assert!(studio.parked_driver.is_some());
         studio.stop_playback();
         drop(studio);
     }
@@ -22042,6 +22074,223 @@ mod recorder_tests {
     }
 
     #[test]
+    fn handover_acknowledgement_binds_the_source_tempo_map() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) =
+            two_armed_audio_studio(rate, "handover-source-map");
+        install_private_alsa_driver(&mut studio);
+        studio.playhead_frame = 48_000;
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry.project_frame.load(Ordering::Relaxed) < 4_096 {
+            assert!(Instant::now() < deadline, "initial playback did not advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let source_map = studio.project.tempo_map.clone();
+        assert!(studio.schedule_publication_full_restart(None, None, None));
+        let mut slower = source_map.clone();
+        let _ = slower.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        studio.project.tempo_map = slower.clone();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_none() {
+            studio.poll_publication_live_rebuild();
+            assert!(
+                Instant::now() < deadline,
+                "handover restart never prepared: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let acknowledged = telemetry.stop_ack_frame.load(Ordering::Relaxed);
+        assert!(acknowledged > 0);
+        let expected =
+            RestartOrigin::new(acknowledged, rate, &source_map).resolve(&slower, rate);
+        assert!(expected > acknowledged, "half tempo must move the position later");
+        assert_eq!(
+            studio.playhead_frame, expected,
+            "acknowledged frame was bound to the edited map instead of its source map"
+        );
+        assert_eq!(
+            studio
+                .publication_rebuild_job
+                .as_ref()
+                .unwrap()
+                .expected_playhead,
+            expected
+        );
+        studio.stop_playback();
+        drop(studio);
+    }
+
+    #[test]
+    fn blocked_restart_rebases_for_explicit_rate_change() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "restart-explicit-rate");
+        let source = add_streamed_test_clip(
+            &mut studio,
+            &dir.dir,
+            rate,
+            "restart-explicit-rate.wav",
+            160_000,
+            0,
+            8 * PPQ,
+            None,
+        );
+        studio.settings.media_budget_mb = 512;
+        studio.settings.config_dir = Some(dir.dir.join("config"));
+        install_private_alsa_driver(&mut studio);
+        studio.playhead_frame = 48_000;
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry
+            .arrangement_seek_revision
+            .load(Ordering::Acquire)
+            != studio.arrangement_seek_revision
+            || telemetry.callbacks.load(Ordering::Acquire) == 0
+        {
+            assert!(Instant::now() < deadline, "initial playback did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let gate = PrepGateGuard::media(&source, 1);
+        assert!(studio.schedule_publication_full_restart(None, None, None));
+        wait_for_publication_job(&mut studio, PublicationRebuildPurpose::FullRestart);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "restart worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let origin = studio
+            .publication_rebuild_job
+            .as_ref()
+            .expect("blocked restart")
+            .expected_restart_origin
+            .clone()
+            .expect("bound restart origin");
+        studio.set_preferred_sample_rate(Some(96_000));
+        assert_eq!(studio.sample_rate, 96_000, "settings did not switch the clock");
+        drop(gate);
+        let gate = PrepGateGuard::media(&source, 1);
+        let expected = origin.resolve(&studio.project.tempo_map, 96_000);
+        assert!(expected > origin.frame, "rate change must move 48 kHz frames");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            studio.poll_publication_live_rebuild();
+            if studio
+                .publication_rebuild_job
+                .as_ref()
+                .is_some_and(|job| job.expected_playhead == expected)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "retry did not rebase to the explicit rate: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(studio.playhead_frame, expected);
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some()
+            || studio.publication_rebuild_needed
+            || studio.deferred_publication_refresh.is_some()
+        {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                Instant::now() < deadline,
+                "explicit-rate restart did not settle: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        studio.stop_playback();
+        drop(studio);
+    }
+
+    #[test]
+    fn obsolete_restart_does_not_overwrite_newer_stop_destination() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) =
+            two_armed_audio_studio(rate, "restart-stop-destination");
+        let source = add_streamed_test_clip(
+            &mut studio,
+            &dir.dir,
+            rate,
+            "restart-stop-destination.wav",
+            160_000,
+            0,
+            8 * PPQ,
+            None,
+        );
+        studio.settings.media_budget_mb = 512;
+        install_private_alsa_driver(&mut studio);
+        studio.playhead_frame = 48_000;
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry
+            .arrangement_seek_revision
+            .load(Ordering::Acquire)
+            != studio.arrangement_seek_revision
+            || telemetry.callbacks.load(Ordering::Acquire) == 0
+        {
+            assert!(Instant::now() < deadline, "initial playback did not start");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let gate = PrepGateGuard::media(&source, 1);
+        assert!(studio.schedule_publication_full_restart(None, None, None));
+        wait_for_publication_job(&mut studio, PublicationRebuildPurpose::FullRestart);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !TEST_MEDIA_PREP_WAITING.load(Ordering::Acquire) {
+            studio.poll_publication_live_rebuild();
+            assert!(Instant::now() < deadline, "restart worker never blocked");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut slower = studio.project.tempo_map.clone();
+        let _ = slower.insert(MusicalTime::ZERO, Tempo::from_bpm(60.0).unwrap());
+        studio.project.tempo_map = slower;
+        studio.stop_playback();
+        assert_eq!(studio.playhead_frame, 0, "Stop must leave the transport at zero");
+        drop(gate);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.publication_rebuild_job.is_some() {
+            let started = Instant::now();
+            studio.poll_publication_live_rebuild();
+            assert!(started.elapsed() < Duration::from_millis(500));
+            assert!(
+                Instant::now() < deadline,
+                "obsolete restart was not retired after Stop: {:?} {}",
+                studio.error,
+                studio.status
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            studio.playhead_frame, 0,
+            "obsolete tempo-map result overwrote Stop's destination"
+        );
+        assert!(studio.deferred_publication_refresh.is_none());
+        drop(studio);
+    }
+
+    #[test]
     fn saturated_reacquisition_stays_requested_until_a_worker_owns_it() {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let rate = 48_000_u32;
@@ -22049,10 +22298,19 @@ mod recorder_tests {
         install_private_alsa_driver(&mut studio);
         studio.start_playback();
         assert!(studio.playing, "{:?}", studio.error);
+        let telemetry = Arc::clone(studio.driver.as_ref().unwrap().telemetry());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while telemetry.project_frame.load(Ordering::Relaxed) < 4_096 {
+            assert!(Instant::now() < deadline, "initial playback did not advance");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let permits: Vec<_> = (0..STUDIO_MEDIA_OWNERSHIP_LIMIT)
             .filter_map(|_| studio.media_ownership.try_acquire())
             .collect();
         assert_eq!(permits.len(), STUDIO_MEDIA_OWNERSHIP_LIMIT);
+        // The destination rate changes before admission succeeds. The
+        // converted restart coordinate must survive the deferred admission.
+        studio.settings.preferred_sample_rate = Some(96_000);
         assert!(studio.schedule_publication_full_restart(None, None, None));
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.pending_driver_handover.is_some() {
@@ -22060,6 +22318,15 @@ mod recorder_tests {
             assert!(Instant::now() < deadline, "handover acknowledgement timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
+        let acknowledged = telemetry.stop_ack_frame.load(Ordering::Relaxed);
+        assert!(acknowledged > 0, "handover acknowledged frame zero");
+        let expected = RestartOrigin::new(acknowledged, rate, &studio.project.tempo_map)
+            .resolve(&studio.project.tempo_map, 96_000);
+        assert_eq!(
+            studio.playhead_frame, expected,
+            "deferred admission discarded the converted restart destination"
+        );
+        assert_ne!(studio.playhead_frame, acknowledged);
         for _ in 0..3 {
             studio.poll_publication_live_rebuild();
             assert!(studio.publication_rebuild_job.is_none());
@@ -22091,6 +22358,11 @@ mod recorder_tests {
         }
         assert!(studio.error.is_none(), "{:?}", studio.error);
         assert!(studio.playing && studio.driver.is_some(), "output was not reacquired");
+        assert_eq!(
+            studio.driver.as_ref().unwrap().info().sample_rate,
+            96_000,
+            "reacquisition did not open the converted destination rate"
+        );
         studio.stop_playback();
         drop(studio);
     }
@@ -22315,6 +22587,46 @@ mod recorder_tests {
         }
         drop(studio);
         drop(fanout);
+    }
+
+    #[test]
+    fn discarded_prepared_work_keeps_admission_until_destruction_finishes() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (studio, dir, _devices) = two_armed_audio_studio(rate, "discard-ownership");
+        let source = dir.dir.join("discard-blocked.wav");
+        let (gate, work) = blocked_prepared_live_media_work(&dir.dir, &source, rate);
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        let mut job = dummy_publication_job(receiver);
+        job.ownership = studio
+            .media_ownership
+            .try_acquire()
+            .expect("studio ownership permit");
+        let retirement = discard_publication_job(job, Ok(work));
+        let handle = std::thread::spawn(retirement);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.media_ownership.outstanding() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "discard released admission before it even started"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            studio.media_ownership.outstanding(),
+            1,
+            "permit released while blocking destruction was still running"
+        );
+        gate.release();
+        drop(gate);
+        handle.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.media_ownership.outstanding() > 0 {
+            assert!(Instant::now() < deadline, "admission did not release after destruction");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(studio);
     }
 
     #[test]

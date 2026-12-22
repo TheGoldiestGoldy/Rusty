@@ -1751,6 +1751,28 @@ impl RenderEngine {
                     .fetch_add(1, Ordering::Relaxed);
                 return;
             }
+            // Never evict another accepted stop: its acknowledgement may be
+            // the only boundary a handover is waiting for. Drop the farthest
+            // future ordinary command instead.
+            let victim = (0..self.pending_len).rev().find(|&index| {
+                self.pending[index].is_some_and(|entry| {
+                    !matches!(
+                        entry.event.command,
+                        EngineCommand::Stop | EngineCommand::StopWithAck { .. }
+                    )
+                })
+            });
+            let Some(victim) = victim else {
+                // Every slot already holds a stop; the transport is stopped
+                // and this redundant request is the one to drop.
+                self.telemetry
+                    .pending_overflows
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            };
+            for index in victim + 1..self.pending_len {
+                self.pending[index - 1] = self.pending[index];
+            }
             self.pending_len -= 1;
             self.pending[self.pending_len] = None;
             self.telemetry
@@ -3809,6 +3831,42 @@ mod tests {
             Err(QueueError::Full)
         );
         assert_eq!(ui.telemetry().queue_overflows.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn scheduled_stop_eviction_preserves_an_accepted_acknowledged_stop() {
+        let (mut ui, mut engine) = fixture();
+        for _ in 0..MAX_PENDING_COMMANDS - 1 {
+            ui.schedule(ScheduledCommand {
+                at_engine_frame: 1_000_000,
+                command: EngineCommand::ResetClipMeters,
+            })
+            .unwrap();
+        }
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 2_000_000,
+            command: EngineCommand::StopWithAck { ticket: 5 },
+        })
+        .unwrap();
+        let mut out = [0.0; 8];
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(engine.pending_len, MAX_PENDING_COMMANDS);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 0);
+        ui.schedule(ScheduledCommand {
+            at_engine_frame: 1,
+            command: EngineCommand::StopWithAck { ticket: 6 },
+        })
+        .unwrap();
+        engine.process_interleaved(&mut out, 2);
+        assert_eq!(ui.telemetry().stop_ack.load(Ordering::Acquire), 6);
+        assert_eq!(ui.telemetry().pending_overflows.load(Ordering::Relaxed), 1);
+        assert!(
+            engine.pending.iter().flatten().any(|entry| matches!(
+                entry.event.command,
+                EngineCommand::StopWithAck { ticket: 5 }
+            )),
+            "an accepted acknowledged stop was evicted by a newer stop"
+        );
     }
 
     #[test]

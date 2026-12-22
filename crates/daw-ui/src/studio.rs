@@ -4243,14 +4243,20 @@ impl Studio {
             self.playing = false;
             return;
         };
-        if let Some(expected) = publication_opening_rate
-            && driver.info().sample_rate != expected
-        {
-            self.publication_opening_aborted = Some(driver.info().sample_rate);
-            self.pre_resolved_restart_origin = None;
-            drop(driver);
-            self.playing = false;
-            return;
+        if let Some(expected) = publication_opening_rate {
+            #[cfg(test)]
+            let opened_rate = TEST_FORCED_DRIVER_RATE
+                .with(|rate| rate.get())
+                .unwrap_or_else(|| driver.info().sample_rate);
+            #[cfg(not(test))]
+            let opened_rate = driver.info().sample_rate;
+            if opened_rate != expected {
+                self.publication_opening_aborted = Some(opened_rate);
+                self.pre_resolved_restart_origin = None;
+                drop(driver);
+                self.playing = false;
+                return;
+            }
         }
         // Validate any shared input-calibration offset against the actual
         // acquired output before releasing the transport or installing the
