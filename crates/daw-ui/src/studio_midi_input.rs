@@ -631,8 +631,8 @@ enum OrderedNotice {
 /// One routed event's engine messages. They share a delivery ID, so the engine
 /// must receive all of them or none.
 struct RouteTransaction {
-    /// `None` when the engine queue has no room for the whole route: every
-    /// send then fails, before any message or side effect.
+    /// `None` when the ring or member journal cannot admit the whole route.
+    /// Every send then fails before any optimistic edit or restore.
     group: Option<daw_engine::live_midi::LiveMidiGroup>,
     /// Routing generation the route started in, so a reset during the route
     /// fences all of its messages.
@@ -648,9 +648,14 @@ struct RouteTransaction {
 }
 
 impl LiveMidiShared {
-    fn begin_route_transaction(&self, sender: &LiveMidiSender, len: usize, generation: u64) {
+    fn begin_route_transaction(
+        &self,
+        sender: &LiveMidiSender,
+        len: Option<usize>,
+        generation: u64,
+    ) {
         let transaction = RouteTransaction {
-            group: sender.reserve_group(len),
+            group: len.and_then(|count| sender.reserve_group(count)),
             generation,
             incomplete: false,
             restores: Vec::new(),
@@ -664,8 +669,8 @@ impl LiveMidiShared {
     }
 
     /// Publish the staged route. False when messages the router already
-    /// counted as sent never reached the engine; their nodes are then queued
-    /// for a recovery panic and the delivery is reported as rejected.
+    /// counted as sent never reached the engine. Only lost releases need
+    /// a recovery panic.
     fn finish_route_transaction(&self, delivery_id: u64) -> bool {
         let transaction = self
             .route_transaction
@@ -684,7 +689,6 @@ impl LiveMidiShared {
             // Nothing was staged: every send already reported its failure.
             return true;
         };
-        let nodes: Vec<u32> = group.nodes().collect();
         let releases: Vec<_> = group.release_nodes().collect();
         if !incomplete && group.publish() {
             if (member_edit.is_some()
@@ -698,20 +702,15 @@ impl LiveMidiShared {
                 && let Ok(mut book) = self.member_channels.lock()
                 && book.generation == generation
             {
-                if book.pending.len() < TAKE_EDIT_LIMIT {
-                    book.pending.push_back(MemberDelivery {
-                        status: registry.track_take(delivery_id),
-                        restored_member,
-                        releases,
-                        member_edit,
-                    });
-                } else {
-                    // A stalled callback must not create an unbounded journal.
-                    // Fence the affected destinations through existing recovery.
-                    for node in &nodes {
-                        self.record_failed_destination(*node);
-                    }
-                }
+                // route_lock serializes all producers from preflight to here.
+                // One route needs at most one receipt, even for a retrigger.
+                debug_assert!(book.pending.len() < TAKE_EDIT_LIMIT);
+                book.pending.push_back(MemberDelivery {
+                    status: registry.track_take(delivery_id),
+                    restored_member,
+                    releases,
+                    member_edit,
+                });
             }
             for restore in restores {
                 self.push_ordered_restore(restore);
@@ -2208,13 +2207,20 @@ impl LiveMidiRouter {
         let sender = self.shared.sender.lock().ok().and_then(|slot| slot.clone());
         self.last_effective = None;
         if let Some(sender) = &sender {
-            if let Ok(mut book) = self.shared.member_channels.lock() {
+            // A future event can pin the oldest receipt across many ring
+            // drains. Apply backpressure before staging any member state.
+            // The normal ring-full path still recovers lost releases only.
+            let journal_room = self.shared.member_channels.lock().is_ok_and(|mut book| {
                 book.reconcile(generation, sender, &self.shared);
-            }
+                book.pending.len() < TAKE_EDIT_LIMIT
+            });
             // All-or-nothing: a retrigger or restoration that does not fit
             // must not leave its first messages in the engine queue.
-            self.shared
-                .begin_route_transaction(sender, self.route_len(event), generation);
+            self.shared.begin_route_transaction(
+                sender,
+                journal_room.then(|| self.route_len(event)),
+                generation,
+            );
         }
         let (mut routed, rejected) =
             self.send(event, time_ns, sender.as_ref(), stamp.sequence, ordered);
@@ -16914,6 +16920,65 @@ mod followup_review_regression_tests {
                 Some(&(9000, 35, 68))
             );
         }
+    }
+
+    #[test]
+    fn full_member_journal_refuses_untrackable_edits_and_resumes_after_settlement() {
+        let mut fixture = local_fixture();
+        let base = live_clock_ns();
+        let pitch = |value| MidiInputEvent::PitchBend { channel: 1, value };
+        let on = |note| MidiInputEvent::NoteOn {
+            channel: 1,
+            note,
+            velocity: 100,
+        };
+        for event in [pitch(9000), test_control(47), on(60)] {
+            route_take_test_event(&mut fixture, event, base, 0);
+        }
+        let node = Studio::track_midi_node(1).unwrap();
+        let shared = fixture.studio.midi_live.clone();
+        // Pin the oldest receipt and fill the remaining journal slots without
+        // also filling the much smaller live ring. A future event can hold
+        // the settled prefix back across many callbacks.
+        {
+            let mut book = shared.member_channels.lock().unwrap();
+            let status = book.pending.front().unwrap().status.clone();
+            assert!(status.in_flight());
+            book.pending
+                .resize_with(TAKE_EDIT_LIMIT, || MemberDelivery {
+                    status: status.clone(),
+                    restored_member: None,
+                    releases: Vec::new(),
+                    member_edit: None,
+                });
+        }
+        for event in [pitch(12000), test_control(88)] {
+            let routed = fixture.port_a.route(event, base);
+            assert!(!routed.delivered, "untracked edit {event:?}");
+            assert!(shared.take_failed_destinations().is_empty());
+        }
+        assert_eq!(fixture.port_a.member_state(node, 1).pitch, 9000);
+        assert_eq!(
+            shared.member_port_controllers.lock().unwrap()[&(node, Arc::from("Port A"), 1)][&11],
+            47
+        );
+        assert!(!fixture.port_b.route(on(62), base).delivered);
+        assert!(shared.take_failed_destinations().is_empty());
+        let off = MidiInputEvent::NoteOff {
+            channel: 1,
+            note: 60,
+        };
+        assert!(!fixture.port_a.route(off, base).delivered);
+        assert_eq!(shared.take_failed_destinations(), vec![node]);
+        process_local_at(&mut fixture, base + 20_000_000);
+        assert!(
+            fixture
+                .port_a
+                .route(pitch(9500), base + 30_000_000)
+                .delivered
+        );
+        assert_eq!(fixture.port_a.member_state(node, 1).pitch, 9500);
+        assert_eq!(shared.member_channels.lock().unwrap().pending.len(), 1);
     }
 
     #[test]
