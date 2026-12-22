@@ -3032,6 +3032,62 @@ mod beat_fx_panel_tests {
         assert_stereo_half_cycles(label, settled);
     }
 
+    /// The centered sine fixture has equal input on both channels. The
+    /// unattenuated export channel is therefore an independent input reference.
+    /// Predict the 2 ms gain transition in f64, including immediately after a
+    /// seek or wrap, without assuming live and export have the same history.
+    fn first_smoothing_mismatch(
+        live: &[PlacedStereo],
+        exported: &[[f32; 2]],
+        reference_channel: usize,
+        initial: [f64; 2],
+        target: [f64; 2],
+    ) -> Option<(usize, usize)> {
+        live.iter().take(STEREO_SETTLE_FRAMES).enumerate().find_map(
+            |(index, (frame, actual))| {
+                let reference = exported[*frame as usize][reference_channel] as f64;
+                let decay = (-((index + 1) as f64) / 96.0).exp();
+                (0..2).find_map(|channel| {
+                    let gain = target[channel] + (initial[channel] - target[channel]) * decay;
+                    let expected = reference * gain;
+                    let tolerance = 2e-5 * reference.abs() + 1e-7;
+                    (!actual[channel].is_finite()
+                        || (actual[channel] as f64 - expected).abs() > tolerance)
+                        .then_some((index, channel))
+                })
+            },
+        )
+    }
+
+    fn assert_smoothing_matches(
+        label: &str,
+        live: &[PlacedStereo],
+        exported: &[[f32; 2]],
+        reference_channel: usize,
+        initial: [f64; 2],
+        target: [f64; 2],
+    ) {
+        assert!(live.len() >= STEREO_SETTLE_FRAMES);
+        let peak = live.iter().take(100).fold(0.0_f32, |peak, (frame, _)| {
+            peak.max(exported[*frame as usize][reference_channel].abs())
+        });
+        assert!(peak > 1e-3, "{label}: initial reference is silent");
+        if let Some((index, channel)) =
+            first_smoothing_mismatch(live, exported, reference_channel, initial, target)
+        {
+            panic!("{label}: smoothing mismatch at project frame {}, {index} frames after jump, channel {channel}", live[index].0);
+        }
+        let mut silent = live[..STEREO_SETTLE_FRAMES].to_vec();
+        for (_, pcm) in silent.iter_mut().take(100) {
+            *pcm = [0.0; 2];
+        }
+        assert!(
+            first_smoothing_mismatch(&silent, exported, reference_channel, initial, target)
+                .is_some_and(|(index, _)| index < 100),
+            "{label}: negative control must detect a silent post-jump interval"
+        );
+    }
+
     /// Drives the real engine and sequencer the way Arrangement playback does
     /// and places every stereo output frame on the project timeline.
     struct StereoPlayback {
@@ -3143,6 +3199,7 @@ mod beat_fx_panel_tests {
         // Forward over both changes, into 3/4 at 160 BPM.
         playback.seek(loop_end);
         let forward = playback.play(42_000);
+        assert_smoothing_matches("forward seek", &forward, &exported, 1, [1.0, 1.0], [0.2, 1.0]);
         assert_live_stereo_matches_export("forward seek", &forward, &exported);
 
         // Loop from 4/4 at 120 BPM to 3/4 at 160 BPM. The bracket's end is on
@@ -3157,14 +3214,17 @@ mod beat_fx_panel_tests {
         playback.enable_loop(&studio);
         playback.seek(tempo_change);
         let backward = playback.play((loop_end - tempo_change) as usize);
+        assert_smoothing_matches("backward seek", &backward, &exported, 1, [1.0, 1.0], [0.2, 1.0]);
         assert_live_stereo_matches_export("backward seek", &backward, &exported);
         assert_eq!(playback.position, loop_start);
 
         // A whole lap crosses the meter and the tempo change after a wrap.
         let first_lap = playback.play((loop_end - loop_start) as usize);
-        assert_live_stereo_matches_export("first wrap", &first_lap, &exported);
+        assert_smoothing_matches("first wrap", &first_lap, &exported, 0, [0.2, 1.0], [1.0, 0.2]);
+        assert_live_stereo_matches_export("lap after first wrap", &first_lap, &exported);
         let second_lap = playback.play(30_000);
-        assert_live_stereo_matches_export("second wrap", &second_lap, &exported);
+        assert_smoothing_matches("second wrap", &second_lap, &exported, 0, [0.2, 1.0], [1.0, 0.2]);
+        assert_live_stereo_matches_export("start after second wrap", &second_lap, &exported);
         assert_eq!(
             playback
                 .controller
