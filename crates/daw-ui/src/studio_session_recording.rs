@@ -408,16 +408,12 @@ impl Studio {
                 {
                     destination.anchor_before_overdub(earliest);
                 }
-                let mut previous_step: Option<bool> = None;
                 for point in lane.points {
-                    let discontinuity = point.discontinuity
-                        || (point.step && previous_step.is_none_or(|step| step));
-                    previous_step = Some(point.step);
                     destination.set_overdub_point(
                         phase_at(point.time.ticks()),
                         point.value,
                         point.step,
-                        discontinuity,
+                        point.discontinuity,
                     );
                 }
             }
@@ -1411,7 +1407,7 @@ mod equal_tick_session_overdub_tests {
         let mut lane = ControllerLane::new(ControllerTarget::Cc(11));
         lane.midi_channel = Some(1);
         lane.start_at_first = true;
-        lane.set_point(0, ControllerTarget::Cc(11).from_raw(127), true);
+        lane.set_point_with_discontinuity(0, ControllerTarget::Cc(11).from_raw(127), true, true);
         incoming.controllers.push(lane);
         studio.finish_session_midi_take(
             SessionRecordTarget {

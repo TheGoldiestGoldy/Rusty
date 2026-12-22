@@ -1382,16 +1382,12 @@ impl Studio {
                 {
                     destination.anchor_before_overdub(earliest);
                 }
-                let mut previous_step: Option<bool> = None;
                 for point in lane.points {
-                    let discontinuity = point.discontinuity
-                        || (point.step && previous_step.is_none_or(|step| step));
-                    previous_step = Some(point.step);
                     destination.set_overdub_point(
                         offset.saturating_add(point.time.ticks()),
                         point.value,
                         point.step,
-                        discontinuity,
+                        point.discontinuity,
                     );
                 }
             }
