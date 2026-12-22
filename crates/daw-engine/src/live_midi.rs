@@ -204,7 +204,10 @@ impl LiveDeliveryRejections {
             state.capture.insert(delivery_id, Arc::downgrade(&flag));
             flag
         };
-        CaptureDeliveryStatus { registry: Arc::clone(self), rejected }
+        CaptureDeliveryStatus {
+            registry: Arc::clone(self),
+            rejected,
+        }
     }
 
     /// True when the callback reported that this delivery failed admission.
@@ -266,16 +269,13 @@ impl LiveMidiSender {
     /// Queue one event. False when the queue is full, which is counted as
     /// a queue overflow (the status bar shows DROPPED).
     pub fn send(&self, event: TimedLiveMidi) -> bool {
-        let sent = self
-            .producer
-            .lock()
-            .is_ok_and(|mut producer| {
-                if producer.push(event).is_err() {
-                    return false;
-                }
-                self.rejections.submitted.fetch_add(1, Ordering::Release);
-                true
-            });
+        let sent = self.producer.lock().is_ok_and(|mut producer| {
+            if producer.push(event).is_err() {
+                return false;
+            }
+            self.rejections.submitted.fetch_add(1, Ordering::Release);
+            true
+        });
         if !sent {
             self.telemetry
                 .queue_overflows

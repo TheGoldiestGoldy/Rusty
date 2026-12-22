@@ -71,11 +71,7 @@ pub struct CaptureTarget {
 /// Authoritative destination pairs carried by one capture transaction.
 pub type CaptureTargets = Arc<[CaptureTarget]>;
 
-type CaptureEntry = (
-    CapturedMidi,
-    CaptureTargets,
-    Option<CaptureDeliveryStatus>,
-);
+type CaptureEntry = (CapturedMidi, CaptureTargets, Option<CaptureDeliveryStatus>);
 
 /// One copy of each event even when several tracks are armed. All reads and
 /// writes happen off the audio callback, independently of its live MIDI queue.
@@ -156,7 +152,10 @@ impl MidiCaptureHistory {
             if !(oldest..=now_ns).contains(&event.time_ns) {
                 continue;
             }
-            if rejections.as_ref().is_some_and(CaptureDeliveryStatus::is_rejected) {
+            if rejections
+                .as_ref()
+                .is_some_and(CaptureDeliveryStatus::is_rejected)
+            {
                 continue;
             }
             let target = targets.iter().find(|target| target.node == node).copied();
@@ -390,7 +389,7 @@ mod routed_capture_tests {
                 .map(|&(node, effective)| CaptureTarget {
                     node,
                     effective,
-                delivered: true,
+                    delivered: true,
                 })
                 .collect::<Vec<_>>(),
         )
@@ -408,17 +407,16 @@ mod routed_capture_tests {
         let destination = targets(&[(1, Some(1))]);
         let mut rejected = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
         rejected.delivery_id = 5;
-        history.push_routed_with_rejections(
-            rejected,
-            Arc::clone(&destination),
-            Some(first),
-        );
+        history.push_routed_with_rejections(rejected, Arc::clone(&destination), Some(first));
         let mut accepted = captured(20, LiveMidiMessage::NoteOn(61, 100), 2);
         accepted.delivery_id = 6;
         history.push_routed_with_rejections(accepted, destination, Some(second));
         let events = history.for_node(1, 100);
         assert_eq!(
-            events.iter().map(|event| event.sequence).collect::<Vec<_>>(),
+            events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
             vec![2],
             "a replaced engine registry must not revive an old rejected event: {events:?}"
         );
@@ -454,11 +452,23 @@ mod routed_capture_tests {
         }
         authority.take_newly_rejected();
         assert!(!authority.overflowed());
-        assert!(!authority.is_rejected(1), "the recent-ID cache must have turned over");
+        assert!(
+            !authority.is_rejected(1),
+            "the recent-ID cache must have turned over"
+        );
         let retained = history.for_node(1, WINDOW_NS + 1);
-        assert_eq!(retained.iter().map(|event| event.delivery_id).collect::<Vec<_>>(), vec![2]);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|event| event.delivery_id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
         assert!(history.for_node(1, WINDOW_NS + 3).is_empty());
-        history.push_routed(captured(WINDOW_NS + 3, LiveMidiMessage::NoteOn(62, 100), 3), destination);
+        history.push_routed(
+            captured(WINDOW_NS + 3, LiveMidiMessage::NoteOn(62, 100), 3),
+            destination,
+        );
         assert_eq!(history.events.len(), 1);
     }
 
