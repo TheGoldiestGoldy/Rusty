@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "d060d3dd35479b1f64f3b99aa194eab59a390bdfb3268b6d58e9c631125a1195",
-  "as_of": "2026-12-22T11:07:31+00:00",
+  "snapshot_sha256": "06c8e5388622da6cb1532c30fecc6fce4b7a01980736f229e4b382a9b6275fba",
+  "as_of": "2026-12-22T15:07:00+00:00",
   "main": "a0870e9be41cd77f5e6f40e3a22a342d7ccbab9d",
   "legend": [
     [
@@ -390,6 +390,10 @@
     ],
     [
       "Dec 22 11:07",
+      "#F573AE"
+    ],
+    [
+      "Dec 22 15:07",
       "#FF9B54"
     ]
   ],
