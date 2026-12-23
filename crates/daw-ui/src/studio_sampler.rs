@@ -48,9 +48,22 @@ struct SamplerUi {
     selected_zone: Option<usize>,
     /// Selected slice row in the slice bar.
     selected_slice: Option<usize>,
+    /// Hot-swap sample still decoding; the current one plays until it is ready.
+    swap: Option<SamplerSwap>,
     /// Substitute the native chooser output only in full-frame UI tests.
     #[cfg(test)]
     zone_picker_output: Option<Vec<u8>>,
+}
+
+/// One hot-swap decode, kept out of the shared cache until it succeeds.
+struct SamplerSwap {
+    track: u64,
+    instrument: u64,
+    /// The sampler's sample when the swap was asked for.
+    current: Option<SampleRef>,
+    generation: u64,
+    sample: SampleRef,
+    decode: NativeSampleCache,
 }
 
 impl SamplerUi {
@@ -287,6 +300,91 @@ impl Studio {
         let name = sample.label();
         self.edit_sampler(track_id, true, |state| state.sample = Some(sample));
         self.status = format!("sampler: {name}");
+    }
+
+    /// Decode `sample`, then swap it into the armed sampler. The newest click
+    /// wins, and a file that cannot be read changes nothing.
+    fn request_sampler_swap(&mut self, track: u64, sample: SampleRef) {
+        self.sampler_ui.swap = None;
+        if let Some(reason) = self.sampler_swap_lock(track) {
+            self.status = reason.into();
+            return;
+        }
+        let Some((instrument, current)) = self.flat_sampler(track) else { return };
+        let mut decode = NativeSampleCache::default();
+        decode.set_rate(self.sample_rate);
+        decode.request(&sample);
+        self.status = format!("sampler: loading {} · current sound stays until ready", sample.label());
+        self.sampler_ui.swap = Some(SamplerSwap {
+            track,
+            instrument,
+            current,
+            generation: self.factory.previewer.clear_generation,
+            sample,
+            decode,
+        });
+    }
+
+    fn sampler_swap_lock(&self, track: u64) -> Option<&'static str> {
+        if self.recorder.is_some() || self.midi_take.is_some() {
+            Some("finish the take before swapping instruments")
+        } else if self.arrangement_frozen_track(track) {
+            Some("unfreeze the track in arrangement to edit the sampler")
+        } else {
+            None
+        }
+    }
+
+    /// The uid and sample of the sampler that is this track's instrument.
+    fn flat_sampler(&self, track: u64) -> Option<(u64, Option<SampleRef>)> {
+        let instrument = self.project.tracks.iter()
+            .find(|candidate| candidate.id == track)?
+            .instrument.as_ref()
+            .filter(|instrument| instrument.bank == SAMPLER_BANK)?;
+        Some((instrument.uid, instrument.sampler.as_ref().and_then(|state| state.sample.clone())))
+    }
+
+    /// Called once per frame: finish a hot-swap whose sample is decoded.
+    fn poll_sampler_swap(&mut self, ctx: &egui::Context) {
+        let Some(swap) = self.sampler_ui.swap.as_mut() else { return };
+        swap.decode.poll();
+        match swap.decode.status(&swap.sample) {
+            NativeSampleStatus::Loading => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            NativeSampleStatus::Failed(error) => {
+                self.sampler_ui.swap = None;
+                self.status = format!("sampler unchanged: {error}");
+                return;
+            }
+            NativeSampleStatus::Ready => {}
+        }
+        let Some(mut swap) = self.sampler_ui.swap.take() else { return };
+        if swap.generation != self.factory.previewer.clear_generation
+            || swap.decode.rate != self.sample_rate
+            || self.flat_sampler(swap.track) != Some((swap.instrument, swap.current.clone()))
+        {
+            self.status = "sampler unchanged: target changed while loading".into();
+            return;
+        }
+        if let Some(reason) = self.sampler_swap_lock(swap.track) {
+            self.status = format!("sampler unchanged: {reason}");
+            return;
+        }
+        let Some(slot) = swap.decode.slots.remove(&swap.sample) else { return };
+        // The swap is one undo step of its own, whatever else this frame edits.
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        self.native_samples.slots.insert(swap.sample.clone(), slot);
+        self.status = format!("hot-swapped to {} · undo restores the previous sample", swap.sample.label());
+        self.edit_sampler(swap.track, true, |state| state.sample = Some(swap.sample));
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        // Keep the replaced buffer, so undo during playback has no gap.
+        let mut keep: HashSet<_> = project_native_samples(&self.project).into_iter().collect();
+        keep.extend(swap.current);
+        self.native_samples.slots.retain(|sample, _| keep.contains(sample));
     }
 
     /// Library "Open in Sampler": a new MIDI track with a sampler on `path`.

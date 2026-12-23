@@ -2585,6 +2585,7 @@ impl Studio {
                         );
                     }
 
+                    note_file_drop_zone(ui, row_seen, Some(track.id), None);
                     if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
                         library_drop = Some((Some(track.id), item));
                     }
@@ -3181,6 +3182,7 @@ impl Studio {
                     Pos2::new(canvas.left(), empty_top), canvas.max);
                 help_at(ui, Rect::from_min_max(Pos2::new(canvas.left() + TRACK_HEADER_W, empty_top), canvas.max),
                     "EMPTY SPACE", "drop an instrument or sample here for a new track.");
+                note_file_drop_zone(ui, empty_space, None, None);
                 if empty_space.height() > 4.0
                     && let Some(item) = library_drop_on(ui, empty_space, None) {
                     library_drop = Some((None, item));

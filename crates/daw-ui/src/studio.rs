@@ -5957,10 +5957,14 @@ impl Studio {
 
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // winit 0.30 reports DroppedFile(path) without a release point.
-        // Neither same-frame motion nor a later XQueryPointer sample is
-        // ordered with that drop, even if the pointer appears stationary.
-        self.update_with_drop_release(ctx, None);
+        // winit 0.30 reports DroppedFile(path) without a release point, and
+        // neither same-frame motion nor a later XQueryPointer sample is
+        // ordered with that drop. Only the drag's own messages are.
+        let dragging = ctx.input(|input| {
+            !input.raw.hovered_files.is_empty() || !input.raw.dropped_files.is_empty()
+        });
+        let at = dragging.then(|| crate::file_drag::position(ctx)).flatten();
+        self.update_with_drop_release(ctx, at);
     }
 }
 
@@ -6002,8 +6006,10 @@ impl Studio {
             // MIDI, audio, sampler/pad and folder/library destination rules.
             self.handle_os_drop_at(ctx, dropped, release);
         }
+        self.paint_file_drag(ctx, release);
         self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);
+        self.poll_sampler_swap(ctx);
         self.poll_factory(ctx);
         self.factory_credits_window(ctx);
         self.poll_plugin_job();

@@ -14,7 +14,7 @@ If the starter song doesn’t play after you open it, check your output in **Set
 
 ## Audio files
 
-Use **＋ Import audio**, choose an indexed sample in the Library on the right, or drop a WAV/FLAC/MP3/OGG file onto the window. Imports create audio tracks with blue waveform previews. Track headers integrated into the arrangement support live volume, pan, mute, solo and deletion through the track context menu. Clips can be moved on a snap grid. Click a clip to inspect it, or click empty timeline space to seek.
+Use **＋ Import audio**, choose an indexed sample in the Library on the right, or drop a WAV/FLAC/MP3/OGG file from your file manager. A dropped file lands on what is under the pointer: an audio track, a drum pad, a sampler or an empty Session slot. Empty space makes a new audio track, and a folder dropped on the Library is added to its places. Track headers integrated into the arrangement support live volume, pan, mute, solo and deletion through the track context menu. Clips can be moved on a snap grid. Click a clip to inspect it, or click empty timeline space to seek.
 
 Files are decoded off the audio callback to in-memory stereo buffers. This is not streaming and can consume substantial RAM on long recordings. Sample-rate conversion is currently basic linear resampling.
 

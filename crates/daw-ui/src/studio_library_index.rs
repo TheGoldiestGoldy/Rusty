@@ -414,6 +414,8 @@ enum HotSwapTarget {
     Pad { track: u64, bank: daw_core::drum_rack::DrumBank, pad: usize },
     /// Replace the instrument on one MIDI track.
     Instrument { track: u64 },
+    /// Replace one built-in effect on a track or the master.
+    Effect { owner: u64, uid: u64 },
 }
 
 /// Focusable keyboard context for the Library list. It is not a text field;
@@ -463,6 +465,9 @@ struct LibraryState {
     /// Hot-swap armed from the Library toolbar (clicking rows replaces the
     /// target in place, one undo step each). Session only.
     hot_swap: Option<HotSwapTarget>,
+    /// Effects the armed effect swap took out, oldest first. Undo brings them
+    /// back, and the swap key follows.
+    swapped_effects: Vec<u64>,
     /// Single bounded worker for hot-swap pad sample validation/decoding.
     pad_load: PadLoadManager,
     /// Clicking a row previews it. Off: click selects only; Space previews.
@@ -500,6 +505,7 @@ impl Default for LibraryState {
             focus_requested: false,
             scroll_to_selected: false,
             hot_swap: None,
+            swapped_effects: Vec::new(),
             pad_load: PadLoadManager::default(),
             auto_preview: true,
         }

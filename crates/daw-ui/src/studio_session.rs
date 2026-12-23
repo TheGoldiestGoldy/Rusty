@@ -117,6 +117,11 @@ impl Studio {
     }
 
     fn first_empty_scene(&self, track: u64) -> Option<u64> {
+        self.first_empty_scene_from(track, None)
+    }
+
+    /// The first empty slot at or below `from`, or anywhere without it.
+    fn first_empty_scene_from(&self, track: u64, from: Option<u64>) -> Option<u64> {
         let track = self.project.tracks.iter().find(|t| t.id == track)?;
         self.project
             .session
@@ -124,6 +129,7 @@ impl Studio {
             .scenes
             .iter()
             .copied()
+            .skip_while(|scene| from.is_some_and(|from| from != *scene))
             .find(|s| !track.session_slots.contains_key(s))
     }
 
@@ -1090,6 +1096,7 @@ impl Studio {
                     if header_response.double_clicked() { open_channel = Some(track.id); }
                     let id = track.id;
                     let kind = track.kind;
+                    note_file_drop_zone(ui, header, Some(id), None);
                     if let Some(item) = library_drop_on(ui, header, Some(kind)) {
                         library_drop = Some((id, None, item));
                     }
@@ -1406,6 +1413,7 @@ impl Studio {
                                 record_slot = Some(slot_id);
                             }
                         }
+                        note_file_drop_zone(ui, slot, Some(track.id), Some(scene_id));
                         // Keep the drop outline above the slot fill and controls.
                         if let Some(item) = library_drop_on_target(ui, slot, Some(track.kind),
                             !track.session_slots.contains_key(&scene_id)) {
