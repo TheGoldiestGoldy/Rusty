@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 22 DEC 2026 15:36 · LISBON.
+Snapshot: 23 DEC 2026 01:12 · LISBON.
 
-Queue 18: accepted-catalogue previews and missing-preview recovery merged. Installed listening and full recorded-patch qualification remain open.
+Queue 09 complete. Transport verified on installed build bfafd287f82a across both views and four scales. Physical listening remains separate.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -25,7 +25,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
-| 09 | Verify transport on the paired build | 50% | Transport layout merged; the new brief requires paired-build verification. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213) |
+| 09 | Verify transport on the paired build | 100% | Verified the installed app and worker at bfafd287f82a. All 56 layouts passed and 112 transport crops matched the candidate. Tested press, release and live MIDI count-in on paced ALSA null. Physical listening remains separate. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213), [#251](https://github.com/TheGoldiestGoldy/Rusty/pull/251) |
 | 10 | Finish worker capacity and expression qualification | 75% | Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243) |
 | 11 | Verify plug-in lifecycle under load | — |   |
 | 12 | Keep plug-in parameter searches local | — |   |
