@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 15:18  /  LISBON",
-  "note": "Installed file-manager drop and Undo verified. First tested local milestones: input picker, per-device searching, SFZ patch recovery. Physical and final qualification remain open.",
+  "asof": "23 DEC 2026 21:14  /  LISBON",
+  "note": "Q01: merged Stop/seek smoothing and interrupted-take recovery; physical AIR capture, device return and listening still open.",
   "groups": [
     [
       "First session",
@@ -18,15 +18,18 @@
             [
               2,
               50
+            ],
+            [
+              12,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open.",
+          "evidence": "23 Dec 21:14 UTC: #265 merged at 9353fbd after Rust checks and DevSkim passed on 5a2318f. New regressions cover Stop/seek smoothing and restart attack, allocation-free transport cuts, readable crash/write-error WAVs, quit autosave media retention and offset mismatch rejection. Direct ALSA input priority added. Paired installed acceptance, actual AIR capture/replug and listening remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/235",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/237",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/239",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/242"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/265",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51434847514",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/264"
           ]
         },
         {
@@ -1381,6 +1384,11 @@
       "23 DEC 03:35 · DROP",
       "#9e81cb",
       "2026-12-23T03:35:14+00:00"
+    ],
+    [
+      "23 DEC 21:14 · TAKES",
+      "#8798d1",
+      "2026-12-23T21:14:13+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1392,16 +1400,14 @@
     "#7ea1dd",
     "#59cbb2",
     "#57b4dc",
-    "#ff6a32",
-    "#ffab68",
-    "#d94f17",
-    "#ff8739"
+    "#7eb2df",
+    "#aab5e0",
+    "#67b7a5",
+    "#9e81cb",
+    "#ff6a32"
   ],
   "ember_session_indexes": [
-    8,
-    9,
-    10,
-    11
+    12
   ],
-  "rendered_at": "2026-12-23T15:18:38.517761+00:00"
+  "rendered_at": "2026-12-23T21:15:46.884245+00:00"
 }

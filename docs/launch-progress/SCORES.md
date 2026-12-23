@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 23 DEC 2026 15:18 · LISBON.
+Snapshot: 23 DEC 2026 21:14 · LISBON.
 
-Installed file-manager drop and Undo verified. First tested local milestones: input picker, per-device searching, SFZ patch recovery. Physical and final qualification remain open.
+Q01: merged Stop/seek smoothing and interrupted-take recovery; physical AIR capture, device return and listening still open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -12,7 +12,7 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
-| 01 | Record independent takes and restart cleanly | 75% | Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235), [#237](https://github.com/TheGoldiestGoldy/Rusty/pull/237), [#239](https://github.com/TheGoldiestGoldy/Rusty/pull/239), [#242](https://github.com/TheGoldiestGoldy/Rusty/pull/242) |
+| 01 | Record independent takes and restart cleanly | 85% | 23 Dec 21:14 UTC: #265 merged at 9353fbd after Rust checks and DevSkim passed on 5a2318f. New regressions cover Stop/seek smoothing and restart attack, allocation-free transport cuts, readable crash/write-error WAVs, quit autosave media retention and offset mismatch rejection. Direct ALSA input priority added. Paired installed acceptance, actual AIR capture/replug and listening remain open. [#265](https://github.com/TheGoldiestGoldy/Rusty/pull/265), [Evidence source](https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51434847514), [#264](https://github.com/TheGoldiestGoldy/Rusty/pull/264) |
 | 02 | Assign inputs and survive device loss | 25% | 22 Dec 20:37 UTC: local 577c739 scoped I1 candidate passed 19 input picker, track and group tests, including ten fake-device cases; first/second mono, ask/cancel/share, stable identity and saved choice. Physical disconnect and replug, I2/I3, device-loss clarity and owner acceptance remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02) |
 | 03 | Explain real latency and apply buffers safely | — |   |
 | 04 | Close the direct ALSA listening gap | 100% | Owner reported six tracks played without clicks or gaps through direct ALSA on the AIR 192\|6 at 48 kHz and a 128-frame period, installed build bfafd287f82a. This closes the scoped one-machine listening check, not two-machine acceptance. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
