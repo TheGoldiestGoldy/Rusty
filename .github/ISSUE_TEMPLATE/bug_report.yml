@@ -11,7 +11,7 @@ body:
     attributes:
       label: Steps to reproduce
       description: Use a minimal synthetic project if possible.
-      placeholder: "1. Start Slate Studio...\n2. Create...\n3. Press..."
+      placeholder: "1. Start Rusty with a blank project.\n2. Choose File → open demo song.\n3. Press Space and describe what you hear or see."
     validations:
       required: true
   - type: textarea
