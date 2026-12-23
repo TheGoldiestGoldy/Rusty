@@ -1472,8 +1472,9 @@ fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()>
     if data == 0 {
         return Ok(());
     }
-    // Sizes first: they fit in blocks the file already owns, and a reader
-    // ignores bytes past them if the truncation fails.
+    // Sizes first: a reader ignores bytes past them if the truncation fails.
+    // On a full copy-on-write disk even these can fail; the last checkpoint
+    // then still describes a readable take.
     file.write_all_at(&(data as u32).to_le_bytes(), WAV_HEADER_BYTES - 4)?;
     file.write_all_at(&((data + WAV_HEADER_BYTES - 8) as u32).to_le_bytes(), 4)?;
     file.set_len(WAV_HEADER_BYTES + data)
@@ -1487,8 +1488,8 @@ struct PassFile {
     index_file: fs::File,
     channels: u16,
     frames: u64,
-    /// Frames between header updates, so a crash or power cut loses at most
-    /// about the last second instead of leaving a file that reads as empty.
+    /// Frames between header updates, so a crash loses at most about the last
+    /// second instead of leaving a file that reads as empty.
     checkpoint: u64,
     finished: bool,
 }
@@ -3527,6 +3528,10 @@ impl Studio {
         // A take owns its input and the picker is locked, so a new list would
         // go unused; do not open devices beside a running capture.
         let recording = self.audio_capture_active() && self.capture_devices.is_some();
+        if recording {
+            // A list begun before the take would be old news after it.
+            self.capture_refresh = None;
+        }
         if self.settings.calibration_job.is_some() || recording {
             return self.capture_devices.as_ref().map(|(_, result)| result);
         }
@@ -7276,7 +7281,8 @@ impl Studio {
             return;
         }
         if self.recorder.as_ref().is_some_and(|recording| {
-            // A minute early: the writer itself refuses to pass the limit.
+            // A minute early: the writer itself refuses to pass the limit. The
+            // stereo limit covers every lane; mono-only takes stop at half size.
             let frames = recording.tap.as_ref()
                 .map_or_else(|| recording.clock.committed_frames(), |tap| tap.frames());
             recording.passes.is_none()
@@ -7284,7 +7290,7 @@ impl Studio {
                     >= wav_frame_limit(2).saturating_sub(u64::from(recording.clock.sample_rate) * 60)
         }) {
             self.finish_recording();
-            let note = "recording stopped at the 4 GB size limit of a wav file. the take is kept.";
+            let note = "recording stopped before the 4 GB size limit of a wav file. the take is kept.";
             self.error = Some(match self.error.take() {
                 Some(error) => format!("{note} {error}"),
                 None => note.into(),
@@ -12637,12 +12643,13 @@ mod recorder_tests {
         const LIMIT: u64 = 1_000_000;
         if std::env::var_os(CHILD).is_none() {
             // The file size limit is process-wide, so it needs its own process.
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
+            // Its output goes through a pipe: a log file would hit the limit too.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["a_write_error_mid_take_leaves_both_lanes_readable", "--nocapture"])
                 .env(CHILD, "1")
-                .status()
+                .output()
                 .unwrap();
-            assert!(status.success());
+            assert!(output.status.success(), "{output:?}");
             return;
         }
         let _dir = TestTakeDir::new("mid-take-error");
@@ -12729,7 +12736,10 @@ mod recorder_tests {
     #[test]
     fn quitting_during_a_take_leaves_an_autosave_with_its_clip() {
         let rate = 48_000_u32;
-        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "quit-mid-take");
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "quit-mid-take");
+        studio.state_root = Some(dir.dir.clone());
+        // The take's folder stands in for audio copied from a template.
+        studio.template_instance = Some(dir.dir.clone());
         studio.project.name = format!("Quit mid take {}", std::process::id());
         studio.project.tracks[1].armed = false;
         studio.history = ProjectHistory::new(&studio.project);
@@ -12743,13 +12753,15 @@ mod recorder_tests {
         assert_eq!(saved.len(), 1, "no autosave was written");
         let text = fs::read_to_string(&saved[0].path).unwrap();
         assert!(text.contains(path.file_name().unwrap().to_str().unwrap()));
-        let _ = fs::remove_dir_all(studio.autosave_dir());
+        // Quitting must not delete audio the autosave still plays.
+        studio.discard_template_instance();
+        assert!(path.exists());
     }
 
     #[test]
     fn joining_a_rolling_song_refuses_lanes_with_different_offsets() {
         let rate = 48_000_u32;
-        let (mut studio, _dir, devices) = two_armed_audio_studio(rate, "rolling-conflict");
+        let (mut studio, dir, devices) = two_armed_audio_studio(rate, "rolling-conflict");
         let _fanout = FakeFanoutGuard::enable();
         studio.backend = Backend::Alsa;
         studio.settings.alsa_output = None;
@@ -12776,6 +12788,8 @@ mod recorder_tests {
             studio.error.as_deref().is_some_and(|error| error.contains("different applicable input calibration")),
             "{:?}", studio.error
         );
+        assert!(studio.playing, "the song keeps playing");
+        assert_eq!(fs::read_dir(&dir.dir).unwrap().count(), 0, "a refused take left files");
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! Output around Play, Stop, seek and restart: a previous take plays once,
 //! sample for sample, and nothing stale survives a transport boundary.
 use daw_engine::{
-    Controller, EngineCommand, GraphBuilder, LaneClip, NodeSpec, RenderEngine, Source, StereoFrame,
-    create_engine,
+    AudioGraph, Controller, EngineCommand, GraphBuilder, LaneClip, NodeSpec, RenderEngine, Source,
+    StereoFrame, create_engine,
 };
 
 const BLOCK: usize = 300;
@@ -11,7 +11,7 @@ const LENGTH: u64 = 9_600;
 /// 5 ms at 48 kHz: how long a stop may still sound.
 const TAIL: usize = 240;
 
-fn layer(frames: std::sync::Arc<[StereoFrame]>) -> (Controller, RenderEngine) {
+fn graph(frames: std::sync::Arc<[StereoFrame]>) -> AudioGraph {
     let clip = LaneClip {
         frames,
         start_frame: 0,
@@ -29,7 +29,11 @@ fn layer(frames: std::sync::Arc<[StereoFrame]>) -> (Controller, RenderEngine) {
         .add_node(NodeSpec::audio(1, Source::clip_lane(vec![clip])))
         .add_node(NodeSpec::master(9))
         .route(1, 9, 1.0);
-    let (controller, mut engine) = create_engine(builder.build().unwrap());
+    builder.build().unwrap()
+}
+
+fn layer(frames: std::sync::Arc<[StereoFrame]>) -> (Controller, RenderEngine) {
+    let (controller, mut engine) = create_engine(graph(frames));
     // As the audio driver does.
     engine.soften_transport_cuts();
     (controller, engine)
@@ -176,6 +180,21 @@ fn stopping_a_loud_tone_leaves_no_step() {
     ui.immediate(EngineCommand::Stop).unwrap();
     let out = render(&mut engine, 3);
     // The tone itself moves by 0.065 a sample; a bare stop would move by 0.5.
+    let step = largest_step(last, &out);
+    assert!(step < 0.01, "Stop stepped by {step}");
+    assert!(out[TAIL..].iter().all(|&f| f == (0.0, 0.0)));
+}
+
+#[test]
+fn a_stop_overtaken_by_the_monitor_graph_leaves_no_step() {
+    // With a MIDI keyboard connected, Stop is followed at once by a graph for
+    // monitoring, often inside the same callback.
+    let (mut ui, mut engine) = layer(sine());
+    let last = play_to_peak(&mut ui, &mut engine);
+    ui.immediate(EngineCommand::Stop).unwrap();
+    ui.replace_graph(graph(sine())).map_err(|_| ()).unwrap();
+    ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+    let out = render(&mut engine, 3);
     let step = largest_step(last, &out);
     assert!(step < 0.01, "Stop stepped by {step}");
     assert!(out[TAIL..].iter().all(|&f| f == (0.0, 0.0)));

@@ -1443,11 +1443,22 @@ impl Studio {
         if !self.dirty {
             return;
         }
+        let limit = Duration::from_secs(10);
+        if let Some(running) = self.autosave_job.take() {
+            let _ = running.rx.recv_timeout(limit);
+        }
         self.start_autosave();
-        if let Some(job) = self.autosave_job.take()
-            && !matches!(job.rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(_)))
-        {
+        let saved = self.autosave_job.take().map(|job| job.rx.recv_timeout(limit));
+        let Some(Ok(Ok(path))) = saved else {
             eprintln!("Rusty could not autosave the song before quitting");
+            return;
+        };
+        // The autosave may still play audio copied for a template. Keep that
+        // folder; the start-up sweep removes it once no autosave needs it.
+        if let Some(dir) = &self.template_instance
+            && project_file_media(&path).iter().any(|used| used.starts_with(dir))
+        {
+            self.template_instance = None;
         }
     }
 

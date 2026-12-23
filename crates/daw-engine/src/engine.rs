@@ -1404,6 +1404,8 @@ impl RenderEngine {
                 self.telemetry.graph_swaps.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            // The queued Stop belongs to the old graph and is dropped below.
+            self.mark_transport_cut();
             self.clear_count_in();
             self.telemetry.recording_start.store(0, Ordering::Release);
             let old = std::mem::replace(&mut self.graph, next);

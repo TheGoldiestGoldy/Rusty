@@ -1548,10 +1548,11 @@ impl eframe::App for RustyApp {
             // window lock so no writer is stranded with an unfinished partial.
             let recording = studio.recorder.is_some();
             studio.wait_for_recording_finalization();
+            // First, so the autosave lands beside the project's final name.
+            studio.wait_for_save();
             if recording {
                 studio.autosave_take_before_exit();
             }
-            studio.wait_for_save();
             // A clean exit releases this window's lock and its template media
             // copies; a crash leaves both for the next start to sweep.
             studio.discard_template_instance();
