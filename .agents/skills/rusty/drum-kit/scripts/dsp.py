@@ -157,7 +157,7 @@ def finish_float(signal, amount=0.0, processing=True):
 
 def pcm16(signal, gain=1.0, seed='quantize', dither=True):
     """Deterministic TPDF dither at final 16-bit conversion; no hard limiter."""
-    rng = random.Random(str(seed))
+    rng = random.Random(str(seed))  # DevSkim: ignore DS148264
     pcm = array('h')
     n = len(signal)
     for i, value in enumerate(signal):

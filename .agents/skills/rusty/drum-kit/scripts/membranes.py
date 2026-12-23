@@ -29,7 +29,7 @@ def _rng(genre, instrument, seed, variation, component, hit_index=None):
     key = f'rusty-alpha2/{genre}/{instrument}/{seed}/{variation}/{component}'
     if hit_index is not None:
         key += f'/hit/{hit_index}'
-    return random.Random(key)
+    return random.Random(key)  # DevSkim: ignore DS148264
 
 
 def describe_identity(genre, instrument, config, seed, variation):

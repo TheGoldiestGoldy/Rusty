@@ -333,7 +333,7 @@ class CreatorHandler(BaseHTTPRequestHandler):
 
     def valid_host(self):
         port = self.server.server_address[1]
-        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")
+        return self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}")  # DevSkim: ignore DS162092
 
     def json_response(self, value, status=200):
         payload = json.dumps(value, separators=(",", ":")).encode()
@@ -351,7 +351,7 @@ class CreatorHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if not self.valid_host():
-            return self.json_response({"error": "Use this creator through its localhost address."}, 403)
+            return self.json_response({"error": "Use this creator through its localhost address."}, 403)  # DevSkim: ignore DS162092
         url = urlsplit(self.path)
         if url.path == "/":
             return self.send_file(PAGE, "text/html; charset=utf-8")
@@ -404,10 +404,10 @@ class CreatorHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.valid_host():
-            return self.json_response({"error": "Use this creator through its localhost address."}, 403)
+            return self.json_response({"error": "Use this creator through its localhost address."}, 403)  # DevSkim: ignore DS162092
         port = self.server.server_address[1]
         origin = self.headers.get("Origin")
-        if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):
+        if origin and origin not in (f"http://127.0.0.1:{port}", f"http://localhost:{port}"):  # DevSkim: ignore DS162092
             return self.json_response({"error": "Cross-origin requests are not accepted."}, 403)
         if urlsplit(self.path).path != "/api/generate":
             return self.json_response({"error": "Not found."}, 404)
@@ -494,8 +494,8 @@ def main():
         parser.error("--port must be between 0 and 65535.")
     if not ENGINE.is_file() or not PAGE.is_file():
         parser.error("The bundled synthesis engine or browser page is missing.")
-    server = CreatorServer(("127.0.0.1", args.port), args.output)
-    address = f"http://127.0.0.1:{server.server_address[1]}"
+    server = CreatorServer(("127.0.0.1", args.port), args.output)  # DevSkim: ignore DS162092
+    address = f"http://127.0.0.1:{server.server_address[1]}"  # DevSkim: ignore DS162092
     print(f"Rusty drum kit creator {server.version}: {address}", flush=True)
     print(f"Generated kits: {server.output}", flush=True)
     if args.open:

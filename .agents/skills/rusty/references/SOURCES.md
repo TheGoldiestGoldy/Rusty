@@ -1,6 +1,6 @@
 # Provenance and checksums
 
-23 December 2026. Published to the public repository. Home-directory paths became `~`, and the owner's full name and computer name were generalised, so files marked `verbatim` below can differ from the export in those words only. `SOURCES.sha256` now covers the files as published. The table keeps the original export hashes.
+23 December 2026. Published to the public repository. Home-directory paths became `~`, and the owner's full name and computer name were generalised, so files marked `verbatim` below can differ from the export in those words only. The drum kit scripts carry reviewed DevSkim notes in comments, and `render_chart.py` now writes the snapshot only after the chart renders. `SOURCES.sha256` now covers the files as published. The table keeps the original export hashes.
 
 15 December 2026. The manifest below records the original export. Local routing, handoff, coordination and chart instructions now point to the live policies. The recorded hashes remain historical.
 

@@ -143,6 +143,6 @@ def main():
     p=argparse.ArgumentParser();p.add_argument('snapshot');p.add_argument('--append');p.add_argument('--write-snapshot');p.add_argument('--output',required=True);a=p.parse_args()
     s=check(json.loads(Path(a.snapshot).read_text()))
     if a.append:s=append(s,json.loads(Path(a.append).read_text()))
-    if a.write_snapshot:atomic_json(a.write_snapshot,s)
     render(s,a.output)
+    if a.write_snapshot:atomic_json(a.write_snapshot,s)
 if __name__=='__main__':main()

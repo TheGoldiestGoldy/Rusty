@@ -28,7 +28,7 @@ SUPPORTED = ('closed_hat', 'open_hat', 'crash', 'shaker')
 
 def _rng(*parts):
     payload = json.dumps(parts, ensure_ascii=True, separators=(',', ':'))
-    return random.Random(int.from_bytes(hashlib.sha256(payload.encode()).digest(), 'big'))
+    return random.Random(int.from_bytes(hashlib.sha256(payload.encode()).digest(), 'big'))  # DevSkim: ignore DS148264
 
 
 def _family(instrument):

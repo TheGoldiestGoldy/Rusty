@@ -20,6 +20,8 @@ Each folder is in `.agents/skills/`, with a relative symlink in `.claude/skills/
 - Home-directory paths became `~`. The owner's full name and computer name were generalised.
 - Python bytecode caches were left out.
 - `rusty/references/SOURCES.sha256` was regenerated for the published files, and `SOURCES.md` explains why.
+- Nine lines in the drum kit scripts carry `DevSkim: ignore` notes for 11 reviewed alerts. DS148264 flags seeded random numbers used for repeatable audio. DS162092 flags the player's deliberate localhost-only address.
+- `render_chart.py` writes the snapshot after the chart renders, so a failed render no longer leaves the data ahead of the chart.
 
 ## Limits
 
