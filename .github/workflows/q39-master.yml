@@ -1,0 +1,42 @@
+name: Q39 master comparison
+on:
+  push:
+    branches: [advanced/mix-master]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Native development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config build-essential libasound2-dev libjack-jackd2-dev \
+            libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxi-dev libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev \
+            libpipewire-0.3-dev libpipewire-0.3-modules libclang-dev pipewire-bin \
+            pulseaudio pulseaudio-utils \
+            xvfb xauth xfonts-base libmp3lame-dev liblilv-dev lv2-dev
+      # Pinned so a new stable release cannot turn CI red with new lints.
+      # Bump deliberately: update the version, fix any new Clippy lints, commit.
+      - name: Install Rust 1.97.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
+          components: rustfmt, clippy
+      - name: Check formatting and test the Rusty engine on decoded WAV files
+        run: |
+          rustfmt --edition 2024 --check crates/daw-engine/examples/rusty-master-check.rs
+          bash scripts/verify-q39.sh
+      - name: Package Linux comparison tool
+        uses: actions/upload-artifact@v4
+        with:
+          name: rusty-master-check-linux-x64
+          path: target/debug/examples/rusty-master-check
+          retention-days: 2
+          if-no-files-found: error
