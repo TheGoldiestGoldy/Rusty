@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 23 DEC 2026 02:24 · LISBON.
+Snapshot: 23 DEC 2026 02:15 · LISBON.
 
-Queue 04 direct ALSA listening passed. Queue 05 verified Master and bus edits on the installed pair. Wider listening and performance checks remain open.
+Direct ALSA listening passed on one machine. Editable Master and bus chains verified on the installed pair. Wider qualification remains open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -15,8 +15,8 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 01 | Record independent takes and restart cleanly | 75% | Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235), [#237](https://github.com/TheGoldiestGoldy/Rusty/pull/237), [#239](https://github.com/TheGoldiestGoldy/Rusty/pull/239), [#242](https://github.com/TheGoldiestGoldy/Rusty/pull/242) |
 | 02 | Assign inputs and survive device loss | — |   |
 | 03 | Explain real latency and apply buffers safely | — |   |
-| 04 | Close the direct ALSA listening gap | 100% | Direct ALSA listening passed on bfafd287f82a using the M-Audio AIR interface at 48 kHz with a 128-frame period. Six tracks played cleanly without clicks or gaps. This covers the requested listening check on one machine. [#251](https://github.com/TheGoldiestGoldy/Rusty/pull/251) |
-| 05 | Verify the installed editable chain prerequisite | 75% | Checked the paired 937764449d01 install with Clean Finish and Drum Glue, including order, edits, undo, cold reopen, decoded exports, bypass and monitor exclusion. Both sides of the Master comparison sounded clean. Wider listening, discovery, performance and true-peak protection remain open. [#209](https://github.com/TheGoldiestGoldy/Rusty/pull/209), [#250](https://github.com/TheGoldiestGoldy/Rusty/pull/250) |
+| 04 | Close the direct ALSA listening gap | 100% | Owner reported six tracks played without clicks or gaps through direct ALSA on the AIR 192|6 at 48 kHz and a 128-frame period, installed build bfafd287f82a. This closes the scoped one-machine listening check, not two-machine acceptance. [#2026-12-23-q05-mastering.md#paired-application-evidence](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
+| 05 | Verify the installed editable chain prerequisite | 75% | On matched app and worker 937764449d01, verified Clean Finish and Drum Glue, order and edits, undo, cold reopen, decoded exports, bypass, monitor exclusion, and unchanged impulse peak position. Owner heard both Master audition states cleanly. The separate recipe UI and schema 21 draft and broader listening remain unqualified. [#209](https://github.com/TheGoldiestGoldy/Rusty/pull/209), [#2026-12-23-q05-mastering.md#paired-application-evidence](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
 | 06 | Close delayed sample import and selection gaps | 75% | Queued import and Undo fixes merged; remaining hold-through-drag and direct Library drag or installed acceptance are not signed off. [#226](https://github.com/TheGoldiestGoldy/Rusty/pull/226), [#230](https://github.com/TheGoldiestGoldy/Rusty/pull/230), [#234](https://github.com/TheGoldiestGoldy/Rusty/pull/234) |
 | 07 | Edit selected notes and zoom pitch rows | — |   |
 | 08 | Reproduce mixed CLAP and LV2 export | — |   |

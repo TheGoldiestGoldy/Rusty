@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 02:24  /  LISBON",
-  "note": "Queue 04 direct ALSA listening passed. Queue 05 verified Master and bus edits on the installed pair. Wider listening and performance checks remain open.",
+  "asof": "23 DEC 2026 02:15  /  LISBON",
+  "note": "Direct ALSA listening passed on one machine. Editable Master and bus chains verified on the installed pair. Wider qualification remains open.",
   "groups": [
     [
       "First session",
@@ -54,9 +54,9 @@
             ]
           ],
           "unscored": false,
-          "evidence": "Direct ALSA listening passed on bfafd287f82a using the M-Audio AIR interface at 48 kHz with a 128-frame period. Six tracks played cleanly without clicks or gaps. This covers the requested listening check on one machine.",
+          "evidence": "Owner reported six tracks played without clicks or gaps through direct ALSA on the AIR 192|6 at 48 kHz and a 128-frame period, installed build bfafd287f82a. This closes the scoped one-machine listening check, not two-machine acceptance.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/251"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence"
           ]
         },
         {
@@ -74,10 +74,10 @@
             ]
           ],
           "unscored": false,
-          "evidence": "Checked the paired 937764449d01 install with Clean Finish and Drum Glue, including order, edits, undo, cold reopen, decoded exports, bypass and monitor exclusion. Both sides of the Master comparison sounded clean. Wider listening, discovery, performance and true-peak protection remain open.",
+          "evidence": "On matched app and worker 937764449d01, verified Clean Finish and Drum Glue, order and edits, undo, cold reopen, decoded exports, bypass, monitor exclusion, and unchanged impulse peak position. Owner heard both Master audition states cleanly. The separate recipe UI and schema 21 draft and broader listening remain unqualified.",
           "sources": [
             "https://github.com/TheGoldiestGoldy/Rusty/pull/209",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/250"
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence"
           ]
         },
         {
@@ -1326,9 +1326,9 @@
       "2026-12-23T01:12:22+00:00"
     ],
     [
-      "23 DEC 02:24 · AUDIO",
+      "23 DEC 02:15 · AUDIO",
       "#57b4dc",
-      "2026-12-23T02:24:12+00:00"
+      "2026-12-23T02:15:00+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1345,5 +1345,5 @@
     6,
     7
   ],
-  "rendered_at": "2026-12-23T02:25:54.990457+00:00"
+  "rendered_at": "2026-12-23T02:41:23.102888+00:00"
 }
