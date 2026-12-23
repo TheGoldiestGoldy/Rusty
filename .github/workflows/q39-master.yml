@@ -50,7 +50,7 @@ jobs:
           xvfb-run -a -e /dev/stderr cargo test --workspace --locked | tee "$RUNNER_TEMP/workspace.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/workspace.log"
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            q=$(git log -1 --format=%s | sed -nE 's/^Queue ([0-9]+) .*//p')
+            q=$(git log -1 --format=%s | sed -nE 's/^Queue ([0-9]+) .*/\1/p')
             if [[ -n "$q" ]]; then
               grep -E "test .*adv_q${q}_.* \.\.\. ok" "$RUNNER_TEMP/workspace.log"
             fi
