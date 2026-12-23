@@ -1,8 +1,8 @@
 # Rusty launch scores
 
-Snapshot: 23 DEC 2026 02:15 · LISBON.
+Snapshot: 23 DEC 2026 15:18 · LISBON.
 
-Direct ALSA listening passed on one machine. Editable Master and bus chains verified on the installed pair. Wider qualification remains open.
+Installed file-manager drop and Undo verified. First tested local milestones: input picker, per-device searching, SFZ patch recovery. Physical and final qualification remain open.
 
 These are scoped engineering estimates, not release readiness. A dash means not yet scored.
 
@@ -13,11 +13,11 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | Queue | Launch brief | Estimate | Evidence and remaining gates |
 |:---|:---|---:|:---|
 | 01 | Record independent takes and restart cleanly | 75% | Multitrack recording and media publication fixes merged; current main CI passed. Draft review repairs and physical recording/monitoring acceptance remain open. [#235](https://github.com/TheGoldiestGoldy/Rusty/pull/235), [#237](https://github.com/TheGoldiestGoldy/Rusty/pull/237), [#239](https://github.com/TheGoldiestGoldy/Rusty/pull/239), [#242](https://github.com/TheGoldiestGoldy/Rusty/pull/242) |
-| 02 | Assign inputs and survive device loss | — |   |
+| 02 | Assign inputs and survive device loss | 25% | 22 Dec 20:37 UTC: local 577c739 scoped I1 candidate passed 19 input picker, track and group tests, including ten fake-device cases; first/second mono, ask/cancel/share, stable identity and saved choice. Physical disconnect and replug, I2/I3, device-loss clarity and owner acceptance remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02) |
 | 03 | Explain real latency and apply buffers safely | — |   |
 | 04 | Close the direct ALSA listening gap | 100% | Owner reported six tracks played without clicks or gaps through direct ALSA on the AIR 192\|6 at 48 kHz and a 128-frame period, installed build bfafd287f82a. This closes the scoped one-machine listening check, not two-machine acceptance. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
 | 05 | Verify the installed editable chain prerequisite | 75% | On matched app and worker 937764449d01, verified Clean Finish and Drum Glue, order and edits, undo, cold reopen, decoded exports, bypass, monitor exclusion, and unchanged impulse peak position. Owner heard both Master audition states cleanly. The separate recipe UI and schema 21 draft and broader listening remain unqualified. [#209](https://github.com/TheGoldiestGoldy/Rusty/pull/209), [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/a07b2091b390c077563aa3b984de6dbdb9fc5dfd/docs/agent-reports/2026-12-23-q05-mastering.md#paired-application-evidence) |
-| 06 | Close delayed sample import and selection gaps | 75% | Queued import and Undo fixes merged; remaining hold-through-drag and direct Library drag or installed acceptance are not signed off. [#226](https://github.com/TheGoldiestGoldy/Rusty/pull/226), [#230](https://github.com/TheGoldiestGoldy/Rusty/pull/230), [#234](https://github.com/TheGoldiestGoldy/Rusty/pull/234) |
+| 06 | Close delayed sample import and selection gaps | 85% | 23 Dec 03:35 UTC: installed 7bdf296124b1 with matched manifest per delivery record; private X11 Nautilus drop added a third clip and one Undo restored the original two, with saved reopen. Native Wayland-to-XWayland owner desktop gesture, pointer destination and audible hot-swap remain open. [#247](https://github.com/TheGoldiestGoldy/Rusty/pull/247), [#250](https://github.com/TheGoldiestGoldy/Rusty/pull/250), [#258](https://github.com/TheGoldiestGoldy/Rusty/pull/258), [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-06) |
 | 07 | Edit selected notes and zoom pitch rows | — |   |
 | 08 | Reproduce mixed CLAP and LV2 export | — |   |
 
@@ -28,12 +28,12 @@ Source: [progress.json](progress.json). Do not edit this generated table separat
 | 09 | Verify transport on the paired build | 100% | Verified the installed app and worker at bfafd287f82a. All 56 layouts passed and 112 transport crops matched the candidate. Tested press, release and live MIDI count-in on paced ALSA null. Physical listening remains separate. [#213](https://github.com/TheGoldiestGoldy/Rusty/pull/213), [#251](https://github.com/TheGoldiestGoldy/Rusty/pull/251) |
 | 10 | Finish worker capacity and expression qualification | 75% | Per-note expression capture, playback and export plus follow-up fixes merged; current main CI passed. Draft review repairs and physical MPE qualification remain open. [#223](https://github.com/TheGoldiestGoldy/Rusty/pull/223), [#232](https://github.com/TheGoldiestGoldy/Rusty/pull/232), [#240](https://github.com/TheGoldiestGoldy/Rusty/pull/240), [#243](https://github.com/TheGoldiestGoldy/Rusty/pull/243) |
 | 11 | Verify plug-in lifecycle under load | — |   |
-| 12 | Keep plug-in parameter searches local | — |   |
+| 12 | Keep plug-in parameter searches local | 25% | 22 Dec 22:20 UTC: local 08736ca passed 20 enabled parameter and automation cases; four external plug-in cases ignored. Search, focus and scroll follow the device instance across reorder and reopen without filtering another card. Final-base review and installed real plug-in checks remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12) |
 | 13 | Fix only outstanding drum step gestures | — |   |
 | 14 | Make wheel controls and BPM consistent | — |   |
 | 15 | Check 96 kHz compensation transitions | — |   |
 | 16 | Check modulation across tempo and meter changes | 75% | Timeline-following modulation merged; integration and listening are open. Queue 15 compensation is separate. [#228](https://github.com/TheGoldiestGoldy/Rusty/pull/228) |
-| 17 | Recover supported existing SFZ patches | — |   |
+| 17 | Recover supported existing SFZ patches | 25% | 22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open. [Evidence report](https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17) |
 | 18 | Verify recorded patches and factory previews | 50% | Accepted-catalogue preview generation and fallback merged with hosted checks passing. A private package audit covered 290 instruments and 16 kits; installed preview listening and the full recorded-patch qualification matrix remain open. [#241](https://github.com/TheGoldiestGoldy/Rusty/pull/241) |
 | 19 | Close only unmatched desktop and hardening cases | — |   |
 
