@@ -10555,6 +10555,108 @@ mod recorder_tests {
 
     /// Give track 1 an already open fake input, which the next single-track
     /// start takes over. Returns the callback side of that input.
+    /// A3: two mono lanes on one clock through count-in and punch windows, at
+    /// both common rates and at small and large callback blocks.
+    #[test]
+    fn count_in_and_punch_lanes_stay_aligned_across_rates_and_block_sizes() {
+        const START_NS: u64 = 1_000_000_000;
+        for (rate, block, punch) in [
+            (44_100_u32, 32_usize, false),
+            (44_100, 4_096, true),
+            (48_000, 32, true),
+            (48_000, 4_096, false),
+        ] {
+            let case = format!("{rate} Hz, block {block}, punch {punch}");
+            let bar = 2 * rate as usize;
+            let (mut studio, _dir, _devices) =
+                two_armed_audio_studio(rate, &format!("a3-{rate}-{block}"));
+            if punch {
+                studio.project.punch_range = Some(daw_core::ArrangementLoop {
+                    start: MusicalTime::from_ticks(4 * PPQ),
+                    end: MusicalTime::from_ticks(8 * PPQ),
+                    enabled: true,
+                });
+            } else {
+                studio.project.count_in_bars = 1;
+            }
+            studio.history = ProjectHistory::new(&studio.project);
+            let plan = studio.audio_recording_plan().expect("timed plan");
+            let fanout = FakeFanoutGuard::enable().enable_transport();
+            studio.toggle_recording();
+            assert!(studio.recorder.is_some(), "{case}: {:?}", studio.error);
+            let clock = Arc::clone(&studio.recorder.as_ref().unwrap().clock);
+            let mut sink = take_fake_fanout_sink();
+
+            // The same engine command and gate window the take's plan asks for.
+            let mut builder = GraphBuilder::new(rate);
+            builder.add_node(NodeSpec::master(MASTER_ID));
+            let (mut controller, mut engine) =
+                daw_engine::create_engine(builder.build().unwrap());
+            let telemetry = Arc::clone(controller.telemetry());
+            telemetry.predicted_playback_delay_us.store(0, Ordering::Relaxed);
+            controller
+                .immediate(EngineCommand::BeginRecording {
+                    start_frame: plan.start,
+                    count_in: plan.count_in,
+                })
+                .unwrap();
+            engine.process_interleaved_at(&mut [0.0; 256], 2, clock.live_origin_ns + START_NS);
+            let record_start = telemetry.recording_start.load(Ordering::Acquire) - 1;
+            assert_eq!(record_start, bar as u64, "{case}: one bar before the take");
+            let limit = plan.end.map_or(u64::MAX, |end| end - plan.start);
+            assert!(clock
+                .timed_gate
+                .set(TimedInputGate { telemetry, rate, limit, offset: None })
+                .is_ok());
+            let start_ns = gated_frame_ns(START_NS, record_start as i64, rate);
+
+            // Punch stops by itself after one bar; count-in records until Stop.
+            let frames = bar;
+            let (left, right, bytes) = fixture_bytes(rate, 1, frames);
+            let mut input = constant_stereo_bytes(block * 3, 0.75, -0.75);
+            let lead = block * 3;
+            input.extend_from_slice(&bytes);
+            let tail = if punch { block * 3 } else { 0 };
+            input.extend(constant_stereo_bytes(tail, 0.5, -0.5));
+            for (index, chunk) in input.chunks(block * 8).enumerate() {
+                let first = (index * block) as i64 - lead as i64;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while sink.lanes.iter().any(|lane| lane.producer.slots() < block) {
+                    assert!(Instant::now() < deadline, "{case}: writers stopped draining");
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                let callback_ns = gated_frame_ns(start_ns, first, rate);
+                CaptureSinkCore::write_at(&mut sink, chunk, callback_ns);
+            }
+            assert_eq!(clock.committed_frames(), frames as u64, "{case}");
+            assert!(clock.fault_kind().is_none(), "{case}: {:?}", clock.fault_kind());
+            studio.stop_playback();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while studio.recorder.is_some() {
+                studio.poll_recording_input();
+                assert!(studio.error.is_none(), "{case}: {:?}", studio.error);
+                assert!(Instant::now() < deadline, "{case}: {}", studio.status);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            let expected_tick = if punch { 4 * PPQ } else { 0 };
+            for (index, expected) in [&left, &right].into_iter().enumerate() {
+                let clip = studio.project.tracks[index].clips.last().expect("take");
+                let ClipKind::Audio(audio) = &clip.kind else {
+                    panic!("audio take")
+                };
+                assert_eq!(
+                    (clip.start.ticks(), clip.duration.ticks(), audio.source_offset_frames),
+                    (expected_tick, 4 * PPQ, 0),
+                    "{case}: lane {index}"
+                );
+                assert_lane_bits(&read_mono_bits(&audio.source, rate), expected);
+            }
+            assert_eq!(studio.history.undo_len(), 1, "{case}");
+            drop(fanout);
+        }
+    }
+
     fn open_fake_single_input(
         studio: &mut Studio,
         source: &CaptureSource,
