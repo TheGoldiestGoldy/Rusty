@@ -17493,6 +17493,101 @@ mod library_dnd_tests {
         }
     }
 
+    /// Escape during a Library sample drag leaves the project, History,
+    /// selection and the single preview voice alone. The next drag commits
+    /// once. Case adapted from the drag-cancel behaviour described by
+    /// naomiaro/waveform-playlist (MIT); no code was copied.
+    #[test]
+    fn cancelled_library_sample_drag_keeps_one_undo_selection_and_preview_owner() {
+        use egui::{Event, PointerButton};
+        let ctx = eg_test_context();
+        let dir =
+            std::env::temp_dir().join(format!("rusty-460-cancel-library-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let wav = dir.join("cancel.wav");
+        write_test_wav(&wav, 2_400, 48_000);
+        let (mut studio, track_id) = sampler_drop_studio();
+        studio.midi_last_scan = Some(Instant::now());
+        studio.midi_ports.clear();
+        studio.history = ProjectHistory::new(&studio.project);
+        let mut frame = eframe::Frame::_new_kittest();
+        let (drop_rect, zone_rect) = full_frame_sampler_geometry(&ctx, &mut studio, &mut frame);
+        let target = sampler_base_point(drop_rect, zone_rect);
+        let start = Pos2::new(2.0, 2.0);
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        studio.factory.volume = 0.0;
+        studio.audition_library_sample(wav.clone());
+        let preview_owner = format!("sample:{}", wav.display());
+        let owner = |studio: &Studio| {
+            studio
+                .factory
+                .previewer
+                .track()
+                .map(|track| track.id.clone())
+        };
+        assert_eq!(owner(&studio), Some(preview_owner.clone()));
+        let before = studio.project.clone();
+        let selection = |studio: &Studio| {
+            (
+                studio.selected_track,
+                studio.selected_clip,
+                studio.arrangement_selection.clone(),
+                studio.library_selected.clone(),
+            )
+        };
+        let selected = selection(&studio);
+        let step = |studio: &mut Studio, frame: &mut eframe::Frame, events: Vec<Event>| {
+            let _ = full_frame_step(&ctx, studio, frame, events, Vec::new(), None);
+        };
+        let grab = |studio: &mut Studio, frame: &mut eframe::Frame| {
+            step(
+                studio,
+                frame,
+                vec![Event::PointerMoved(start), button(start, true)],
+            );
+            egui::DragAndDrop::set_payload(&ctx, LibraryItem::Sample(wav.clone()));
+            step(studio, frame, vec![Event::PointerMoved(target)]);
+        };
+
+        grab(&mut studio, &mut frame);
+        step(
+            &mut studio,
+            &mut frame,
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        step(&mut studio, &mut frame, vec![button(target, false)]);
+        pump_full_frame_idle(&ctx, &mut studio, &mut frame);
+        assert_eq!(studio.project, before, "cancelled drag changes nothing");
+        assert_eq!(studio.history.undo_len(), 0);
+        assert_eq!(selection(&studio), selected);
+        assert_eq!(owner(&studio), Some(preview_owner.clone()));
+
+        grab(&mut studio, &mut frame);
+        step(&mut studio, &mut frame, vec![button(target, false)]);
+        pump_full_frame_until(&ctx, &mut studio, &mut frame, |studio| {
+            sampler_sample(studio, track_id) == Some(SampleRef::File { path: wav.clone() })
+        });
+        step(&mut studio, &mut frame, Vec::new());
+        assert_eq!(studio.history.undo_len(), 1, "one drop is one undo step");
+        assert_eq!(selection(&studio), selected);
+        assert_eq!(owner(&studio), Some(preview_owner));
+        studio.history_step(false);
+        assert_eq!(studio.project, before);
+    }
+
     #[test]
     fn full_frame_sampler_base_drop_stays_unchanged_until_blocked_classifier_releases() {
         let ctx = eg_test_context();
