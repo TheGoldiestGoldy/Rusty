@@ -9674,6 +9674,11 @@ mod recorder_tests {
             );
         }
         assert_lane_bits(&read_mono_bits(&paths[1], rate), &left);
+        for (track, path) in studio.project.tracks.iter().zip(&paths) {
+            let [clip] = track.clips.as_slice() else { panic!("one take on {}", track.name) };
+            let ClipKind::Audio(audio) = &clip.kind else { panic!("audio take") };
+            assert_eq!(&audio.source, path, "take on the wrong track");
+        }
         assert_eq!(studio.history.undo_len(), 1);
     }
 

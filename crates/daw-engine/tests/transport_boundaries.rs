@@ -119,26 +119,25 @@ fn first_and_last_frame_impulses_play_once_after_every_restart() {
 }
 
 #[test]
-fn switching_monitoring_during_playback_and_restart_changes_no_sample() {
-    // A4: with no input attached, the monitor switch is not audible.
-    let run = |switch: bool| {
-        let (mut ui, mut engine) = layer(sine());
-        let monitoring = |ui: &mut Controller, on: bool| {
-            if switch {
-                ui.immediate(EngineCommand::SetMonitoring(on)).unwrap();
-            }
-        };
-        ui.immediate(EngineCommand::Play).unwrap();
-        let mut out = render(&mut engine, 5);
-        monitoring(&mut ui, true);
-        out.extend(render(&mut engine, 5));
-        monitoring(&mut ui, false);
-        out.extend(render(&mut engine, 5));
-        monitoring(&mut ui, true);
-        out.extend(restart(&mut ui, &mut engine, 1));
-        out
-    };
-    let steady = run(false);
-    assert!(steady.iter().any(|&f| f != (0.0, 0.0)));
-    assert_eq!(steady, run(true));
+fn monitoring_through_stop_and_restart_adds_and_loses_no_sample() {
+    // A4: monitoring keeps the engine rendering while stopped. With no input
+    // attached, nothing of the previous take may be heard through it.
+    let (mut ui, mut engine) = layer(sine());
+    ui.immediate(EngineCommand::Play).unwrap();
+    let cold = render(&mut engine, 40);
+    assert!(
+        cold.iter().any(|&f| f != (0.0, 0.0)),
+        "the cold pass was silent"
+    );
+    ui.seek_arrangement(0, 1).unwrap();
+    render(&mut engine, 7);
+    ui.immediate(EngineCommand::Stop).unwrap();
+    ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
+    assert!(
+        render(&mut engine, 5).iter().all(|&f| f == (0.0, 0.0)),
+        "the old take was heard while monitoring"
+    );
+    ui.seek_arrangement(0, 2).unwrap();
+    ui.immediate(EngineCommand::Play).unwrap();
+    assert_eq!(cold, render(&mut engine, 40));
 }

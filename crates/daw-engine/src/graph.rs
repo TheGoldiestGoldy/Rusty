@@ -5810,7 +5810,7 @@ mod tests {
                 .fold(0.0_f32, f32::max)
         };
         let ducked = render(&mut latent_key_graph(0));
-        // Key removed: the same burst plays with no sidechain route.
+        // Key removed: no sidechain route, so nothing drives the compressor.
         let open = render(&mut pad_graph(true, false));
         let mut bypassed_graph = pad_graph(false, false);
         let bypassed = render(&mut bypassed_graph);
@@ -5829,6 +5829,7 @@ mod tests {
         );
         println!("largest sample step: ducked {ducked}, open {open}, unkeyed {bypassed}");
         assert!(ducked <= open * 1.01, "{ducked} against {open}");
+        assert!(ducked <= bypassed * 1.01, "{ducked} against {bypassed}");
     }
 
     #[test]
