@@ -5,10 +5,9 @@ description: Route Rusty DAW launch assignments, handoffs, QA and drum kit work 
 
 # Rusty
 
-<!-- rusty-chart-authority:v1 -->
 ## Rusty chart source
-For Rusty only, read [chart authority](~/Desktop/Rustie-launch-plan/progress-chart/README.md) at pickup and before progress reporting. Run `~/Desktop/Rustie-launch-plan/progress-chart/publish.py check`. Use the sole local `progress-chart/snapshot.json` through that publisher. Remote agents read [codex/rusty-progress](https://github.com/TheGoldiestGoldy/Rusty/tree/codex/rusty-progress) at its current tip, including AGENTS.md and progress.json. Use that edition's JPEG and vector PDF. Reconcile evidence at each milestone. Report stale or unavailable data and the last verified date. Never regenerate estimates from a seed, a chat or PR counts. This rule supersedes older chart workflows only.
-<!-- rusty-chart-authority:end -->
+
+Read the [Launch Queue chart workflow](../../../docs/launch-progress/README.md) and [repository agent guide](../../../AGENTS.md). Use the 162-brief roster, current progress dataset and repository chart renderer on the current checkout (or verified GitHub main for remote reporting). Report assignments as **Queue NN** plus the exact title. The 65-row workflow, its desktop publisher, branch, bundled seeds and renderers are historical, not current inputs or fallbacks.
 
 
 Use the relevant route only. The live plan is ~/Desktop/Rustie-launch-plan. The bundled December 10 project files are historical.
@@ -24,5 +23,5 @@ Use the relevant route only. The live plan is ~/Desktop/Rustie-launch-plan. The 
 
 - Launch prompt, dependencies or model selection — [prompt](~/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/LAUNCH-PROMPT.md), [order](~/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/EXECUTION-ORDER.md), [allocation](~/Desktop/Rustie-launch-plan/final-optimized-manual-launch-2026-12-10/MODEL-ALLOCATION.md) and [subscription rules](~/Desktop/Rustie-launch-plan/reference/SUBSCRIPTION-SPRINT.md).
 - User-visible Rusty work — read the checkout's rusty-design skill before changes, or the [library copy](~/.agents/skills/rusty-design/SKILL.md) if absent.
-- Progress chart — [rusty-progress-chart](~/.agents/skills/rusty-progress-chart/SKILL.md).
+- Progress chart — [rusty-progress-chart](../rusty-progress-chart/SKILL.md).
 - Drum kit creation or audit — [drum kit](drum-kit/GUIDE.md). Use a fresh output directory and ZIP. For synthesis research start with [research](drum-synthesis-research/GUIDE.md).
