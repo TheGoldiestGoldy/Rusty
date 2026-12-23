@@ -155,11 +155,11 @@ struct QueuedCaptureTarget {
     jack_peers: Option<Vec<Vec<String>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct TransportRecordControl {
     icon: &'static str,
     on: bool,
-    help: &'static str,
+    help: std::borrow::Cow<'static, str>,
 }
 
 /// Explicit result of publishing one finalized take. Restart eligibility and
@@ -536,6 +536,56 @@ fn prepare_finalized_lane(
             }
         }
     }
+}
+
+/// Publish and load the passes of one loop recording, in order. Each pass is
+/// hashed and decoded on its own, so many passes share the available cores
+/// instead of holding up Stop one after another.
+fn prepare_finalized_passes(
+    loader: &MediaLoader,
+    sample_rate: u32,
+    passes: Vec<(PathBuf, FinalizedRecording)>,
+) -> (Vec<FinalizedLaneOutcome>, Vec<MediaLoader>) {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(8)
+        .min(passes.len())
+        .max(1);
+    let share = passes.len().div_ceil(workers).max(1);
+    let mut shares = Vec::with_capacity(workers);
+    let mut passes = passes.into_iter().peekable();
+    while passes.peek().is_some() {
+        shares.push(passes.by_ref().take(share).collect::<Vec<_>>());
+    }
+    std::thread::scope(|scope| {
+        let handles = shares
+            .into_iter()
+            .map(|share| {
+                let mut loader = loader.worker_clone();
+                scope.spawn(move || {
+                    let lanes = share
+                        .into_iter()
+                        .map(|(path, take)| {
+                            prepare_finalized_lane(&mut loader, sample_rate, &path, Ok(take), false)
+                        })
+                        .collect::<Vec<_>>();
+                    (lanes, loader)
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut lanes = Vec::new();
+        let mut loaders = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok((share, loader)) => {
+                    lanes.extend(share);
+                    loaders.push(loader);
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+        (lanes, loaders)
+    })
 }
 
 impl FinalizerWork {
@@ -1401,13 +1451,46 @@ fn spawn_wav_writer_from(
         })
 }
 
+/// Hound writes 32-bit float as WAVE_FORMAT_EXTENSIBLE: 68 bytes, the last four
+/// holding the size of the audio that follows.
+const WAV_HEADER_BYTES: u64 = 68;
+/// WAV sizes are 32-bit. Stop short of the limit, on a whole frame.
+const WAV_MAX_DATA_BYTES: u64 = u32::MAX as u64 - 4096;
+
+/// The longest take one WAV file can hold.
+fn wav_frame_limit(channels: u16) -> u64 {
+    WAV_MAX_DATA_BYTES / (u64::from(channels) * 4)
+}
+
+/// Make an interrupted take readable: drop a torn last frame and write the
+/// sizes that match what reached the disk. Best effort; the audio is untouched.
+fn repair_interrupted_wav(file: &fs::File, channels: u16) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let frame = u64::from(channels) * 4;
+    let on_disk = file.metadata()?.len().saturating_sub(WAV_HEADER_BYTES);
+    let data = on_disk.min(WAV_MAX_DATA_BYTES) / frame * frame;
+    if data == 0 {
+        return Ok(());
+    }
+    // Sizes first: they fit in blocks the file already owns, and a reader
+    // ignores bytes past them if the truncation fails.
+    file.write_all_at(&(data as u32).to_le_bytes(), WAV_HEADER_BYTES - 4)?;
+    file.write_all_at(&((data + WAV_HEADER_BYTES - 8) as u32).to_le_bytes(), 4)?;
+    file.set_len(WAV_HEADER_BYTES + data)
+}
+
 /// One finalized-on-close WAV and its streaming index.
 struct PassFile {
-    wav: hound::WavWriter<std::io::BufWriter<fs::File>>,
-    index: RecordingIndex,
+    /// Taken by `finish`, or by `Drop` before it repairs the header.
+    wav: Option<hound::WavWriter<std::io::BufWriter<fs::File>>>,
+    index: Option<RecordingIndex>,
     index_file: fs::File,
     channels: u16,
     frames: u64,
+    /// Frames between header updates, so a crash or power cut loses at most
+    /// about the last second instead of leaving a file that reads as empty.
+    checkpoint: u64,
+    finished: bool,
 }
 
 impl PassFile {
@@ -1418,22 +1501,58 @@ impl PassFile {
             bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
         let wav = hound::WavWriter::new(std::io::BufWriter::new(file), spec)
             .map_err(|e| format!("create recording: {e}"))?;
-        Ok(Self { wav, index, index_file, channels, frames: 0 })
+        Ok(Self {
+            wav: Some(wav),
+            index: Some(index),
+            index_file,
+            channels,
+            frames: 0,
+            checkpoint: u64::from(rate).max(1),
+            finished: false,
+        })
     }
 
     fn push(&mut self, frame: StereoFrame) -> Result<(), String> {
-        self.wav.write_sample(frame.left).map_err(|e| e.to_string())?;
-        if self.channels == 2 {
-            self.wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+        if self.frames >= wav_frame_limit(self.channels) {
+            return Err("the take reached the 4 GB size limit of a wav file".into());
         }
-        self.index.push(frame);
+        let (Some(wav), Some(index)) = (&mut self.wav, &mut self.index) else {
+            return Err("the recording is already closed".into());
+        };
+        wav.write_sample(frame.left).map_err(|e| e.to_string())?;
+        if self.channels == 2 {
+            wav.write_sample(frame.right).map_err(|e| e.to_string())?;
+        }
+        index.push(frame);
         self.frames += 1;
+        if self.frames.is_multiple_of(self.checkpoint) {
+            wav.flush().map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 
-    fn finish(self) -> Result<FinalizedRecording, String> {
-        self.wav.finalize().map_err(|e| e.to_string())?;
-        self.index.finish(self.index_file).map_err(|error| error.to_string())
+    fn finish(mut self) -> Result<FinalizedRecording, String> {
+        let (Some(wav), Some(index)) = (self.wav.take(), self.index.take()) else {
+            return Err("the recording is already closed".into());
+        };
+        wav.finalize().map_err(|e| e.to_string())?;
+        let file = self.index_file.try_clone().map_err(|error| error.to_string())?;
+        let take = index.finish(file).map_err(|error| error.to_string())?;
+        self.finished = true;
+        Ok(take)
+    }
+}
+
+impl Drop for PassFile {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Closing the writer flushes what it can; repair after its last write.
+        drop(self.wav.take());
+        if let Err(error) = repair_interrupted_wav(&self.index_file, self.channels) {
+            eprintln!("Rusty could not repair an interrupted recording: {error}");
+        }
     }
 }
 
@@ -1692,6 +1811,8 @@ struct TimedHardwareInput<'a> {
     gate_offset: std::sync::OnceLock<Option<i64>>,
 }
 
+const CALIBRATION_CONFLICT: &str = "armed tracks have different applicable input calibration offsets for this output route. disarm all but one track, use matching channel maps, or clear that route calibration.";
+
 /// Validate every armed channel map against the actual acquired output once
 /// the real driver (device, rate, buffer, route qualifier and JACK period)
 /// exists. The shared timing gate has one offset, so differing applicable
@@ -1723,7 +1844,7 @@ fn shared_input_calibration_offset(
             != primary
     });
     if conflict {
-        Err("armed tracks have different applicable input calibration offsets for this output route. disarm all but one track, use matching channel maps, or clear that route calibration.".into())
+        Err(CALIBRATION_CONFLICT.into())
     } else {
         Ok(primary)
     }
@@ -2538,6 +2659,32 @@ where
     Ok((handle, ready_rx))
 }
 
+/// Give a direct ALSA input the priority the output has. Its hardware buffer
+/// holds a few milliseconds, and one late read ends the take. Runs on its own
+/// thread because the RealtimeKit fallback waits on D-Bus.
+fn promote_capture_thread(thread_id: Arc<std::sync::atomic::AtomicI32>) {
+    use daw_engine::realtime;
+    let _ = std::thread::Builder::new().name("rusty-input-priority".into()).spawn(move || {
+        let deadline = Instant::now() + CAPTURE_OPEN_TIMEOUT;
+        while Instant::now() < deadline {
+            // The stream owns the other reference: once it closes, the id
+            // could already belong to another thread.
+            if Arc::strong_count(&thread_id) == 1 {
+                return;
+            }
+            let tid = thread_id.load(Ordering::Acquire);
+            if tid > 0 {
+                let status = realtime::request_realtime_for_tid(tid, realtime::DEFAULT_RT_PRIORITY);
+                if let realtime::PriorityStatus::NotGranted(reason) = status {
+                    eprintln!("Rusty input thread stays at normal priority: {reason}");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
 // The ALSA default PCM can be pinned to a hardware device in the user's
 // ALSA configuration. CPAL negotiates this stream without a sound server.
 fn open_cpal_capture<S>(
@@ -2591,10 +2738,16 @@ where
         buffer_size: if jack { cpal::BufferSize::Default } else { cpal::BufferSize::Fixed(buffer_frames) },
     };
     let clock = Arc::clone(sink.clock());
+    let thread_id = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let callback_thread = Arc::clone(&thread_id);
     let stream = device.build_input_stream_raw(
         config,
         cpal::SampleFormat::F32,
         move |data, info| {
+            // One nonblocking gettid call per stream.
+            if callback_thread.load(Ordering::Relaxed) == 0 {
+                callback_thread.store(daw_engine::realtime::current_kernel_tid(), Ordering::Release);
+            }
             let timestamp = info.timestamp();
             let age = timestamp.callback.saturating_duration_since(timestamp.capture);
             sink.set_input_age(age.as_nanos() as u64);
@@ -2611,6 +2764,10 @@ where
         None,
     ).map_err(|e| format!("open {id}: {e}"))?;
     stream.play().map_err(|e| format!("start {id}: {e}"))?;
+    if !jack {
+        // JACK schedules its own callback.
+        promote_capture_thread(thread_id);
+    }
     if !daw_engine::driver::opened_device_matches(&opened, id) {
         return Err(format!("the selected input changed while opening {id}"));
     }
@@ -3367,7 +3524,10 @@ impl Studio {
     /// the UI thread only collects finished results, so opening an input
     /// drop-down or redrawing a meter never waits on the sound server.
     fn capture_device_cache(&mut self) -> Option<&Result<Vec<CaptureSource>, String>> {
-        if self.settings.calibration_job.is_some() {
+        // A take owns its input and the picker is locked, so a new list would
+        // go unused; do not open devices beside a running capture.
+        let recording = self.audio_capture_active() && self.capture_devices.is_some();
+        if self.settings.calibration_job.is_some() || recording {
             return self.capture_devices.as_ref().map(|(_, result)| result);
         }
         if let Some(receiver) = &self.capture_refresh {
@@ -4161,6 +4321,18 @@ impl Studio {
                 return;
             }
         };
+        // Joining a rolling transport places every lane by its own measured
+        // offset; different ones would pull the tracks apart.
+        if timing.is_none()
+            && let Some(driver) = self.driver.as_ref()
+        {
+            let offset = self.input_offset(&source, plans[0].channels, driver);
+            if plans.iter().any(|plan| self.input_offset(&source, plan.channels, driver) != offset) {
+                prepared.abort();
+                self.error = Some(CALIBRATION_CONFLICT.into());
+                return;
+            }
+        }
         if let Some(plan) = timing {
             if !self.start_timed_recording_playback(
                 plan,
@@ -4862,68 +5034,82 @@ impl Studio {
             TransportRecordControl {
                 icon: "■",
                 on: true,
-                help: "finish and keep the midi take.",
+                help: "finish and keep the midi take.".into(),
             }
         } else if self.audio_capture_active() {
             TransportRecordControl {
                 icon: "■",
                 on: true,
-                help: "stop and keep the take as a wav clip.",
+                help: "stop and keep the take as a wav clip.".into(),
             }
         } else if self.recorder_is_finalizing() {
             if self.recorder_has_queued_intent() {
                 TransportRecordControl {
                     icon: "●",
                     on: true,
-                    help: "record queued: the next take starts after this one finishes. press stop or escape to cancel the queued take.",
+                    help: "record queued: the next take starts after this one finishes. press stop or escape to cancel the queued take.".into(),
                 }
             } else {
                 TransportRecordControl {
                     icon: "●",
                     on: false,
-                    help: "queue the next take while the current take finishes.",
+                    help: "queue the next take while the current take finishes.".into(),
                 }
             }
         } else if self.pending_queued_resume.is_some() {
             TransportRecordControl {
                 icon: "●",
                 on: true,
-                help: "record queued: waiting for playback media preparation. press stop or escape to cancel the queued take.",
+                help: "record queued: waiting for playback media preparation. press stop or escape to cancel the queued take.".into(),
             }
         } else if self.session_performance.is_some() {
             TransportRecordControl {
                 icon: "■",
                 on: true,
-                help: "finish recording the session into arrangement.",
+                help: "finish recording the session into arrangement.".into(),
             }
         } else if self.playing && self.playback_view == View::Session {
             TransportRecordControl {
                 icon: "●",
                 on: false,
-                help: "record session launches into arrangement.",
+                help: "record session launches into arrangement.".into(),
             }
         } else if !self.playing && self.view == View::Session {
             TransportRecordControl {
                 icon: "●",
                 on: false,
-                help: "start arrangement recording, then launch session clips.",
-            }
-        } else if self.selected_track.is_some_and(|id| {
-            self.project
-                .tracks
-                .iter()
-                .any(|track| track.id == id && track.kind == TrackKind::Midi)
-        }) {
-            TransportRecordControl {
-                icon: "●",
-                on: false,
-                help: "record your midi keyboard. enable ovr to add to an existing clip.",
+                help: "start arrangement recording, then launch session clips.".into(),
             }
         } else {
             TransportRecordControl {
                 icon: "●",
                 on: false,
-                help: "record the mic into the selected audio track.",
+                help: self.idle_record_help(),
+            }
+        }
+    }
+
+    /// What pressing Record does now. Armed tracks decide, not the selection.
+    fn idle_record_help(&self) -> std::borrow::Cow<'static, str> {
+        let name = |id: u64| {
+            self.project.tracks.iter().find(|track| track.id == id)
+                .map_or("", |track| track.name.as_str())
+        };
+        match self.resolve_record_dispatch() {
+            Err(reason) => format!("can't record yet: {reason}").into(),
+            Ok(RecordDispatch::Audio { targets, arm_selected: false }) if targets.len() > 1 => {
+                format!("record {} armed audio tracks together.", targets.len()).into()
+            }
+            Ok(RecordDispatch::Audio { targets, arm_selected: false }) if targets.len() == 1 => {
+                format!("record audio into the armed track \"{}\".", name(targets[0])).into()
+            }
+            Ok(RecordDispatch::Audio { .. }) => "record audio into the selected audio track.".into(),
+            Ok(RecordDispatch::Midi { track_id, arm_selected: false }) => format!(
+                "record your midi keyboard into the armed track \"{}\". enable ovr to add to an existing clip.",
+                name(track_id)
+            ).into(),
+            Ok(RecordDispatch::Midi { .. }) => {
+                "record your midi keyboard. enable ovr to add to an existing clip.".into()
             }
         }
     }
@@ -5910,15 +6096,12 @@ impl Studio {
                     bounds.push((label.clone(), None));
                     lane_positions.push((label.clone(), None));
                     problems.push(format!("{label}: recording writer failed: {error}"));
-                    let note = if partial_exists {
-                        format!(
-                            "{label}: recording writer failed: {error}; unfinalized audio remains at {}",
+                    if partial_exists {
+                        recovery_notes.push(format!(
+                            "{label}: unfinalized audio remains at {}",
                             partial_path(&path).display()
-                        )
-                    } else {
-                        format!("{label}: recording writer failed: {error}")
-                    };
-                    recovery_notes.push(note);
+                        ));
+                    }
                     preserved_media |= partial_exists;
                 }
                 FinalizedLaneOutcome::PublishFailed {
@@ -5929,15 +6112,12 @@ impl Studio {
                     bounds.push((label.clone(), None));
                     lane_positions.push((label.clone(), None));
                     problems.push(format!("{label}: {error}"));
-                    let note = if partial_exists {
-                        format!(
-                            "{label}: {error}; unfinalized recovery audio remains at {}",
+                    if partial_exists {
+                        recovery_notes.push(format!(
+                            "{label}: unfinalized recovery audio remains at {}",
                             partial_path(&path).display()
-                        )
-                    } else {
-                        format!("{label}: {error}")
-                    };
-                    recovery_notes.push(note);
+                        ));
+                    }
                     preserved_media |= partial_exists;
                 }
                 FinalizedLaneOutcome::PrepareFailed { path, error } => {
@@ -7095,6 +7275,25 @@ impl Studio {
             self.finish_recording();
             return;
         }
+        if self.recorder.as_ref().is_some_and(|recording| {
+            // A minute early: the writer itself refuses to pass the limit.
+            let frames = recording.tap.as_ref()
+                .map_or_else(|| recording.clock.committed_frames(), |tap| tap.frames());
+            recording.passes.is_none()
+                && frames
+                    >= wav_frame_limit(2).saturating_sub(u64::from(recording.clock.sample_rate) * 60)
+        }) {
+            self.finish_recording();
+            let note = "recording stopped at the 4 GB size limit of a wav file. the take is kept.";
+            self.error = Some(match self.error.take() {
+                Some(error) => format!("{note} {error}"),
+                None => note.into(),
+            });
+            return;
+        }
+        let Some(recording) = self.recorder.as_ref() else {
+            return;
+        };
         if let Some(tap) = &recording.tap {
             let frames = tap.frames();
             let start = tap.first_frame();
@@ -7168,9 +7367,21 @@ impl Studio {
             .and_then(|recording| recording.input_stream.as_ref()?.jack_route());
         self.audio_health.probed_at = None;
         self.stop_after_stream_failure();
-        let outcome = self.error.take().unwrap_or_else(|| self.status.clone());
-        self.error = Some(format!("{message}. {outcome}"));
+        self.error = Some(match self.interrupted_take_outcome() {
+            Some(outcome) => format!("{message}. {outcome}"),
+            None => format!("{message}."),
+        });
         self.status = "recording stopped: capture interrupted".into();
+    }
+
+    /// What became of a take that was just interrupted, or `None` while its
+    /// files are still draining: publication reports the outcome then.
+    fn interrupted_take_outcome(&mut self) -> Option<String> {
+        let error = self.error.take();
+        if error.is_none() && self.recorder_is_finalizing() {
+            return None;
+        }
+        Some(error.unwrap_or_else(|| self.status.clone()))
     }
 
     fn jack_capture_routes(&self) -> Vec<(Arc<CaptureClock>, daw_engine::driver::JackRoute)> {
@@ -12343,6 +12554,230 @@ mod recorder_tests {
         clock
     }
 
+    fn counting_frame(index: u64) -> StereoFrame {
+        StereoFrame { left: index as f32, right: -(index as f32) }
+    }
+
+    /// Every frame a WAV reader finds, checked against `counting_frame`.
+    fn counted_frames(path: &Path) -> u64 {
+        let mut wav = hound::WavReader::open(path).unwrap();
+        assert_eq!(wav.spec().channels, 2);
+        let samples: Vec<f32> = wav.samples().map(Result::unwrap).collect();
+        for (index, pair) in samples.chunks(2).enumerate() {
+            let frame = counting_frame(index as u64);
+            assert_eq!((pair[0], pair[1]), (frame.left, frame.right), "frame {index}");
+        }
+        samples.len() as u64 / 2
+    }
+
+    #[test]
+    #[ignore = "requires an isolated ALSA null default PCM and a RealtimeKit or rtprio grant"]
+    fn private_alsa_input_thread_becomes_realtime() {
+        let threads = || {
+            fs::read_dir("/proc/self/task").unwrap().filter_map(|entry| {
+                entry.ok()?.file_name().to_str()?.parse::<i32>().ok()
+            }).collect::<std::collections::BTreeSet<_>>()
+        };
+        let before = threads();
+        let source = CaptureSource {
+            id: cpal::DeviceId::new(cpal::HostId::Alsa, "default"),
+            label: "null".into(),
+            channels: 2,
+        };
+        let _input = CaptureInput::open(
+            &source, InputChannelMap::Stereo(0), 48_000, 128, Arc::new(RecordingMonitor::new()),
+        ).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let realtime = threads().difference(&before).any(|&tid| matches!(
+                daw_engine::realtime::query_thread_scheduler(tid),
+                daw_engine::realtime::PriorityStatus::AlreadyRealtime { .. }
+            ));
+            if realtime {
+                return;
+            }
+            assert!(Instant::now() < deadline, "the capture thread kept normal priority");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_take_cut_off_by_a_crash_still_opens() {
+        let dir = TestTakeDir::new("crash-checkpoint");
+        let path = next_take_path(1).unwrap();
+        let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
+        let rate = 1_000;
+        let mut pass = PassFile::open(file, rate, 2).unwrap();
+        for index in 0..2_500 {
+            pass.push(counting_frame(index)).unwrap();
+        }
+        // What a killed process leaves: whatever is on disk at this moment.
+        let killed = path.with_extension("killed.wav");
+        fs::copy(&path, &killed).unwrap();
+        assert_eq!(counted_frames(&killed), 2_000, "at most the last second may be missing");
+
+        // An error inside Rusty keeps every frame that was accepted.
+        drop(pass);
+        assert_eq!(counted_frames(&path), 2_500);
+
+        // A last frame torn in half is dropped, not read as noise.
+        use std::io::Write;
+        let mut torn = fs::OpenOptions::new().read(true).append(true).open(&path).unwrap();
+        torn.write_all(&[7; 5]).unwrap();
+        repair_interrupted_wav(&torn, 2).unwrap();
+        assert_eq!(counted_frames(&path), 2_500);
+        assert_eq!(fs::metadata(&path).unwrap().len(), WAV_HEADER_BYTES + 2_500 * 8);
+        drop(dir);
+    }
+
+    /// Two lanes hit a real mid-take write error, as on a full disk.
+    #[test]
+    fn a_write_error_mid_take_leaves_both_lanes_readable() {
+        const CHILD: &str = "RUSTY_TEST_MID_TAKE_WRITE_ERROR";
+        const LIMIT: u64 = 1_000_000;
+        if std::env::var_os(CHILD).is_none() {
+            // The file size limit is process-wide, so it needs its own process.
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["a_write_error_mid_take_leaves_both_lanes_readable", "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _dir = TestTakeDir::new("mid-take-error");
+        let paths = [next_take_path(1).unwrap(), next_take_path(2).unwrap()];
+        // SAFETY: this child process runs only this test.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let limit = libc::rlimit { rlim_cur: LIMIT, rlim_max: LIMIT };
+            assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+        }
+        let writers = paths.clone().map(|path| {
+            let mut index = 0;
+            spawn_wav_writer_from(path, move |_| {
+                index += 1;
+                Some(counting_frame(index - 1))
+            }, || false, 48_000, 2, Arc::new(CapturePreview::new()), None, None).unwrap()
+        });
+        for (writer, path) in writers.into_iter().zip(&paths) {
+            assert!(writer.join().unwrap().is_err());
+            assert_eq!(counted_frames(path), (LIMIT - WAV_HEADER_BYTES) / 8);
+        }
+    }
+
+    #[test]
+    fn a_take_stops_cleanly_before_the_wav_size_limit() {
+        for channels in [1_u16, 2] {
+            let bytes = wav_frame_limit(channels) * u64::from(channels) * 4;
+            assert!(bytes + WAV_HEADER_BYTES <= u64::from(u32::MAX));
+        }
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "wav-limit");
+        let path = next_take_path(1).unwrap();
+        let gate = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
+        let clock = install_blocked_active_take(&mut studio, &path, rate, 64, gate, None);
+        studio.poll_recording_input();
+        assert!(!studio.recorder_is_finalizing());
+        clock.accepted_frames.store(wav_frame_limit(2) - u64::from(rate) * 60, Ordering::Release);
+        studio.poll_recording_input();
+        assert!(studio.recorder_is_finalizing());
+        assert!(studio.error.as_deref().unwrap().contains("size limit"), "{:?}", studio.error);
+        studio.wait_for_recording_finalization();
+    }
+
+    #[test]
+    fn an_interrupted_take_never_reports_itself_as_still_finishing() {
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "interrupted-text");
+        studio.project.tracks[1].armed = false;
+        let path = next_take_path(1).unwrap();
+        let gate = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
+        let clock = install_blocked_active_take(&mut studio, &path, rate, 64, gate, None);
+        clock.note_device_failure();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while studio.recorder.is_some() {
+            studio.poll_recording_input();
+            assert!(Instant::now() < deadline, "finalization timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let error = studio.error.clone().expect("the interruption is reported");
+        assert!(error.starts_with("capture device stopped delivering audio."), "{error}");
+        assert!(!error.contains("finishing take"), "{error}");
+        assert_eq!(studio.project.tracks[0].clips.len(), 1, "the recorded part is kept");
+    }
+
+    #[test]
+    fn the_idle_record_key_names_what_it_will_record() {
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(48_000, "record-help");
+        studio.project.tracks.push(Track::new(3, "Keys", TrackKind::Midi));
+        studio.selected_track = Some(3);
+        let help = |studio: &Studio| studio.transport_record_control().help.into_owned();
+        assert_eq!(help(&studio), "record 2 armed audio tracks together.");
+        studio.project.tracks[1].armed = false;
+        assert_eq!(help(&studio), "record audio into the armed track \"Rhythm\".");
+        studio.project.tracks[2].armed = true;
+        assert!(help(&studio).contains("disarm one kind"), "{}", help(&studio));
+        studio.project.tracks[0].armed = false;
+        assert!(help(&studio).contains("armed track \"Keys\""), "{}", help(&studio));
+        studio.project.tracks[2].armed = false;
+        assert!(help(&studio).starts_with("record your midi keyboard."));
+        studio.selected_track = Some(1);
+        assert_eq!(help(&studio), "record audio into the selected audio track.");
+    }
+
+    #[test]
+    fn quitting_during_a_take_leaves_an_autosave_with_its_clip() {
+        let rate = 48_000_u32;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "quit-mid-take");
+        studio.project.name = format!("Quit mid take {}", std::process::id());
+        studio.project.tracks[1].armed = false;
+        studio.history = ProjectHistory::new(&studio.project);
+        let path = next_take_path(1).unwrap();
+        let gate = Arc::new((Mutex::new(true), std::sync::Condvar::new()));
+        install_blocked_active_take(&mut studio, &path, rate, 64, gate, None);
+        studio.wait_for_recording_finalization();
+        assert_eq!(studio.project.tracks[0].clips.len(), 1);
+        studio.autosave_take_before_exit();
+        let saved = list_autosaves(&studio.autosave_dir());
+        assert_eq!(saved.len(), 1, "no autosave was written");
+        let text = fs::read_to_string(&saved[0].path).unwrap();
+        assert!(text.contains(path.file_name().unwrap().to_str().unwrap()));
+        let _ = fs::remove_dir_all(studio.autosave_dir());
+    }
+
+    #[test]
+    fn joining_a_rolling_song_refuses_lanes_with_different_offsets() {
+        let rate = 48_000_u32;
+        let (mut studio, _dir, devices) = two_armed_audio_studio(rate, "rolling-conflict");
+        let _fanout = FakeFanoutGuard::enable();
+        studio.backend = Backend::Alsa;
+        studio.settings.alsa_output = None;
+        let graph = studio.compiled_graph().unwrap();
+        let config = studio.driver_config();
+        let driver = studio.open_playback_route(graph, &config).unwrap();
+        let info = driver.info().clone();
+        studio.driver = Some(driver);
+        studio.playing = true;
+        for observed in [0, studio.driver.as_ref().unwrap().telemetry().health
+            .last_buffer_frames.load(Ordering::Relaxed)] {
+            let key = calibration_key_for_output(
+                &devices[0], InputChannelMap::Mono(0), &info, observed, studio.buffer_frames,
+            ).unwrap();
+            studio.settings.input_calibrations.insert(
+                key.clone(),
+                InputCalibration { measured: Some(11), ..InputCalibration::default() },
+            );
+            studio.settings.confirmed_input_calibrations.insert(key);
+        }
+        studio.start_multi_audio_take_with_plan(vec![1, 2], None);
+        assert!(studio.recorder.is_none());
+        assert!(
+            studio.error.as_deref().is_some_and(|error| error.contains("different applicable input calibration")),
+            "{:?}", studio.error
+        );
+    }
+
     #[test]
     fn group_writer_failures_are_atomic_and_preserve_surviving_media() {
         let rate = 48_000_u32;
@@ -16544,7 +16979,10 @@ mod recorder_tests {
         let samples = capture.samples();
         let channels = usize::from(driver.info().channels).max(1);
         let mut indices = Vec::new();
-        let mut repeated = 0_usize;
+        // The stopped side fades its last level out over 5 ms. Those samples only
+        // ever fall; a repeated piece of the source would rise.
+        let mut tail = 0_usize;
+        let mut tail_level = u64::MAX;
         let mut missing = 0_usize;
         let mut previous: Option<u64> = None;
         for frame in samples.chunks_exact(channels) {
@@ -16553,7 +16991,10 @@ mod recorder_tests {
             };
             if let Some(prev) = previous {
                 if index <= prev {
-                    repeated += 1;
+                    assert!(index <= tail_level, "handover repeated source frames at {index}");
+                    tail_level = index;
+                    tail += 1;
+                    continue;
                 } else if index > prev + 1 {
                     missing += (index - prev - 1) as usize;
                 }
@@ -16570,7 +17011,7 @@ mod recorder_tests {
             indices.iter().any(|index| *index >= origin_frame),
             "capture missing new-side frames from {origin_frame}"
         );
-        assert_eq!(repeated, 0, "handover repeated source frames");
+        assert!(tail <= rate as usize / 200, "the stop faded for {tail} frames");
         assert_eq!(missing, 0, "handover skipped source frames");
         let max_index = indices.iter().copied().max().unwrap_or(0);
         assert_eq!(

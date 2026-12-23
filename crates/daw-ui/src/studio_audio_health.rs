@@ -982,13 +982,13 @@ impl Studio {
             let lost = LostOutput { id, label: info.device.clone(), backend, jack_route: info.jack_route.clone() };
             let had_take = self.recorder.is_some() || self.session_performance.is_some();
             self.stop_after_stream_failure();
-            let outcome = if had_take { self.error.take().unwrap_or_else(|| self.status.clone()) } else { String::new() };
+            let outcome = if had_take { self.interrupted_take_outcome().unwrap_or_default() } else { String::new() };
             if backend == self.backend && backend != Backend::PulseAudio {
                 self.audio_health.pinned_output = lost.id.clone();
             }
             self.audio_health.lost_device = Some(lost.clone());
             self.audio_health.probed_at = None; // probe right away
-            self.error = Some(format!("playback output \"{}\" disconnected. playback stopped. {outcome}", lost.label));
+            self.error = Some(format!("playback output \"{}\" disconnected. playback stopped. {outcome}", lost.label).trim_end().to_owned());
             self.status = if lost.id.as_ref().is_some_and(|id| id.host() == cpal::HostId::Alsa && id.id() == "default") {
                 "choose an alsa output in settings to resume".into()
             } else {

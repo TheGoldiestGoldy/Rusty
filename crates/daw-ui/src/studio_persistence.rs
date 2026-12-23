@@ -1433,6 +1433,25 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_secs(5));
             return;
         }
+        self.start_autosave();
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Quitting ends a running take. Its file is safe, but its place in the
+    /// song is not saved yet, so leave an autosave that Recover can open.
+    fn autosave_take_before_exit(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        self.start_autosave();
+        if let Some(job) = self.autosave_job.take()
+            && !matches!(job.rx.recv_timeout(Duration::from_secs(10)), Ok(Ok(_)))
+        {
+            eprintln!("Rusty could not autosave the song before quitting");
+        }
+    }
+
+    fn start_autosave(&mut self) {
         let snapshot = self.history.snapshot(&mut self.project);
         let dir = self.autosave_dir();
         let keep = self.settings.autosave_keep;
@@ -1464,7 +1483,6 @@ impl Studio {
             })();
             let _ = tx.send(result);
         });
-        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     /// File → Recover: list this project's autosaves to choose from.

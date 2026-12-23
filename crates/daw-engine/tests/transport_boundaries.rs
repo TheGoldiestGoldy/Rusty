@@ -8,6 +8,8 @@ use daw_engine::{
 
 const BLOCK: usize = 300;
 const LENGTH: u64 = 9_600;
+/// 5 ms at 48 kHz: how long a stop may still sound.
+const TAIL: usize = 240;
 
 fn layer(frames: std::sync::Arc<[StereoFrame]>) -> (Controller, RenderEngine) {
     let clip = LaneClip {
@@ -27,7 +29,10 @@ fn layer(frames: std::sync::Arc<[StereoFrame]>) -> (Controller, RenderEngine) {
         .add_node(NodeSpec::audio(1, Source::clip_lane(vec![clip])))
         .add_node(NodeSpec::master(9))
         .route(1, 9, 1.0);
-    create_engine(builder.build().unwrap())
+    let (controller, mut engine) = create_engine(builder.build().unwrap());
+    // As the audio driver does.
+    engine.soften_transport_cuts();
+    (controller, engine)
 }
 
 fn sine() -> std::sync::Arc<[StereoFrame]> {
@@ -53,7 +58,9 @@ fn render(engine: &mut RenderEngine, blocks: usize) -> Vec<(f32, f32)> {
 fn restart(ui: &mut Controller, engine: &mut RenderEngine, revision: u64) -> Vec<(f32, f32)> {
     ui.immediate(EngineCommand::Stop).unwrap();
     assert!(
-        render(engine, 3).iter().all(|&frame| frame == (0.0, 0.0)),
+        render(engine, 3)[TAIL..]
+            .iter()
+            .all(|&frame| frame == (0.0, 0.0)),
         "output survived Stop"
     );
     ui.seek_arrangement(0, revision).unwrap();
@@ -134,10 +141,93 @@ fn monitoring_through_stop_and_restart_adds_and_loses_no_sample() {
     ui.immediate(EngineCommand::Stop).unwrap();
     ui.immediate(EngineCommand::SetMonitoring(true)).unwrap();
     assert!(
-        render(&mut engine, 5).iter().all(|&f| f == (0.0, 0.0)),
+        render(&mut engine, 5)[TAIL..]
+            .iter()
+            .all(|&f| f == (0.0, 0.0)),
         "the old take was heard while monitoring"
     );
     ui.seek_arrangement(0, 2).unwrap();
     ui.immediate(EngineCommand::Play).unwrap();
     assert_eq!(cold, render(&mut engine, 40));
+}
+
+/// The largest change between neighbouring samples, across the boundary too.
+fn largest_step(before: (f32, f32), after: &[(f32, f32)]) -> f32 {
+    std::iter::once(&before)
+        .chain(after)
+        .zip(after)
+        .map(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs()))
+        .fold(0.0, f32::max)
+}
+
+/// Play the tone until its sample at the end of a block is a peak.
+fn play_to_peak(ui: &mut Controller, engine: &mut RenderEngine) -> (f32, f32) {
+    ui.seek_arrangement(13, 1).unwrap();
+    ui.immediate(EngineCommand::Play).unwrap();
+    let last = *render(engine, 4).last().unwrap();
+    assert!(last.0.abs() > 0.45, "not a peak: {last:?}");
+    last
+}
+
+#[test]
+fn stopping_a_loud_tone_leaves_no_step() {
+    let (mut ui, mut engine) = layer(sine());
+    let last = play_to_peak(&mut ui, &mut engine);
+    ui.immediate(EngineCommand::Stop).unwrap();
+    let out = render(&mut engine, 3);
+    // The tone itself moves by 0.065 a sample; a bare stop would move by 0.5.
+    let step = largest_step(last, &out);
+    assert!(step < 0.01, "Stop stepped by {step}");
+    assert!(out[TAIL..].iter().all(|&f| f == (0.0, 0.0)));
+}
+
+#[test]
+fn a_restart_during_the_tail_keeps_its_first_attack() {
+    let mut frames = vec![StereoFrame::ZERO; LENGTH as usize];
+    frames[0] = StereoFrame {
+        left: 0.25,
+        right: 0.25,
+    };
+    for frame in &mut frames[1_000..] {
+        *frame = StereoFrame {
+            left: 0.5,
+            right: 0.5,
+        };
+    }
+    let (mut ui, mut engine) = layer(frames.into());
+    ui.seek_arrangement(2_000, 1).unwrap();
+    ui.immediate(EngineCommand::Play).unwrap();
+    render(&mut engine, 2);
+    // Stop, return and play inside one callback.
+    ui.immediate(EngineCommand::Stop).unwrap();
+    ui.seek_arrangement(0, 2).unwrap();
+    ui.immediate(EngineCommand::Play).unwrap();
+    let out = render(&mut engine, 1);
+    let attack = out[0].0 - out[1].0;
+    assert!((attack - 0.25).abs() < 0.01, "the attack became {attack}");
+    assert!(out[TAIL..].iter().all(|&f| f == (0.0, 0.0)));
+}
+
+#[test]
+fn seeking_never_makes_the_step_larger() {
+    // To the same phase, one cycle on: already continuous, so untouched.
+    let (mut ui, mut engine) = layer(sine());
+    let last = play_to_peak(&mut ui, &mut engine);
+    let (mut other, mut reference) = layer(sine());
+    let next = 13 + 4 * BLOCK as u64 + 48;
+    other.seek_arrangement(next, 1).unwrap();
+    other.immediate(EngineCommand::Play).unwrap();
+    ui.seek_arrangement(next, 2).unwrap();
+    let out = render(&mut engine, 2);
+    assert_eq!(out, render(&mut reference, 2));
+    assert!(largest_step(last, &out) < 0.07);
+
+    // Past the end of the clip, into silence: carried down like a stop.
+    let last = {
+        ui.seek_arrangement(13, 3).unwrap();
+        *render(&mut engine, 4).last().unwrap()
+    };
+    ui.seek_arrangement(LENGTH + 100, 4).unwrap();
+    let step = largest_step(last, &render(&mut engine, 2));
+    assert!(step < 0.01, "the seek stepped by {step}");
 }

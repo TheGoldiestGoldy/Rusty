@@ -1200,6 +1200,9 @@ pub struct RenderEngine {
     master_monitor: MasterMonitor,
     count_in: Option<ActiveCountIn>,
     session_recording_ticket: u32,
+    /// Set for a device: carries the last played level down after a stop or a
+    /// seek. `None` renders the exact program.
+    transport_tail: Option<Box<crate::transport_tail::TransportTail>>,
 }
 
 /// Default loop-wrap crossfade for audio clips.
@@ -1325,6 +1328,7 @@ pub(crate) fn create_render_engine(graph: AudioGraph) -> (Controller, RenderEngi
         master_monitor: MasterMonitor::new(sample_rate),
         count_in: None,
         session_recording_ticket: 0,
+        transport_tail: None,
     };
     (controller, engine)
 }
@@ -1637,6 +1641,7 @@ impl RenderEngine {
                     }
                     self.pending[keep..self.pending_len].fill(None);
                     self.pending_len = keep;
+                    self.mark_transport_cut();
                     self.graph.reset();
                     self.project_frame = project_frame;
                     self.timeline_frame = project_frame;
@@ -1963,10 +1968,21 @@ impl RenderEngine {
         }
     }
 
+    /// The output is about to jump. Call before the transport state changes:
+    /// a cut while nothing sounds must not restart a tail.
+    fn mark_transport_cut(&mut self) {
+        if (self.playing || self.monitoring)
+            && let Some(tail) = &mut self.transport_tail
+        {
+            tail.cut();
+        }
+    }
+
     fn stop_transport(&mut self) {
         self.end_session_trace();
         self.clear_count_in();
         self.telemetry.recording_start.store(0, Ordering::Release);
+        self.mark_transport_cut();
         self.playing = false;
         // One applied stop also ends live audition/monitoring, so parking
         // never depends on a separate droppable SetMonitoring command.
@@ -2072,6 +2088,7 @@ impl RenderEngine {
             }
             EngineCommand::Seek { project_frame } => {
                 self.invalidate_session_trace();
+                self.mark_transport_cut();
                 self.project_frame = project_frame;
                 self.timeline_frame = project_frame;
                 self.graph.reset();
@@ -2573,6 +2590,15 @@ impl RenderEngine {
     /// the control thread before the engine moves into the audio callback.
     pub fn set_render_pool(&mut self, pool: Option<crate::parallel::RenderPool>) {
         self.pool = pool;
+    }
+
+    /// Play to a device: a stop or a seek fades the last level out over 5 ms
+    /// instead of clicking. Off by default, so every other render is exact.
+    /// Call on the control thread before the engine moves into the callback.
+    pub fn soften_transport_cuts(&mut self) {
+        self.transport_tail = Some(Box::new(crate::transport_tail::TransportTail::new(
+            self.graph.sample_rate(),
+        )));
     }
 
     /// Worker threads rendering alongside the audio thread (0 = single-core).
@@ -3159,6 +3185,10 @@ impl RenderEngine {
                 }
                 peak_left = peak_left.max(left.abs());
                 peak_right = peak_right.max(right.abs());
+                // After the meters, which report the program itself.
+                if let Some(tail) = &mut self.transport_tail {
+                    tail.apply(frame);
+                }
                 if self.scope_phase == 0 {
                     self.telemetry.scope.push((left + right) * 0.5);
                     self.scope_phase = ScopeRing::DECIMATION;
