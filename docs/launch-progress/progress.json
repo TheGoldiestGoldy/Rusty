@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 01:12  /  LISBON",
-  "note": "Queue 09 complete. Transport verified on installed build bfafd287f82a across both views and four scales. Physical listening remains separate.",
+  "asof": "23 DEC 2026 02:24  /  LISBON",
+  "note": "Queue 04 direct ALSA listening passed. Queue 05 verified Master and bus edits on the installed pair. Wider listening and performance checks remain open.",
   "groups": [
     [
       "First session",
@@ -47,8 +47,17 @@
           "id": "04",
           "desc": "Close the direct ALSA listening gap",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              7,
+              100
+            ]
+          ],
+          "unscored": false,
+          "evidence": "Direct ALSA listening passed on bfafd287f82a using the M-Audio AIR interface at 48 kHz with a 128-frame period. Six tracks played cleanly without clicks or gaps. This covers the requested listening check on one machine.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/251"
+          ]
         },
         {
           "id": "05",
@@ -58,12 +67,17 @@
             [
               1,
               50
+            ],
+            [
+              7,
+              25
             ]
           ],
           "unscored": false,
-          "evidence": "Relevant editable-chain change merged; the new brief still requires verification on a matched installation.",
+          "evidence": "Checked the paired 937764449d01 install with Clean Finish and Drum Glue, including order, edits, undo, cold reopen, decoded exports, bypass and monitor exclusion. Both sides of the Master comparison sounded clean. Wider listening, discovery, performance and true-peak protection remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/209"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/209",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/250"
           ]
         },
         {
@@ -1310,6 +1324,11 @@
       "23 DEC 01:12 · #251",
       "#59cbb2",
       "2026-12-23T01:12:22+00:00"
+    ],
+    [
+      "23 DEC 02:24 · AUDIO",
+      "#57b4dc",
+      "2026-12-23T02:24:12+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1319,10 +1338,12 @@
     "#976ec5",
     "#639db1",
     "#7ea1dd",
-    "#ff6a32"
+    "#ff6a32",
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    6
+    6,
+    7
   ],
-  "rendered_at": "2026-12-23T01:14:16.447254+00:00"
+  "rendered_at": "2026-12-23T02:25:54.990457+00:00"
 }
