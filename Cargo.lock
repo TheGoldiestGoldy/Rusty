@@ -914,6 +914,7 @@ dependencies = [
  "rubato",
  "serde_json",
  "syn 2.0.119",
+ "winit",
  "xxhash-rust",
 ]
 

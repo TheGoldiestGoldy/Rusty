@@ -118,6 +118,23 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
     }
 }
 
+/// winit has no file drag and drop on Wayland, so Rusty runs under XWayland
+/// whenever an X display is offered. `RUSTY_WAYLAND=1` keeps native Wayland.
+fn display_backend_hook(
+    display: Option<&std::ffi::OsStr>,
+    keep_wayland: Option<&std::ffi::OsStr>,
+) -> Option<eframe::EventLoopBuilderHook> {
+    if display.is_none_or(|value| value.is_empty())
+        || keep_wayland.is_some_and(|value| value == "1")
+    {
+        return None;
+    }
+    Some(Box::new(|builder| {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        builder.with_x11();
+    }))
+}
+
 fn main() -> eframe::Result {
     // Startup timings are measured from here, before argument parsing, and
     // logged by StartupTrace when the loading window hands over.
@@ -675,6 +692,10 @@ fn main() -> eframe::Result {
     let native = eframe::NativeOptions {
         viewport: studio::RustyApp::boot_viewport(&title),
         centered: true,
+        event_loop_builder: display_backend_hook(
+            std::env::var_os("DISPLAY").as_deref(),
+            std::env::var_os("RUSTY_WAYLAND").as_deref(),
+        ),
         ..Default::default()
     };
     eframe::run_native(
@@ -689,4 +710,22 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod display_backend_tests {
+    use super::display_backend_hook;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn x11_is_chosen_only_when_an_x_display_exists_and_wayland_was_not_requested() {
+        let x11 = |display: Option<&str>, keep: Option<&str>| {
+            display_backend_hook(display.map(OsStr::new), keep.map(OsStr::new)).is_some()
+        };
+        assert!(x11(Some(":0"), None));
+        assert!(x11(Some(":0"), Some("0")));
+        assert!(!x11(Some(":0"), Some("1")));
+        assert!(!x11(Some(""), None));
+        assert!(!x11(None, None));
+    }
 }

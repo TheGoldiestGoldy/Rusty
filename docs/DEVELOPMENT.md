@@ -11,6 +11,8 @@ cargo build --locked --release -p daw-ui -p daw-plugin-host
 
 Build the UI and worker together. Runtime file dialogs use `zenity`; plug-in inspection uses GNU `timeout`. Install native development libraries for ALSA, JACK/PipeWire-JACK, PulseAudio and X11/Wayland/OpenGL. Choose the JACK provider appropriate to the existing audio stack; do not replace the audio stack just to compile.
 
+On a Wayland desktop Rusty runs under XWayland, because its windowing library has no file drag and drop on Wayland. Set `RUSTY_WAYLAND=1` to run it as a native Wayland client.
+
 The [CI workflow](../.github/workflows/ci.yml) lists the Ubuntu development packages. Verify the actual workflow filename if adapting these instructions to another branch.
 
 ```bash
