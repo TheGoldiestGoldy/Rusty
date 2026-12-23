@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "23 DEC 2026 02:15  /  LISBON",
-  "note": "Direct ALSA listening passed on one machine. Editable Master and bus chains verified on the installed pair. Wider qualification remains open.",
+  "asof": "23 DEC 2026 15:18  /  LISBON",
+  "note": "Installed file-manager drop and Undo verified. First tested local milestones: input picker, per-device searching, SFZ patch recovery. Physical and final qualification remain open.",
   "groups": [
     [
       "First session",
@@ -33,8 +33,17 @@
           "id": "02",
           "desc": "Assign inputs and survive device loss",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              8,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "22 Dec 20:37 UTC: local 577c739 scoped I1 candidate passed 19 input picker, track and group tests, including ten fake-device cases; first/second mono, ask/cancel/share, stable identity and saved choice. Physical disconnect and replug, I2/I3, device-loss clarity and owner acceptance remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-02"
+          ]
         },
         {
           "id": "03",
@@ -88,14 +97,19 @@
             [
               1,
               75
+            ],
+            [
+              11,
+              10
             ]
           ],
           "unscored": false,
-          "evidence": "Queued import and Undo fixes merged; remaining hold-through-drag and direct Library drag or installed acceptance are not signed off.",
+          "evidence": "23 Dec 03:35 UTC: installed 7bdf296124b1 with matched manifest per delivery record; private X11 Nautilus drop added a third clip and one Undo restored the original two, with saved reopen. Native Wayland-to-XWayland owner desktop gesture, pointer destination and audible hot-swap remain open.",
           "sources": [
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/226",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/230",
-            "https://github.com/TheGoldiestGoldy/Rusty/pull/234"
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/247",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/250",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/258",
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-06"
           ]
         },
         {
@@ -172,8 +186,17 @@
           "id": "12",
           "desc": "Keep plug-in parameter searches local",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              10,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "22 Dec 22:20 UTC: local 08736ca passed 20 enabled parameter and automation cases; four external plug-in cases ignored. Search, focus and scroll follow the device instance across reorder and reopen without filtering another card. Final-base review and installed real plug-in checks remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-12"
+          ]
         },
         {
           "id": "13",
@@ -216,8 +239,17 @@
           "id": "17",
           "desc": "Recover supported existing SFZ patches",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              9,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "22 Dec 20:52 UTC: local e7b0e6b restored an 8,448-region SFZ bass using a bounded ceiling; 18 parser and 16 sampler cases passed, catalogue 371/379 playable, 336 key/velocity cases finite and non-silent. Eight exceptions, final review, installation and listening remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/blob/main/docs/launch-progress/evidence-2026-12-23.md#queue-17"
+          ]
         },
         {
           "id": "18",
@@ -1329,6 +1361,26 @@
       "23 DEC 02:15 · AUDIO",
       "#57b4dc",
       "2026-12-23T02:15:00+00:00"
+    ],
+    [
+      "22 DEC 20:37 · INPUT",
+      "#7eb2df",
+      "2026-12-22T20:37:00+00:00"
+    ],
+    [
+      "22 DEC 20:52 · SFZ",
+      "#aab5e0",
+      "2026-12-22T20:52:00+00:00"
+    ],
+    [
+      "22 DEC 22:20 · PARAM",
+      "#67b7a5",
+      "2026-12-22T22:20:00+00:00"
+    ],
+    [
+      "23 DEC 03:35 · DROP",
+      "#9e81cb",
+      "2026-12-23T03:35:14+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1338,12 +1390,18 @@
     "#976ec5",
     "#639db1",
     "#7ea1dd",
+    "#59cbb2",
+    "#57b4dc",
     "#ff6a32",
-    "#ffab68"
+    "#ffab68",
+    "#d94f17",
+    "#ff8739"
   ],
   "ember_session_indexes": [
-    6,
-    7
+    8,
+    9,
+    10,
+    11
   ],
-  "rendered_at": "2026-12-23T02:41:23.102888+00:00"
+  "rendered_at": "2026-12-23T15:18:38.517761+00:00"
 }
