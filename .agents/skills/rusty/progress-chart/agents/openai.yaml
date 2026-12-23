@@ -1,4 +1,4 @@
 interface:
   display_name: "Rusty Progress Chart"
-  short_description: "Audit Rusty and render the canonical 65-agent, session-colored tracker."
-  default_prompt: "Update the Rusty bar chart using live evidence and preserve every session's colored progress."
+  short_description: "Audit and render the 162-brief Rusty Launch Queue chart."
+  default_prompt: "Update the Rusty Launch Queue chart using verified evidence and one bar per brief."
