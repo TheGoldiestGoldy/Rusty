@@ -20,7 +20,7 @@ say() { printf '\n==> %s\n' "$*"; }
 
 # Same list as .github/workflows/ci.yml, plus git, curl and the runtime helpers.
 PACKAGES=(pkg-config build-essential libasound2-dev libjack-jackd2-dev
-  libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev libxi-dev
+  libpulse-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libxi-dev
   libxcursor-dev libxrandr-dev libxinerama-dev libgl1-mesa-dev
   git curl python3 zenity desktop-file-utils)
 
@@ -38,7 +38,7 @@ if command -v apt-get >/dev/null 2>&1; then
   fi
 elif command -v pacman >/dev/null 2>&1; then
   # Arch, CachyOS, Manjaro. pipewire-jack or jack2 both provide libjack.
-  ARCH_PACKAGES=(base-devel pkgconf alsa-lib libpulse libxkbcommon wayland libx11
+  ARCH_PACKAGES=(base-devel pkgconf alsa-lib libpulse libxkbcommon libxkbcommon-x11 wayland libx11
     libxi libxcursor libxrandr libxinerama mesa git curl python zenity desktop-file-utils)
   missing=()
   for p in "${ARCH_PACKAGES[@]}"; do

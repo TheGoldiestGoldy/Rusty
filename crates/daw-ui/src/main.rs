@@ -118,21 +118,41 @@ fn wait_for_probe_transport(wait_ms: u64, mut observed: impl FnMut() -> bool) ->
     }
 }
 
-/// winit has no file drag and drop on Wayland, so Rusty runs under XWayland
-/// whenever an X display is offered. `RUSTY_WAYLAND=1` keeps native Wayland.
-fn display_backend_hook(
+/// winit has no file drag and drop on Wayland, so a Wayland session runs Rusty
+/// under XWayland. `RUSTY_WAYLAND=1` keeps native Wayland. So does an X side
+/// that cannot be used: winit cannot fall back once X11 has been requested.
+/// X11 sessions are left to winit.
+fn prefers_xwayland(
+    wayland: Option<&std::ffi::OsStr>,
     display: Option<&std::ffi::OsStr>,
     keep_wayland: Option<&std::ffi::OsStr>,
-) -> Option<eframe::EventLoopBuilderHook> {
-    if display.is_none_or(|value| value.is_empty())
-        || keep_wayland.is_some_and(|value| value == "1")
-    {
-        return None;
-    }
-    Some(Box::new(|builder| {
-        use winit::platform::x11::EventLoopBuilderExtX11 as _;
-        builder.with_x11();
-    }))
+    x11_usable: impl FnOnce() -> bool,
+) -> bool {
+    let set = |value: Option<&std::ffi::OsStr>| value.is_some_and(|value| !value.is_empty());
+    set(wayland) && set(display) && keep_wayland.is_none_or(|value| value != "1") && x11_usable()
+}
+
+/// Both things winit needs at startup: the X keyboard library, which it panics
+/// without, and an X server that accepts this process.
+fn x11_usable() -> bool {
+    xkbcommon_dl::x11::xkbcommon_x11_option().is_some() && x11rb::connect(None).is_ok()
+}
+
+fn display_backend_hook() -> Option<eframe::EventLoopBuilderHook> {
+    let env = |name| std::env::var_os(name);
+    let wayland = env("WAYLAND_DISPLAY").or_else(|| env("WAYLAND_SOCKET"));
+    prefers_xwayland(
+        wayland.as_deref(),
+        env("DISPLAY").as_deref(),
+        env("RUSTY_WAYLAND").as_deref(),
+        x11_usable,
+    )
+    .then(|| -> eframe::EventLoopBuilderHook {
+        Box::new(|builder| {
+            use winit::platform::x11::EventLoopBuilderExtX11 as _;
+            builder.with_x11();
+        })
+    })
 }
 
 fn main() -> eframe::Result {
@@ -692,10 +712,7 @@ fn main() -> eframe::Result {
     let native = eframe::NativeOptions {
         viewport: studio::RustyApp::boot_viewport(&title),
         centered: true,
-        event_loop_builder: display_backend_hook(
-            std::env::var_os("DISPLAY").as_deref(),
-            std::env::var_os("RUSTY_WAYLAND").as_deref(),
-        ),
+        event_loop_builder: display_backend_hook(),
         ..Default::default()
     };
     eframe::run_native(
@@ -714,18 +731,26 @@ fn main() -> eframe::Result {
 
 #[cfg(test)]
 mod display_backend_tests {
-    use super::display_backend_hook;
+    use super::prefers_xwayland;
     use std::ffi::OsStr;
 
     #[test]
-    fn x11_is_chosen_only_when_an_x_display_exists_and_wayland_was_not_requested() {
-        let x11 = |display: Option<&str>, keep: Option<&str>| {
-            display_backend_hook(display.map(OsStr::new), keep.map(OsStr::new)).is_some()
+    fn x11_is_chosen_only_for_a_wayland_session_with_a_usable_x_server() {
+        let chosen = |wayland: Option<&str>, display: Option<&str>, keep: Option<&str>, usable| {
+            prefers_xwayland(
+                wayland.map(OsStr::new),
+                display.map(OsStr::new),
+                keep.map(OsStr::new),
+                || usable,
+            )
         };
-        assert!(x11(Some(":0"), None));
-        assert!(x11(Some(":0"), Some("0")));
-        assert!(!x11(Some(":0"), Some("1")));
-        assert!(!x11(Some(""), None));
-        assert!(!x11(None, None));
+        let wayland = Some("wayland-0");
+        assert!(chosen(wayland, Some(":0"), None, true));
+        assert!(chosen(wayland, Some(":0"), Some("0"), true));
+        assert!(!chosen(wayland, Some(":0"), Some("1"), true));
+        assert!(!chosen(wayland, Some(":0"), None, false), "keep Wayland");
+        assert!(!chosen(wayland, Some(""), None, true));
+        assert!(!chosen(wayland, None, None, true));
+        assert!(!chosen(None, Some(":0"), None, true), "winit picks X11");
     }
 }

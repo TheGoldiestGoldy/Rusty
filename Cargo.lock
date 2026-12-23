@@ -915,6 +915,8 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "winit",
+ "x11rb",
+ "xkbcommon-dl",
  "xxhash-rust",
 ]
 
