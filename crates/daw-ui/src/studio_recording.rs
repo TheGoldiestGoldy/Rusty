@@ -3711,8 +3711,15 @@ impl Studio {
     /// Remember which input each AUTO track showed when it was armed.
     fn note_auto_inputs(&mut self) {
         let project = &self.project;
-        self.auto_inputs
-            .retain(|id, _| project.tracks.iter().any(|track| track.id == *id && track.armed));
+        self.auto_inputs.retain(|id, _| {
+            project.tracks.iter().any(|track| {
+                track.id == *id
+                    && track.armed
+                    && track.input_tap.is_none()
+                    && track.record_input_id.is_none()
+                    && track.record_input.is_none()
+            })
+        });
         let armed: Vec<u64> =
             self.project.tracks.iter().filter(|track| track.armed).map(|track| track.id).collect();
         for id in armed {
@@ -3730,10 +3737,8 @@ impl Studio {
         let mut changes = Vec::new();
         for &id in track_ids {
             let Some((source, label)) = self.auto_input(id) else { continue };
-            // Choosing another audio driver replaces every input on purpose.
             if let Some((before, before_label)) = self.auto_inputs.get(&id)
                 && *before != source
-                && before.host() == source.host()
             {
                 changes.push(format!("{before_label} → {label}"));
             }
@@ -13957,7 +13962,24 @@ mod recorder_tests {
             // Confirmed by a second press.
             assert!(!studio.auto_input_changed(&[1, 2]), "{:?}", studio.error);
 
-            // Disarming forgets the input.
+            // On ALSA the next entry can belong to another audio host.
+            let alsa = CaptureSource {
+                id: cpal::DeviceId::new(cpal::HostId::Alsa, "default"),
+                label: "ALSA default".into(),
+                channels: 2,
+            };
+            studio.capture_devices = Some((Instant::now(), Ok(vec![alsa])));
+            assert!(studio.auto_input_changed(&[1]));
+            let error = studio.error.take().unwrap();
+            assert!(error.contains("Webcam → ALSA default"), "{error}");
+
+            // Choosing an input, or disarming, forgets the automatic one.
+            studio.project.tracks[0].record_input_id = Some("pulse-air".into());
+            studio.note_auto_inputs();
+            assert!(!studio.auto_inputs.contains_key(&1));
+            studio.project.tracks[0].record_input_id = None;
+            studio.note_auto_inputs();
+            assert!(studio.auto_inputs.contains_key(&1));
             for track in &mut studio.project.tracks {
                 track.armed = false;
             }
@@ -16781,8 +16803,8 @@ mod recorder_tests {
                     .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
                 Some(handover_frame)
             );
-            const PRIMED: usize = 4_096;
-            let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+            const CAPTURED: usize = 16_384;
+            let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(CAPTURED);
             daw_engine::media::test_gates::clear_warp_underruns();
             drop(reject);
             drop(gate);
@@ -16831,7 +16853,7 @@ mod recorder_tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
-                capture.wait_samples(PRIMED, Duration::from_secs(2)),
+                capture.wait_samples(CAPTURED, Duration::from_secs(2)),
                 "{tag}: restarted driver produced no captured blocks"
             );
             let samples = capture.samples();
@@ -16852,8 +16874,10 @@ mod recorder_tests {
             );
             // The null output runs far faster than real time, so a busy machine
             // starves the voice later on. Only its primed start is under test.
+            let primed = (first_nonzero_block.unwrap() + 4) * block_len;
+            assert!(primed <= CAPTURED, "{tag}: the capture is too short to cover the start");
             assert_eq!(
-                capture.warp_underruns_within(PRIMED),
+                capture.warp_underruns_within(primed),
                 0,
                 "{tag}: primed streamed warp voice underran after deferred restart"
             );

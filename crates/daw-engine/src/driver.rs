@@ -162,7 +162,8 @@ impl fmt::Display for DriverError {
 }
 impl std::error::Error for DriverError {}
 
-/// The longest a closing stream may hold the control thread for its fade.
+/// The longest a closing stream may hold the control thread for its fade, plus
+/// three device blocks.
 const CLOSE_FADE_LIMIT: Duration = Duration::from_millis(120);
 
 pub struct AudioDriver {
@@ -229,7 +230,8 @@ impl StartupTiming {
 impl AudioDriver {
     /// Stop the transport and let its short fade reach the device, so that
     /// closing the stream next does not cut a running sound. Waits for the
-    /// fade plus the output delay, and never longer than `CLOSE_FADE_LIMIT`.
+    /// fade plus the output delay, and never longer than `CLOSE_FADE_LIMIT` and
+    /// three blocks.
     /// Control thread only.
     pub fn fade_out(&mut self) {
         let telemetry = Arc::clone(self.telemetry());
@@ -242,10 +244,13 @@ impl AudioDriver {
         {
             return;
         }
-        let deadline = std::time::Instant::now() + CLOSE_FADE_LIMIT;
         // The block in progress may have read its commands already. The next
         // one starts the fade; wait until it and the fade are rendered.
         let block = u64::from(telemetry.health.last_buffer_frames.load(Ordering::Relaxed));
+        let blocks = Duration::from_secs_f64(
+            (3 * block.min(2_048)) as f64 / f64::from(self.info.sample_rate.max(1)),
+        );
+        let deadline = std::time::Instant::now() + CLOSE_FADE_LIMIT + blocks;
         let rendered = telemetry.rendered_frames.load(Ordering::Relaxed);
         let faded = rendered + 2 * block + u64::from(self.info.sample_rate) / 200 + 1;
         while telemetry.rendered_frames.load(Ordering::Relaxed) < faded {
