@@ -5796,6 +5796,42 @@ mod tests {
         b.build().unwrap()
     }
 
+    /// Owner check 280-0: the same pad alone, ducked, bypassed and with its
+    /// key removed, from one start. Ducking must not add a sharper edge than
+    /// the pad already has.
+    #[test]
+    fn ducking_a_pad_adds_no_sharper_edge_than_the_pad_itself() {
+        let render = |graph: &mut AudioGraph| -> Vec<f32> {
+            (0..20_000).map(|f| graph.render_frame(f).left).collect()
+        };
+        let largest_step = |out: &[f32]| {
+            out.windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let ducked = render(&mut latent_key_graph(0));
+        // Key removed: no sidechain route, so nothing drives the compressor.
+        let open = render(&mut pad_graph(true, false));
+        let mut bypassed_graph = pad_graph(false, false);
+        let bypassed = render(&mut bypassed_graph);
+        let level = |out: &[f32]| {
+            out[5_200..7_000]
+                .iter()
+                .fold(0.0_f32, |m, s| m.max(s.abs()))
+        };
+        assert!(level(&ducked) < level(&open) * 0.6, "the key never ducked");
+        // Before the key enters, the ducked pad is the open pad.
+        assert_eq!(ducked[..4_800], open[..4_800]);
+        let (ducked, open, bypassed) = (
+            largest_step(&ducked),
+            largest_step(&open),
+            largest_step(&bypassed),
+        );
+        println!("largest sample step: ducked {ducked}, open {open}, unkeyed {bypassed}");
+        assert!(ducked <= open * 1.01, "{ducked} against {open}");
+        assert!(ducked <= bypassed * 1.01, "{ducked} against {bypassed}");
+    }
+
     #[test]
     fn a_key_behind_plugin_latency_ducks_on_the_same_frame_of_the_mix() {
         let mut direct = latent_key_graph(0);

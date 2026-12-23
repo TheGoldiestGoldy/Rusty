@@ -9642,6 +9642,46 @@ mod recorder_tests {
         assert!(studio.media.contains_key(&paths[1]));
     }
 
+    /// A3: a stereo pair and a mono track deliberately sharing its first
+    /// channel each keep exactly their own samples.
+    #[test]
+    fn a_stereo_pair_and_a_track_sharing_one_of_its_channels_stay_exact() {
+        let rate = 48_000_u32;
+        let frames = 8 * rate as usize;
+        let (mut studio, _dir, _devices) = two_armed_audio_studio(rate, "stereo-shared");
+        let paths = vec![next_take_path(1).unwrap(), next_take_path(2).unwrap()];
+        let mut manual = ManualCapture::new(
+            &paths,
+            &[(1, InputChannelMap::Stereo(0)), (2, InputChannelMap::Mono(0))],
+            2,
+            rate,
+            frames + 64,
+        );
+        let (left, right, bytes) = fixture_bytes(rate, 1, frames);
+        manual.feed_blocks(&bytes, &[512, 1, 257], 0);
+        manual.install(&mut studio);
+        studio.finish_recording();
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        let mut pair = hound::WavReader::open(&paths[0]).unwrap();
+        assert_eq!(pair.spec().channels, 2);
+        let samples: Vec<u32> = pair.samples::<f32>().map(|s| s.unwrap().to_bits()).collect();
+        assert_eq!(samples.len(), 2 * frames);
+        for (index, frame) in samples.chunks(2).enumerate() {
+            assert_eq!(
+                frame,
+                [left[index].to_bits(), right[index].to_bits()],
+                "frame {index}"
+            );
+        }
+        assert_lane_bits(&read_mono_bits(&paths[1], rate), &left);
+        for (track, path) in studio.project.tracks.iter().zip(&paths) {
+            let [clip] = track.clips.as_slice() else { panic!("one take on {}", track.name) };
+            let ClipKind::Audio(audio) = &clip.kind else { panic!("audio take") };
+            assert_eq!(&audio.source, path, "take on the wrong track");
+        }
+        assert_eq!(studio.history.undo_len(), 1);
+    }
+
     #[test]
     fn second_pass_preserves_previous_layers_and_undo_redo_keeps_media() {
         let rate = 48_000_u32;
@@ -10553,8 +10593,6 @@ mod recorder_tests {
         drop(fanout);
     }
 
-    /// Give track 1 an already open fake input, which the next single-track
-    /// start takes over. Returns the callback side of that input.
     /// A3: two mono lanes on one clock through count-in and punch windows, at
     /// both common rates and at small and large callback blocks.
     #[test]
@@ -10657,6 +10695,8 @@ mod recorder_tests {
         }
     }
 
+    /// Give track 1 an already open fake input, which the next single-track
+    /// start takes over. Returns the callback side of that input.
     fn open_fake_single_input(
         studio: &mut Studio,
         source: &CaptureSource,
