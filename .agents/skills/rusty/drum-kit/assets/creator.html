@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Rusty · Drum kit creator</title>
+  <style>
+    :root{color-scheme:dark;--bg:#151716;--panel:#1d201e;--line:#383d38;--text:#f2f1e9;--muted:#a9afa6;--orange:#e58b42;--dark:#161b16;--radius:15px;font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+    *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}button,input,select{font:inherit}button,a,input,select{touch-action:manipulation}button,a,input,select,summary{-webkit-tap-highlight-color:transparent}a{color:inherit}button{cursor:pointer}button:disabled,fieldset:disabled{cursor:wait}button:disabled{opacity:.55}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--orange);outline-offset:4px}header{max-width:1120px;margin:auto;padding:30px 28px 22px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line);gap:20px}.brand{font-size:25px;font-weight:800;letter-spacing:-1px}.brand span{color:var(--orange)}.header-note{color:var(--muted);font:11px/1.4 ui-monospace,monospace;text-transform:uppercase;letter-spacing:1.6px}.version{color:var(--muted);font-size:12px}main{max-width:1120px;margin:auto;padding:38px 28px 42px}.intro{margin-bottom:28px}.eyebrow{color:var(--orange);text-transform:uppercase;letter-spacing:1.8px;font:11px/1.5 ui-monospace,monospace;margin:0 0 8px}h1{font-size:clamp(28px,4vw,40px);font-weight:650;letter-spacing:-1.3px;line-height:1.15;margin:0 0 13px}.intro p:last-child{color:var(--muted);max-width:690px;margin:0;font-size:15px}.workspace{display:grid;grid-template-columns:1fr 1fr;gap:24px;align-items:start}.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);overflow:hidden}.panel-body{padding:25px}fieldset{border:0;margin:0;padding:0;min-width:0}legend,.section-title{font-size:13px;font-weight:650;margin-bottom:15px;display:flex;gap:9px;align-items:center}.number{font:11px ui-monospace,monospace;color:var(--orange)}.genre-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.genre{position:relative}.genre input{position:absolute;opacity:0;width:1px;height:1px}.genre label{display:flex;align-items:center;justify-content:space-between;min-height:49px;padding:11px 14px;border:1px solid var(--line);border-radius:8px;color:#cdd1c8;font-size:14px;cursor:pointer;background:#202420;transition:background .12s,border .12s}.genre label:after{content:"";width:7px;height:7px;border-radius:50%;border:1px solid #6f786d}.genre input:checked+label{border-color:var(--orange);background:#30291f;color:#f8e6d6}.genre input:checked+label:after{background:var(--orange);border-color:var(--orange)}.genre input:focus-visible+label{outline:2px solid var(--orange);outline-offset:3px}.genre input:disabled+label{cursor:wait;opacity:.65}.divider{border:0;border-top:1px solid var(--line);margin:24px 0}.slider-labels{display:flex;justify-content:space-between;font-size:14px;margin-bottom:7px}.slider-labels span{display:block;color:var(--muted);font-size:11px}input[type=range]{width:100%;margin:12px 0 9px;accent-color:var(--orange);cursor:pointer}input[type=range]:disabled{cursor:wait}.blend{display:flex;justify-content:space-between;gap:10px;font:12px ui-monospace,monospace;color:var(--muted)}.blend output{color:var(--orange)}details{margin-top:24px;border-top:1px solid var(--line);padding-top:16px}summary{cursor:pointer;color:var(--muted);font-size:13px}.advanced{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:15px}.advanced label{font-size:12px;color:var(--muted)}.advanced input,.advanced select{display:block;width:100%;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);padding:9px 10px;margin-top:6px;min-width:0}.format{display:flex;justify-content:space-between;gap:10px;color:var(--muted);font:11px ui-monospace,monospace;margin:21px 0 15px}.primary{display:flex;justify-content:center;align-items:center;gap:9px;width:100%;padding:14px 18px;background:var(--orange);border:1px solid var(--orange);border-radius:8px;color:#21170f;font-weight:700;font-size:14px;text-decoration:none}.primary:hover:not(:disabled){background:#ed9d5a}.primary svg{width:17px;height:17px}.status{margin:13px 0 0;min-height:38px;font-size:12px;line-height:1.5;color:var(--muted)}.status.error{color:#f5ada4}.spinner{width:14px;height:14px;border:2px solid #6c543e;border-right-color:transparent;border-radius:50%;animation:spin .8s linear infinite;display:none}.busy .spinner{display:inline-block}@keyframes spin{to{transform:rotate(360deg)}}.output-header{display:flex;justify-content:space-between;gap:10px;align-items:center;padding:19px 24px;border-bottom:1px solid var(--line)}.output-header h2{font-size:15px;font-weight:600;margin:0}.pill{border:1px solid #4a5147;border-radius:99px;color:var(--muted);padding:3px 8px;font:10px ui-monospace,monospace;white-space:nowrap}.pill.ready{color:#b4cf9f;border-color:#53664a;background:#283024}.empty{padding:48px 27px 43px;text-align:center}.empty .symbol{margin:0 auto 17px;border:1px solid var(--line);border-radius:50%;width:58px;height:58px;display:flex;align-items:center;justify-content:center;color:var(--orange)}.empty svg{width:24px;height:24px}.empty h3{font-size:17px;font-weight:550;margin:0 0 8px}.empty p{color:var(--muted);font-size:13px;max-width:285px;margin:0 auto}.fixed-beat{border-top:1px solid var(--line);padding:19px 24px;background:#1a1d1b}.fixed-beat strong{font-size:12px;font-weight:550}.fixed-beat p{font-size:12px;color:var(--muted);margin:6px 0 0}.fixed-beat .timing{display:flex;gap:16px;flex-wrap:wrap;font:11px ui-monospace,monospace;color:var(--muted);margin-top:13px}.result{padding:23px 24px 24px}.result h3{font-size:21px;font-weight:600;letter-spacing:-.4px;margin:0 0 5px}.result-meta{font-size:12px;color:var(--muted);margin:0 0 21px}.audio-label{display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:12px;margin-bottom:10px}.loop-label{color:var(--muted);cursor:pointer;display:flex;align-items:center;gap:5px}.loop-label input{accent-color:var(--orange)}audio{display:block;width:100%;height:43px}.audio-note{font-size:11px;color:var(--muted);margin:8px 0 18px}.download-row{display:flex;align-items:center;justify-content:space-between;margin-top:12px;gap:12px;font-size:12px}.download-row a{text-decoration:none;color:#dfc4aa}.download-row a:hover{text-decoration:underline}.download-size{color:var(--muted)}.voices{margin-top:23px;padding-top:18px;border-top:1px solid var(--line)}.voices-head{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);margin-bottom:10px}.sample-row{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid #2e332e;font-size:12px}.sample-row:last-child{border:0}.sample-buttons{display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end}.play-sample{min-width:32px;min-height:30px;padding:3px 8px;border:1px solid #454d42;border-radius:5px;background:#242a23;color:#c7cfc0;font:11px ui-monospace,monospace}.play-sample:hover,.play-sample.playing{border-color:var(--orange);color:var(--orange);background:#30281e}.sample-now{font-size:11px;color:var(--muted);min-height:17px;margin:10px 0 0}footer{margin-top:22px;font-size:11px;color:#8e9789;max-width:810px}footer p{margin:0}footer strong{font-weight:500;color:#b9c0b3}[hidden]{display:none!important}.stop-sample{border:0;background:transparent;color:var(--muted);font-size:11px;text-decoration:underline;cursor:pointer;padding:0}.result.error{color:#f5ada4}@media(max-width:780px){header{padding:22px 20px 17px}main{padding:27px 20px}.workspace{grid-template-columns:1fr;gap:20px}.header-note{max-width:150px;text-align:right;font-size:10px}.intro{margin-bottom:23px}.panel-body{padding:22px}.result,.output-header,.fixed-beat{padding-left:22px;padding-right:22px}.empty{padding:31px 24px}.format{font-size:10px}h1{letter-spacing:-.7px}}@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+    .advanced .wide{grid-column:1/-1}.advanced .control-heading{display:flex;justify-content:space-between;gap:12px}.advanced output{color:var(--orange);font:11px ui-monospace,monospace}.advanced input[type=range]{padding:0;border:0;background:transparent;margin:10px 0 5px}.range-ends{display:flex;justify-content:space-between;font-size:10px;color:var(--muted)}.advanced .checkbox-label{display:flex;align-items:flex-start;gap:9px;color:var(--text);font-size:12px}.advanced input[type=checkbox]{width:auto;margin:3px 0 0;accent-color:var(--orange)}.control-help{display:block;color:var(--muted);font-size:11px;margin-top:3px}.format .error{color:#f5ada4}.diagnostics{margin-top:22px;padding-top:18px;border-top:1px solid var(--line)}.diagnostics h4{font-size:12px;font-weight:600;margin:0 0 12px}.diagnostic-item+.diagnostic-item{margin-top:18px}.diagnostic-item p{font-size:11px;color:var(--muted);margin:7px 0}.diagnostic-item .audio-label{margin-bottom:8px}.diagnostic-item a{color:#dfc4aa;font-size:11px}.voice-group{margin:0;padding:0;border:0;border-bottom:1px solid #2e332e}.voice-group:last-child{border:0}.voice-group summary{padding:10px 0;color:var(--text);font-size:12px}.voice-count{float:right;color:var(--muted);font-size:11px}.voice-group .sample-buttons{justify-content:flex-start;padding:0 0 12px}.play-sample{font-size:10px}.voices-head{gap:12px}
+  </style>
+</head>
+<body>
+  <header><div><div class="brand">rusty<span>.</span></div><div class="version" id="version">Drum kit creator</div></div><div class="header-note">Original synthesis<br>Local / offline</div></header>
+  <main>
+    <div class="intro"><p class="eyebrow">Drum kit creator</p><h1>Build the sound. Hear the kit.</h1><p>Choose a genre and a sound character. Export original drum samples, then hear them in the same simple rock beat.</p></div>
+    <div class="workspace">
+      <section class="panel" aria-label="Kit settings"><div class="panel-body">
+        <form id="creatorForm"><fieldset id="controls"><legend><span class="number">01</span> Select a genre</legend><div class="genre-grid" id="genreGrid"></div>
+          <hr class="divider"><div class="section-title"><span class="number">02</span> Sound character</div>
+          <div class="slider-labels"><label for="machine">Natural<span>Acoustic-inspired</span></label><div style="text-align:right">Machine<span>Electronic</span></div></div>
+          <input id="machine" name="machine" type="range" min="0" max="100" step="1" value="50" aria-label="Sound character: 0 Natural, 100 Machine">
+          <div class="blend"><span id="naturalLabel">Natural</span><output id="machineValue" for="machine">50 / 100</output><span id="machineLabel">Machine</span></div>
+          <details><summary>Variations and playing style</summary><div class="advanced">
+            <label for="seed">Seed<input id="seed" name="seed" type="number" min="-2147483648" max="2147483647" step="1" value="42" required></label>
+            <label for="variations">Variations per drum<select id="variations" name="variations"><option value="1">1</option><option value="2" selected>2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select></label>
+            <label for="velocity_layers">Playing strengths<select id="velocity_layers" name="velocity_layers"><option value="127" selected>Single strength</option><option value="48,88,127">3 strengths</option><option value="32,64,96,127">4 strengths</option></select></label>
+            <label for="round_robins">Repeated strikes<select id="round_robins" name="round_robins"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option></select><span class="control-help">Round robins of the same drum.</span></label>
+            <label for="hardness" class="wide"><span class="control-heading"><span>Hit hardness</span><output id="hardnessValue" for="hardness">0.50</output></span><input id="hardness" name="hardness" type="range" min="0" max="1" step="0.05" value="0.5"><span class="range-ends"><span>Soft</span><span>Hard</span></span></label>
+            <label for="strike_position" class="wide"><span class="control-heading"><span>Strike position</span><output id="positionValue" for="strike_position">0.35</output></span><input id="strike_position" name="strike_position" type="range" min="0" max="1" step="0.05" value="0.35"><span class="range-ends"><span>Centre</span><span>Edge</span></span></label>
+            <label for="diagnostics" class="checkbox-label wide"><input id="diagnostics" name="diagnostics" type="checkbox"><span>Include extra auditions<span class="control-help">Hear all 12 drums and compare playing strengths and repeated strikes.</span></span></label>
+          </div></details>
+          <div class="format"><span id="sampleCount" aria-live="polite">24 WAV samples · 12 drums</span><span>44.1 kHz · 16-bit · mono</span></div>
+          <button class="primary" id="generate" type="submit"><span class="spinner" aria-hidden="true"></span><svg id="generateIcon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 13v6c0 2 16 2 16 0v-6M4 13c0 2 16 2 16 0s-16-2-16 0Zm1-8 9 5M19 3l-5 5M8 15v5m8-5v5"/></svg><span id="generateText">Generate Rock kit</span></button>
+        </fieldset><p class="status" id="status" role="status" aria-live="polite">Choose your settings, then generate. Playback starts only when you press Play.</p></form>
+      </div></section>
+      <section class="panel" aria-label="Generated kit"><div class="output-header"><h2>Your kit</h2><span class="pill" id="outputPill">Awaiting render</span></div>
+        <div class="empty" id="emptyResult"><div class="symbol"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 13v6c0 2 16 2 16 0v-6M4 13c0 2 16 2 16 0s-16-2-16 0Zm1-8 9 5M19 3l-5 5M8 15v5m8-5v5"/></svg></div><h3>Ready when you are.</h3><p>Your preview, individual drum auditions and downloads will appear here.</p></div>
+        <div class="result" id="result" hidden><h3 id="kitTitle"></h3><p class="result-meta" id="resultMeta"></p>
+          <div class="audio-label"><strong>20-second preview</strong><label class="loop-label"><input id="loop" type="checkbox" checked>Loop</label></div><audio id="preview" controls loop preload="metadata"></audio><p class="audio-note">Start at a comfortable listening level. The player begins at 60% volume.</p>
+          <a class="primary" id="zipDownload" download>Download complete kit</a><div class="download-row"><a id="previewDownload" download="preview_20s.wav">Download preview WAV</a><span class="download-size" id="zipSize"></span></div>
+          <section class="diagnostics" id="diagnosticSection" aria-label="Extra auditions" hidden><h4>Extra auditions</h4><div id="diagnosticRows"></div></section>
+          <div class="voices"><div class="voices-head"><span>Audition individual drums</span><button type="button" class="stop-sample" id="stopSample">Stop</button></div><div id="sampleRows"></div><p class="sample-now" id="sampleNow" aria-live="polite">Choose a variation, velocity and repeated strike.</p></div>
+        </div>
+        <div class="fixed-beat"><strong>One fixed beat for every kit</strong><p>Kick on 1 and 3. Snare on 2 and 4. Straight eighth-note closed hi-hats.</p><div class="timing"><span>120 BPM</span><span>4/4</span><span>10 bars</span><span>20 seconds</span></div></div>
+      </section>
+    </div>
+    <footer><p><strong>Synthesized from scratch.</strong> Natural mode uses acoustic-inspired synthesis; these are not recorded acoustic drums. All rendering runs on this computer. Identical settings reuse the existing export.</p></footer>
+  </main>
+  <script>
+  'use strict';
+  const genres=[['hip-hop','Hip-Hop'],['trap','Trap'],['house','House'],['techno','Techno'],['drum-and-bass','Drum & Bass'],['lo-fi','Lo-Fi'],['rock','Rock'],['industrial','Industrial']];
+  const names=Object.fromEntries(genres);
+  const voiceNames={kick:'Kick',snare:'Snare',clap:'Clap',closed_hat:'Closed hi-hat',open_hat:'Open hi-hat',low_tom:'Low tom',mid_tom:'Mid tom',high_tom:'High tom',rim:'Rim',shaker:'Shaker',perc:'Percussion',crash:'Crash'};
+  const diagnosticNames={'voices_24s.wav':'All 12 drums','dynamics_12s.wav':'Playing dynamics'};
+  const $=id=>document.getElementById(id),params=new URLSearchParams(location.search);
+  const MAX_SAMPLES=1152,sampleHint='Choose a variation, velocity and repeated strike.';
+  let busy=false,lookupTimer=null,lookupSerial=0,currentSampleButton=null,sampleSerial=0;
+  const sampleAudio=new Audio();
+  sampleAudio.volume=.6;
+  $('preview').volume=.6;
+  const requestedGenre=names[params.get('genre')]?params.get('genre'):'rock';
+  for(const [key,name] of genres){
+    const item=document.createElement('div');item.className='genre';
+    const radio=document.createElement('input');radio.type='radio';radio.name='genre';radio.value=key;radio.id='genre-'+key;radio.checked=key===requestedGenre;
+    const label=document.createElement('label');label.htmlFor=radio.id;label.textContent=name;
+    item.append(radio,label);$('genreGrid').append(item);
+  }
+  for(const [id,low,high] of [['machine',0,100],['seed',-2147483648,2147483647],['variations',1,8],['round_robins',1,4]]){
+    const raw=params.get(id),value=raw===null?NaN:Number(raw);
+    if(Number.isInteger(value)&&value>=low&&value<=high)$(id).value=String(value);
+  }
+  for(const id of ['hardness','strike_position']){
+    const raw=params.get(id),value=raw===null?NaN:Number(raw);
+    if(Number.isFinite(value)&&value>=0&&value<=1)$(id).value=String(Math.round(value*20)/20);
+  }
+  const requestedLayers=params.get('velocity_layers');
+  if(Array.from($('velocity_layers').options).some(option=>option.value===requestedLayers))$('velocity_layers').value=requestedLayers;
+  if(params.has('diagnostics'))$('diagnostics').checked=['true','1'].includes(params.get('diagnostics'));
+
+  function settings(){
+    return {genre:document.querySelector('input[name=genre]:checked').value,
+      machine:Number($('machine').value),seed:Number($('seed').value),variations:Number($('variations').value),
+      velocity_layers:$('velocity_layers').value.split(',').map(Number),round_robins:Number($('round_robins').value),
+      hardness:Number($('hardness').value),strike_position:Number($('strike_position').value),diagnostics:$('diagnostics').checked};
+  }
+  function querySettings(s){
+    return new URLSearchParams({...s,velocity_layers:s.velocity_layers.join(','),diagnostics:String(s.diagnostics)}).toString();
+  }
+  function sampleTotal(s){return 12*s.variations*s.velocity_layers.length*s.round_robins;}
+  function selectionError(s){
+    const count=sampleTotal(s);
+    return count>MAX_SAMPLES?'This selection creates '+count.toLocaleString()+' samples. Choose fewer variations, strengths or repeated strikes (limit '+MAX_SAMPLES.toLocaleString()+').':'';
+  }
+  function status(text,error=false){$('status').textContent=text;$('status').classList.toggle('error',error);}
+  function updateLabels(){
+    const s=settings(),error=selectionError(s);
+    $('naturalLabel').textContent='Natural';$('machineLabel').textContent='Machine';
+    $('machineValue').textContent=s.machine+' / 100';
+    $('hardnessValue').textContent=s.hardness.toFixed(2);$('positionValue').textContent=s.strike_position.toFixed(2);
+    $('sampleCount').textContent=sampleTotal(s).toLocaleString()+' WAV samples · 12 drums';
+    $('sampleCount').classList.toggle('error',!!error);
+    $('variations').setCustomValidity(error);
+    $('variations').setAttribute('aria-invalid',String(!!error));
+    $('generate').disabled=busy||!!error;
+    if(!busy)$('generateText').textContent='Generate '+names[s.genre]+' kit';
+    return error;
+  }
+  function stopSample(){
+    ++sampleSerial;sampleAudio.pause();
+    try{sampleAudio.currentTime=0;}catch{}
+    if(currentSampleButton)currentSampleButton.classList.remove('playing');
+    currentSampleButton=null;$('sampleNow').textContent=sampleHint;
+  }
+  function stopDiagnostics(except=null){
+    for(const player of $('diagnosticRows').querySelectorAll('audio'))if(player!==except)player.pause();
+  }
+  function hideResult(){
+    $('preview').pause();$('preview').removeAttribute('src');$('preview').load();stopSample();stopDiagnostics();
+    $('result').hidden=true;$('emptyResult').hidden=false;$('outputPill').textContent='Awaiting render';$('outputPill').classList.remove('ready');
+  }
+  function setBusy(value){
+    busy=value;$('controls').disabled=value;$('generate').classList.toggle('busy',value);
+    $('generateIcon').style.display=value?'none':'';updateLabels();
+    $('generateText').textContent=value?'Rendering your kit…':'Generate '+names[settings().genre]+' kit';
+    if(value){$('outputPill').textContent='Rendering';$('outputPill').classList.remove('ready');}
+  }
+  async function jsonFetch(url,options){
+    const response=await fetch(url,options);let data;
+    try{data=await response.json();}catch{throw new Error('The local creator returned an unreadable response.');}
+    if(!response.ok)throw new Error(data.error||'The request could not finish.');
+    return data;
+  }
+  function showResult(result){
+    stopDiagnostics();$('diagnosticRows').replaceChildren();
+    $('emptyResult').hidden=true;$('result').hidden=false;$('outputPill').textContent='Export ready';$('outputPill').classList.add('ready');
+    $('kitTitle').textContent='Rusty '+(names[result.genre]||result.genre);
+    const layers=result.velocity_layers||[127],rounds=result.round_robins||1;
+    $('resultMeta').textContent=result.sample_count+' samples · Character '+result.machine+' / 100 · '+layers.length+' strength'+(layers.length===1?'':'s')+' · '+rounds+' strike'+(rounds===1?'':'s')+' · Seed '+result.seed;
+    if(result.release_label)$('version').textContent='Drum kit creator · '+result.release_label+' · '+result.version;
+    $('preview').src=result.preview_url;$('preview').loop=$('loop').checked;$('preview').volume=.6;
+    $('zipDownload').href=result.zip_url;$('previewDownload').href=result.preview_url;
+    $('zipSize').textContent=(result.zip_bytes/1048576).toFixed(1)+' MB ZIP';
+    $('sampleRows').replaceChildren();
+    const groups=new Map();
+    for(const sample of result.samples){if(!groups.has(sample.instrument))groups.set(sample.instrument,[]);groups.get(sample.instrument).push(sample);}
+    for(const [voice,samples] of groups){
+      const row=document.createElement('details');row.className='voice-group';row.open=samples.length<=8;
+      const summary=document.createElement('summary');summary.textContent=voiceNames[voice]||voice;
+      const count=document.createElement('span');count.className='voice-count';count.textContent=samples.length+' samples';summary.append(count);
+      const buttons=document.createElement('div');buttons.className='sample-buttons';
+      for(const sample of samples){
+        const velocity=sample.velocity??127,round=sample.round_robin??1;
+        const description=(voiceNames[voice]||voice)+' · variation '+sample.variation+' · MIDI velocity '+velocity+' · round robin '+round;
+        const button=document.createElement('button');button.type='button';button.className='play-sample';
+        button.textContent='▶ V'+sample.variation+' · vel '+velocity+' · RR '+round;
+        button.title='Play '+description;button.setAttribute('aria-label',button.title);
+        button.addEventListener('click',async()=>{
+          stopSample();$('preview').pause();stopDiagnostics();
+          sampleAudio.src=sample.url;currentSampleButton=button;button.classList.add('playing');$('sampleNow').textContent=description;
+          const playSerial=sampleSerial;
+          try{await sampleAudio.play();}catch{if(playSerial===sampleSerial){stopSample();status('Playback could not start. Check your browser audio permissions.',true);}}
+        });
+        buttons.append(button);
+      }
+      row.append(summary,buttons);$('sampleRows').append(row);
+    }
+    const diagnostics=result.diagnostics||[];$('diagnosticSection').hidden=diagnostics.length===0;
+    for(const item of diagnostics){
+      const block=document.createElement('div');block.className='diagnostic-item';
+      const heading=document.createElement('div');heading.className='audio-label';
+      const title=document.createElement('strong');title.textContent=diagnosticNames[item.file]||'Extra audition';
+      const length=document.createElement('span');length.className='download-size';length.textContent=(item.frames/44100).toFixed(0)+' seconds';heading.append(title,length);
+      const player=document.createElement('audio');player.controls=true;player.preload='metadata';player.src=item.url;player.volume=.6;
+      player.setAttribute('aria-label',title.textContent);
+      player.addEventListener('play',()=>{stopSample();$('preview').pause();stopDiagnostics(player);});
+      const description=document.createElement('p');description.textContent=item.purpose||'';
+      const download=document.createElement('a');download.href=item.url;download.download=item.file;download.textContent='Download '+title.textContent.toLowerCase()+' WAV';
+      block.append(heading,player,description,download);$('diagnosticRows').append(block);
+    }
+  }
+  async function lookup(){
+    const serial=++lookupSerial;
+    if(busy||selectionError(settings())||!$('creatorForm').checkValidity())return;
+    try{
+      const data=await jsonFetch('/api/lookup?'+querySettings(settings()));
+      if(serial!==lookupSerial||busy)return;
+      if(data.status==='complete'){showResult(data.result);status('Existing export loaded. Press Play to listen, or download the complete kit.');}
+    }catch(error){if(serial===lookupSerial)status(error.message,true);}
+  }
+  function changed(){
+    const error=updateLabels();if(busy)return;
+    ++lookupSerial;hideResult();clearTimeout(lookupTimer);
+    if(error){status(error,true);return;}
+    status('Choose your settings, then generate. Playback starts only when you press Play.');
+    lookupTimer=setTimeout(lookup,350);
+  }
+  $('creatorForm').addEventListener('input',changed);
+  $('creatorForm').addEventListener('change',changed);
+  $('loop').addEventListener('change',()=>{$('preview').loop=$('loop').checked;});
+  $('stopSample').addEventListener('click',stopSample);
+  sampleAudio.addEventListener('ended',stopSample);
+  $('preview').addEventListener('play',()=>{stopSample();stopDiagnostics();});
+  $('creatorForm').addEventListener('submit',async event=>{
+    event.preventDefault();const error=updateLabels();
+    if(error){status(error,true);return;}
+    if(busy||!$('creatorForm').reportValidity())return;
+    const requested=settings();clearTimeout(lookupTimer);++lookupSerial;hideResult();setBusy(true);
+    status('Rendering '+sampleTotal(requested).toLocaleString()+' samples and the fixed 20-second preview…');
+    try{
+      let data=await jsonFetch('/api/generate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(requested)});
+      while(data.status==='rendering'){
+        status('Rendering… '+Math.round(data.elapsed_seconds||0)+' seconds elapsed. Keep this page open.');
+        await new Promise(resolve=>setTimeout(resolve,1000));data=await jsonFetch('/api/jobs/'+data.id);
+      }
+      if(data.status==='error')throw new Error(data.error||'Rendering failed.');
+      if(data.status!=='complete'||!data.result)throw new Error('The engine did not return a completed kit.');
+      showResult(data.result);
+      status(data.cached?'Existing export loaded. Press Play to listen.':'Kit exported. Press Play to audition the beat, or audition each drum below.');
+    }catch(error){status(error.message,true);$('outputPill').textContent='Render failed';}
+    finally{setBusy(false);}
+  });
+  const initialError=updateLabels();if(initialError)status(initialError,true);
+  jsonFetch('/api/info').then(info=>{$('version').textContent='Drum kit creator · '+(info.release_label||'alpha.v2')+' · '+info.version;}).catch(error=>status(error.message,true));
+  lookup();
+  </script>
+</body>
+</html>
+

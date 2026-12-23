@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rusty Progress Chart"
+  short_description: "Audit Rusty and render the canonical 65-agent, session-colored tracker."
+  default_prompt: "Update the Rusty bar chart using live evidence and preserve every session's colored progress."

@@ -1,0 +1,18 @@
+# Canonical chart and data format
+
+All 65 IDs have fixed order; `scripts/render_chart.py` validates it. The four groups must remain unchanged. Preserve supplied labels, shortening only when absolutely necessary to fit. Chart is a dark, dense 2x2 dashboard rather than a presentation; use white/gray text, muted tracks and session colors. Orange (#FF9B54) is the exclusive latest-session data color (brand title may also use it). Earlier orange must be reassigned to an unused non-orange palette color; no other existing session color is changed. Historical session colors may be red, pink, gold, green, cyan, blue, lavender or other non-orange hues. The legend identifies timestamps, never status categories.
+
+## Snapshot JSON
+- `title`, `period`, `as_of` (ISO 8601 with offset), `baseline_label`, `notes` (array of compact factual notes), `sources` (array).
+- `sessions`: chronological array of `{id, label, color}`. The first is `baseline`, the last is latest and must use `#FF9B54`. Keep all tracked sessions and their IDs. `baseline` uses `#73676D`. Session `id` is stable even if the color changes.
+- `rows`: each `{id, title, segments, status?, evidence?}`. `segments` is an object keyed by session ID with nonnegative numeric percentage points; sum is the current estimate (0..100). Omitted session keys are zero. `status` and `evidence` concern the most recent session only. For carry-forward historical details use `history` or preserve the previous JSON. `history` is an append-only array of evidence records. Unknown baselines must be explicitly identified instead of fabricated.
+- `notes` should state what changed, blockers and limitations. Do not present an arithmetic mean of estimated scores as product maturity. Count software-qualified tasks separately if useful and state denominator.
+
+## Append JSON
+```
+{"session":{"id":"2026-12-10T03:30+00:00","label":"Dec 10 03:30"},"as_of":"2026-12-10T03:30:00+00:00","period":"Dec 2-10, 2026","updates":[{"id":"180","delta":15,"status":"+15 pp","evidence":"Specific applied patch and test result"},{"id":"220","delta":0,"status":"ACTIVE","evidence":"Worktree started; no new verified code"}],"notes":["Summary and limitations"],"sources":["Exact source artifacts"]}
+```
+The renderer clears prior latest-session markers, appends the new contribution, preserves previous history, and retires only the former orange color. It rejects duplicate session IDs, reused colors, negative or over-100 totals, missing evidence for updates, and wrong roster IDs/order. A regression requires a separate explicit audited correction of the snapshot with the old file archived and a correction note. Do not use positive orange to mask a regression.
+
+## Evidence rules
+Carry the previous estimate until a documented milestone changes it. Example scale from historical reports: 0 no newly credited work, 25 substantive early checkpoint, 50 partial implementation, 60-70 working draft or recovered implementation, 75 merged/installed with qualification still open, 100 full brief accepted (or earlier explicitly credited 100). These are coarse milestones, not exact labor or release readiness. Evidence-driven exceptions may use other values, e.g. 80 editorial work with final demo acceptance outstanding. A pure preflight/format approval earns zero. A recovered patch prepared but not applied is a small readiness credit only if explicitly labelled as preparation; do not imply runtime integration or tests. Keep status-only progress clearly labeled. For old source images without raw data, manually reconstruct only visible values and historical splits, disclose approximate splits if applicable, and use that reconstruction as a stable baseline for future sessions.
