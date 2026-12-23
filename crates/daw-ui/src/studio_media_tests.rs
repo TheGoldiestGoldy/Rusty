@@ -144,6 +144,14 @@ mod media_budget_tests {
         clip.session_capture.as_mut().unwrap().phase_ticks = PPQ as u64;
         // A legato take: replay reads the source from the start and wraps early.
         check(&clip, [true, true, false, true]);
+        // Reversed, the shortened first cycle reads back from its own length.
+        let mut reversed = clip.clone();
+        reversed.start = MusicalTime::from_ticks(4 * PPQ);
+        let ClipKind::Audio(audio) = &mut reversed.kind else {
+            panic!("imported clip is not audio")
+        };
+        audio.reversed = true;
+        check(&reversed, [true, false, true, false]);
         // Audio already sounding at the cue resumes at its saved position.
         let capture = clip.session_capture.as_mut().unwrap();
         capture.cue = daw_core::session_capture::CapturedSessionCue::Initial;
@@ -187,6 +195,7 @@ mod media_budget_tests {
         });
         // Two 2 s cycles across 400 px; the source covers the first half of each.
         let columns = captured_columns(&studio, &source, &clip, 0.0..400.0, 0.0..400.0, 240.0);
+        assert!(columns.len() >= 60, "nothing was drawn");
         for (x, amplitude) in columns {
             let into_cycle = x % 200.0;
             if (5.0..95.0).contains(&into_cycle) {

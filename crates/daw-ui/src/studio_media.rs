@@ -1681,8 +1681,9 @@ fn arrangement_waveform_columns(
             let tick = clip_start.saturating_add(into_clip as i64);
             let cycle = (into_clip as i64).saturating_add(phase) / loop_ticks;
             let origin = clip_start.saturating_sub(phase).saturating_add(cycle.saturating_mul(loop_ticks));
+            // Replay shortens the cycle that was under way at the cue.
             let cycle_frames = frame_at(origin.saturating_add(loop_ticks))?
-                .saturating_sub(frame_at(origin)?)
+                .saturating_sub(frame_at(origin.max(clip_start))?)
                 .max(1);
             let elapsed = frame_at(tick)?.saturating_sub(frame_at(origin.max(clip_start))?);
             // Only the cycle that was sounding at the cue resumes part way in.
