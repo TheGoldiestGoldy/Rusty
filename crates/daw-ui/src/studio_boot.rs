@@ -1308,6 +1308,17 @@ fn parse_window_size(text: &str, monitor: Option<Vec2>) -> Option<Vec2> {
     Some(size)
 }
 
+/// Centre the main window on the loading window, so that it stays on the same
+/// monitor under X11 and XWayland. Without the loading window's rectangle,
+/// centre on a monitor at the origin.
+fn main_window_position(monitor: Option<Vec2>, splash: Option<Rect>, size: Vec2) -> Option<Pos2> {
+    let position = match splash {
+        Some(splash) => splash.center() - size / 2.0,
+        None => ((monitor.filter(|m| m.x > 1.0 && m.y > 1.0)? - size) / 2.0).to_pos2(),
+    };
+    Some(position.max(Pos2::ZERO))
+}
+
 /// Grow the loading rectangle into the main window: resizable, decorated,
 /// saved or default size, centred where the platform allows positioning
 /// (Wayland compositors place windows themselves and ignore the position).
@@ -1331,9 +1342,9 @@ fn open_main_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(Cmd::Decorations(true));
     ctx.send_viewport_cmd(Cmd::InnerSize(size));
     ctx.send_viewport_cmd(Cmd::MinInnerSize(MAIN_WINDOW_MIN.min(size)));
-    if let Some(monitor) = monitor.filter(|m| m.x > 1.0 && m.y > 1.0) {
-        let position = ((monitor - size) / 2.0).max(Vec2::ZERO);
-        ctx.send_viewport_cmd(Cmd::OuterPosition(position.to_pos2()));
+    let splash = ctx.input(|i| i.viewport().outer_rect);
+    if let Some(position) = main_window_position(monitor, splash, size) {
+        ctx.send_viewport_cmd(Cmd::OuterPosition(position));
     }
     ctx.request_repaint();
 }
@@ -1556,6 +1567,22 @@ impl eframe::App for RustyApp {
 #[cfg(test)]
 mod boot_tests {
     use super::*;
+
+    #[test]
+    fn the_main_window_stays_on_the_loading_windows_monitor() {
+        let size = Vec2::new(1000.0, 600.0);
+        let monitor = Some(Vec2::new(1920.0, 1080.0));
+        let splash = Rect::from_center_size(Pos2::new(2880.0, 540.0), Vec2::new(400.0, 200.0));
+        assert_eq!(
+            main_window_position(monitor, Some(splash), size),
+            Some(Pos2::new(2380.0, 240.0))
+        );
+        assert_eq!(
+            main_window_position(monitor, None, size),
+            Some(Pos2::new(460.0, 240.0))
+        );
+        assert_eq!(main_window_position(None, None, size), None);
+    }
 
     #[test]
     fn boot_honors_the_selected_alsa_rate_before_opening_the_pcm() {
