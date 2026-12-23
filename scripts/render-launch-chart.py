@@ -243,8 +243,13 @@ def breakdown(data):
             total=r['base']+sum(v for _,v in r['segments'])
             if data.get("plan_id"):
                 estimate = "—" if r.get("unscored") else f"{total}%"
-                evidence = r.get("evidence", "")
-                refs = ", ".join(f"[#{u.rsplit('/',1)[1]}]({u})" for u in r.get("sources", []))
+                evidence = r.get("evidence", "").replace("|", chr(92) + "|")
+                refs = []
+                for url in r.get("sources", []):
+                    pr = re.search(r"/pull/(\d+)$", url)
+                    label = "#" + pr.group(1) if pr else ("Evidence report" if "/blob/" in url else "Evidence source")
+                    refs.append(f"[{label}]({url})")
+                refs = ", ".join(refs)
                 lines.append(f"| {r['id']} | {title} | {estimate} | {evidence} {refs} |")
             else:
                 lines.append(f"| {r['id']} | {title} | {total}% |")
