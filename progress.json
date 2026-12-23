@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "snapshot_sha256": "611b806518d22bd65517069039e9aa566a912c9b42c7ac458c14f9a1568cbb84",
-  "as_of": "2026-12-22T23:57:05+00:00",
+  "snapshot_sha256": "ca2bc69a5c0842c111e7295318d6c755920ebac2efe48ffeb6cd7041b42ca2d8",
+  "as_of": "2026-12-23T00:02:54+00:00",
   "main": "096436e0384e914c2114b023ac861d6a68698c57",
   "legend": [
     [
@@ -406,6 +406,10 @@
     ],
     [
       "Dec 22 23:57",
+      "#62D18C"
+    ],
+    [
+      "Dec 23 00:02",
       "#FF9B54"
     ]
   ],
@@ -985,7 +989,7 @@
       "now": 60,
       "delta": 0,
       "updated": true,
-      "stage": "reviewed",
+      "stage": "issue",
       "segments": {
         "93": 50,
         "99": 10
