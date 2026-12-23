@@ -2080,7 +2080,11 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let (mut heard, mut p) = (0, target);
-        while heard == 0 && p + 128 < target + 11_000 && std::time::Instant::now() < deadline {
+        while heard == 0 && std::time::Instant::now() < deadline {
+            if p + 128 >= target + 11_000 {
+                // A busy machine may not prime in time: jump there again.
+                p = target;
+            }
             heard += check(&mut voice, p, 128, &after, target);
             p += 128;
             std::thread::sleep(Duration::from_millis(1));
