@@ -1,13 +1,17 @@
-name: Q39 master comparison
+name: Rusty advanced desktop
 on:
   push:
-    branches: [advanced/mix-master]
+    branches: [advanced/mix-master-ci]
 permissions:
   contents: read
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,14 +33,39 @@ jobs:
         with:
           toolchain: 1.97.0
           components: rustfmt, clippy
-      - name: Check formatting and test the Rusty engine on decoded WAV files
+      - name: Format and license checks
         run: |
-          rustfmt --edition 2024 --check crates/daw-engine/examples/rusty-master-check.rs
-          bash scripts/verify-q39.sh
-      - name: Package Linux comparison tool
+          cargo fmt --all -- --check
+          python3 scripts/check-license-compliance.py
+      - name: Build Rusty and matching plugin host
+        run: cargo build --locked -p daw-ui -p daw-plugin-host
+      - name: Exercise engine measurements on real WAV files
+        run: bash scripts/verify-q39.sh
+      - name: Run desktop and engine tests
+        env:
+          RUSTY_REQUIRE_X11_TEST: "1"
+          RUSTY_EDITOR_TEST_USE_DISPLAY: "1"
+        run: |
+          set -eo pipefail
+          xvfb-run -a -e /dev/stderr cargo test --workspace --locked | tee "$RUNNER_TEMP/workspace.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/workspace.log"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            q=$(git log -1 --format=%s | sed -nE 's/^Queue ([0-9]+) .*//p')
+            if [[ -n "$q" ]]; then
+              grep -E "test .*adv_q${q}_.* \.\.\. ok" "$RUNNER_TEMP/workspace.log"
+            fi
+          fi
+      - name: Strict lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Release callback allocation checks
+        run: cargo test -p daw-engine --release --locked --test rt_no_alloc
+      - name: Package matching Linux binaries for testing
         uses: actions/upload-artifact@v4
         with:
-          name: rusty-master-check-linux-x64
-          path: target/debug/examples/rusty-master-check
+          name: rusty-advanced-linux-x64
           retention-days: 2
           if-no-files-found: error
+          path: |
+            target/debug/daw-ui
+            target/debug/daw-plugin-host
+            target/debug/examples/rusty-master-check
