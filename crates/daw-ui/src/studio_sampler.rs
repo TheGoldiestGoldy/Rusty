@@ -363,7 +363,7 @@ impl Studio {
         let Some(mut swap) = self.sampler_ui.swap.take() else { return };
         if swap.generation != self.factory.previewer.clear_generation
             || swap.decode.rate != self.sample_rate
-            || self.flat_sampler(swap.track) != Some((swap.instrument, swap.current))
+            || self.flat_sampler(swap.track) != Some((swap.instrument, swap.current.clone()))
         {
             self.status = "sampler unchanged: target changed while loading".into();
             return;
@@ -379,7 +379,12 @@ impl Studio {
         self.native_samples.slots.insert(swap.sample.clone(), slot);
         self.status = format!("hot-swapped to {} · undo restores the previous sample", swap.sample.label());
         self.edit_sampler(swap.track, true, |state| state.sample = Some(swap.sample));
-        self.prune_native_sample_cache();
+        let selection = self.editor_selection();
+        self.history.observe(&mut self.project, selection, false);
+        // Keep the replaced buffer, so undo during playback has no gap.
+        let mut keep: HashSet<_> = project_native_samples(&self.project).into_iter().collect();
+        keep.extend(swap.current);
+        self.native_samples.slots.retain(|sample, _| keep.contains(sample));
     }
 
     /// Library "Open in Sampler": a new MIDI track with a sampler on `path`.

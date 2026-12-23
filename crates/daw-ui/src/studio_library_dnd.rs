@@ -4044,7 +4044,8 @@ impl Studio {
                 self.status = "drop ignored: close the floating window covering the target".into();
                 continue;
             }
-            let audio_intent = if midi_import_changed_ui {
+            let refused = matches!(result.context.audio, AudioDropIntent::Refused(_));
+            let audio_intent = if midi_import_changed_ui && !refused {
                 AudioDropIntent::NewTrack
             } else {
                 result.context.audio.clone()
@@ -20813,6 +20814,17 @@ mod library_dnd_tests {
         drop_file_at(&ctx, &mut studio, &mut frame, &wav, library);
         assert_eq!(slots(&studio), vec![scenes[1]], "the library takes folders");
         assert!(studio.status.starts_with("drop audio on a track"));
+
+        let midi = dir.join("part.mid");
+        let source = Studio::with_sample_rate(48_000);
+        fs::write(&midi, source.midi_export_bytes(true).unwrap().0).unwrap();
+        let audio_tracks = |studio: &Studio| {
+            let tracks = studio.project.tracks.iter();
+            tracks.filter(|track| track.kind == TrackKind::Audio).count()
+        };
+        let before = audio_tracks(&studio);
+        drop_files_at(&ctx, &mut studio, &mut frame, &[&midi, &wav], library);
+        assert_eq!(audio_tracks(&studio), before, "refused beside MIDI too");
     }
 
     #[test]
@@ -20967,6 +20979,27 @@ mod library_dnd_tests {
         assert!(studio.soundfont_rebuild_pending);
         assert_eq!(studio.history.undo_len(), 1);
         studio.history_step(false);
+        assert_eq!(studio.project, before);
+        assert!(
+            studio.native_samples.ready(&old).is_some(),
+            "undo plays the old sample at once"
+        );
+
+        // A swap that lands during a knob drag stays a step of its own.
+        let selection = studio.editor_selection();
+        let undo_before = studio.history.undo_len();
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(kick.clone())));
+        studio.edit_sampler(track, false, |state| state.start = 0.1);
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), true);
+        finish_sampler_swap(&mut studio);
+        studio.edit_sampler(track, false, |state| state.start = 0.2);
+        studio.history.observe(&mut studio.project, selection, false);
+        assert_eq!(studio.history.undo_len(), undo_before + 3);
+        for _ in 0..3 {
+            studio.history_step(false);
+        }
         assert_eq!(studio.project, before);
 
         // An edit made while the sample decodes wins.
