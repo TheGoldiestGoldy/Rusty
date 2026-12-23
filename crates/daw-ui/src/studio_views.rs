@@ -2672,29 +2672,12 @@ impl Studio {
                                         .round().max(1.0) as u64;
                                     let f_in = u64::from(a.fade_in_ms) * u64::from(self.sample_rate) / 1000;
                                     let f_out = u64::from(a.fade_out_ms) * u64::from(self.sample_rate) / 1000;
-                                    let resolved_map = if arrangement_warp_supported(a, audio) {
-                                        a.warp.as_ref().and_then(|warp| {
-                                        resolved_warp_map(
-                                            warp,
-                                            a.source_offset_frames,
-                                            clip.duration.ticks(),
-                                            self.sample_rate,
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        })
-                                    } else {
-                                        None
-                                    };
-                                    let columns = if let Some(map) = resolved_map.as_ref() {
-                                        mapped_clip_waveform_columns(
-                                            audio, map, clip.start, &self.project.tempo_map, self.sample_rate,
-                                            WaveformViewport { visible: clip_rect.left()..clip_rect.right(), clip_x: content_x, frames_per_pixel, length_frames },
-                                        )
-                                    } else {
-                                        clip_waveform_columns(audio, a, clip_rect.left()..clip_rect.right(),
-                                            content_x, frames_per_pixel, length_frames)
-                                    };
+                                    let columns = arrangement_waveform_columns(
+                                        audio, clip, a, &self.project.tempo_map, self.sample_rate, frames_per_tick,
+                                        clip_rect.left()..clip_rect.right(),
+                                        painter.clip_rect().left()..painter.clip_rect().right(),
+                                        WaveformViewport { visible: 0.0..0.0, clip_x: content_x, frames_per_pixel, length_frames },
+                                    );
                                     for (sample_x, source_peak) in columns
                                     {
                                         // Fades follow the committed clip until the trim is released.
