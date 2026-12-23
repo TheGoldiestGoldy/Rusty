@@ -378,6 +378,9 @@ fn paint_transport_block(
             ],
             Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
         );
+        // Match eg_key's travel without shifting the tiled faces or their shared dividers.
+        let travel = if spec.enabled && pressed { 1.0 } else { 0.0 };
+        let content = rect.translate(Vec2::new(0.0, travel));
         let led_color = match spec.style {
             EgKeyStyle::Record => EG_REC,
             EgKeyStyle::Loop => EG_AMBER,
@@ -386,13 +389,13 @@ fn paint_transport_block(
         if spec.style != EgKeyStyle::Primary && rect.width() >= 30.0 {
             eg_led(
                 &cell_painter,
-                Pos2::new(rect.right() - 7.0, rect.top() + 7.0),
+                Pos2::new(content.right() - 7.0, content.top() + 7.0),
                 spec.on,
                 led_color,
             );
         }
         cell_painter.text(
-            rect.center(),
+            content.center(),
             egui::Align2::CENTER_CENTER,
             &spec.label,
             eg_key_legend_font(&spec.label, rect.size()),

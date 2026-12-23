@@ -23,7 +23,9 @@ mod transport_layout_tests {
         fn new(view: View, width: f32, ppp: f32) -> Self {
             let ctx = eg_test_context();
             install_midnight_ember_theme(&ctx);
-            ctx.set_pixels_per_point(ppp);
+            // Set the initial scale before the first frame. A queued zoom change
+            // rescales egui's default 10,000-point viewport on that frame.
+            ctx.options_mut(|options| options.zoom_factor = ppp);
             let mut studio = Studio::with_project(48_000, Studio::empty_project());
             studio.view = view;
             let mut harness = Self { ctx, studio, width, ppp, time: 0.0 };
@@ -41,7 +43,11 @@ mod transport_layout_tests {
                     events,
                     ..Default::default()
                 },
-                |ctx| self.studio.studio_transport(ctx),
+                |ctx| {
+                    self.studio.begin_hover_help(ctx);
+                    self.studio.studio_transport(ctx);
+                    self.studio.finish_hover_help(ctx);
+                },
             )
         }
 
@@ -267,6 +273,98 @@ mod transport_layout_tests {
         }
     }
 
+    fn assert_dividers(output: &egui::FullOutput, layout: &TransportBlockLayout, context: &str) {
+        // Use the adjoining cell corners, independent of the painter's row calculations.
+        let mut expected = vec![[layout.count.left_bottom(), layout.click.right_top()]];
+        if let Some(loop_key) = layout.loop_key {
+            expected.extend([
+                [layout.auto.left_top(), layout.auto.left_bottom()],
+                [loop_key.left_top(), loop_key.left_bottom()],
+                [layout.click.left_top(), layout.click.left_bottom()],
+            ]);
+        } else {
+            expected.push([layout.auto.left_top(), layout.click.left_bottom()]);
+        }
+        let actual: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::LineSegment { points, stroke }
+                if stroke.color == EG_LINE2 && stroke.width == 1.0
+                    && points.iter().all(|p| layout.outer.expand(0.5).contains(*p)) => Some(*points),
+            _ => None,
+        }).collect();
+        assert_eq!(actual.len(), expected.len(), "{context}: dividers {actual:?}, expected {expected:?}");
+        for [start, end] in expected {
+            assert!(actual.contains(&[start, end]) || actual.contains(&[end, start]),
+                "{context}: missing full divider {start:?} to {end:?} in {actual:?}");
+        }
+    }
+
+    fn assert_toolbar_bounds(
+        harness: &TransportHarness,
+        output: &egui::FullOutput,
+        layout: &TransportBlockLayout,
+        context: &str,
+    ) {
+        assert_eq!(output.pixels_per_point, harness.ppp, "{context}: scale not applied");
+        for (key, id) in harness.ids() {
+            let response = harness.ctx.read_response(id).expect("registered transport key");
+            assert_eq!(response.interact_rect, layout.rect(key), "{context}: {key:?} hit area");
+        }
+        let metrics = harness.metrics();
+        let painted = |width, height, inside: Pos2| {
+            output.shapes.iter().find_map(|clipped| match &clipped.shape {
+                egui::epaint::Shape::Rect(shape)
+                    if close(shape.rect.width(), width) && close(shape.rect.height(), height)
+                        && shape.rect.contains(inside) => Some(shape.rect),
+                _ => None,
+            }).unwrap_or_else(|| panic!("{context}: missing {width} x {height} face at {inside:?}"))
+        };
+        let tempo = harness.ctx.read_response(egui::Id::new("tempo_lcd_bpm")).expect("tempo control");
+        let bpm = painted(metrics.tempo_lcd, 46.0, tempo.rect.center());
+        assert_eq!(tempo.interact_rect, bpm, "{context}: tempo hit area");
+        assert!(eg_dot_matrix_width("300.0", metrics.tempo_pitch) + 10.0 <= bpm.width());
+        let tap = painted(metrics.transport_key, 40.0, label_rect(output, "TAP").center());
+        let position = painted(metrics.position_lcd, metrics.position_lcd_height,
+            Pos2::new(bpm.left() - metrics.position_lcd * 0.5, bpm.center().y));
+        let [bars, clock] = TopBarMetrics::readout_columns(position);
+        let readouts = metrics.readouts(position, "001.1.1", "00:00.00");
+        for ((origin, pitch), (column, text)) in readouts.into_iter().zip([(bars, "001.1.1"), (clock, "00:00.00")]) {
+            let dots = Rect::from_min_size(origin, Vec2::new(eg_dot_matrix_width(text, pitch), 7.0 * pitch));
+            assert!(column.shrink(3.0).expand(0.02).contains_rect(dots), "{context}: {text} {dots:?} outside {column:?}");
+            assert!(pitch * output.pixels_per_point >= 1.0, "{context}: subpixel {text} pitch");
+        }
+        // The labels are painted with the time-signature row as their clip rect.
+        let signature_row = |label: &str| output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(clipped.clip_rect),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{context}: missing signature row {label}"));
+        let signature = signature_row("BEATS/BAR").union(signature_row("BEAT VALUE"));
+        let studio = &harness.studio;
+        let mut regions = vec![
+            ("transport", layout.outer), ("position", position), ("tempo", bpm),
+            ("tap", tap), ("signature", signature),
+        ];
+        if let Some((_, readout)) = studio.hover_help.slot {
+            regions.push(("readout", readout));
+        }
+        if studio.top_bar_scope_rect.is_positive() {
+            regions.push(("scope", studio.top_bar_scope_rect));
+        }
+        if studio.top_bar_meter_rect.is_positive() {
+            regions.push(("meter", studio.top_bar_meter_rect));
+        }
+        for (name, rect) in &regions {
+            assert!(rect.left() >= 0.0 && rect.right() <= harness.width,
+                "{context}: {name} {rect:?} outside viewport");
+        }
+        for ((left_name, left), (right_name, right)) in regions.iter().zip(regions.iter().skip(1)) {
+            assert!(left.right() <= right.left(),
+                "{context}: {left_name} {left:?} overlaps or follows {right_name} {right:?}");
+        }
+        if std::env::var_os("RUSTY_UX19_GEOMETRY_LOG").is_some() {
+            println!("{context} toolbar bounds {regions:?}");
+        }
+    }
+
     #[test]
     fn transport_block_is_contiguous_and_padded_across_views_widths_and_scales() {
         for view in [View::Arrangement, View::Session] {
@@ -334,29 +432,8 @@ mod transport_layout_tests {
                     if let Some(loop_key) = layout.loop_key {
                         assert_label_fits(loop_key, label_rect(&output, "⟲"), "Loop", &context);
                     }
-                    // Exactly one divider line per shared edge (plus the outer border).
-                    let mut vertical = Vec::new();
-                    let mut horizontal = Vec::new();
-                    for clipped in &output.shapes {
-                        if let egui::epaint::Shape::LineSegment { points, stroke } = &clipped.shape
-                            && stroke.color == EG_LINE2
-                            && stroke.width == 1.0
-                            && layout.outer.expand(0.5).contains(points[0])
-                            && layout.outer.expand(0.5).contains(points[1])
-                        {
-                            if close(points[0].x, points[1].x) {
-                                vertical.push((points[0].x, (points[0].y - points[1].y).abs(), points[0].y.min(points[1].y), points[0].y.max(points[1].y)));
-                            } else if close(points[0].y, points[1].y) {
-                                horizontal.push((points[0].y, (points[0].x - points[1].x).abs(), points[0].x.min(points[1].x), points[0].x.max(points[1].x)));
-                            }
-                        }
-                    }
-                    let expected_vertical = if matches!(view, View::Arrangement) { 1 } else { 3 };
-                    assert_eq!(vertical.len(), expected_vertical, "{context}: vertical dividers {vertical:?}");
-                    assert_eq!(horizontal.len(), 1, "{context}: horizontal dividers {horizontal:?}");
-                    for (x, _, _, _) in &vertical {
-                        assert_eq!(vertical.iter().filter(|(vx, _, _, _)| close(*vx, *x)).count(), 1, "{context}: duplicate vertical divider at {x}");
-                    }
+                    assert_dividers(&output, &layout, &context);
+                    assert_toolbar_bounds(&harness, &output, &layout, &context);
                     // No other top-row label or key overlaps the block.
                     let labels = text_shapes(&output);
                     for (text, rect) in &labels {
@@ -647,6 +724,90 @@ mod transport_layout_tests {
         }
     }
 
+    fn arm_transport_keys(harness: &mut TransportHarness) {
+        harness.studio.project.count_in_bars = 4;
+        harness.studio.automation_armed = true;
+        harness.studio.project.punch_range = Some(harness.studio.playhead_bar_range(1));
+        harness.studio.project.metronome_enabled = true;
+        harness.studio.project.arrangement_loop = Some(ArrangementLoop {
+            start: MusicalTime::ZERO,
+            end: MusicalTime::from_ticks(4 * PPQ),
+            enabled: true,
+        });
+    }
+
+    fn check_armed_press(harness: &mut TransportHarness, id: TransportKeyId, enabled: bool) {
+        let layout = harness.layout();
+        let rect = layout.rect(id);
+        let label = match id {
+            TransportKeyId::Count => "COUNT 4",
+            TransportKeyId::Auto => "AUTO",
+            TransportKeyId::Punch => "PUNCH",
+            TransportKeyId::Click => "CLICK",
+            TransportKeyId::Loop => "⟲",
+        };
+        let view = if harness.studio.view == View::Arrangement { "Arrangement" } else { "Session" };
+        let context = format!("{view} {id:?} enabled={enabled} width={} ppp={}", harness.width, harness.ppp);
+        let appearance = |frame: &egui::FullOutput| {
+            let face = rect_shape(frame, rect);
+            let legend = label_rect(frame, label);
+            assert!(rect.contains_rect(legend), "{context}: label left the cell");
+            (face.fill, face.stroke, legend)
+        };
+        let pos = rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        harness.time += 0.5;
+        let before = snapshot(&harness.studio);
+        // Compare against a hover at the *same* point, so hover alone cannot pass.
+        let hover = appearance(&harness.raw(vec![egui::Event::PointerMoved(pos)]));
+        let held = appearance(&harness.raw(vec![button(true)]));
+        assert_eq!(snapshot(&harness.studio), before, "{context}: action on press");
+        assert_eq!(harness.layout(), layout, "{context}: press moved hit regions");
+        if enabled {
+            assert_ne!(held, hover, "{context}: pressed key still looks hovered");
+        } else {
+            assert_eq!(held, hover, "{context}: disabled key shows a press");
+        }
+        assert_eq!(appearance(&harness.raw(vec![])), held, "{context}: feedback changed while held");
+        assert_eq!(snapshot(&harness.studio), before, "{context}: action before release");
+        // The painter runs before the click handler, so the release frame
+        // should already have restored the previous unpressed appearance.
+        assert_eq!(appearance(&harness.raw(vec![button(false)])), hover, "{context}: stuck press");
+        let released = snapshot(&harness.studio);
+        if enabled {
+            check_only_target_changed(&before, &released, id, &context);
+        } else {
+            assert_eq!(released, before, "{context}: disabled key acted on release");
+        }
+        harness.raw(vec![]);
+        assert_eq!(snapshot(&harness.studio), released, "{context}: repeated action");
+        assert_eq!(harness.layout(), layout, "{context}: release moved hit regions");
+    }
+
+    #[test]
+    fn armed_keys_show_press_feedback_only_while_held_and_act_once_on_release() {
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                for width in HIT_WIDTHS {
+                    let mut harness = TransportHarness::new(view, width, ppp);
+                    arm_transport_keys(&mut harness);
+                    harness.settle();
+                    for (id, _) in harness.layout().cells() {
+                        check_armed_press(&mut harness, id, true);
+                    }
+                    arm_transport_keys(&mut harness);
+                    harness.studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+                    harness.settle();
+                    for id in [TransportKeyId::Count, TransportKeyId::Punch] {
+                        check_armed_press(&mut harness, id, false);
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn active_idle_recording_and_disabled_states_keep_geometry_and_actions() {
         for view in [View::Arrangement, View::Session] {
@@ -660,15 +821,7 @@ mod transport_layout_tests {
                     assert_eq!(shape.fill, EG_CARBON, "{context}: {id:?} idle fill");
                 }
                 // Active/armed states remain legible with the same geometry and padding.
-                harness.studio.project.count_in_bars = 4;
-                harness.studio.automation_armed = true;
-                harness.studio.project.punch_range = Some(harness.studio.playhead_bar_range(1));
-                harness.studio.project.metronome_enabled = true;
-                harness.studio.project.arrangement_loop = Some(ArrangementLoop {
-                    start: MusicalTime::ZERO,
-                    end: MusicalTime::from_ticks(4 * PPQ),
-                    enabled: true,
-                });
+                arm_transport_keys(&mut harness);
                 let output = harness.settle();
                 let active_layout = harness.layout();
                 assert_eq!(active_layout, idle_layout, "{context}: active state moved the block");
@@ -914,22 +1067,22 @@ mod transport_layout_tests {
         width: f32,
         ppp: f32,
         time: f64,
+        recording: bool,
     }
 
     impl WaitingBlockProbe {
-        fn new(view: View, width: f32, ppp: f32) -> Self {
+        fn new(view: View, width: f32, ppp: f32, recording: bool) -> Self {
             let ctx = eg_test_context();
             install_midnight_ember_theme(&ctx);
             ctx.set_pixels_per_point(ppp);
-            let mut probe = Self { ctx, view, width, ppp, time: 0.0 };
+            let mut probe = Self { ctx, view, width, ppp, time: 0.0, recording };
             let _ = probe.frame(vec![]);
             let _ = probe.frame(vec![]);
             probe
         }
 
-        /// Faithful waiting-for-record-start specs: COUNT, PUNCH, AUTO and
-        /// Session Loop are enabled; CLICK is disabled while the transport
-        /// waits for count-in.
+        /// During count-in the take disables COUNT and PUNCH as well as CLICK.
+        /// Keep the CLICK-only case as a stress test with extra enabled neighbours.
         fn frame(&mut self, events: Vec<egui::Event>) -> (TransportBlockLayout, BlockFrameClicks) {
             self.time += 0.016;
             self.ctx.set_pixels_per_point(self.ppp);
@@ -952,9 +1105,9 @@ mod transport_layout_tests {
                         let layout = plan.layout(rect);
                         captured = Some(layout.clone());
                         let mut specs = vec![
-                            TransportBlockKeySpec { id: TransportKeyId::Count, label: "COUNT".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
+                            TransportBlockKeySpec { id: TransportKeyId::Count, label: "COUNT".into(), on: false, style: EgKeyStyle::Toggle, enabled: !self.recording },
                             TransportBlockKeySpec { id: TransportKeyId::Auto, label: "AUTO".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
-                            TransportBlockKeySpec { id: TransportKeyId::Punch, label: "PUNCH".into(), on: false, style: EgKeyStyle::Toggle, enabled: true },
+                            TransportBlockKeySpec { id: TransportKeyId::Punch, label: "PUNCH".into(), on: false, style: EgKeyStyle::Toggle, enabled: !self.recording },
                             TransportBlockKeySpec { id: TransportKeyId::Click, label: "CLICK".into(), on: false, style: EgKeyStyle::Toggle, enabled: false },
                         ];
                         if matches!(view, View::Session) {
@@ -989,6 +1142,35 @@ mod transport_layout_tests {
         }
     }
 
+    /// Reproduce the combined disabled states at the widget boundary.
+    /// The live engine's transition into count-in is a separate driver check.
+    #[test]
+    fn waiting_count_punch_and_click_are_shielded_together() {
+        for view in [View::Arrangement, View::Session] {
+            for ppp in SCALES {
+                for width in HIT_WIDTHS {
+                    let mut probe = WaitingBlockProbe::new(view, width, ppp, true);
+                    let (layout, _) = probe.frame(vec![]);
+                    for (id, rect) in layout.cells() {
+                        let none = BlockFrameClicks::default();
+                        let release = BlockFrameClicks {
+                            auto: id == TransportKeyId::Auto,
+                            loop_key: id == TransportKeyId::Loop,
+                            ..none
+                        };
+                        for (kind, pos) in probe_points_inside(rect, ppp) {
+                            let (frames, after) = probe.press_release_next(pos);
+                            assert_eq!(after, layout, "{id:?}: hit regions moved during count-in");
+                            assert_eq!(frames, [none, release, none],
+                                "{} width={width} ppp={ppp} {id:?} {kind} at {pos:?}",
+                                if view == View::Arrangement { "Arrangement" } else { "Session" });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Finding 1 + Finding 2: waiting-style disabled CLICK must not hand a
     /// press near AUTO, PUNCH or Loop to a neighbour, and the probe must
     /// accumulate release-frame clicks instead of overwriting them with the
@@ -999,7 +1181,7 @@ mod transport_layout_tests {
         for view in [View::Arrangement, View::Session] {
             for ppp in SCALES {
                 for width in [980.0_f32, 1540.0, 1920.0] {
-                    let mut probe = WaitingBlockProbe::new(view, width, ppp);
+                    let mut probe = WaitingBlockProbe::new(view, width, ppp, false);
                     let (layout, _) = probe.frame(vec![]);
                     let context = format!(
                         "{} width={width} ppp={ppp}",
