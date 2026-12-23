@@ -2,13 +2,10 @@
 //! One-action mastering and bus recipes built only from existing native effects.
 //!
 //! A recipe is a fixed, validated serial chain of ordinary [`BuiltinEffect`]s
-//! inserted into the existing master or track effect list. Nothing here adds a
-//! project field, a grouping format, a dependency or a DSP algorithm. Every
-//! intent control maps onto real effect parameters (see [`RecipeControlDef`]),
-//! and recipes never include sidechains, parallel branches, plug-ins or
-//! instruments. Persistent recipe grouping (remembering which modules belong
-//! to a named recipe) would need a new persisted shape and is deliberately not
-//! stored here; the inserted modules stay individually editable.
+//! inserted into the existing master or track effect list. Each module remembers
+//! its recipe name for display. This is independent of grouping, processing and
+//! intent controls, which map onto real parameters (see [`RecipeControlDef`]).
+//! Recipes never include sidechains, parallel branches, plug-ins or instruments.
 
 use crate::device_rack::{DeviceRack, RackChain, RackDevice, RackKind, RackMacro};
 use crate::midi_map::MidiTarget;
@@ -26,17 +23,25 @@ const EQ_LOW: u16 = 0;
 const EQ_MID: u16 = 1;
 const EQ_HIGH: u16 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum MasteringRecipe {
+    #[serde(rename = "Clean Finish")]
     CleanFinish,
     Punch,
     Acoustic,
+    #[serde(rename = "Warm Finish")]
     WarmFinish,
+    #[serde(rename = "Bass Control")]
     BassControl,
+    #[serde(rename = "Smooth Top")]
     SmoothTop,
+    #[serde(rename = "Stereo Check")]
     StereoCheck,
+    #[serde(rename = "Drum Glue")]
     DrumGlue,
+    #[serde(rename = "Even Level")]
     EvenLevel,
+    #[serde(rename = "Clear Centre")]
     ClearCentre,
 }
 
@@ -1131,6 +1136,7 @@ fn build_recipe_effects(recipe: MasteringRecipe, used: &mut HashSet<u64>) -> Vec
     let mut effects = Vec::with_capacity(def.modules.len());
     for module in def.modules {
         let mut effect = BuiltinEffect::new(module.kind);
+        effect.mastering_recipe = Some(recipe);
         effect.uid = unique_uid(used);
         for &(param, value) in module.fixed {
             let applied = effect.set_param_value(param, value);
@@ -1910,6 +1916,28 @@ mod tests {
             .is_err()
         );
         assert!(project.tracks[1].effects.is_empty());
+    }
+
+    #[test]
+    fn recipe_labels_follow_individual_inserts_through_edits_and_reopen() {
+        for recipe in MasteringRecipe::ALL {
+            let mut effects = recipe_effects(recipe);
+            effects.reverse();
+            effects[0].enabled = false;
+            let json = serde_json::to_value(&effects).unwrap();
+            for entry in json.as_array().unwrap() {
+                assert_eq!(entry["mastering_recipe"], recipe.def().name);
+            }
+            let reopened: Vec<BuiltinEffect> = serde_json::from_value(json).unwrap();
+            assert_eq!(reopened, effects);
+        }
+        let plain = BuiltinEffect::new(BuiltinEffectKind::Limiter);
+        let value = serde_json::to_value(&plain).unwrap();
+        assert!(value.get("mastering_recipe").is_none());
+        assert_eq!(
+            serde_json::from_value::<BuiltinEffect>(value).unwrap(),
+            plain
+        );
     }
 
     #[test]

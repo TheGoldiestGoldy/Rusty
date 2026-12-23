@@ -16,7 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The schema version this build writes.
-pub const CURRENT_SCHEMA_VERSION: u32 = 20;
+pub const CURRENT_SCHEMA_VERSION: u32 = 21;
 
 const VERSION_KEY: &str = "schema_version";
 
@@ -76,6 +76,7 @@ pub fn migrate(mut value: Value, from: u32) -> Result<Value, String> {
             17 => v17_to_v18(value),
             18 => v18_to_v19(value),
             19 => v19_to_v20(value),
+            20 => v20_to_v21(value),
             _ => unreachable!("missing migration step from {version}"),
         };
     }
@@ -93,6 +94,12 @@ fn v16_to_v17(value: Value) -> Value {
 /// Version 18 adds the `Beats` warp mode. Older clips never name it, and the
 /// legacy `warped` flag is not converted, so the migration is an identity.
 fn v17_to_v18(value: Value) -> Value {
+    value
+}
+
+/// Version 21 records the source recipe on new inserts. Older effects have
+/// no reliable source label, even if their settings happen to match a recipe.
+fn v20_to_v21(value: Value) -> Value {
     value
 }
 

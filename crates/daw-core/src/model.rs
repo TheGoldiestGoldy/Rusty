@@ -2122,6 +2122,9 @@ pub struct BuiltinEffect {
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub uid: u64,
     pub kind: BuiltinEffectKind,
+    /// Source label only. Module order and parameters are independently editable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mastering_recipe: Option<crate::mastering::MasteringRecipe>,
     #[serde(default = "default_effect_enabled")]
     pub enabled: bool,
     #[serde(default)]
@@ -2352,6 +2355,7 @@ impl BuiltinEffect {
         Self {
             uid,
             kind,
+            mastering_recipe: None,
             enabled: true,
             gains_db: [0.0; 8],
             wet: match kind {
