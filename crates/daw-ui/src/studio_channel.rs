@@ -116,13 +116,12 @@ fn channel_move_target(
     before: Option<TrackEffectRef>,
 ) -> Option<TrackEffectRef> {
     let payload = egui::DragAndDrop::payload::<ChannelEffectDrag>(ui.ctx())?;
-    if payload.track != track || Some(payload.effect) == before
-        || !ui.rect_contains_pointer(rect)
-    {
+    let released = library_drop_hit(ui, rect)?;
+    if payload.track != track || Some(payload.effect) == before {
         return None;
     }
     ui.painter().rect_stroke(rect.shrink(1.0), 2.0, Stroke::new(1.5_f32, EG_COBALT), egui::StrokeKind::Inside);
-    if ui.input(|input| input.pointer.any_released()) {
+    if released {
         egui::DragAndDrop::take_payload::<ChannelEffectDrag>(ui.ctx());
         return Some(payload.effect);
     }
