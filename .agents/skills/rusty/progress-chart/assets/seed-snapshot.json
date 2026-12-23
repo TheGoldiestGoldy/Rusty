@@ -1,0 +1,555 @@
+{
+  "title": "Development progress",
+  "period": "Dec 2-10, 2026",
+  "as_of": "2026-12-10T02:27:36+00:00",
+  "baseline_label": "Dec 8 weekly chart + Dec 9 02:58 audit",
+  "sessions": [
+    {
+      "id": "baseline",
+      "label": "Earlier progress",
+      "color": "#73676D"
+    },
+    {
+      "id": "07-0306",
+      "label": "Dec 7 03:06",
+      "color": "#D983BD"
+    },
+    {
+      "id": "07-0345",
+      "label": "Dec 7 03:45",
+      "color": "#F3C75F"
+    },
+    {
+      "id": "07-1206",
+      "label": "Dec 7 12:06",
+      "color": "#75D7A8"
+    },
+    {
+      "id": "07-2145",
+      "label": "Dec 7 21:45",
+      "color": "#65D8EA"
+    },
+    {
+      "id": "07-2205",
+      "label": "Dec 7 22:05",
+      "color": "#819DFE"
+    },
+    {
+      "id": "07-2335",
+      "label": "Dec 7 23:35",
+      "color": "#CAA0FB"
+    },
+    {
+      "id": "08-1716",
+      "label": "Dec 8 17:16",
+      "color": "#F37B88"
+    },
+    {
+      "id": "08-1735",
+      "label": "Dec 8 17:35",
+      "color": "#F79ACC"
+    },
+    {
+      "id": "08-1844",
+      "label": "Dec 8 18:44",
+      "color": "#B8DE71"
+    },
+    {
+      "id": "08-1939",
+      "label": "Dec 8 19:39",
+      "color": "#849DC9"
+    },
+    {
+      "id": "08-2039",
+      "label": "Dec 8 20:39",
+      "color": "#61B9A2"
+    },
+    {
+      "id": "08-2223",
+      "label": "Dec 8 22:23",
+      "color": "#B6B3FF"
+    },
+    {
+      "id": "08-2234",
+      "label": "Dec 8 22:34",
+      "color": "#F5EC88"
+    },
+    {
+      "id": "08-2252",
+      "label": "Dec 8 22:52",
+      "color": "#7AAAC5"
+    },
+    {
+      "id": "09-0258",
+      "label": "Dec 9 02:58",
+      "color": "#4EA5B4"
+    },
+    {
+      "id": "09-2352",
+      "label": "Dec 9 23:52",
+      "color": "#A9C6F0"
+    },
+    {
+      "id": "10-0227",
+      "label": "Dec 10 02:27 (latest)",
+      "color": "#FF9B54"
+    }
+  ],
+  "rows": [
+    {
+      "id": "010",
+      "title": "Identify the actual audio route",
+      "segments": {
+        "baseline": 100
+      }
+    },
+    {
+      "id": "020",
+      "title": "Open the AIR through direct ALSA",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "030",
+      "title": "Connect Rusty to standalone JACK",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "040",
+      "title": "Measure and repair tracking clicks",
+      "segments": {
+        "09-0258": 75
+      }
+    },
+    {
+      "id": "050",
+      "title": "Stream long clips in Arrangement",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "060",
+      "title": "Stream Session clips and recorded takes",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "070",
+      "title": "Use peak files and enforce the media budget",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "080",
+      "title": "Qualify streaming under load and during export",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "090",
+      "title": "Calibrate recorded input and monitor drift",
+      "segments": {
+        "baseline": 75
+      }
+    },
+    {
+      "id": "092",
+      "title": "Recover direct audio devices without losing a take",
+      "segments": {
+        "baseline": 50,
+        "07-0306": 25
+      }
+    },
+    {
+      "id": "095",
+      "title": "Route physical channels in ALSA and JACK",
+      "segments": {
+        "07-0306": 25,
+        "07-2145": 25,
+        "07-2205": 25
+      }
+    },
+    {
+      "id": "100",
+      "title": "Recover remaining edits from the early worktrees",
+      "segments": {
+        "baseline": 100
+      }
+    },
+    {
+      "id": "110",
+      "title": "Finish the plug-in editor host split",
+      "segments": {
+        "baseline": 25,
+        "07-0345": 25,
+        "07-2335": 25
+      }
+    },
+    {
+      "id": "120",
+      "title": "Plug-in transport and dynamic latency",
+      "segments": {
+        "07-0345": 50,
+        "08-2223": 10,
+        "08-2234": 5,
+        "08-2252": 5,
+        "09-0258": 5
+      }
+    },
+    {
+      "id": "130",
+      "title": "Finish shared-memory IPC for both formats",
+      "segments": {
+        "07-0345": 50,
+        "09-0258": 25
+      }
+    },
+    {
+      "id": "140",
+      "title": "Set the measured plug-in bridge delay",
+      "segments": {
+        "09-0258": 75
+      }
+    },
+    {
+      "id": "150",
+      "title": "Finish plug-in manager and chain editing",
+      "segments": {
+        "09-2352": 75
+      },
+      "history": [
+        {
+          "session": "09-2352",
+          "delta": 75,
+          "evidence": "PR100 software-qualified in final evidence ledger."
+        }
+      ]
+    },
+    {
+      "id": "160",
+      "title": "Complete native parameter automation",
+      "segments": {
+        "09-0258": 70,
+        "09-2352": 5
+      },
+      "history": [
+        {
+          "session": "09-2352",
+          "delta": 5,
+          "evidence": "PR98 independently accepted in final evidence ledger."
+        }
+      ]
+    },
+    {
+      "id": "170",
+      "title": "Land the recovered MIDI effects chain",
+      "segments": {
+        "09-0258": 60,
+        "09-2352": 15
+      },
+      "history": [
+        {
+          "session": "09-2352",
+          "delta": 15,
+          "evidence": "PR101/102 merged and installed at 1565a5b; owner physical MIDI/listening outstanding."
+        },
+        {
+          "session": "10-0227",
+          "delta": 0,
+          "evidence": "a01437a pushed at 02:13, five UI files, 1145 additions/103 removals; unmerged. Worktree has further uncommitted UI edit. No new accepted milestone credited.",
+          "status": "UI COMMIT"
+        }
+      ],
+      "status": "UI COMMIT",
+      "evidence": "a01437a pushed at 02:13, five UI files, 1145 additions/103 removals; unmerged. Worktree has further uncommitted UI edit. No new accepted milestone credited."
+    },
+    {
+      "id": "180",
+      "title": "Integrate tempo and meter maps",
+      "segments": {
+        "10-0227": 10
+      },
+      "status": "PATCH PREP",
+      "evidence": "28,522-byte exact-base recovered core patch prepared 01:34; git apply --cached --check succeeded. Not applied, compiled, reviewed, installed or integrated. 10 pp is an explicitly estimated preparation credit only.",
+      "history": [
+        {
+          "session": "10-0227",
+          "delta": 10,
+          "evidence": "28,522-byte exact-base recovered core patch prepared 01:34; git apply --cached --check succeeded. Not applied, compiled, reviewed, installed or integrated. 10 pp is an explicitly estimated preparation credit only.",
+          "status": "PATCH PREP"
+        }
+      ]
+    },
+    {
+      "id": "190",
+      "title": "Record and edit automation gestures",
+      "segments": {}
+    },
+    {
+      "id": "200",
+      "title": "Repair the existing export pull request",
+      "segments": {
+        "baseline": 25,
+        "07-0306": 25,
+        "07-1206": 25
+      }
+    },
+    {
+      "id": "201",
+      "title": "Verify freeze, codecs and aligned stems",
+      "segments": {
+        "baseline": 25,
+        "07-0306": 25
+      }
+    },
+    {
+      "id": "210",
+      "title": "Record loop takes and comp a track",
+      "segments": {}
+    },
+    {
+      "id": "220",
+      "title": "Collect project media and relink missing assets",
+      "segments": {},
+      "status": "ACTIVE",
+      "evidence": "Ledger 02:21 confirms owner approval of project-local manifest format; isolated launch/220 worktree exists at current main; 02:27 status clean, no implementation credited.",
+      "history": [
+        {
+          "session": "10-0227",
+          "delta": 0,
+          "evidence": "Ledger 02:21 confirms owner approval of project-local manifest format; isolated launch/220 worktree exists at current main; 02:27 status clean, no implementation credited.",
+          "status": "ACTIVE"
+        }
+      ]
+    },
+    {
+      "id": "230",
+      "title": "Finish backup recovery, templates and history",
+      "segments": {}
+    },
+    {
+      "id": "240",
+      "title": "Deliver non-destructive stretch and pitch",
+      "segments": {}
+    },
+    {
+      "id": "250",
+      "title": "Edit warp markers and detect loop tempo",
+      "segments": {}
+    },
+    {
+      "id": "260",
+      "title": "Complete Arrangement editing and navigation",
+      "segments": {}
+    },
+    {
+      "id": "270",
+      "title": "Finish mixer controls, meters and solo",
+      "segments": {}
+    },
+    {
+      "id": "280",
+      "title": "Route sidechains to external plug-ins",
+      "segments": {}
+    },
+    {
+      "id": "290",
+      "title": "Host LV2 audio, MIDI and parameters",
+      "segments": {}
+    },
+    {
+      "id": "300",
+      "title": "Complete LV2 state, editors and export",
+      "segments": {}
+    },
+    {
+      "id": "310",
+      "title": "Close desktop acceptance on merged early features",
+      "segments": {}
+    },
+    {
+      "id": "320",
+      "title": "Save device presets and compare A and B",
+      "segments": {}
+    },
+    {
+      "id": "330",
+      "title": "Build parallel racks and macro mapping",
+      "segments": {}
+    },
+    {
+      "id": "340",
+      "title": "Deliver multi-zone sampler editing",
+      "segments": {}
+    },
+    {
+      "id": "350",
+      "title": "Expand drum pads, routing and steps",
+      "segments": {}
+    },
+    {
+      "id": "360",
+      "title": "Ship modulation effects",
+      "segments": {}
+    },
+    {
+      "id": "370",
+      "title": "Ship dynamics and transient effects",
+      "segments": {}
+    },
+    {
+      "id": "380",
+      "title": "Ship spatial and analysis devices",
+      "segments": {}
+    },
+    {
+      "id": "390",
+      "title": "Qualify and integrate the flagship synth voice",
+      "segments": {}
+    },
+    {
+      "id": "400",
+      "title": "Finish the flagship synth editor and sounds",
+      "segments": {}
+    },
+    {
+      "id": "410",
+      "title": "Map controllers and external MIDI",
+      "segments": {}
+    },
+    {
+      "id": "420",
+      "title": "Qualify clock sync, Link and MPE",
+      "segments": {}
+    },
+    {
+      "id": "430",
+      "title": "Complete Session launching and follow actions",
+      "segments": {}
+    },
+    {
+      "id": "440",
+      "title": "Record Session into slots and Arrangement",
+      "segments": {}
+    },
+    {
+      "id": "450",
+      "title": "Index the user library and search it",
+      "segments": {}
+    },
+    {
+      "id": "460",
+      "title": "Finish cue preview and library hot-swap",
+      "segments": {}
+    },
+    {
+      "id": "470",
+      "title": "Finish keyboard and screen-reader access",
+      "segments": {}
+    },
+    {
+      "id": "480",
+      "title": "Measure and repair performance regressions",
+      "segments": {}
+    },
+    {
+      "id": "490",
+      "title": "Clear the licence and content inventory",
+      "segments": {}
+    },
+    {
+      "id": "500",
+      "title": "Package the paired app and worker",
+      "segments": {}
+    },
+    {
+      "id": "502",
+      "title": "Build and test the Flatpak",
+      "segments": {}
+    },
+    {
+      "id": "504",
+      "title": "Build Debian, RPM and Arch packages",
+      "segments": {}
+    },
+    {
+      "id": "510",
+      "title": "Finish opt-in updates and distro installation tests",
+      "segments": {}
+    },
+    {
+      "id": "520",
+      "title": "Refresh manual, shortcuts and demo projects",
+      "segments": {
+        "08-1716": 25,
+        "08-1735": 50,
+        "08-1844": 5
+      }
+    },
+    {
+      "id": "530",
+      "title": "Deliver the opt-in guided tour",
+      "segments": {}
+    },
+    {
+      "id": "540",
+      "title": "Refresh the architecture explainer",
+      "segments": {
+        "09-0258": 50
+      }
+    },
+    {
+      "id": "550",
+      "title": "Exercise reliability and triage defects",
+      "segments": {}
+    },
+    {
+      "id": "560",
+      "title": "Run the two-machine musical acceptance",
+      "segments": {}
+    },
+    {
+      "id": "570",
+      "title": "Verify release compliance and build reproducibility",
+      "segments": {}
+    },
+    {
+      "id": "580",
+      "title": "Prepare site and launch material",
+      "segments": {
+        "baseline": 50,
+        "08-1844": 10,
+        "08-1939": 3,
+        "09-0258": 12
+      }
+    },
+    {
+      "id": "590",
+      "title": "Freeze the candidate and issue go or no-go",
+      "segments": {}
+    },
+    {
+      "id": "600",
+      "title": "Cut the owner-approved release",
+      "segments": {}
+    }
+  ],
+  "notes": [
+    "LATEST: 170 MIDI FX editor redesign pushed (a01437a), not merged | 180 exact-base patch prepared, not built (+10 pp preparation estimate) | 220 manifest format approved; worktree active, no code credited.",
+    "18/65 software-qualified in the live ledger; qualification is not the same as full end-to-end acceptance. Retained the prior 75% merged/installed milestone where acceptance remains open.",
+    "History reconstructed from Dec 8 weekly graphic and Dec 9 02:58 overnight audit; old orange reassigned, late Dec 9 merge credit grouped at the 23:52 handoff. Historical splits are approximate where only image evidence exists. No new main merge after midnight."
+  ],
+  "sources": [
+    "Owner supplied Dec 2-8 weekly tracker (rusty-week-dec08-2254.webp)",
+    "the owner workstation Downloads/rusty-overnight-progress-dec09.png",
+    "Dec 9 23:52 handoff; Dec 10 final optimized evidence ledger for PR100/98/101/102; late Dec 9 gains grouped at handoff cutoff.",
+    "Dec 10 final-optimized-manual-launch-2026-12-10/EVIDENCE-LEDGER.csv (02:21); recovery/180-ASSEMBLY.md; remote Git main 1565a5b; branch a01437a; 220 worktree status at 02:27:36."
+  ]
+}
