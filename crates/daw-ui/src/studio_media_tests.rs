@@ -81,6 +81,98 @@ mod media_budget_tests {
         assert!(!reopened.media_streaming);
     }
 
+    /// 120 bpm.
+    const FRAMES_PER_TICK: f64 = RATE as f64 / 2.0 / PPQ as f64;
+
+    fn captured_columns(
+        studio: &Studio,
+        source: &Path,
+        clip: &Clip,
+        clip_span: std::ops::Range<f32>,
+        view: std::ops::Range<f32>,
+        frames_per_pixel: f64,
+    ) -> Vec<(f32, f32)> {
+        let ClipKind::Audio(audio) = &clip.kind else { panic!("audio clip") };
+        let length_frames = (f64::from(clip_span.end - clip_span.start) * frames_per_pixel) as u64;
+        arrangement_waveform_columns(
+            &studio.media[source], clip, audio, &studio.project.tempo_map, RATE, FRAMES_PER_TICK,
+            clip_span.clone(), view,
+            WaveformViewport { visible: 0.0..0.0, clip_x: clip_span.start, frames_per_pixel, length_frames },
+        )
+    }
+
+    /// Owner check 440-0: a performed Session loop is heard twice, so both
+    /// cycles must be drawn, from the loop phase the take began at.
+    #[test]
+    fn captured_session_loop_draws_every_cycle_at_its_phase() {
+        let fixture = MediaFixture::new("captured-loop-waveform");
+        // One second: loud first half, silent second half.
+        let source = fixture.0.join("loop.wav");
+        let spec = hound::WavSpec {
+            channels: 1, sample_rate: RATE, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(&source, spec).unwrap();
+        for i in 0..48_000 {
+            wav.write_sample(if i < 24_000 { 16_384_i16 } else { 0 }).unwrap();
+        }
+        wav.finalize().unwrap();
+        let mut studio = fixture.studio(false);
+        studio.import_audio(source.clone());
+        let mut clip = studio.project.tracks.iter().flat_map(|t| &t.clips).next().unwrap().clone();
+        // 120 bpm: the source is two beats; the performance lasted two cycles.
+        clip.duration = MusicalTime::from_ticks(4 * PPQ);
+        clip.session_capture = Some(daw_core::session_capture::CapturedSessionClip {
+            loop_ticks: std::num::NonZeroU64::new(2 * PPQ as u64).unwrap(),
+            phase_ticks: 0, launch_age_ticks: 0, start_offset_ns: 0, end_offset_ns: 0,
+            cue: daw_core::session_capture::CapturedSessionCue::Launch,
+            follow_stop: false, source_clip: 1, opening_audio: None,
+        });
+        // 400 px for two seconds: each 100 px is half a second.
+        let check = |clip: &Clip, loud: [bool; 4]| {
+            let columns = captured_columns(&studio, &source, clip, 0.0..400.0, 0.0..400.0, 240.0);
+            for (quarter, loud) in loud.into_iter().enumerate() {
+                let middle = 100.0 * quarter as f32 + 10.0..100.0 * quarter as f32 + 90.0;
+                let drawn: Vec<f32> = columns.iter().filter(|(x, _)| middle.contains(x)).map(|c| c.1).collect();
+                assert!(drawn.len() >= 20, "cycle quarter {quarter} has no waveform: {}", drawn.len());
+                for amplitude in drawn {
+                    assert_eq!(amplitude > 0.4, loud, "quarter {quarter}: {amplitude}");
+                }
+            }
+        };
+        check(&clip, [true, false, true, false]);
+        clip.session_capture.as_mut().unwrap().phase_ticks = PPQ as u64;
+        check(&clip, [false, true, false, true]);
+    }
+
+    /// Owner check 070-0: a clip far wider than the screen must still draw a
+    /// continuous waveform across the part on screen.
+    #[test]
+    fn long_clip_waveform_stays_dense_on_screen_and_matches_the_source() {
+        let fixture = MediaFixture::new("long-waveform");
+        let source = fixture.write("long.wav", 48_000 * 40, 0);
+        let mut studio = fixture.studio(true);
+        studio.import_audio(source.clone());
+        let clip = studio.project.tracks.iter().flat_map(|t| &t.clips).next().unwrap().clone();
+        // 40 s at 20 px per second of zoom-in: 96,000 px of clip, 1,000 shown.
+        let columns = captured_columns(&studio, &source, &clip, -50_000.0..46_000.0, 0.0..1_000.0, 20.0);
+        let shown: Vec<f32> = columns.iter().map(|c| c.0).filter(|x| (0.0..1_000.0).contains(x)).collect();
+        assert!(shown.len() >= 300, "only {} columns on screen", shown.len());
+        assert!(shown.windows(2).all(|pair| pair[1] - pair[0] <= 3.5), "gaps between columns");
+        assert!(columns.iter().all(|c| (-4.0..1_004.0).contains(&c.0)), "columns drawn off screen");
+        // Each column is at least the loudest decoded sample beneath it.
+        for (x, amplitude) in columns {
+            let start = (f64::from(x + 50_000.0) * 20.0) as i64;
+            let decoded = (start..start + 60)
+                .map(|i| ((i % 8192) - 4096).unsigned_abs() as f32 / 32768.0)
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (decoded - 0.001..=0.126).contains(&amplitude),
+                "column {x} draws {amplitude} for decoded peak {decoded}"
+            );
+        }
+    }
+
     #[test]
     fn mapped_clip_waveform_samples_the_saved_source_tick_map() {
         let fixture = MediaFixture::new("mapped-waveform");
