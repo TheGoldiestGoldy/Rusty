@@ -391,6 +391,19 @@ fn sweep_stale_template_instances(templates_root: &Path, keep: &[PathBuf]) -> us
     removed
 }
 
+/// Media named by every autosave a user can still open. A clean exit leaves
+/// autosaves without a session lock, so locks are not consulted.
+fn autosaved_media(autosaves_root: &Path) -> Vec<PathBuf> {
+    let Ok(folders) = std::fs::read_dir(autosaves_root) else {
+        return Vec::new();
+    };
+    folders
+        .flatten()
+        .flat_map(|folder| list_autosaves(&folder.path()))
+        .flat_map(|entry| project_file_media(&entry.path))
+        .collect()
+}
+
 /// Media paths a project file names, or none when it does not load.
 fn project_file_media(path: &Path) -> Vec<PathBuf> {
     std::fs::read(path)
@@ -1128,6 +1141,17 @@ impl Studio {
             self.deferred_instance_cleanup.push(dir);
         } else {
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// At start-up, remove template folders that no window or autosave needs.
+    fn sweep_template_instances(&self) {
+        let Some(root) = &self.templates_root else { return };
+        // Reading every autosave is only worth it when something may go.
+        let any = std::fs::read_dir(root.join(".instances"))
+            .is_ok_and(|mut folders| folders.next().is_some());
+        if any {
+            sweep_stale_template_instances(root, &autosaved_media(&self.autosaves_root()));
         }
     }
 

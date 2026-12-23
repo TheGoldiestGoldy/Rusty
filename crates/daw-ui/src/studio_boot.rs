@@ -1022,16 +1022,7 @@ impl Boot {
         // Crash recovery: look for sessions that did not close cleanly before
         // this window publishes its own lock, then honour the default template.
         studio.refresh_sessions();
-        if let Some(root) = studio.templates_root.clone() {
-            // Keep any folder a recoverable autosave still names.
-            let keep: Vec<PathBuf> = studio
-                .pending_sessions
-                .iter()
-                .filter_map(|session| session.newest.as_ref())
-                .flat_map(|entry| project_file_media(&entry.path))
-                .collect();
-            sweep_stale_template_instances(&root, &keep);
-        }
+        studio.sweep_template_instances();
         if self.initial_demo {
             // The explicit example path: a fresh unsaved demo song.
             if studio.install_unsaved_project(Studio::demo_project()) {
