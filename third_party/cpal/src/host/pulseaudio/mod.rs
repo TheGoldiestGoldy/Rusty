@@ -129,6 +129,21 @@ pub struct Host {
     client: pulseaudio::Client,
 }
 
+/// `Client::from_env` looks for the cookie under `$HOME/.config` and ignores `XDG_CONFIG_HOME`,
+/// where libpulse and the server keep it when that is set. Only look there when the crate finds
+/// nothing, so a wrong file never replaces one that already connects.
+fn connect(name: &std::ffi::CStr) -> Result<pulseaudio::Client, pulseaudio::ClientError> {
+    let socket = pulseaudio::socket_path_from_env().ok_or(pulseaudio::ClientError::ServerUnavailable)?;
+    let cookie = pulseaudio::cookie_path_from_env()
+        .or_else(|| {
+            let home = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME")?);
+            Some(home.join("pulse/cookie")).filter(|path| path.is_absolute() && path.exists())
+        })
+        .and_then(|path| std::fs::read(path).ok());
+    let socket = std::os::unix::net::UnixStream::connect(socket)?;
+    pulseaudio::Client::new_unix(name, socket, cookie)
+}
+
 impl Host {
     pub fn new() -> Result<Self, Error> {
         // `Client::from_env` does a blocking auth handshake with no socket timeout. If this never
@@ -136,7 +151,7 @@ impl Host {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let name = CString::new(format!("cpal-pulseaudio-{}", std::process::id())).unwrap();
-            let _ = tx.send(pulseaudio::Client::from_env(&name));
+            let _ = tx.send(connect(&name));
         });
         let client = rx
             .recv_timeout(INIT_TIMEOUT)

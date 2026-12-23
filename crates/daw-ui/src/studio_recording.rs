@@ -2432,6 +2432,21 @@ fn update_capture_latency(
     Ok(())
 }
 
+/// The protocol crate looks under `$HOME/.config` and ignores `XDG_CONFIG_HOME`,
+/// where libpulse and the server keep the cookie when it is set. Only look there
+/// when the crate finds nothing: the crate sends the cookie without socket
+/// credentials, so a wrong file must never replace one that already connects.
+fn with_xdg_pulse_cookie(found: Option<PathBuf>, config_home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    found.or_else(|| {
+        let path = PathBuf::from(config_home?).join("pulse/cookie");
+        (path.is_absolute() && path.exists()).then_some(path)
+    })
+}
+
+fn pulse_cookie_path() -> Option<PathBuf> {
+    with_xdg_pulse_cookie(pulseaudio::cookie_path_from_env(), std::env::var_os("XDG_CONFIG_HOME"))
+}
+
 fn open_pinned_capture<S>(
     source_id: &cpal::DeviceId,
     rate: u32,
@@ -2455,7 +2470,7 @@ where
             callback_retired: false,
         },
     };
-    let cookie = pulseaudio::cookie_path_from_env().and_then(|path| fs::read(path).ok());
+    let cookie = pulse_cookie_path().and_then(|path| fs::read(path).ok());
     let clock = Arc::clone(sink.clock());
     let channels = sink.physical_channels() as u8;
     let (ready, ready_rx) = std::sync::mpsc::sync_channel(1);
@@ -3326,7 +3341,7 @@ impl Studio {
         socket.set_read_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|err| err.to_string())?;
         socket.set_write_timeout(Some(CAPTURE_OPEN_TIMEOUT)).map_err(|err| err.to_string())?;
         let connection = socket.try_clone().map_err(|err| err.to_string())?;
-        let cookie = pulseaudio::cookie_path_from_env().and_then(|path| fs::read(path).ok());
+        let cookie = pulse_cookie_path().and_then(|path| fs::read(path).ok());
         let sources = (|| {
             let client = pulseaudio::Client::new_unix(c"Rusty input discovery", connection, cookie)?;
             block_on(client.list_sources())
@@ -8212,8 +8227,11 @@ mod recorder_tests {
         wait_for(|| input_count() == 0);
 
         studio.capture_devices = None;
-        studio.poll_track_input(&ctx);
-        assert!(matches!(studio.track_input_status(track_id), TrackInputStatus::Unavailable(_)));
+        wait_for(|| {
+            studio.poll_track_input(&ctx);
+            matches!(studio.track_input_status(track_id),
+                TrackInputStatus::Unavailable("the selected input or channel is unavailable"))
+        });
         studio.project.track_mut(track_id).unwrap().record_input_id = Some("qa_synthetic_input".into());
         wait_for(|| {
             studio.poll_track_input(&ctx);
@@ -8222,6 +8240,21 @@ mod recorder_tests {
         assert_eq!(input_count(), 1);
         drop(studio);
         wait_for(|| input_count() == 0);
+    }
+
+    #[test]
+    fn pulse_cookie_under_the_xdg_config_home_is_only_a_fallback() {
+        let root = std::env::temp_dir().join(format!("rusty-pulse-cookie-{}", std::process::id()));
+        fs::create_dir_all(root.join("pulse")).unwrap();
+        let home = || Some(root.clone().into());
+        assert_eq!(with_xdg_pulse_cookie(None, home()), None);
+        fs::write(root.join("pulse/cookie"), [7; 256]).unwrap();
+        assert_eq!(with_xdg_pulse_cookie(None, home()), Some(root.join("pulse/cookie")));
+        let found = Some(PathBuf::from("/already/found"));
+        assert_eq!(with_xdg_pulse_cookie(found.clone(), home()), found);
+        assert_eq!(with_xdg_pulse_cookie(None, None), None);
+        assert_eq!(with_xdg_pulse_cookie(None, Some("relative".into())), None);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
