@@ -687,7 +687,7 @@ mod arrangement_streaming_tests {
     }
 
     #[test]
-    #[ignore = "requires a private PulseAudio server with a sink named rustyqa"]
+    #[ignore = "requires a private PulseAudio server with a sink named and described rustyqa"]
     fn private_pulse_32_streamed_tracks_separates_driver_xruns() {
         let server = std::env::var("PULSE_SERVER").expect("set the private PulseAudio socket");
         assert!(

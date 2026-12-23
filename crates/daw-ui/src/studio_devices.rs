@@ -1256,6 +1256,7 @@ fn hardware_panel_and_playback_survive_repeated_input_discovery() {
     let _ = ctx.run(egui::RawInput::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| studio.draw_hardware_controls(ui));
     });
+    studio.capture_devices_now();
     let sources = studio.capture_devices.as_ref().unwrap().1.as_ref().unwrap();
     assert!(
         sources
