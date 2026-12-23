@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+mod file_drag;
 mod midi_clock_out;
 mod project_media;
 mod studio;
@@ -719,6 +720,7 @@ fn main() -> eframe::Result {
         &title,
         native,
         Box::new(move |cc| {
+            file_drag::install(cc);
             Ok(Box::new(studio::RustyApp::new(
                 cc,
                 initial_project,

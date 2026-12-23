@@ -414,6 +414,9 @@ enum HotSwapTarget {
     Pad { track: u64, bank: daw_core::drum_rack::DrumBank, pad: usize },
     /// Replace the instrument on one MIDI track.
     Instrument { track: u64 },
+    /// Replace one built-in effect on a track or the master. `replaced` is
+    /// the effect the last swap took out, which an undo brings back.
+    Effect { owner: u64, uid: u64, replaced: u64 },
 }
 
 /// Focusable keyboard context for the Library list. It is not a text field;

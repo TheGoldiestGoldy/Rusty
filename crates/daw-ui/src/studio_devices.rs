@@ -555,6 +555,8 @@ impl Studio {
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut master_move = None;
+        let mut swap = None;
+        let armed_effect = self.armed_effect(id);
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
         let mut touched_controls: Vec<(u64, AutomationTarget)> = Vec::new();
@@ -662,6 +664,13 @@ impl Studio {
                                 changed = true;
                             }
                             if !in_channel {
+                                if eg_key(ui, ("fx-swap", id, card_uid), Vec2::new(48.0, 24.0),
+                                    "swap", armed_effect == Some(card_uid), EgKeyStyle::Toggle)
+                                    .help("HOT-SWAP", "replace this effect in place: press swap, then click library effects. each click is one undo step. press again to stop.")
+                                    .clicked()
+                                {
+                                    swap = Some(card_uid);
+                                }
                                 for (delta, glyph, hint) in [(1, "▶", "move later in the chain."), (-1, "◀", "move earlier in the chain.")] {
                                     let to = column.checked_add_signed(delta).and_then(|col| indices.get(col)).copied();
                                     if ui.add_enabled(to.is_some(), egui::Button::new(glyph).min_size(Vec2::splat(22.0)))
@@ -971,6 +980,9 @@ impl Studio {
             for uid in uids {
                 self.presets.current.remove(&(id, uid));
             }
+        }
+        if let Some(uid) = swap {
+            self.toggle_effect_swap(id, uid);
         }
         if let Some((index, swap_with)) = operation {
             let refs = self.effect_chain_mut(id).map(|chain| {

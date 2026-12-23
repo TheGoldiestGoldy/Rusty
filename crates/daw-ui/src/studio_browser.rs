@@ -285,6 +285,7 @@ impl Studio {
                         let label = match target {
                             HotSwapTarget::Pad { pad, .. } => format!("pad {:02}", pad + 1),
                             HotSwapTarget::Instrument { .. } => "instrument".into(),
+                            HotSwapTarget::Effect { .. } => "effect".into(),
                         };
                         ui.label(egui::RichText::new(label).font(eg_mono(9.0)).color(EG_AMBER));
                     }

@@ -742,6 +742,7 @@ impl Studio {
                             ui.ctx().data_mut(|data| data.insert_temp(overhead_id, strip.size().y - fader_height));
                         }
                         strip_size.get_or_insert(strip.size());
+                        note_file_drop_zone(ui, strip, Some(id), None);
                         if let Some(item) = library_drop_on(ui, strip, Some(kind)) {
                             strip_drop = Some((id, item));
                         }

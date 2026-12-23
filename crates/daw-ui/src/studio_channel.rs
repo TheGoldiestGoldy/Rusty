@@ -233,6 +233,9 @@ impl Studio {
         let zone = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let mut drop = None;
         let mut move_effect = None;
+        let mut swap = None;
+        let armed_effect = self.armed_effect(track_id);
+        let armed_instrument = self.library.hot_swap == Some(self.instrument_swap_target(track_id));
         let can_reorder = self.insert_lock_reason().is_none() && strip.effects.len() > 1;
         let scroll = egui::ScrollArea::horizontal()
             .id_salt(("channel_chain", track_id))
@@ -247,7 +250,7 @@ impl Studio {
                     ui.scroll_with_delta(Vec2::new(scroll_by, 0.0));
                 }
                 ui.horizontal_top(|ui| {
-                    for (card, effect, width) in cards {
+                    for (card_index, (card, effect, width)) in cards.into_iter().enumerate() {
                         if effect.is_some() {
                             let gap = channel_gap(ui, height, false);
                             if let Some(item) = library_effect_drop_on(ui, gap) {
@@ -300,6 +303,20 @@ impl Studio {
                             }
                         } else {
                             column.allocate_space(Vec2::new(26.0, 24.0));
+                        }
+                        let armed = match (card, effect) {
+                            (ChannelCard::Effect(_), Some(TrackEffectRef::Builtin(uid))) => Some(armed_effect == Some(uid)),
+                            (ChannelCard::Instrument, _) if kind == TrackKind::Midi => Some(armed_instrument),
+                            _ => None,
+                        };
+                        if let Some(armed) = armed {
+                            let key = Rect::from_min_size(rect.min + Vec2::new(32.0, 0.0), Vec2::new(48.0, 24.0));
+                            if column.put(key, |ui: &mut egui::Ui| eg_key(ui, ("card-swap", card_index), key.size(),
+                                "swap", armed, EgKeyStyle::Toggle)).help("HOT-SWAP",
+                                "replace this device in place: press swap, then click library sounds. each click is one undo step. press again to stop.").clicked()
+                            {
+                                swap = Some(effect);
+                            }
                         }
                         if show_card {
                             ui.scroll_to_rect(rect, None);
@@ -356,6 +373,11 @@ impl Studio {
                     }
                 });
             });
+        match swap {
+            Some(Some(TrackEffectRef::Builtin(uid))) => self.toggle_effect_swap(track_id, uid),
+            Some(None) => self.toggle_instrument_swap(track_id),
+            _ => {}
+        }
         strip.max_offset = (scroll.content_size.x - scroll.inner_rect.width()).max(0.0);
         if let Some((effect, before)) = move_effect
             && self.move_channel_effect(track_id, effect, before)
