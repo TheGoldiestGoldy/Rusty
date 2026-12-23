@@ -3935,6 +3935,12 @@ impl Studio {
         item: LibraryItem,
         position: DeviceInsertPosition,
     ) {
+        if matches!(&item, LibraryItem::Effect(_) | LibraryItem::MasteringRecipe(_))
+            && let Some(reason) = self.insert_lock_reason()
+        {
+            self.status = reason.into();
+            return;
+        }
         if matches!(&item, LibraryItem::Plugin(_)) && self.plugin_insert_blocked() {
             return;
         }

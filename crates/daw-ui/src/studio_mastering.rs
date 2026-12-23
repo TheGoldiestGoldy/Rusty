@@ -516,7 +516,7 @@ impl Studio {
                 return;
             }
             (RecipeDestination::Bus, Some(target @ RecipeTarget::Track(_))) => target,
-            (RecipeDestination::Bus, None) => match self.selected_track {
+            (RecipeDestination::Bus, None) => match self.selected_track.filter(|_| !self.master_selected()) {
                 Some(id) => RecipeTarget::Track(id),
                 None => {
                     self.status =
@@ -912,9 +912,21 @@ impl Studio {
     }
 
     fn recipe_signal_order(&self, active: &ActiveMasteringRecipe) -> String {
-        let kinds = self.recipe_target_effects(active.target).into_iter().flatten()
-            .filter(|effect| active.module_ids.contains(&effect.uid))
-            .map(|effect| effect.kind).collect::<Vec<_>>();
+        let belongs = |effect: &&BuiltinEffect| active.module_ids.contains(&effect.uid);
+        let kinds: Vec<_> = match active.target {
+            RecipeTarget::Master => self.project.master.effects.iter().filter(belongs)
+                .map(|effect| effect.kind).collect(),
+            RecipeTarget::Track(id) => {
+                let Some(track) = self.project.tracks.iter().find(|track| track.id == id) else {
+                    return String::new();
+                };
+                track.resolved_device_chain().effects.into_iter().filter_map(|slot| {
+                    let TrackEffectRef::Builtin(uid) = slot else { return None };
+                    track.effects.iter().find(|effect| effect.uid == uid).filter(belongs)
+                        .map(|effect| effect.kind)
+                }).collect()
+            }
+        };
         module_list(&kinds)
     }
 
@@ -1259,6 +1271,7 @@ impl Studio {
                     .and_then(|name| MasteringRecipe::ALL.into_iter().find(|r| r.def().name == name))
                     .map(|recipe| match recipe.destination() {
                         RecipeDestination::Master => "master inserts".to_owned(),
+                        RecipeDestination::Bus if self.master_selected() => "select an audio, midi or group track for this bus chain".into(),
                         RecipeDestination::Bus => format!("bus chain → {}", self.mastering_target_label()),
                     })
                     .or_else(|| {
@@ -1498,6 +1511,85 @@ mod mastering_ui_tests {
                 let _ = draw(&mut studio, vec![egui::Event::PointerMoved(pos)]);
                 assert!(help().contains("double-click"), "{}", help());
             }
+        }
+    }
+
+    #[test]
+    fn channel_move_uses_only_the_primary_release_point() {
+        let ctx = eg_test_context();
+        let gap = Rect::from_min_size(Pos2::new(30.0, 30.0), Vec2::splat(24.0));
+        let inside = gap.center();
+        let outside = Pos2::new(80.0, 80.0);
+        let effect = TrackEffectRef::Builtin(42);
+        let frame = |events| {
+            let mut moved = None;
+            let _ = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(400.0))),
+                events, ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    moved = channel_move_target(ui, gap, 7, None);
+                });
+            });
+            moved
+        };
+        frame(vec![]);
+        for (button, pos, later, accepted) in [
+            (egui::PointerButton::Secondary, inside, inside, false),
+            (egui::PointerButton::Primary, outside, inside, false),
+            (egui::PointerButton::Primary, inside, outside, true),
+        ] {
+            egui::DragAndDrop::set_payload(&ctx, ChannelEffectDrag { track: 7, effect });
+            let moved = frame(vec![
+                egui::Event::PointerButton { pos, button, pressed: false, modifiers: Default::default() },
+                egui::Event::PointerMoved(later),
+            ]);
+            assert_eq!(moved, accepted.then_some(effect));
+        }
+    }
+
+    #[test]
+    fn bus_label_follows_channel_moves_instead_of_storage_order() {
+        let mut studio = studio_with_master();
+        studio.project.tracks.push(Track::new(7, "Bus", TrackKind::Group));
+        assert!(studio.apply_recipe_now(MasteringRecipe::ClearCentre, RecipeTarget::Track(7), false));
+        let ids = studio.mastering.active.as_ref().unwrap().module_ids.clone();
+        assert!(studio.move_channel_effect(7, TrackEffectRef::Builtin(ids[1]), Some(TrackEffectRef::Builtin(ids[0]))));
+        assert_eq!(studio.recipe_signal_order(studio.mastering.active.as_ref().unwrap()), "UTILITY → EQ3");
+    }
+
+    #[test]
+    fn implicit_bus_insert_never_targets_the_track_behind_master() {
+        let mut studio = studio_with_master();
+        studio.project.tracks.push(Track::new(7, "Bus", TrackKind::Group));
+        studio.selected_track = Some(7);
+        studio.select_master();
+        studio.request_recipe(MasteringRecipe::DrumGlue, None);
+        assert!(studio.project.tracks[0].effects.is_empty());
+        assert!(studio.status.contains("select an audio"));
+        studio.request_recipe(MasteringRecipe::DrumGlue, Some(RecipeTarget::Track(7)));
+        assert!(!studio.project.tracks[0].effects.is_empty());
+    }
+
+    #[test]
+    fn late_builtin_drop_rechecks_insert_lock_on_master_and_track() {
+        for master in [true, false] {
+            let mut studio = studio_with_master();
+            studio.project.tracks.push(Track::new(7, "Bus", TrackKind::Group));
+            studio.selected_track = Some(7);
+            studio.master_focus = None;
+            if master { studio.select_master(); }
+            assert!(studio.can_add_effect());
+            studio.read_only = Some("newer project".into());
+            studio.add_builtin_effect_at(BuiltinEffectKind::Eq3, DeviceInsertPosition::Auto);
+            assert!(studio.project.tracks[0].effects.is_empty() && studio.project.master.effects.is_empty());
+            studio.read_only = None;
+            studio.session_record_target = Some(SessionRecordTarget { track: 7, scene: 1, overdub: None, bars: None });
+            studio.add_builtin_effect(BuiltinEffectKind::Eq3);
+            assert!(studio.project.tracks[0].effects.is_empty() && studio.project.master.effects.is_empty());
+            studio.session_record_target = None;
+            studio.add_builtin_effect(BuiltinEffectKind::Eq3);
+            assert_eq!(studio.project.tracks[0].effects.len() + studio.project.master.effects.len(), 1);
         }
     }
 
@@ -1984,6 +2076,23 @@ mod mastering_ui_tests {
             egui::epaint::Shape::Text(text) => Some(text.galley.text().replace('\u{2009}', "")),
             _ => None,
         }).collect()
+    }
+
+    #[test]
+    fn locked_effect_rows_stop_advertising_drag_until_capture_ends() {
+        for section in [BrowserSection::All, BrowserSection::Effects] {
+            let mut studio = studio_with_master();
+            studio.browser_section = section;
+            studio.search = "EQ3".into();
+            let ctx = eg_test_context();
+            studio.session_record_target = Some(SessionRecordTarget { track: 7, scene: 1, overdub: None, bars: None });
+            let labels = browser_texts(&mut studio, &ctx);
+            assert!(labels.iter().any(|label| label == "LOCKED"), "{labels:?}");
+            studio.session_record_target = None;
+            let labels = browser_texts(&mut studio, &ctx);
+            assert!(labels.iter().any(|label| label == "EQ3"), "{labels:?}");
+            assert!(!labels.iter().any(|label| label == "LOCKED"), "{labels:?}");
+        }
     }
 
     #[test]

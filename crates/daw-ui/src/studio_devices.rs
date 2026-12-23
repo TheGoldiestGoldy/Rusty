@@ -116,8 +116,7 @@ fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
 
 impl Studio {
     fn can_add_effect(&self) -> bool {
-        self.recorder.is_none()
-            && self.midi_take.is_none()
+        self.insert_lock_reason().is_none()
             && self
                 .chain_owner()
                 .and_then(|id| self.effect_chain(id))
@@ -131,6 +130,10 @@ impl Studio {
     }
 
     fn add_builtin_effect_at(&mut self, kind: BuiltinEffectKind, position: DeviceInsertPosition) {
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
+            return;
+        }
         if self.can_add_effect() && let Some(id) = self.chain_owner() {
             let before = position.before();
             let mut order = self.project.tracks.iter().find(|track| track.id == id)
@@ -566,9 +569,9 @@ impl Studio {
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
-        let group_order = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id))
-            .flatten().filter(|track| track_accepts_native_rack_groups(track))
-            .map(|track| track.resolved_device_chain().effects);
+        let channel = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id)).flatten();
+        let signal_order = channel.map(|track| track.resolved_device_chain().effects);
+        let group_order = signal_order.as_ref().filter(|_| channel.is_some_and(track_accepts_native_rack_groups));
         let lock = self.insert_lock_reason();
         let editing = lock.is_none();
         // Preset strip state per card, read before the chain is borrowed.
@@ -629,13 +632,13 @@ impl Studio {
                                 response.help("INSERTS LOCKED", reason);
                             }
                         }
-                        let number = group_order.as_ref().and_then(|order| order.iter()
+                        let number = signal_order.as_ref().and_then(|order| order.iter()
                             .position(|slot| *slot == TrackEffectRef::Builtin(card_uid))).unwrap_or(index) + 1;
                         ui.label(egui::RichText::new(format!("{number:02}"))
                             .font(eg_mono(11.0)).color(EG_ASH));
                         let title = egui::RichText::new(card_kind.label())
                             .font(eg_display(16.0)).color(EG_BONE);
-                        if let Some(order) = &group_order {
+                        if let Some(order) = group_order {
                             let key = TrackEffectRef::Builtin(card_uid);
                             let mut selection = RackCardSelection::read(ui.ctx(), id);
                             if ui.selectable_label(selection.devices.contains(&key), title)

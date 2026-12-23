@@ -366,6 +366,12 @@ impl Studio {
 
     /// A Library item dropped on the MASTER strip or the master's CHANNEL tab.
     fn apply_master_drop(&mut self, item: LibraryItem) {
+        if matches!(&item, LibraryItem::Effect(_) | LibraryItem::MasteringRecipe(_))
+            && let Some(reason) = self.insert_lock_reason()
+        {
+            self.status = reason.into();
+            return;
+        }
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before changing devices".into();
             return;
