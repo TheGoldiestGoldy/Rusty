@@ -142,7 +142,68 @@ mod media_budget_tests {
         };
         check(&clip, [true, false, true, false]);
         clip.session_capture.as_mut().unwrap().phase_ticks = PPQ as u64;
+        // A legato take: replay reads the source from the start and wraps early.
+        check(&clip, [true, true, false, true]);
+        // Reversed, the shortened first cycle reads back from its own length.
+        let mut reversed = clip.clone();
+        reversed.start = MusicalTime::from_ticks(4 * PPQ);
+        let ClipKind::Audio(audio) = &mut reversed.kind else {
+            panic!("imported clip is not audio")
+        };
+        audio.reversed = true;
+        check(&reversed, [true, false, true, false]);
+        // Audio already sounding at the cue resumes at its saved position.
+        let capture = clip.session_capture.as_mut().unwrap();
+        capture.cue = daw_core::session_capture::CapturedSessionCue::Initial;
+        capture.opening_audio = Some(daw_core::session_capture::CapturedAudioState {
+            sample_rate: std::num::NonZeroU32::new(RATE).unwrap(),
+            position: 24_000, frames_to_wrap: 24_000,
+            loop_frames: std::num::NonZeroU64::new(48_000).unwrap(),
+            voice_gain: 128, track_gate: 128, falling: false,
+        });
         check(&clip, [false, true, false, true]);
+    }
+
+    /// A captured loop's cycle follows the tempo map: at half the base tempo a
+    /// one-second source is heard for one second of each two-second cycle.
+    #[test]
+    fn captured_session_loop_follows_tempo_changes() {
+        let fixture = MediaFixture::new("captured-tempo-waveform");
+        let source = fixture.0.join("loop.wav");
+        let spec = hound::WavSpec {
+            channels: 1, sample_rate: RATE, bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(&source, spec).unwrap();
+        for _ in 0..48_000 {
+            wav.write_sample(16_384_i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let mut studio = fixture.studio(false);
+        studio.import_audio(source.clone());
+        // Base 120 bpm; the take was performed after a change to 60 bpm.
+        let change = MusicalTime::from_ticks(4 * PPQ);
+        studio.project.tempo_map.insert(change, daw_core::Tempo::from_bpm(60.0).unwrap()).unwrap();
+        let mut clip = studio.project.tracks.iter().flat_map(|t| &t.clips).next().unwrap().clone();
+        clip.start = change;
+        clip.duration = MusicalTime::from_ticks(4 * PPQ);
+        clip.session_capture = Some(daw_core::session_capture::CapturedSessionClip {
+            loop_ticks: std::num::NonZeroU64::new(2 * PPQ as u64).unwrap(),
+            phase_ticks: 0, launch_age_ticks: 0, start_offset_ns: 0, end_offset_ns: 0,
+            cue: daw_core::session_capture::CapturedSessionCue::Launch,
+            follow_stop: false, source_clip: 1, opening_audio: None,
+        });
+        // Two 2 s cycles across 400 px; the source covers the first half of each.
+        let columns = captured_columns(&studio, &source, &clip, 0.0..400.0, 0.0..400.0, 240.0);
+        assert!(columns.len() >= 60, "nothing was drawn");
+        for (x, amplitude) in columns {
+            let into_cycle = x % 200.0;
+            if (5.0..95.0).contains(&into_cycle) {
+                assert!(amplitude > 0.4, "missing audio at {x}: {amplitude}");
+            } else if (105.0..195.0).contains(&into_cycle) {
+                assert!(amplitude < 0.4, "silent part drawn at {x}: {amplitude}");
+            }
+        }
     }
 
     /// Owner check 070-0: a clip far wider than the screen must still draw a

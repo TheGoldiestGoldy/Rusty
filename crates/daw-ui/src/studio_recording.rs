@@ -10588,8 +10588,6 @@ mod recorder_tests {
         drop(fanout);
     }
 
-    /// Give track 1 an already open fake input, which the next single-track
-    /// start takes over. Returns the callback side of that input.
     /// A3: two mono lanes on one clock through count-in and punch windows, at
     /// both common rates and at small and large callback blocks.
     #[test]
@@ -10692,6 +10690,8 @@ mod recorder_tests {
         }
     }
 
+    /// Give track 1 an already open fake input, which the next single-track
+    /// start takes over. Returns the callback side of that input.
     fn open_fake_single_input(
         studio: &mut Studio,
         source: &CaptureSource,
