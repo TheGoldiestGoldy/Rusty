@@ -1598,7 +1598,7 @@ fn clip_waveform_columns(
     if media.frames() == 0 || !width.is_finite() || width <= 0.0 {
         return Vec::new();
     }
-    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let columns = ((width / WAVEFORM_COLUMN_PX) as usize).clamp(1, MAX_WAVEFORM_COLUMNS);
     let step = width / columns as f32;
     let span = (f64::from(step) * frames_per_pixel * audio.playback_rate()).ceil() as u64;
     let ranges: Vec<_> = (0..columns)
@@ -1612,42 +1612,117 @@ fn clip_waveform_columns(
                 length_frames,
                 media.frames(),
             )?;
-            let extent = span.saturating_sub(1);
-            let (first, last) = if audio.reversed {
-                (start.saturating_sub(extent), start)
-            } else {
-                (start, start.saturating_add(extent).min(media.frames() - 1))
-            };
-            Some((x, first, last))
+            Some((x, column_source_range(audio, start, span, media.frames())))
         })
         .collect();
-    let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
-        return Vec::new();
-    };
-    let last = ranges
-        .iter()
-        .map(|&(_, _, last)| last)
-        .max()
-        .unwrap_or(first);
-    let window = media.waveform_peaks(first, last, ranges.len());
-    ranges
-        .iter()
-        .map(|&(x, first, last)| {
-            (
-                x,
-                window
-                    .as_ref()
-                    .map_or(0.0, |peaks| peaks.amplitude(first, last)),
-            )
-        })
-        .collect()
+    peak_columns(media, ranges)
 }
+
+/// Screen distance between waveform columns, and the most one clip draws.
+const WAVEFORM_COLUMN_PX: f32 = 3.0;
+const MAX_WAVEFORM_COLUMNS: usize = 2048;
 
 struct WaveformViewport {
     visible: std::ops::Range<f32>,
     clip_x: f32,
     frames_per_pixel: f64,
     length_frames: u64,
+}
+
+/// Waveform columns for one Arrangement audio clip. `clip_span` is the
+/// clip's painted rectangle and `view` the part of the screen that can show
+/// it; `viewport.visible` is ignored in favour of the two.
+#[allow(clippy::too_many_arguments)]
+fn arrangement_waveform_columns(
+    media: &PreparedAudio,
+    clip: &Clip,
+    audio: &AudioClip,
+    tempo_map: &daw_core::TempoMap,
+    sample_rate: u32,
+    frames_per_tick: f64,
+    clip_span: std::ops::Range<f32>,
+    view: std::ops::Range<f32>,
+    viewport: WaveformViewport,
+) -> Vec<(f32, f32)> {
+    let WaveformViewport { clip_x, frames_per_pixel, length_frames, .. } = viewport;
+    // Only the part on screen is summarised: spreading the columns over a
+    // long clip left a few isolated ticks in view. They stay on a grid fixed
+    // to the clip, so scrolling does not make the peaks shimmer.
+    let left = clip_span.start.max(view.start);
+    let right = clip_span.end.min(view.end);
+    if !(left < right && left.is_finite() && right.is_finite()) {
+        return Vec::new();
+    }
+    let visible = clip_x + ((left - clip_x) / WAVEFORM_COLUMN_PX).floor() * WAVEFORM_COLUMN_PX..right;
+    if let Some(capture) = &clip.session_capture {
+        // A performed Session clip repeats its own loop, starting at the phase
+        // the take began at. It never follows an Arrangement warp map.
+        let loop_frames = (capture.loop_duration() as f64 * frames_per_tick).round().max(1.0);
+        let phase = capture.phase() as f64 * frames_per_tick;
+        let columns = ((visible.end - visible.start) / WAVEFORM_COLUMN_PX) as usize;
+        let columns = columns.clamp(1, MAX_WAVEFORM_COLUMNS);
+        let step = (visible.end - visible.start) / columns as f32;
+        let span = (f64::from(step) * frames_per_pixel * audio.playback_rate()).ceil() as u64;
+        let ranges = (0..columns).filter_map(|column| {
+            let x = visible.start + column as f32 * step;
+            let relative = f64::from(x - clip_x) * frames_per_pixel;
+            if relative < 0.0 {
+                return None;
+            }
+            let folded = (phase + relative).rem_euclid(loop_frames);
+            let start = audio_clip_preview_source_frame(
+                audio,
+                clip_x + (folded / frames_per_pixel) as f32,
+                clip_x,
+                frames_per_pixel,
+                loop_frames as u64,
+                media.frames(),
+            )?;
+            Some((x, column_source_range(audio, start, span, media.frames())))
+        });
+        return peak_columns(media, ranges.collect());
+    }
+    let resolved_map = if arrangement_warp_supported(audio, media) {
+        audio.warp.as_ref().and_then(|warp| {
+            resolved_warp_map(warp, audio.source_offset_frames, clip.duration.ticks(), sample_rate)
+                .ok()
+                .flatten()
+        })
+    } else {
+        None
+    };
+    match resolved_map {
+        Some(map) => mapped_clip_waveform_columns(
+            media, &map, clip.start, tempo_map, sample_rate,
+            WaveformViewport { visible, ..viewport },
+        ),
+        None => clip_waveform_columns(media, audio, visible, clip_x, frames_per_pixel, length_frames),
+    }
+}
+
+/// First and last source frame summarised by one waveform column.
+fn column_source_range(audio: &AudioClip, start: u64, span: u64, frames: u64) -> (u64, u64) {
+    let extent = span.saturating_sub(1);
+    if audio.reversed {
+        (start.saturating_sub(extent), start)
+    } else {
+        (start, start.saturating_add(extent).min(frames - 1))
+    }
+}
+
+/// Peak amplitude for each `(x, (first, last))` column from one cached window.
+fn peak_columns(media: &PreparedAudio, ranges: Vec<(f32, (u64, u64))>) -> Vec<(f32, f32)> {
+    let Some(first) = ranges.iter().map(|&(_, (first, _))| first).min() else {
+        return Vec::new();
+    };
+    let last = ranges.iter().map(|&(_, (_, last))| last).max().unwrap_or(first);
+    let window = media.waveform_peaks(first, last, ranges.len());
+    ranges
+        .iter()
+        .map(|&(x, (first, last))| {
+            (x, window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)))
+        })
+        .collect()
 }
 
 /// Waveform placement for a mapped warp clip. The saved source/tick map and
@@ -1669,7 +1744,7 @@ fn mapped_clip_waveform_columns(
         Ok(frame) => frame,
         Err(_) => return Vec::new(),
     };
-    let columns = ((width / 3.0) as usize).clamp(1, 550);
+    let columns = ((width / WAVEFORM_COLUMN_PX) as usize).clamp(1, MAX_WAVEFORM_COLUMNS);
     let step = width / columns as f32;
     let source_at = |x: f32| -> Option<u64> {
         let relative = (f64::from(x - clip_x) * frames_per_pixel).round();
