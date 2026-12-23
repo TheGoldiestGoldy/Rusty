@@ -2079,6 +2079,23 @@ mod mastering_ui_tests {
     }
 
     #[test]
+    fn locked_effect_rows_stop_advertising_drag_until_capture_ends() {
+        for section in [BrowserSection::All, BrowserSection::Effects] {
+            let mut studio = studio_with_master();
+            studio.browser_section = section;
+            studio.search = "EQ3".into();
+            let ctx = eg_test_context();
+            studio.session_record_target = Some(SessionRecordTarget { track: 7, scene: 1, overdub: None, bars: None });
+            let labels = browser_texts(&mut studio, &ctx);
+            assert!(labels.iter().any(|label| label == "LOCKED"), "{labels:?}");
+            studio.session_record_target = None;
+            let labels = browser_texts(&mut studio, &ctx);
+            assert!(labels.iter().any(|label| label == "EQ3"), "{labels:?}");
+            assert!(!labels.iter().any(|label| label == "LOCKED"), "{labels:?}");
+        }
+    }
+
+    #[test]
     fn all_recipe_rows_match_master_and_bus_queries() {
         for (query, expected, absent) in [
             ("clean finish", "Clean Finish", "Drum Glue"),

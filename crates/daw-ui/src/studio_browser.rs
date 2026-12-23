@@ -459,12 +459,17 @@ impl Studio {
                                 }
                                 let is_selected = self.library_selected.as_deref() == Some(id.as_str());
                                 let lock = self.insert_lock_reason();
-                                let row = eg_list_row(ui, EgGlyph::Circle, &marked_name(&self.library.marks, &id, kind.label()), "DRAG", is_selected, lock.is_none())
-                                    .help(kind.label(), format!("{} select it, then drag it onto a track, the fx chain or a mixer strip.", effect_description(kind)))
-                                    .on_disabled_hover_text(lock.unwrap_or_default());
+                                let tag = if lock.is_some() { "LOCKED" } else { "DRAG" };
+                                let glyph = if lock.is_some() { EgGlyph::Lock } else { EgGlyph::Circle };
+                                let row = eg_list_row(ui, glyph, &marked_name(&self.library.marks, &id, kind.label()), tag, is_selected, lock.is_none());
+                                let row = if let Some(reason) = lock {
+                                    row.help("INSERTS LOCKED", reason).on_hover_text(reason)
+                                } else {
+                                    row.dnd_set_drag_payload(LibraryItem::Effect(kind));
+                                    row.help(kind.label(), format!("{} select it, then drag it onto a track, the fx chain or a mixer strip.", effect_description(kind)))
+                                };
                                 paint_row_marks(ui, &row, &self.library.marks, &id);
                                 row.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &id, true, &mut mark); });
-                                row.dnd_set_drag_payload(LibraryItem::Effect(kind));
                                 if is_selected && self.library.scroll_to_selected {
                                     row.scroll_to_me(Some(egui::Align::Center));
                                 }
