@@ -5392,9 +5392,19 @@ impl Studio {
             .is_some_and(|rejections| rejections.is_rejected(routed.delivery_id))
         {
             self.error = Some("audio engine queue rejected live midi input".into());
-            // The callback already silenced the affected node on a lost
-            // release. Scheduling another panic here would fence every node,
-            // including unrelated hardware voices and later accepted notes.
+            // Only a lost release or controller reset can strand state on the
+            // node. Rejected attacks and expression changes are rolled back
+            // without silencing it.
+            if let Some(node) = routed.node
+                && matches!(
+                    routed.event,
+                    MidiInputEvent::NoteOff { .. }
+                        | MidiInputEvent::AllNotesOff { .. }
+                        | MidiInputEvent::ControlChange { controller: 121, .. }
+                )
+            {
+                self.midi_pending_panics.insert(node);
+            }
             self.release_rejected_hardware(&routed, &routed_destinations);
             let release_frame = if release_on_rejection {
                 self.midi_take_frame_at(delivery_ns)
