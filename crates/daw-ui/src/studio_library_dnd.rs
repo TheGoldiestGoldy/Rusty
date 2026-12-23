@@ -1610,25 +1610,49 @@ fn library_drop_on_target(
     library_drop_payload_on(ui, rect, &item, fits)
 }
 
+/// Hit test for a Library drag: `None` when it is not over the visible part
+/// of `rect`, otherwise whether the primary button lifted there this frame.
+/// The first button release ends the drag, as in egui. For a primary release,
+/// its own point wins over any later motion in the frame.
+fn library_drop_hit(ui: &egui::Ui, rect: Rect) -> Option<bool> {
+    let ctx = ui.ctx();
+    let (point, released) = ctx.input(|input| {
+        let release = input.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                ..
+            } => Some((*pos, *button)),
+            _ => None,
+        });
+        match release {
+            Some((pos, egui::PointerButton::Primary)) => Some((pos, true)),
+            Some(_) => None,
+            None => input.pointer.latest_pos().map(|pos| (pos, false)),
+        }
+    })?;
+    (rect.contains(point)
+        && ui.clip_rect().contains(point)
+        && ctx.layer_id_at(point) == Some(ui.layer_id()))
+    .then_some(released)
+}
+
 fn library_drop_payload_on(
     ui: &egui::Ui,
     rect: Rect,
     item: &LibraryItem,
     fits: bool,
 ) -> Option<LibraryItem> {
-    let ctx = ui.ctx();
-    let pointer = ctx.input(|input| input.pointer.latest_pos())?;
-    if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
-        return None;
-    }
+    let released = library_drop_hit(ui, rect)?;
     ui.painter().rect_stroke(
         rect.shrink(1.0),
         2.0,
         Stroke::new(1.5_f32, if fits { EG_EMBER } else { EG_SMOKE }),
         egui::StrokeKind::Inside,
     );
-    if ctx.input(|input| input.pointer.any_released()) {
-        egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
+    if released {
+        egui::DragAndDrop::take_payload::<LibraryItem>(ui.ctx());
         return Some(item.clone());
     }
     None
@@ -5113,6 +5137,345 @@ mod library_dnd_tests {
         );
         frame(vec![], &mut delivered);
         assert_eq!(delivered, vec![LibraryItem::Effect(BuiltinEffectKind::Eq3)]);
+    }
+
+    /// Two audio-track drop zones driven with real pointer events. `cover`
+    /// floats an area above them; `clip` limits what their ui may show.
+    struct DropBench {
+        ctx: egui::Context,
+        zones: [Rect; 2],
+        cover: Option<Rect>,
+        clip: Option<Rect>,
+    }
+
+    #[derive(Debug, Default, PartialEq)]
+    struct DropFrame {
+        delivered: Vec<(usize, LibraryItem)>,
+        outlined: Vec<(usize, Color32)>,
+    }
+
+    impl DropBench {
+        fn new() -> Self {
+            let size = Vec2::new(200.0, 80.0);
+            Self {
+                ctx: eg_test_context(),
+                zones: [
+                    Rect::from_min_size(Pos2::new(100.0, 100.0), size),
+                    Rect::from_min_size(Pos2::new(500.0, 100.0), size),
+                ],
+                cover: None,
+                clip: None,
+            }
+        }
+
+        fn run(
+            &self,
+            events: Vec<egui::Event>,
+            mut draw: impl FnMut(&mut egui::Ui),
+        ) -> egui::FullOutput {
+            self.ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    if let Some(cover) = self.cover {
+                        egui::Area::new(egui::Id::new("library-drop-cover"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(cover.min)
+                            .show(ctx, |ui| {
+                                ui.allocate_exact_size(cover.size(), Sense::hover());
+                            });
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(clip) = self.clip {
+                            ui.set_clip_rect(clip);
+                        }
+                        draw(ui);
+                    });
+                },
+            )
+        }
+
+        fn frame(&self, events: Vec<egui::Event>) -> DropFrame {
+            let mut delivered = Vec::new();
+            let output = self.run(events, |ui| {
+                for (index, zone) in self.zones.iter().enumerate() {
+                    if let Some(item) = library_drop_on(ui, *zone, Some(TrackKind::Audio)) {
+                        delivered.push((index, item));
+                    }
+                }
+            });
+            let outlined = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::epaint::Shape::Rect(shape) if shape.stroke.width == 1.5 => self
+                        .zones
+                        .iter()
+                        .position(|zone| zone.shrink(1.0) == shape.rect)
+                        .map(|index| (index, shape.stroke.color)),
+                    _ => None,
+                })
+                .collect();
+            DropFrame {
+                delivered,
+                outlined,
+            }
+        }
+
+        /// Hold the primary button away from every zone with `item` in hand.
+        fn grab(&self, item: &LibraryItem) {
+            let start = Pos2::new(2.0, 2.0);
+            self.frame(vec![
+                egui::Event::PointerMoved(start),
+                drop_button(start, egui::PointerButton::Primary, true),
+            ]);
+            egui::DragAndDrop::set_payload(&self.ctx, item.clone());
+        }
+    }
+
+    fn drop_button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn drop_release(pos: Pos2) -> egui::Event {
+        drop_button(pos, egui::PointerButton::Primary, false)
+    }
+
+    #[test]
+    fn library_drop_does_not_use_the_next_drag_item() {
+        use egui::{Event, PointerButton};
+        let bench = DropBench::new();
+        let sources = [
+            Rect::from_min_size(Pos2::new(10.0, 10.0), Vec2::new(200.0, 28.0)),
+            Rect::from_min_size(Pos2::new(300.0, 10.0), Vec2::new(200.0, 28.0)),
+        ];
+        let items = [
+            LibraryItem::Sample("/nope/first.wav".into()),
+            LibraryItem::Sample("/nope/second.wav".into()),
+        ];
+        let frame = |events| {
+            let mut delivered = Vec::new();
+            let _ = bench.run(events, |ui| {
+                for (rect, item) in sources.into_iter().zip(&items) {
+                    let row = ui.put(rect, |ui: &mut egui::Ui| {
+                        eg_list_row(ui, EgGlyph::Wave, &item.label(), "DRAG", false, true)
+                    });
+                    row.dnd_set_drag_payload(item.clone());
+                }
+                for (index, rect) in bench.zones.into_iter().enumerate() {
+                    if let Some(item) = library_drop_on(ui, rect, Some(TrackKind::Audio)) {
+                        delivered.push((index, item));
+                    }
+                }
+            });
+            delivered
+        };
+        let first = sources[0].center();
+        let second = sources[1].center();
+        let [first_target, second_target] = bench.zones.map(|rect| rect.center());
+        frame(vec![Event::PointerMoved(first)]);
+        frame(vec![drop_button(first, PointerButton::Primary, true)]);
+        frame(vec![Event::PointerMoved(first_target)]);
+
+        assert_eq!(
+            frame(vec![
+                drop_release(first_target),
+                Event::PointerMoved(second),
+                drop_button(second, PointerButton::Primary, true),
+                Event::PointerMoved(second + Vec2::new(16.0, 0.0)),
+            ]),
+            [(0, items[0].clone())]
+        );
+        assert!(frame(vec![Event::PointerMoved(second_target)]).is_empty());
+        assert_eq!(frame(vec![drop_release(second_target)]), [(1, items[1].clone())]);
+        assert!(frame(vec![]).is_empty());
+    }
+
+    /// Motion batched after the release belongs to the next gesture. The
+    /// second item does not fit an audio track: its refusal is the release
+    /// target's too, so the caller still gets it exactly once.
+    #[test]
+    fn library_drop_uses_the_release_point_not_later_motion() {
+        use egui::Event;
+        for (item, ink) in [
+            (LibraryItem::Effect(BuiltinEffectKind::Eq3), EG_EMBER),
+            (LibraryItem::Instrument(PRESETS[0]), EG_SMOKE),
+        ] {
+            for (from, to) in [(0, 1), (1, 0)] {
+                let bench = DropBench::new();
+                let [a, b] = [bench.zones[from].center(), bench.zones[to].center()];
+                for after in [Event::PointerMoved(b), Event::PointerGone] {
+                    bench.grab(&item);
+                    // Hover still follows the live pointer, newest motion last.
+                    let hover = bench.frame(vec![Event::PointerMoved(b), Event::PointerMoved(a)]);
+                    assert_eq!(hover.outlined, [(from, ink)]);
+                    assert!(hover.delivered.is_empty());
+
+                    let released = bench.frame(vec![drop_release(a), after.clone()]);
+                    assert_eq!(
+                        released.delivered,
+                        [(from, item.clone())],
+                        "released over zone {from}, then {after:?}"
+                    );
+                    assert_eq!(released.outlined, [(from, ink)]);
+                    assert_eq!(
+                        bench.frame(vec![Event::PointerMoved(b)]),
+                        DropFrame::default()
+                    );
+                }
+            }
+        }
+
+        // Released over nothing: later motion must not find a target.
+        let bench = DropBench::new();
+        bench.grab(&LibraryItem::Effect(BuiltinEffectKind::Eq3));
+        let released = bench.frame(vec![
+            drop_release(Pos2::new(400.0, 400.0)),
+            Event::PointerMoved(bench.zones[0].center()),
+        ]);
+        assert_eq!(released, DropFrame::default());
+    }
+
+    /// An instrument refused by the gap must not reach the channel around it,
+    /// where it would replace the synth, because the pointer moved on.
+    #[test]
+    fn library_gap_refusal_survives_motion_into_the_channel() {
+        let bench = DropBench::new();
+        let gap = Rect::from_min_size(Pos2::new(300.0, 100.0), Vec2::new(20.0, 200.0));
+        bench.grab(&LibraryItem::Native(DRUM_RACK_BANK));
+        let mut gap_drop = None;
+        let mut channel_drop = None;
+        let _ = bench.run(
+            vec![
+                drop_release(gap.center()),
+                egui::Event::PointerMoved(Pos2::new(600.0, 300.0)),
+            ],
+            |ui| {
+                gap_drop = library_effect_drop_on(ui, gap);
+                channel_drop = library_drop_on(ui, ui.max_rect(), Some(TrackKind::Midi));
+            },
+        );
+        assert_eq!(gap_drop, Some(Err("drop an audio effect in the gap")));
+        assert_eq!(channel_drop, None);
+    }
+
+    /// A target under a floating layer, or scrolled out of its clip, is not
+    /// what the user pointed at. The part still in view keeps working.
+    #[test]
+    fn library_drop_ignores_covered_and_clipped_targets() {
+        use egui::Event;
+        let item = LibraryItem::Effect(BuiltinEffectKind::Eq3);
+        for covered in [true, false] {
+            let mut bench = DropBench::new();
+            let zone = bench.zones[0];
+            let (left, right) = zone.split_left_right_at_fraction(0.5);
+            if covered {
+                bench.cover = Some(left);
+            } else {
+                bench.clip = Some(Rect::from_min_max(right.min, Pos2::new(1000.0, 600.0)));
+            }
+            let (hidden, visible) = (left.center(), right.center());
+
+            bench.grab(&item);
+            assert_eq!(
+                bench.frame(vec![Event::PointerMoved(hidden)]),
+                DropFrame::default(),
+                "no outline on a hidden target, covered {covered}"
+            );
+            assert_eq!(
+                bench.frame(vec![drop_release(hidden)]),
+                DropFrame::default(),
+                "no drop on a hidden target, covered {covered}"
+            );
+
+            bench.grab(&item);
+            assert_eq!(
+                bench.frame(vec![drop_release(hidden), Event::PointerMoved(visible)]),
+                DropFrame::default(),
+                "leaving the hidden part does not revive the drop, covered {covered}"
+            );
+
+            bench.grab(&item);
+            assert_eq!(
+                bench.frame(vec![Event::PointerMoved(visible)]).outlined,
+                [(0, EG_EMBER)]
+            );
+            let released = bench.frame(vec![drop_release(visible), Event::PointerMoved(hidden)]);
+            assert_eq!(
+                released.delivered,
+                [(0, item.clone())],
+                "the visible part accepts, covered {covered}"
+            );
+        }
+    }
+
+    #[test]
+    fn library_drag_cancels_without_a_primary_release() {
+        use egui::{Event, PointerButton};
+        let item = LibraryItem::Effect(BuiltinEffectKind::Eq3);
+        let bench = DropBench::new();
+        let over = bench.zones[0].center();
+        let escape = Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for cancel in [
+            vec![
+                drop_button(over, PointerButton::Secondary, true),
+                drop_button(over, PointerButton::Secondary, false),
+            ],
+            vec![escape],
+        ] {
+            bench.grab(&item);
+            bench.frame(vec![Event::PointerMoved(over)]);
+            let cancelled = bench.frame(cancel.clone());
+            assert!(cancelled.delivered.is_empty(), "{cancel:?}");
+            assert_eq!(
+                bench.frame(vec![drop_release(over)]),
+                DropFrame::default(),
+                "nothing is left to drop after {cancel:?}"
+            );
+        }
+
+        // A release of another button ends the drag even if the primary
+        // release is delivered in the same frame.
+        let secondary_click = [
+            drop_button(over, PointerButton::Secondary, true),
+            drop_button(over, PointerButton::Secondary, false),
+        ];
+        bench.grab(&item);
+        assert_eq!(
+            bench.frame(vec![secondary_click[0].clone(), secondary_click[1].clone(), drop_release(over)]),
+            DropFrame::default()
+        );
+        bench.grab(&item);
+        let released = bench.frame(vec![
+            drop_release(over),
+            secondary_click[0].clone(),
+            secondary_click[1].clone(),
+        ]);
+        assert_eq!(released.delivered, [(0, item.clone())]);
+
+        // Leaving the window only pauses the drag while the button is held.
+        bench.grab(&item);
+        bench.frame(vec![Event::PointerMoved(over)]);
+        assert_eq!(bench.frame(vec![Event::PointerGone]), DropFrame::default());
+        assert_eq!(
+            bench.frame(vec![Event::PointerMoved(over)]).outlined,
+            [(0, EG_EMBER)]
+        );
+        assert_eq!(bench.frame(vec![drop_release(over)]).delivered, [(0, item)]);
     }
 
     fn pump_pad_swap(studio: &mut Studio, ctx: &egui::Context, done: impl Fn(&Studio) -> bool) {

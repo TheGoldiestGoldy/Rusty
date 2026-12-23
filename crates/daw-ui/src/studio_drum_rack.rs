@@ -730,17 +730,14 @@ fn library_sample_drop_on(ui: &egui::Ui, rect: Rect) -> Option<SampleRef> {
         LibraryItem::FactorySample(pack, path, _) => SampleRef::Content { pack: pack.clone(), path: path.clone() },
         _ => return None,
     };
-    let pointer = ctx.input(|input| input.pointer.latest_pos())?;
-    if !rect.contains(pointer) || !ui.clip_rect().contains(pointer) {
-        return None;
-    }
+    let released = library_drop_hit(ui, rect)?;
     ui.painter().rect_stroke(
         rect.expand(1.0),
         4.0,
         Stroke::new(2.0_f32, EG_EMBER),
         egui::StrokeKind::Outside,
     );
-    if ctx.input(|input| input.pointer.any_released()) {
+    if released {
         egui::DragAndDrop::take_payload::<LibraryItem>(ctx);
         return Some(sample);
     }
@@ -1249,6 +1246,9 @@ impl Studio {
         let mut edited = pads[selected].clone();
         let mut knob_changed = false;
         let loaded = pads.iter().filter(|pad| pad.audible_sample().is_some()).count();
+        // A Library drag owns the pointer through release, even if egui also
+        // reports a pad click from a second button in that input frame.
+        let library_drag_active = egui::DragAndDrop::has_payload_of_type::<LibraryItem>(ui.ctx());
 
         chassis_frame().fill(EG_VOID).stroke(Stroke::new(1.5_f32, EG_LINE2)).show(ui, |ui| {
             ui.visuals_mut().override_text_color = Some(EG_BONE);
@@ -1343,7 +1343,8 @@ impl Studio {
                     } else {
                         Rect::NOTHING
                     };
-                    if response.is_pointer_button_down_on() {
+                    let pressed = !library_drag_active && response.is_pointer_button_down_on();
+                    if pressed {
                         grid_response.request_focus();
                     }
                     // The seven pads outside the 3x3 map still play from the
@@ -1361,18 +1362,20 @@ impl Studio {
                         _ => format!("pad {} · {name} · note {}. click to play and edit it. right-click to clear or mute.", pad + 1, info.note),
                     };
                     let response = response.on_hover_text(hover);
-                    let pressed_now = response.is_pointer_button_down_on()
+                    let pressed_now = pressed
                         && ui.input(|input| {
                             input.pointer.button_pressed(egui::PointerButton::Primary)
                         });
-                    if response.is_pointer_button_down_on() {
+                    if pressed {
                         pad_down = true;
                         press = Some(pad);
                         if pressed_now {
                             press_nav = true;
                         }
                     }
-                    if response.clicked() {
+                    if response.clicked()
+                        && (!library_drag_active || !response.clicked_by(egui::PointerButton::Primary))
+                    {
                         select = Some(pad);
                         if !pressed_now
                             && self.drum_ui.pointer_nav_press_pad.take() != Some(pad)
@@ -1380,17 +1383,19 @@ impl Studio {
                             click_nav = true;
                         }
                     }
-                    response.context_menu(|ui| { eg_menu_body(ui);
-                        if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
-                            new_sample = Some((pad, None));
-                            ui.close();
-                        }
-                        let mute = if info.muted { "unmute pad" } else { "mute pad" };
-                        if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
-                            toggle_mute = Some(pad);
-                            ui.close();
-                        }
-                    });
+                    if !library_drag_active {
+                        response.context_menu(|ui| { eg_menu_body(ui);
+                            if ui.button("clear pad").on_hover_text("remove this pad's sample.").clicked() {
+                                new_sample = Some((pad, None));
+                                ui.close();
+                            }
+                            let mute = if info.muted { "unmute pad" } else { "mute pad" };
+                            if ui.button(mute).on_hover_text("silence or restore this pad.").clicked() {
+                                toggle_mute = Some(pad);
+                                ui.close();
+                            }
+                        });
+                    }
                     if let Some(sample) = library_sample_drop_on(ui, rect) {
                         new_sample = Some((pad, Some(sample)));
                         select = Some(pad);
@@ -1398,7 +1403,6 @@ impl Studio {
                     }
                     let painter = ui.painter_at(rect.expand(4.0));
                     let is_selected = pad == selected;
-                    let pressed = response.is_pointer_button_down_on();
                     let body = rect.translate(Vec2::new(0.0, if pressed { 1.0 } else { 0.0 }));
                     let fill = if pressed { EG_EMBER_LO } else if response.hovered() {
                         Color32::from_rgb(17, 17, 19)
@@ -2331,6 +2335,109 @@ mod drum_rack_ui_tests {
         assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
         let _ = draw(&mut studio, vec![key_event(false)]);
         assert_eq!(studio.library.pad_load.selection_nav, nav + 1);
+    }
+
+    /// A Library sample lands on the pad where the primary button lifted, on
+    /// the real grid: not on a pad reached later in the same frame, not on a
+    /// pad under a floating layer, and not for another button's release.
+    #[test]
+    fn library_sample_drop_lands_only_on_the_visible_release_pad() {
+        use egui::{Event, PointerButton, RawInput};
+        const FROM: usize = 5;
+        const TO: usize = 6;
+        let button = |pos: Pos2, button: PointerButton, pressed: bool| Event::PointerButton {
+            pos, button, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let dropped = SampleRef::File { path: "/nope/dropped.wav".into() };
+        for (case, covered, expected) in [
+            ("move", false, Some(FROM)),
+            ("gone", false, Some(FROM)),
+            ("move", true, None),
+            ("secondary", false, None),
+            ("secondary then primary", false, None),
+        ] {
+            let ctx = eg_test_context();
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.load_native_device(None, DRUM_RACK_BANK);
+            let track = studio.selected_track.unwrap();
+            let draw = |studio: &mut Studio, cover: Option<Rect>, events: Vec<Event>| {
+                ctx.run(RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 900.0))),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    if let Some(cover) = cover {
+                        egui::Area::new(egui::Id::new("pad-drop-cover"))
+                            .order(egui::Order::Foreground)
+                            .fixed_pos(cover.min)
+                            .show(ctx, |ui| {
+                                ui.allocate_exact_size(cover.size(), Sense::hover());
+                            });
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.draw_drum_rack_device(ui, track);
+                    });
+                })
+            };
+            let samples = |studio: &Studio| -> Vec<Option<SampleRef>> {
+                studio.project.tracks.iter().find(|candidate| candidate.id == track).unwrap()
+                    .instrument.as_ref().unwrap().drum_rack.as_ref().unwrap()
+                    .pads.iter().map(|pad| pad.sample.clone()).collect()
+            };
+            let _ = draw(&mut studio, None, vec![]);
+            let _ = draw(&mut studio, None, vec![]);
+            let cover = covered.then(|| studio.drum_ui.pad_rects[FROM]);
+            let start = Pos2::new(2.0, 2.0);
+            let _ = draw(&mut studio, cover, vec![
+                Event::PointerMoved(start), button(start, PointerButton::Primary, true),
+            ]);
+            egui::DragAndDrop::set_payload(&ctx,
+                LibraryItem::Sample("/nope/dropped.wav".into()));
+
+            let from = studio.drum_ui.pad_rects[FROM];
+            let hover = draw(&mut studio, cover, vec![Event::PointerMoved(from.center())]);
+            let outlined = hover.shapes.iter().any(|clipped| matches!(&clipped.shape,
+                egui::epaint::Shape::Rect(shape) if shape.rect == from.expand(1.0)
+                    && shape.stroke == Stroke::new(2.0_f32, EG_EMBER)));
+            assert_eq!(outlined, !covered, "hover outline: {case}, covered {covered}");
+
+            let before = samples(&studio);
+            let selected_before = studio.drum_ui.selected_pad;
+            let nav_before = studio.library.pad_load.selection_nav;
+            let a = studio.drum_ui.pad_rects[FROM].center();
+            let b = studio.drum_ui.pad_rects[TO].center();
+            let events = match case {
+                "move" => vec![button(a, PointerButton::Primary, false), Event::PointerMoved(b)],
+                "gone" => vec![button(a, PointerButton::Primary, false), Event::PointerGone],
+                "secondary then primary" => vec![
+                    button(a, PointerButton::Secondary, true),
+                    button(a, PointerButton::Secondary, false),
+                    button(a, PointerButton::Primary, false),
+                ],
+                _ => vec![
+                    button(a, PointerButton::Secondary, true),
+                    button(a, PointerButton::Secondary, false),
+                ],
+            };
+            let _ = draw(&mut studio, cover, events);
+            let mut wanted = before;
+            if let Some(pad) = expected {
+                wanted[pad] = Some(dropped.clone());
+            }
+            assert_eq!(studio.drum_ui.selected_pad, expected.unwrap_or(selected_before), "{case}");
+            assert_eq!(samples(&studio), wanted, "{case}, covered {covered}");
+            assert_eq!(studio.library.pad_load.selection_nav, nav_before + u64::from(expected.is_some()), "{case}");
+            if case == "secondary then primary" {
+                let _ = draw(&mut studio, None, vec![
+                    Event::PointerMoved(b),
+                    button(b, PointerButton::Primary, true),
+                    button(b, PointerButton::Primary, false),
+                ]);
+                assert_eq!(studio.drum_ui.selected_pad, TO);
+                assert_eq!(studio.library.pad_load.selection_nav, nav_before + 1);
+                assert_eq!(samples(&studio), wanted);
+            }
+        }
     }
 
     #[test]
