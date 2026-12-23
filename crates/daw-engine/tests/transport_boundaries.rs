@@ -2,8 +2,8 @@
 //! Output around Play, Stop, seek and restart: a previous take plays once,
 //! sample for sample, and nothing stale survives a transport boundary.
 use daw_engine::{
-    Controller, EngineCommand, GraphBuilder, LaneClip, NodeSpec, Source, StereoFrame,
-    RenderEngine, create_engine,
+    Controller, EngineCommand, GraphBuilder, LaneClip, NodeSpec, RenderEngine, Source, StereoFrame,
+    create_engine,
 };
 
 const BLOCK: usize = 300;
@@ -67,7 +67,11 @@ fn a_silent_layer_stays_exactly_silent_across_start_stop_and_seek() {
     assert!(render(&mut engine, 2).iter().all(|&f| f == (0.0, 0.0)));
     ui.immediate(EngineCommand::Play).unwrap();
     assert!(render(&mut engine, 5).iter().all(|&f| f == (0.0, 0.0)));
-    assert!(restart(&mut ui, &mut engine, 1).iter().all(|&f| f == (0.0, 0.0)));
+    assert!(
+        restart(&mut ui, &mut engine, 1)
+            .iter()
+            .all(|&f| f == (0.0, 0.0))
+    );
 }
 
 #[test]
@@ -85,8 +89,14 @@ fn a_warm_restart_repeats_the_cold_pass_sample_for_sample() {
 #[test]
 fn first_and_last_frame_impulses_play_once_after_every_restart() {
     let mut frames = vec![StereoFrame::ZERO; LENGTH as usize];
-    frames[0] = StereoFrame { left: 0.5, right: 0.5 };
-    frames[LENGTH as usize - 1] = StereoFrame { left: 0.25, right: 0.25 };
+    frames[0] = StereoFrame {
+        left: 0.5,
+        right: 0.5,
+    };
+    frames[LENGTH as usize - 1] = StereoFrame {
+        left: 0.25,
+        right: 0.25,
+    };
     let (mut ui, mut engine) = layer(frames.into());
     let impulses = |out: &[(f32, f32)]| {
         out.iter()
