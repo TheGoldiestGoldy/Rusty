@@ -336,6 +336,7 @@ impl Studio {
         self.capture_devices = None;
         self.capture_refresh = None;
         self.input_probes.clear();
+        self.auto_inputs.clear();
         self.session_input_channels.clear();
         self.hardware_outputs = HardwareOutputRouting::default();
         self.settings.confirmed_input_calibrations.clear();
@@ -1181,7 +1182,11 @@ mod settings_tests {
         assert_eq!(load_backend(Some(&config)), None, "nothing saved yet");
         let mut studio = Studio::with_sample_rate(48_000);
         studio.settings.config_dir = Some(config.clone());
+        // Another driver replaces every input on purpose.
+        let old_input = cpal::DeviceId::new(cpal::HostId::Alsa, "default");
+        studio.auto_inputs.insert(1, (old_input, "ALSA default".into()));
         studio.set_backend(Backend::Jack);
+        assert!(studio.auto_inputs.is_empty());
         assert_eq!(studio.backend, Backend::Jack);
         assert_eq!(load_backend(Some(&config)), Some(Backend::Jack));
         studio.set_backend(Backend::Alsa);

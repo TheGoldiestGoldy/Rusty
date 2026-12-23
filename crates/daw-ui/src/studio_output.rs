@@ -89,6 +89,13 @@ impl Studio {
 
     /// Forget every open stream, e.g. after a stall or a device change.
     fn drop_all_drivers(&mut self) {
+        // A Session take keeps its own stop and trace order below.
+        if self.session_performance.is_none()
+            && !self.audio_health.stream_stalled
+            && let Some(driver) = self.driver.as_mut()
+        {
+            driver.fade_out();
+        }
         if self.session_performance.is_some() {
             // The take retains telemetry and trace readers after stream teardown.
             // Stop the callback before reading its final scene and trace state.

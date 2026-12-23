@@ -1022,16 +1022,28 @@ mod backup_tests {
         studio.dirty = true;
         studio.write_own_lock();
 
-        // Quitting: autosave, discard the template folder, release the lock.
-        studio.autosave_take_before_exit();
-        studio.discard_template_instance();
-        studio.release_own_lock();
+        studio.close_session(true);
         assert!(sample.exists());
+        // The next start offers this session once the process is gone.
+        let dir = studio.autosave_dir();
+        assert!(lock_is_ours(&dir), "nothing would offer the take");
+        let sessions = scan_sessions(&studio.autosaves_root());
+        assert!(sessions.is_empty(), "our own live session is not offered to us");
+        let mut lock = read_session_lock(&dir).unwrap();
+        lock.pid = u32::MAX;
+        fs::write(dir.join("session.lock"), lock.to_json().to_string()).unwrap();
+        let sessions = scan_sessions(&studio.autosaves_root());
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].newest.is_some());
+
+        // Without a take, or once dismissed, no lock is left.
+        fs::remove_file(dir.join("session.lock")).unwrap();
+        studio.write_own_lock();
+        studio.close_session(false);
+        assert!(!dir.join("session.lock").exists());
         drop(studio);
 
-        let mut next = studio_in(&root);
-        next.refresh_sessions();
-        assert!(next.pending_sessions.is_empty(), "a clean exit leaves no lock");
+        let next = studio_in(&root);
         next.sweep_template_instances();
         assert!(sample.exists(), "the autosave still plays this file");
         assert!(!unused.exists());

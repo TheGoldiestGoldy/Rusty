@@ -417,6 +417,8 @@ pub struct Studio {
     /// for its input meter. Each feeds that track's monitor ring.
     input_probes: HashMap<u64, InputProbe>,
     session_input_channels: HashMap<u64, InputChannelMap>,
+    /// Device and label each armed AUTO track was following when armed.
+    auto_inputs: HashMap<u64, (cpal::DeviceId, String)>,
     hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
     schedule_refresh_pending: bool,
@@ -1471,6 +1473,7 @@ impl Studio {
             capture_refresh: None,
             input_probes: HashMap::new(),
             session_input_channels: HashMap::new(),
+            auto_inputs: HashMap::new(),
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             schedule_refresh_pending: false,
@@ -5275,6 +5278,7 @@ impl Studio {
         self.plugin_windows.class_choice = None;
         self.plugin_manager.inspect_only = true;
         self.session_input_channels.clear();
+        self.auto_inputs.clear();
         self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
