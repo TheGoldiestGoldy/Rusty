@@ -6005,6 +6005,7 @@ impl Studio {
         self.paint_file_drag(ctx, release);
         self.sampler_ui.clear_drop_geometry();
         self.poll_native_samples(ctx);
+        self.poll_sampler_swap(ctx);
         self.poll_factory(ctx);
         self.factory_credits_window(ctx);
         self.poll_plugin_job();

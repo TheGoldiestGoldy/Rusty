@@ -1144,14 +1144,14 @@ enum AudioDropIntent {
     ExistingTrack {
         track: u64,
         /// The Session slot the file was dropped on. Later files of the same
-        /// batch take the next empty slots.
+        /// batch take the next empty slots below it.
         scene: Option<u64>,
         snapshot: AudioDestinationSnapshot,
         baseline_epoch: u64,
     },
     NewTrack,
-    /// The Session slot under the pointer already holds a clip.
-    SlotTaken,
+    /// Nothing under the pointer can take the file; says where to drop it.
+    Refused(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1877,29 +1877,21 @@ impl Studio {
             self.status = "hot-swap off".into();
             return;
         }
-        self.library.hot_swap = Some(HotSwapTarget::Effect {
-            owner,
-            uid,
-            replaced: uid,
-        });
+        self.library.hot_swap = Some(HotSwapTarget::Effect { owner, uid });
+        self.library.swapped_effects.clear();
         self.library.focus_requested = true;
         self.status = "hot-swap on: effect · click a library effect to replace it in place".into();
     }
 
-    /// The effect that hot-swap would replace. After an undo that is the one
-    /// the last swap replaced.
+    /// The effect that hot-swap would replace. After undo steps that is the
+    /// one an earlier swap took out.
     fn armed_effect(&self, on: u64) -> Option<u64> {
-        let Some(HotSwapTarget::Effect {
-            owner,
-            uid,
-            replaced,
-        }) = self.library.hot_swap
-        else {
+        let Some(HotSwapTarget::Effect { owner, uid }) = self.library.hot_swap else {
             return None;
         };
         let chain = self.effect_chain(owner).filter(|_| owner == on)?;
-        [uid, replaced]
-            .into_iter()
+        std::iter::once(uid)
+            .chain(self.library.swapped_effects.iter().rev().copied())
             .find(|uid| chain.iter().any(|effect| effect.uid == *uid))
     }
 
@@ -1946,11 +1938,8 @@ impl Studio {
         }
         self.presets.current.remove(&(owner, old));
         self.effect_chain_edited(owner, &structure_before);
-        self.library.hot_swap = Some(HotSwapTarget::Effect {
-            owner,
-            uid,
-            replaced: old,
-        });
+        self.library.hot_swap = Some(HotSwapTarget::Effect { owner, uid });
+        self.library.swapped_effects.push(old);
         self.status = format!(
             "hot-swapped to {} · undo restores the previous effect",
             kind.label()
@@ -2017,7 +2006,7 @@ impl Studio {
                     && library_item_sample_ref(item).is_some() =>
             {
                 if let Some(sample) = library_item_sample_ref(item) {
-                    self.set_sampler_sample(track, sample);
+                    self.request_sampler_swap(track, sample);
                 }
                 true
             }
@@ -3002,6 +2991,7 @@ impl Studio {
         let Some(at) = at.filter(|at| ctx.content_rect().contains(*at)) else {
             return;
         };
+        let mut color = EG_EMBER;
         let target = if !hovered.iter().any(|path| is_supported_audio_path(path)) {
             // A folder. MIDI makes its own tracks wherever it lands.
             (!hovered.iter().any(|path| is_midi_path(path))
@@ -3014,13 +3004,23 @@ impl Studio {
                 .map(|geometry| geometry.visible_pad_rects[pad])
         } else {
             self.os_drag_sampler_rect(ctx, at)
-                .or_else(|| file_drop_zone_at(ctx, at).map(|zone| zone.rect))
+                .or_else(|| {
+                    let zone = file_drop_zone_at(ctx, at)?;
+                    if zone.scene.is_some_and(|scene| {
+                        self.project.tracks.iter().any(|track| {
+                            Some(track.id) == zone.track && track.session_slots.contains_key(&scene)
+                        })
+                    }) {
+                        color = EG_SMOKE;
+                    }
+                    Some(zone.rect)
+                })
         };
         if let Some(rect) = target {
             drag_painter(ctx).rect_stroke(
                 rect.shrink(1.0),
                 2.0,
-                Stroke::new(1.5_f32, EG_EMBER),
+                Stroke::new(1.5_f32, color),
                 egui::StrokeKind::Inside,
             );
         }
@@ -3036,6 +3036,7 @@ impl Studio {
         let geometry = self.sampler_ui.drop_geometry.as_ref()?;
         if self.detail != Detail::Channel
             || self.selected_track != Some(geometry.track)
+            || self.arrangement_frozen_track(geometry.track)
             || geometry.pass_nr.checked_add(1) != Some(ctx.cumulative_pass_nr())
             || !geometry.clip_rect.contains(at)
             || ctx.layer_id_at(at) != Some(geometry.layer_id)
@@ -3334,6 +3335,17 @@ impl Studio {
         pointer: Option<Pos2>,
     ) -> AudioDropIntent {
         let zone = pointer.and_then(|at| file_drop_zone_at(ctx, at));
+        if zone.is_none() && pointer.is_some_and(|at| self.os_drop_pointer_over_library(ctx, at)) {
+            return AudioDropIntent::Refused("drop audio on a track, a pad or empty space");
+        }
+        if pointer
+            .and_then(|at| ctx.layer_id_at(at))
+            .is_some_and(|layer| layer.order != egui::Order::Background)
+        {
+            return AudioDropIntent::Refused(
+                "drop ignored: close the floating window covering the target",
+            );
+        }
         let wanted = zone.map_or(self.selected_track, |zone| zone.track);
         let selected_audio = wanted.filter(|id| {
             self.project
@@ -3352,7 +3364,7 @@ impl Studio {
                 .iter()
                 .any(|track| track.id == track_id && track.session_slots.contains_key(&scene))
         {
-            return AudioDropIntent::SlotTaken;
+            return AudioDropIntent::Refused("drop audio on an empty session slot");
         }
         let kind = if self.view == View::Session {
             AudioLineageKind::Session
@@ -4038,9 +4050,7 @@ impl Studio {
                 result.context.audio.clone()
             };
             match &audio_intent {
-                AudioDropIntent::SlotTaken => {
-                    self.status = "drop audio on an empty session slot".into();
-                }
+                AudioDropIntent::Refused(reason) => self.status = (*reason).into(),
                 AudioDropIntent::ExistingTrack {
                     track,
                     scene,
@@ -4072,12 +4082,7 @@ impl Studio {
                     let view_changed = previous_view != view;
                     self.view = view;
                     let imported = if view == View::Session {
-                        let wanted = scene.filter(|scene| {
-                            self.project.tracks.iter().any(|candidate| {
-                                candidate.id == track && !candidate.session_slots.contains_key(scene)
-                            })
-                        });
-                        match wanted.or_else(|| self.first_empty_scene(track)) {
+                        match self.first_empty_scene_from(track, *scene) {
                             Some(scene) => {
                                 let next_id_before = self.next_id;
                                 self.import_audio_cell(track, Some(scene), path.clone());
@@ -20688,18 +20693,30 @@ mod library_dnd_tests {
         file: &Path,
         at: Pos2,
     ) {
+        drop_files_at(ctx, studio, frame, &[file], at);
+    }
+
+    fn drop_files_at(
+        ctx: &egui::Context,
+        studio: &mut Studio,
+        frame: &mut eframe::Frame,
+        files: &[&Path],
+        at: Pos2,
+    ) {
         let raw = |dropped: bool| {
             let mut raw = full_frame_raw(Vec::new());
-            if dropped {
-                raw.dropped_files = vec![egui::DroppedFile {
-                    path: Some(file.to_path_buf()),
-                    ..Default::default()
-                }];
-            } else {
-                raw.hovered_files = vec![egui::HoveredFile {
-                    path: Some(file.to_path_buf()),
-                    ..Default::default()
-                }];
+            for file in files {
+                if dropped {
+                    raw.dropped_files.push(egui::DroppedFile {
+                        path: Some(file.to_path_buf()),
+                        ..Default::default()
+                    });
+                } else {
+                    raw.hovered_files.push(egui::HoveredFile {
+                        path: Some(file.to_path_buf()),
+                        ..Default::default()
+                    });
+                }
             }
             raw
         };
@@ -20791,6 +20808,40 @@ mod library_dnd_tests {
         drop_file_at(&ctx, &mut studio, &mut frame, &wav, at);
         assert_eq!(slots(&studio), vec![scenes[1]], "a taken slot stays as it is");
         assert_eq!(studio.status, "drop audio on an empty session slot");
+
+        let library = studio.library.panel.center();
+        drop_file_at(&ctx, &mut studio, &mut frame, &wav, library);
+        assert_eq!(slots(&studio), vec![scenes[1]], "the library takes folders");
+        assert!(studio.status.starts_with("drop audio on a track"));
+    }
+
+    #[test]
+    fn several_desktop_files_fill_the_session_slots_from_the_pointer_down() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-slots-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let files = [dir.join("one.wav"), dir.join("two.wav")];
+        for file in &files {
+            write_test_wav(file, 2_400, 48_000);
+        }
+        let ctx = eg_test_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let (mut studio, track) = audio_drop_studio(View::Session, true);
+        let scenes = &mut studio.project.session.as_mut().unwrap().scenes;
+        while scenes.len() < 3 {
+            scenes.push(scenes.iter().max().unwrap() + 1);
+        }
+        let scenes = scenes.clone();
+        for _ in 0..3 {
+            let _ = full_frame_step(&ctx, &mut studio, &mut frame, Vec::new(), Vec::new(), None);
+        }
+        let at = zone_center(&ctx, track, Some(scenes[1]));
+        drop_files_at(&ctx, &mut studio, &mut frame, &[&files[0], &files[1]], at);
+        let slots = &studio.project.tracks[0].session_slots;
+        assert_eq!(slots.len(), 2, "{}", studio.status);
+        let holds = |row: usize, name: &str| format!("{:?}", slots[&scenes[row]].kind).contains(name);
+        assert!(holds(1, "one"), "in order");
+        assert!(holds(2, "two"));
     }
 
     #[test]
@@ -20835,6 +20886,14 @@ mod library_dnd_tests {
             assert_eq!(studio.project, before);
             assert_eq!(studio.armed_effect(1), Some(old), "still armed after undo");
         }
+        for kind in [BuiltinEffectKind::Chorus, BuiltinEffectKind::Phaser] {
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Effect(kind)));
+            observe_swap(&mut studio);
+        }
+        assert_eq!(studio.history.undo_len(), 2);
+        studio.history_step(false);
+        studio.history_step(false);
+        assert_eq!(studio.armed_effect(1), Some(old), "armed after every undo");
         assert!(!studio.apply_hot_swap_item(&LibraryItem::Sample("x.wav".into())));
 
         let master = studio.project.master.effects[0].uid;
@@ -20852,26 +20911,69 @@ mod library_dnd_tests {
         assert!(studio.project.master.effects.is_empty());
     }
 
+    fn finish_sampler_swap(studio: &mut Studio) {
+        let ctx = eg_test_context();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while studio.sampler_ui.swap.is_some() {
+            assert!(Instant::now() < deadline, "the decode never finished");
+            std::thread::sleep(Duration::from_millis(2));
+            studio.poll_sampler_swap(&ctx);
+        }
+        observe_swap(studio);
+    }
+
     #[test]
-    fn an_armed_sampler_takes_a_clicked_sample_in_one_undo_step() {
+    fn an_armed_sampler_keeps_its_sound_until_the_clicked_sample_is_ready() {
+        let dir = std::env::temp_dir().join(format!("rusty-460-sampler-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let _scratch = ScratchDir(dir.clone());
+        let [old, kick, bad] = ["old.wav", "kick.wav", "bad.wav"].map(|name| dir.join(name));
+        write_test_wav(&old, 2_400, 48_000);
+        write_test_wav(&kick, 2_400, 48_000);
+        fs::write(&bad, b"not audio").unwrap();
         let (mut studio, track) = sampler_drop_studio();
+        studio.native_samples.set_rate(48_000);
+        studio.set_sampler_file(track, old.clone());
+        let old = SampleRef::File { path: old };
+        assert!(studio.native_samples.frames(&old, true).is_some());
         studio.history = ProjectHistory::new(&studio.project);
         let before = studio.project.clone();
+        studio.playing = true;
+        studio.soundfont_rebuild_pending = false;
         studio.toggle_instrument_swap(track);
         assert_eq!(
             studio.library.hot_swap,
             Some(HotSwapTarget::Instrument { track })
         );
-        let kick = PathBuf::from("kick.wav");
+
+        for file in [bad, dir.join("missing.wav")] {
+            assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(file)));
+            finish_sampler_swap(&mut studio);
+            assert_eq!(studio.project, before);
+            assert!(!studio.soundfont_rebuild_pending, "the graph is untouched");
+            assert!(studio.status.starts_with("sampler unchanged"));
+        }
+
         assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(kick.clone())));
-        observe_swap(&mut studio);
-        assert_eq!(
-            sampler_sample(&studio, track),
-            Some(SampleRef::File { path: kick })
+        assert_eq!(studio.project, before, "nothing changes while it decodes");
+        assert!(!studio.soundfont_rebuild_pending);
+        finish_sampler_swap(&mut studio);
+        let kick_ref = SampleRef::File { path: kick.clone() };
+        assert_eq!(sampler_sample(&studio, track), Some(kick_ref.clone()));
+        assert!(
+            studio.native_samples.ready(&kick_ref).is_some(),
+            "the rebuild finds the decoded sample at once"
         );
+        assert!(studio.soundfont_rebuild_pending);
         assert_eq!(studio.history.undo_len(), 1);
         studio.history_step(false);
         assert_eq!(studio.project, before);
+
+        // An edit made while the sample decodes wins.
+        assert!(studio.apply_hot_swap_item(&LibraryItem::Sample(kick)));
+        studio.edit_sampler(track, true, |state| state.sample = None);
+        finish_sampler_swap(&mut studio);
+        assert_eq!(sampler_sample(&studio, track), None);
     }
 
     /// Centres of every painted "swap" legend right of `left`.

@@ -275,7 +275,7 @@ impl Studio {
                         self.library.focus_requested = true;
                     }
                     if eg_key(ui, "library-swap", Vec2::new(44.0, 20.0), "swap", self.library.hot_swap.is_some(), EgKeyStyle::Toggle)
-                        .help("HOT-SWAP", "arm in-place replacement for the selected drum pad or midi track instrument. clicking a library sound then swaps it with one undo step; click swap again to stop.")
+                        .help("HOT-SWAP", "arm in-place replacement for the selected drum pad or midi track instrument. effect cards have their own swap key. clicking a library sound then swaps it with one undo step; click swap again to stop.")
                         .clicked()
                     {
                         self.toggle_hot_swap_target();

@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 23 December 2026 · Drop where you release, swap from the device
+
+- Files dragged from the desktop land on what is under the pointer: a drum pad, a sampler, an audio track, a mixer strip, an empty Session slot, or the Library for folders. The target is outlined while the file hovers. Empty space makes a new audio track, and several files fill Session slots from the pointer down.
+- Instrument and built-in effect cards have a **swap** key. Press it, then click Library sounds to replace that device in place, one undo step each. A drum pad or sampler keeps its current sound until the new sample is ready, and keeps it if the file cannot be read.
+
 ## 19 December 2026 · One-drop mastering chains (UX18-05)
 
 - The Library has **mixing** and **mastering** categories next to effects. Mixing groups bus chains, measurement tools that do not change sound, and processing effects with role labels; Mastering offers Clean Finish, Punch and Acoustic first, then Warm Finish, Bass Control, Smooth Top and Stereo Check. Bus chains are Drum Glue, Even Level and Clear Centre.

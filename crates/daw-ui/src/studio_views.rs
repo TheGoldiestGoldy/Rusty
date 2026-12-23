@@ -2585,7 +2585,7 @@ impl Studio {
                         );
                     }
 
-                    note_file_drop_zone(ui, row_rect, Some(track.id), None);
+                    note_file_drop_zone(ui, row_seen, Some(track.id), None);
                     if let Some(item) = library_drop_on(ui, row_rect, Some(track.kind)) {
                         library_drop = Some((Some(track.id), item));
                     }

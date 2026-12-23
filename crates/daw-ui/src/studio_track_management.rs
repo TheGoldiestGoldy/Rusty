@@ -841,6 +841,7 @@ impl Studio {
                                     .help("MASTER FX", "effects on the whole mix, in order. click master to edit them.");
                             });
                         }).response.rect;
+                    note_file_drop_zone(ui, master_strip, None, None);
                     master_drop = library_drop_on(ui, master_strip, Some(TrackKind::Master));
                 });
             });
