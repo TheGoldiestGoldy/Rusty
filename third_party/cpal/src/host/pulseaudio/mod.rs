@@ -130,15 +130,15 @@ pub struct Host {
 }
 
 /// `Client::from_env` looks for the cookie under `$HOME/.config` and ignores `XDG_CONFIG_HOME`,
-/// where libpulse and the server keep it when that is set.
+/// where libpulse and the server keep it when that is set. Only look there when the crate finds
+/// nothing, so a wrong file never replaces one that already connects.
 fn connect(name: &std::ffi::CStr) -> Result<pulseaudio::Client, pulseaudio::ClientError> {
     let socket = pulseaudio::socket_path_from_env().ok_or(pulseaudio::ClientError::ServerUnavailable)?;
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|_| std::env::var_os("PULSE_COOKIE").is_none())
-        .map(|home| std::path::PathBuf::from(home).join("pulse/cookie"))
-        .filter(|path| path.is_absolute() && path.exists());
-    let cookie = xdg
-        .or_else(pulseaudio::cookie_path_from_env)
+    let cookie = pulseaudio::cookie_path_from_env()
+        .or_else(|| {
+            let home = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME")?);
+            Some(home.join("pulse/cookie")).filter(|path| path.is_absolute() && path.exists())
+        })
         .and_then(|path| std::fs::read(path).ok());
     let socket = std::os::unix::net::UnixStream::connect(socket)?;
     pulseaudio::Client::new_unix(name, socket, cookie)
