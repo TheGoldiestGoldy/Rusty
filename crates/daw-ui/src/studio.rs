@@ -6077,6 +6077,10 @@ impl Studio {
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        if self.recorder_is_finalizing() || self.publication_rebuild_job.is_some() {
+            // Both finish within a moment, and a queued take waits for them.
+            ctx.request_repaint_after(Duration::from_millis(8));
+        }
 
         if self.playing {
             let mut stalled = false;

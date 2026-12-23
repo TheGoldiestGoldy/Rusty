@@ -391,6 +391,19 @@ fn sweep_stale_template_instances(templates_root: &Path, keep: &[PathBuf]) -> us
     removed
 }
 
+/// Media named by every autosave a user can still open. A clean exit leaves
+/// autosaves without a session lock, so locks are not consulted.
+fn autosaved_media(autosaves_root: &Path) -> Vec<PathBuf> {
+    let Ok(folders) = std::fs::read_dir(autosaves_root) else {
+        return Vec::new();
+    };
+    folders
+        .flatten()
+        .flat_map(|folder| list_autosaves(&folder.path()))
+        .flat_map(|entry| project_file_media(&entry.path))
+        .collect()
+}
+
 /// Media paths a project file names, or none when it does not load.
 fn project_file_media(path: &Path) -> Vec<PathBuf> {
     std::fs::read(path)
@@ -1131,6 +1144,17 @@ impl Studio {
         }
     }
 
+    /// At start-up, remove template folders that no window or autosave needs.
+    fn sweep_template_instances(&self) {
+        let Some(root) = &self.templates_root else { return };
+        // Reading every autosave is only worth it when something may go.
+        let any = std::fs::read_dir(root.join(".instances"))
+            .is_ok_and(|mut folders| folders.next().is_some());
+        if any {
+            sweep_stale_template_instances(root, &autosaved_media(&self.autosaves_root()));
+        }
+    }
+
     /// Run cleanups that waited for a save to finish.
     fn flush_deferred_instance_cleanup(&mut self) {
         if self.save_job.is_none() {
@@ -1433,6 +1457,36 @@ impl Studio {
             ctx.request_repaint_after(Duration::from_secs(5));
             return;
         }
+        self.start_autosave();
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
+
+    /// Quitting ends a running take. Its file is safe, but its place in the
+    /// song is not saved yet, so leave an autosave that Recover can open.
+    fn autosave_take_before_exit(&mut self) {
+        if !self.dirty {
+            return;
+        }
+        let limit = Duration::from_secs(10);
+        if let Some(running) = self.autosave_job.take() {
+            let _ = running.rx.recv_timeout(limit);
+        }
+        self.start_autosave();
+        let saved = self.autosave_job.take().map(|job| job.rx.recv_timeout(limit));
+        let Some(Ok(Ok(path))) = saved else {
+            eprintln!("Rusty could not autosave the song before quitting");
+            return;
+        };
+        // The autosave may still play audio copied for a template. Keep that
+        // folder; the start-up sweep removes it once no autosave needs it.
+        if let Some(dir) = &self.template_instance
+            && project_file_media(&path).iter().any(|used| used.starts_with(dir))
+        {
+            self.template_instance = None;
+        }
+    }
+
+    fn start_autosave(&mut self) {
         let snapshot = self.history.snapshot(&mut self.project);
         let dir = self.autosave_dir();
         let keep = self.settings.autosave_keep;
@@ -1464,7 +1518,6 @@ impl Studio {
             })();
             let _ = tx.send(result);
         });
-        ctx.request_repaint_after(Duration::from_millis(50));
     }
 
     /// File → Recover: list this project's autosaves to choose from.

@@ -1002,6 +1002,47 @@ mod backup_tests {
     }
 
     #[test]
+    fn the_next_start_keeps_template_audio_of_a_take_cut_short_by_quitting() {
+        let root = profile("sweep-exit-autosave");
+        let mut studio = studio_in(&root);
+        let instances = root.join("Templates/.instances");
+        // Owners that no longer run, as after quitting.
+        let used = instances.join("Used-4294967295-1");
+        let unused = instances.join("Unused-4294967295-2");
+        for folder in [&used, &unused] {
+            fs::create_dir_all(folder.join("media")).unwrap();
+        }
+        let sample = used.join("media/a.wav");
+        fs::write(&sample, b"abc").unwrap();
+        studio.project = project_named("Quit mid take", 0);
+        let mut track = Track::new(1, "A", TrackKind::Audio);
+        track.clips.push(audio_clip(2, sample.clone()));
+        studio.project.tracks.push(track);
+        studio.template_instance = Some(used.clone());
+        studio.dirty = true;
+        studio.write_own_lock();
+
+        // Quitting: autosave, discard the template folder, release the lock.
+        studio.autosave_take_before_exit();
+        studio.discard_template_instance();
+        studio.release_own_lock();
+        assert!(sample.exists());
+        drop(studio);
+
+        let mut next = studio_in(&root);
+        next.refresh_sessions();
+        assert!(next.pending_sessions.is_empty(), "a clean exit leaves no lock");
+        next.sweep_template_instances();
+        assert!(sample.exists(), "the autosave still plays this file");
+        assert!(!unused.exists());
+        // Once its last autosave is gone the folder goes too.
+        fs::remove_dir_all(next.autosaves_root()).unwrap();
+        next.sweep_template_instances();
+        assert!(!used.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn the_sweep_keeps_media_a_pending_recovery_still_needs() {
         let root = profile("sweep-recovery");
         let sample = root.join("a.wav");

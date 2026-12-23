@@ -2309,6 +2309,42 @@ fn arrangement_seek_barriers_and_rebased_midi_are_allocation_free() {
 }
 
 #[test]
+fn softened_stops_and_seeks_are_allocation_free() {
+    let mut builder = GraphBuilder::new(48_000);
+    builder
+        .add_node(NodeSpec::audio(
+            1,
+            Source::Samples {
+                frames: vec![
+                    StereoFrame {
+                        left: 0.5,
+                        right: -0.5,
+                    };
+                    48_000
+                ]
+                .into(),
+                start_frame: 0,
+            },
+        ))
+        .add_node(NodeSpec::master(2))
+        .route(1, 2, 1.0);
+    let (mut controller, mut engine) = create_engine(builder.build().unwrap());
+    engine.soften_transport_cuts();
+    let mut block = [0.0_f32; 512];
+    for frame in 0..8 {
+        controller.immediate(EngineCommand::Play).unwrap();
+        controller
+            .immediate(EngineCommand::Seek {
+                project_frame: frame * 1_000 + 27,
+            })
+            .unwrap();
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+        controller.immediate(EngineCommand::Stop).unwrap();
+        assert_no_alloc(|| engine.process_interleaved(&mut block, 2));
+    }
+}
+
+#[test]
 fn replacing_the_graph_on_a_running_callback_neither_allocates_nor_frees() {
     let tone = |frequency_hz| {
         let mut builder = GraphBuilder::new(48_000);

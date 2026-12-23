@@ -831,7 +831,7 @@ impl Studio {
                     }
                     let record_control = self.transport_record_control();
                     if eg_key(ui, "record", transport, record_control.icon, record_control.on, EgKeyStyle::Record)
-                        .help("RECORD", record_control.help).clicked() { action = Some("record"); }
+                        .help("RECORD", &record_control.help).clicked() { action = Some("record"); }
                     // COUNT, AUTO, PUNCH and CLICK form one contiguous
                     // two-row block; Session adds Loop on the upper row.
                     let block_plan = plan_transport_block(ui, &metrics, self.view);

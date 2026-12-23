@@ -44,6 +44,7 @@ pub mod slicing;
 pub mod spatial;
 pub mod tempo;
 pub mod track_capture;
+mod transport_tail;
 
 /// Canonical render quantum used by the shared warp schedule and adapter.
 pub const WARP_QUANTUM: usize = daw_stretch::QUANTUM;

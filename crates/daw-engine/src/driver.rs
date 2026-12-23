@@ -348,6 +348,7 @@ impl AudioDriver {
             crate::parallel::default_workers(),
             true,
         ));
+        processor.soften_transport_cuts();
         let render_workers = processor.render_workers();
         let audio_telemetry = Arc::clone(controller.telemetry());
         #[cfg(feature = "test-gates")]
@@ -728,15 +729,20 @@ fn select_device(
         vec![device.ok_or_else(|| DriverError::NoDevice(format!("The selected audio output {wanted} is unavailable. Reconnect it or choose another output in Settings.")))?]
     } else {
         // Default output first; then any others for an unpinned route.
-        let mut devices: Vec<_> = host.default_output_device().into_iter().collect();
+        let mut others = Vec::new();
         if backend != Backend::Jack {
-            devices.extend(
+            others.extend(
                 host.output_devices()
                     .map_err(|e| DriverError::Cpal(format!("enumerate devices: {e}")))?,
             );
         }
-        devices::sort_output_devices(host_id, &mut devices);
-        devices
+        // Only the rest is ranked. A PulseAudio sink keeps its own name when it
+        // is the default, so ranking it too could put another sink first.
+        devices::sort_output_devices(host_id, &mut others);
+        host.default_output_device()
+            .into_iter()
+            .chain(others)
+            .collect()
     };
 
     if backend == Backend::Jack && devices.is_empty() {

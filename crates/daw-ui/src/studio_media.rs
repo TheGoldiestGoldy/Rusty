@@ -171,6 +171,17 @@ impl Drop for PrepGateGuard {
             &TEST_WARPED_PREP_GATE
         };
         *slot.lock().unwrap_or_else(|error| error.into_inner()) = self.previous.take();
+        // The released worker clears its flag when it next runs. Until then the
+        // next test would take it for its own worker.
+        let waiting = if self.media {
+            &TEST_MEDIA_PREP_WAITING
+        } else {
+            &TEST_WARPED_PREP_WAITING
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while waiting.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -193,7 +204,7 @@ fn wait_test_prep_gate(
     let (lock, cvar) = &*gate;
     let mut state = lock.lock().unwrap_or_else(|error| error.into_inner());
     state.0 = state.0.saturating_add(1);
-    if state.0 != block_at {
+    if state.0 != block_at || state.1 {
         return;
     }
     waiting.store(true, std::sync::atomic::Ordering::Release);

@@ -282,17 +282,20 @@ impl Studio {
             return;
         }
         let mut published = Vec::new();
-        for (path, take) in written {
-            let partial = partial_path(&path);
-            let frames = take.frames();
-            let outcome = take
-                .verify_path(&partial)
-                .map_err(|error| format!("verify the finalized take {}: {error}", partial.display()))
-                .and_then(|_| finalize_take(&partial, &path))
-                .and_then(|_| self.prepare_recorded_take(&path, take, capture_rate));
-            match outcome {
-                Ok(()) => published.push((path, frames)),
-                Err(error) => problems.push(error),
+        let (lanes, loaders) = prepare_finalized_passes(&self.media_loader, capture_rate, written);
+        for loader in loaders {
+            self.media_loader.merge_worker(loader);
+        }
+        for lane in lanes {
+            match lane {
+                FinalizedLaneOutcome::Ready { path, frames, prepared } => {
+                    self.commit_prepared_media(&path, prepared);
+                    published.push((path, frames));
+                }
+                FinalizedLaneOutcome::Empty { .. } => {}
+                FinalizedLaneOutcome::WriterFailed { error, .. }
+                | FinalizedLaneOutcome::PublishFailed { error, .. }
+                | FinalizedLaneOutcome::PrepareFailed { error, .. } => problems.push(error),
             }
         }
         let dropped = recording.dropped.load(Ordering::Relaxed);
