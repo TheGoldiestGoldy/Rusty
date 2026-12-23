@@ -395,27 +395,21 @@ fn draw_beat_fx(
             });
         }
         BuiltinEffectKind::Limiter => {
+            let stage = fx_stage(ui);
             let beat = &mut effect.beat;
-            ui.horizontal(|ui| {
-                let (vu, _) = ui.allocate_exact_size(Vec2::new(216.0, 104.0), Sense::hover());
-                let shown = if effect.enabled { gain_reduction } else { 0.0 };
-                let needle = eg_spring_needle(
-                    ui.ctx(),
-                    egui::Id::new(("limiter-needle", track_id, index)),
-                    shown,
-                );
-                eg_gain_reduction_vu(&ui.painter_at(vu), vu, needle, effect.enabled);
-                ui.add_space(6.0);
-                changed |= eg_device_knob(ui, key("lim-gain"), "GAIN", &mut beat.limiter_gain_db,
+            fx_dials(ui, 3, |ui| {
+                changed |= eg_device_knob(ui, key("lim-gain"), "gain", &mut beat.limiter_gain_db,
                     0.0..=24.0, d.limiter_gain_db, |v| format!("+{v:.1} dB"),
                     "pushes the level into the limiter. double-click resets.");
-                changed |= eg_device_knob(ui, key("lim-ceil"), "CEILING", &mut beat.ceiling_db,
+                changed |= eg_device_knob(ui, key("lim-ceil"), "ceiling", &mut beat.ceiling_db,
                     -12.0..=0.0, d.ceiling_db, |v| format!("{v:.1} dB"),
-                    "the output never goes above this. double-click resets.");
-                changed |= eg_device_knob(ui, key("lim-rel"), "RELEASE", &mut effect.release_ms,
+                    "sample ceiling at this insert, before the fader. double-click resets.");
+                changed |= eg_device_knob(ui, key("lim-rel"), "release", &mut effect.release_ms,
                     10.0..=1000.0, defaults.release_ms, |v| format!("{v:.0} ms"),
                     "how fast it lets go after a peak. double-click resets.");
             });
+            paint_fx_stage(ui, stage, effect);
+            fx_meter(ui, effect.uid, gain_reduction, effect.enabled);
         }
         BuiltinEffectKind::Chorus => {
             let chorus = &mut effect.beat.chorus;

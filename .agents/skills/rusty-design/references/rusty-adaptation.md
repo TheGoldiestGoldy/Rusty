@@ -173,6 +173,8 @@ Reuse these before drawing anything new. To add a glyph, character or painter, p
 | `eg_scope` (589) | honest waveform polyline (book R10) |
 | `eg_list_row` (643) | list row |
 | `eg_glyph_icon` `EgGlyph::Sliders` / `EgGlyph::Ceiling` (1066) | Library category glyphs added 19 Dec 2026: mixing (three fader lanes) and mastering (a ceiling rail above a peak trace), built on the same 1 px geometry as the earlier glyphs. |
+| `EgGlyph::Grip` and `EgGlyph::Lock` | Mastering and mixing rows use a six-dot grip when draggable and a padlock while recording or read-only. |
+| `paint_fx_stage` in `studio_effect_faces.rs` | EQ3 elevator cars show band gains. The COMP press shows threshold, ratio and timing. The LIMITER ball, bar and runout show gain, sample ceiling and release. |
 | `eg_gain_reduction_vu` (`studio_devices.rs:1097`) | gain-reduction needle from real telemetry |
 | `studio_oled.rs::oled_scene` | H09 toolbar only, 64 × 24. Beat cat, fern, tunnel, orbit, paper fan, ripple, loom, moon, staircase, spirograph, comet, kite, dominoes, kaleidoscope, jump rope, seed pod, folded cube, pendulums, fireflies and vinyl. The cat is a scene, with no mascot role. |
 

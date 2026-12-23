@@ -390,6 +390,16 @@ impl Studio {
         if let Some(item) = library_drop_on(ui, zone, Some(TrackKind::Master)) {
             self.apply_master_drop(item);
         }
+        egui::ScrollArea::vertical()
+            .id_salt("master-controls")
+            .animated(ui.style().animation_time > 0.0)
+            .scroll_source(CHANNEL_SCROLL_SOURCE)
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.master_controls(ui));
+    }
+
+    fn master_controls(&mut self, ui: &mut egui::Ui) {
+        let start = ui.cursor().min;
         let mut volume = self.project.master.volume;
         eg_panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -423,9 +433,13 @@ impl Studio {
             self.mastering_master_tools(ui);
         });
         self.mastering_recipe_panel(ui, RecipeTarget::Master);
+        if let Some(devices) = self.mastering.jump_to_devices.take() {
+            let at = if devices { ui.cursor().min } else { start };
+            ui.scroll_to_rect(Rect::from_min_size(at, Vec2::ZERO), Some(egui::Align::Min));
+        }
         if self.project.master.effects.is_empty() {
             ui.add_space(6.0);
-            ui.weak("master inserts are empty. library → mastering: drag Clean Finish here, or select it and press Enter. effects run before the master fader.");
+            ui.weak(self.insert_lock_reason().unwrap_or("master inserts are empty. drag Clean Finish here from mastering or double-click it. effects run before the master fader."));
             ui.weak("measure the bounced file after export; live meters estimate loudness and true peak.");
         } else {
             ui.label(egui::RichText::new("↓").font(eg_mono(12.0)).color(EG_ASH));

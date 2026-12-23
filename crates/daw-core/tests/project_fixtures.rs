@@ -278,6 +278,7 @@ fn full_project() -> Project {
     vocal.record_input_id = Some("alsa_input.usb-AIR".into());
     vocal.record_input_channels = RecordInputChannels::Mono2;
     let mut comp = BuiltinEffect::new(BuiltinEffectKind::Compressor);
+    comp.mastering_recipe = Some(daw_core::MasteringRecipe::EvenLevel);
     comp.sidechain = Some(SidechainConfig {
         source_track: 2,
         hpf_hz: 80.0,
@@ -402,6 +403,7 @@ fn full_project() -> Project {
         .master
         .effects
         .push(BuiltinEffect::new(BuiltinEffectKind::Limiter));
+    project.master.effects[0].mastering_recipe = Some(daw_core::MasteringRecipe::CleanFinish);
     // Schema 10: three loop passes over bars 1-2 and an A/B/C comp of them.
     let mut guitar = Track::new(8, "Loop guitar", TrackKind::Audio);
     let bar = 960 * 4;
@@ -811,7 +813,9 @@ fn note_expression_migrates_empty_and_survives_round_trip() {
     let current =
         load_project_bytes(&std::fs::read(fixtures().join("v20-current.slate.json")).unwrap())
             .unwrap();
-    assert_eq!(current.file_version, CURRENT_SCHEMA_VERSION);
+    assert_eq!(current.file_version, 20);
+    assert_eq!(current.project.schema_version, CURRENT_SCHEMA_VERSION);
+    assert!(current.project.master.effects[0].mastering_recipe.is_none());
     assert!(current.read_only.is_none());
     let before = expressions(&current.project);
     assert!(

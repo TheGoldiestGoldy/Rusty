@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+include!("studio_effect_faces.rs");
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeviceTab {
     Instrument,
@@ -61,7 +63,7 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
             "resonant low, high, band or notch filter with a song-synced lfo."
         }
         BuiltinEffectKind::Saturator => "warmth and grit: soft, hard or tape curve.",
-        BuiltinEffectKind::Limiter => "brickwall limiter for the master: nothing passes the ceiling.",
+        BuiltinEffectKind::Limiter => "limits sample peaks at this insert. check the exported file for true peaks.",
         BuiltinEffectKind::Bitcrusher => "lo-fi: fewer bits and a lower sample rate.",
         BuiltinEffectKind::Chorus => "stereo chorus with two to four modulated delay voices.",
         BuiltinEffectKind::Flanger => {
@@ -477,20 +479,49 @@ impl Studio {
     fn device_track_selector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
+            let master = self.master_selected();
+            let title = if master {
+                "Master"
+            } else {
+                self.selected_track
+                    .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
+                    .map_or("choose a track", |track| track.name.as_str())
+            };
+            let mut selected = None;
             egui::ComboBox::from_id_salt("slate_fx_track")
                 .width(235.0)
-                .selected_text(
-                    self.selected_track
-                        .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
-                        .map_or("choose a track", |track| track.name.as_str()),
-                )
+                .selected_text(title)
                 .show_ui(ui, |ui| { eg_menu_body(ui);
+                    if ui.selectable_label(master, "Master").clicked() {
+                        selected = Some(RecipeTarget::Master);
+                    }
                     for track in &self.project.tracks {
-                        ui.selectable_value(&mut self.selected_track, Some(track.id), &track.name);
+                        let current = !master && self.selected_track == Some(track.id);
+                        if ui.selectable_label(current, &track.name).clicked() {
+                            selected = Some(RecipeTarget::Track(track.id));
+                        }
                     }
                 })
                 .response
-                .help("TRACK", "choose the track whose effects you are editing.");
+                .help("TRACK", "choose Master or the track whose effects you are editing.");
+            match selected {
+                Some(RecipeTarget::Master) => self.select_master(),
+                Some(RecipeTarget::Track(id)) => {
+                    self.selected_track = Some(id);
+                    self.selected_tracks = vec![id];
+                    self.master_focus = None;
+                }
+                None => {}
+            }
+            if self.master_selected() && !self.project.master.effects.is_empty() {
+                for (devices, label) in [(false, "audition"), (true, "devices")] {
+                    if ui.small_button(label)
+                        .help("MASTER", "jump to the master controls or the editable inserts.").clicked()
+                    {
+                        self.mastering.jump_to_devices = Some(devices);
+                    }
+                }
+            }
         });
     }
 
@@ -520,6 +551,7 @@ impl Studio {
         }).collect();
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
+        let mut master_move = None;
         let mut native_lane = None;
         let mut gesture_reports: Vec<(u64, u16, f32)> = Vec::new();
         let mut touched_controls: Vec<(u64, AutomationTarget)> = Vec::new();
@@ -537,7 +569,8 @@ impl Studio {
         let group_order = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id))
             .flatten().filter(|track| track_accepts_native_rack_groups(track))
             .map(|track| track.resolved_device_chain().effects);
-        let editing = self.recorder.is_none() && self.midi_take.is_none();
+        let lock = self.insert_lock_reason();
+        let editing = lock.is_none();
         // Preset strip state per card, read before the chain is borrowed.
         self.ensure_presets_loaded();
         let mut preset_infos: HashMap<usize, PresetStripInfo> = HashMap::new();
@@ -549,49 +582,64 @@ impl Studio {
                 preset_infos.insert(index, info);
             }
         }
-        if !editing && !in_channel {
-            ui.weak("finish the take to edit this chain.");
+        if let Some(reason) = lock {
+            ui.label(egui::RichText::new(reason).color(EG_AMBER));
         }
         if let Some(chain) = self.effect_chain_mut(id) {
             let mut draw_cards = |ui: &mut egui::Ui| {
             for (column, &index) in indices.iter().enumerate() {
                 let Some(effect) = chain.get_mut(index) else { continue };
-                if column > 0 {
+                let card_uid = effect.uid;
+                if master {
+                    let before = Some(TrackEffectRef::Builtin(card_uid));
+                    let gap = channel_gap(ui, FX_CARD_HEIGHT, false);
+                    if editing && let Some(TrackEffectRef::Builtin(uid)) = channel_move_target(ui, gap, id, before) {
+                        master_move = Some((uid, Some(card_uid)));
+                    }
+                } else if column > 0 {
                     ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
                 }
-                let card_width = if in_channel { ui.available_width() } else { fx_card_width(effect.kind) };
-                let card_uid = effect.uid;
                 let card_kind = effect.kind;
                 let values_before = effect.param_values();
-                ui.allocate_ui_with_layout(Vec2::new(card_width, ui.available_height()),
-                    egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.set_width(card_width);
-                eg_panel_frame().show(ui, |ui| {
-                    if !editing {
-                        ui.disable();
-                    }
+                let origin = effect.mastering_recipe.map(|recipe| recipe.def())
+                    .filter(|def| def.modules.iter().any(|module| module.kind == card_kind));
+                ui.scope_builder(egui::UiBuilder::new()
+                    .id_salt(("insert", id, card_uid))
+                    .layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                ui.set_width(FX_CARD_WIDTH);
+                eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
+                    let width = FX_CARD_WIDTH - 18.0;
+                    ui.set_width(width);
+                    ui.set_height(FX_CARD_HEIGHT - 18.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
                     ui.horizontal(|ui| {
-                        if eg_key(ui, ("fx-power", id, index), Vec2::new(30.0, 22.0),
-                            "ON", effect.enabled, EgKeyStyle::Toggle)
-                            .help("POWER", "turn this effect on, or bypass it.")
-                            .clicked()
-                        {
-                            effect.enabled = !effect.enabled;
-                            changed = true;
+                        if master && indices.len() > 1 {
+                            let sense = if editing { Sense::drag() } else { Sense::hover() };
+                            let (grip, response) = ui.allocate_exact_size(Vec2::new(16.0, 24.0), sense);
+                            eg_glyph_icon(ui.painter(), grip.shrink(2.0),
+                                if editing { EgGlyph::Grip } else { EgGlyph::Lock }, EG_ASH);
+                            if editing {
+                                response.dnd_set_drag_payload(ChannelEffectDrag {
+                                    track: id,
+                                    effect: TrackEffectRef::Builtin(card_uid),
+                                });
+                                response.on_hover_cursor(egui::CursorIcon::Grab)
+                                    .help("DEVICE POSITION", "drag to a gap to change the order of Master effects.");
+                            } else if let Some(reason) = lock {
+                                response.help("INSERTS LOCKED", reason);
+                            }
                         }
-                        ui.label(
-                            egui::RichText::new(format!("{:02}", index + 1))
-                                .font(eg_mono(10.0))
-                                .color(EG_ASH),
-                        );
-                        let title = egui::RichText::new(effect.kind.label().to_uppercase())
-                            .font(eg_display(13.0))
-                            .color(if effect.enabled { EG_PHOSPHOR } else { EG_SMOKE });
+                        let number = group_order.as_ref().and_then(|order| order.iter()
+                            .position(|slot| *slot == TrackEffectRef::Builtin(card_uid))).unwrap_or(index) + 1;
+                        ui.label(egui::RichText::new(format!("{number:02}"))
+                            .font(eg_mono(11.0)).color(EG_ASH));
+                        let title = egui::RichText::new(card_kind.label())
+                            .font(eg_display(16.0)).color(EG_BONE);
                         if let Some(order) = &group_order {
-                            let key = TrackEffectRef::Builtin(effect.uid);
+                            let key = TrackEffectRef::Builtin(card_uid);
                             let mut selection = RackCardSelection::read(ui.ctx(), id);
                             if ui.selectable_label(selection.devices.contains(&key), title)
-                                .on_hover_text("hold shift to select a range")
+                                .help("SELECT DEVICE", "hold shift to select a range.")
                                 .clicked()
                             {
                                 selection.select(key, order, ui.input(|input| input.modifiers.shift));
@@ -600,40 +648,40 @@ impl Studio {
                         } else {
                             ui.label(title);
                         }
-                        if !effect.enabled {
-                            ui.label(egui::RichText::new("BYPASSED")
-                                .font(eg_mono(9.0)).color(EG_SMOKE));
-                        }
-                        if !in_channel {
-                        ui.add_space(5.0);
-                        if ui
-                            .add_enabled(column > 0, egui::Button::new("◀"))
-                            .help("MOVE LEFT", "move this effect earlier in the chain.")
-                            .clicked()
-                        {
-                            operation = Some((index, Some(indices[column - 1])));
-                        }
-                        if ui
-                            .add_enabled(column + 1 < indices.len(), egui::Button::new("▶"))
-                            .help("MOVE RIGHT", "move this effect later in the chain.")
-                            .clicked()
-                        {
-                            operation = Some((index, Some(indices[column + 1])));
-                        }
-                        }
-                        if ui
-                            .button("remove")
-                            .help("REMOVE", "remove this effect from the track.")
-                            .clicked()
-                        {
-                            operation = Some((index, None));
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !editing { ui.disable(); }
+                            let label = if effect.enabled { "on" } else { "bypass" };
+                            if eg_key(ui, ("fx-power", id, card_uid), Vec2::new(62.0, 24.0),
+                                label, effect.enabled, EgKeyStyle::Toggle)
+                                .help("POWER", "turn this effect on, or bypass it.").clicked()
+                            {
+                                effect.enabled = !effect.enabled;
+                                changed = true;
+                            }
+                            if !in_channel {
+                                for (delta, glyph, hint) in [(1, "▶", "move later in the chain."), (-1, "◀", "move earlier in the chain.")] {
+                                    let to = column.checked_add_signed(delta).and_then(|col| indices.get(col)).copied();
+                                    if ui.add_enabled(to.is_some(), egui::Button::new(glyph).min_size(Vec2::splat(22.0)))
+                                        .help("DEVICE ORDER", hint).clicked()
+                                    {
+                                        operation = Some((index, to));
+                                    }
+                                }
+                            }
+                        });
                     });
-                    if let Some(info) = preset_infos.get(&index)
-                        && let Some(action) = preset_strip_ui(ui, info)
-                    {
-                        preset_action = Some(action);
-                    }
+                    let role = match card_kind {
+                        BuiltinEffectKind::Eq3 => "three-band equalizer",
+                        BuiltinEffectKind::Compressor => "compressor",
+                        BuiltinEffectKind::Limiter => "sample limiter",
+                        BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => "measures only",
+                        _ => "effect",
+                    };
+                    let subtitle = origin.map_or_else(|| role.to_owned(), |def| format!("{}  ·  {role}", def.name));
+                    ui.label(egui::RichText::new(subtitle).font(eg_ui(12.0)).color(EG_ASH))
+                        .help(card_kind.label(), effect_description(card_kind));
+                    if !editing { ui.disable(); }
+                    // Keep the title and actions stationary even for wide editors.
                     let lane_actions: &[(daw_core::EffectParam, &str)] = match effect.kind {
                         BuiltinEffectKind::Filter => &[(daw_core::EffectParam::Cutoff, "show cutoff automation"), (daw_core::EffectParam::Resonance, "show resonance automation")],
                         BuiltinEffectKind::Bitcrusher => &[(daw_core::EffectParam::Wet, "show wet automation")],
@@ -649,6 +697,44 @@ impl Studio {
                         ],
                         _ => &[],
                     };
+                    ui.horizontal(|ui| {
+                        if let Some(info) = preset_infos.get(&index) {
+                            ui.menu_button("presets", |ui| {
+                                ui.set_width(280.0);
+                                if let Some(action) = preset_strip_ui(ui, info) {
+                                    preset_action = Some(action);
+                                }
+                            }).response.help("PRESETS", "browse, save, favourite or compare two settings.");
+                        }
+                        ui.menu_button("automation", |ui| { eg_menu_body(ui);
+                            for info in daw_core::params::effect_param_infos(effect.kind) {
+                                if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
+                                    continue;
+                                }
+                                if !daw_engine::effects::supports_native_effect_automation(effect.kind, info.index) { continue; }
+                                if effect.kind != BuiltinEffectKind::DeEss && (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
+                                    && effect.sidechain.is_none() {
+                                    continue;
+                                }
+                                if ui.button(info.name).clicked() {
+                                    native_lane = Some((effect.uid, info.index));
+                                    ui.close();
+                                }
+                            }
+                        }).response.help("DEVICE AUTOMATION", "choose another parameter to show its arrangement lane.");
+                        if ui.small_button("remove").help("REMOVE", "remove this device. undo restores it.").clicked() {
+                            operation = Some((index, None));
+                        }
+                    });
+                    let remaining = ui.available_height();
+                    egui::ScrollArea::both()
+                        .id_salt(("fx-face", id, card_uid))
+                        .max_width(width).max_height(remaining)
+                        .min_scrolled_width(0.0).min_scrolled_height(0.0)
+                        .scroll_source(CHANNEL_SCROLL_SOURCE)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                    ui.set_width(width);
                     for &(param, label) in lane_actions {
                         if ui.button(label)
                             .help("DEVICE AUTOMATION", "show this parameter's arrangement lane, starting at its current value.")
@@ -657,33 +743,19 @@ impl Studio {
                             native_lane = Some((effect.uid, param as u16));
                         }
                     }
-                    ui.menu_button("automation", |ui| { eg_menu_body(ui);
-                        for info in daw_core::params::effect_param_infos(effect.kind) {
-                            if lane_actions.iter().any(|(param, _)| *param as u16 == info.index) {
-                                continue;
-                            }
-                            if !daw_engine::effects::supports_native_effect_automation(effect.kind, info.index) { continue; }
-                            if effect.kind != BuiltinEffectKind::DeEss && (daw_core::EffectParam::KeyGain as u16..=daw_core::EffectParam::KeyListen as u16).contains(&info.index)
-                                && effect.sidechain.is_none() {
-                                continue;
-                            }
-                            if ui.button(info.name).clicked() {
-                                native_lane = Some((effect.uid, info.index));
-                                ui.close();
-                            }
-                        }
-                    }).response.help("DEVICE AUTOMATION", "choose another parameter to show its arrangement lane.");
                     match effect.kind {
                         BuiltinEffectKind::Eq3 => {
-                            ui.horizontal(|ui| {
+                            let stage = fx_stage(ui);
+                            fx_dials(ui, 3, |ui| {
                                 for (band, label) in EQ3_BANDS.into_iter().enumerate() {
                                     let gain = &mut effect.gains_db[band];
-                                    changed |= eg_device_knob(ui, ("eq3", id, index, band), label,
+                                    changed |= eg_device_knob(ui, ("eq3", id, index, band), &label.to_ascii_lowercase(),
                                         gain, -24.0..=24.0, 0.0,
                                         |v| format!("{v:+.1} dB"),
                                         EQ3_BAND_HELP);
                                 }
                             });
+                            paint_fx_stage(ui, stage, effect);
                         }
                         BuiltinEffectKind::Eq8 => {
                             let overlay = &mut effect.spatial.eq_overlay;
@@ -730,33 +802,37 @@ impl Studio {
                         }
                         BuiltinEffectKind::Compressor => {
                             let defaults = daw_core::BuiltinEffect::new(effect.kind);
-                            ui.horizontal(|ui| {
-                                let (vu, _) = ui.allocate_exact_size(Vec2::new(216.0, 104.0), Sense::hover());
-                                let shown = if effect.enabled { gain_reduction } else { 0.0 };
-                                let needle = eg_spring_needle(ui.ctx(), egui::Id::new(("comp-needle", id, index)), shown);
-                                eg_gain_reduction_vu(&ui.painter_at(vu), vu, needle, effect.enabled);
-                                ui.add_space(6.0);
-                                changed |= eg_device_knob(ui, ("comp-thresh", id, index), "THRESH",
+                            let stage = fx_stage(ui);
+                            fx_dials(ui, 4, |ui| {
+                                changed |= eg_device_knob(ui, ("comp-thresh", id, index), "threshold",
                                     &mut effect.threshold_db, -60.0..=0.0, defaults.threshold_db,
                                     |v| format!("{v:.0} dB"), "compression starts here. double-click resets.");
-                                changed |= eg_device_knob(ui, ("comp-ratio", id, index), "RATIO",
+                                changed |= eg_device_knob(ui, ("comp-ratio", id, index), "ratio",
                                     &mut effect.ratio, 1.0..=20.0, defaults.ratio,
                                     |v| format!("{v:.1}:1"), "squash above the threshold. double-click resets.");
-                                changed |= eg_device_knob(ui, ("comp-attack", id, index), "ATTACK",
+                                changed |= eg_device_knob(ui, ("comp-attack", id, index), "attack",
                                     &mut effect.attack_ms, 0.1..=200.0, defaults.attack_ms,
                                     |v| format!("{v:.1} ms"), "how fast it clamps down. double-click resets.");
-                                changed |= eg_device_knob(ui, ("comp-release", id, index), "RELEASE",
+                                changed |= eg_device_knob(ui, ("comp-release", id, index), "release",
                                     &mut effect.release_ms, 5.0..=2000.0, defaults.release_ms,
                                     |v| format!("{v:.0} ms"), "how fast it lets go. double-click resets.");
-                                changed |= eg_device_knob(ui, ("comp-makeup", id, index), "MAKEUP",
-                                    &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
-                                    |v| format!("+{v:.1} dB"), "gain after compression. double-click resets.");
                             });
-                            if !master {
-                                changed |= Studio::draw_comp_key_row(ui,
-                                    key_choices.get(&index).map_or(&[][..], Vec::as_slice), id, index,
-                                    &mut effect.sidechain, key_level, effect.enabled);
-                            }
+                            paint_fx_stage(ui, stage, effect);
+                            ui.horizontal(|ui| {
+                                fx_meter(ui, card_uid, gain_reduction, effect.enabled);
+                                ui.menu_button("makeup", |ui| {
+                                    changed |= eg_device_knob(ui, ("comp-makeup", id, index), "makeup",
+                                        &mut effect.makeup_db, 0.0..=24.0, defaults.makeup_db,
+                                        |v| format!("+{v:.1} dB"), "gain after compression. double-click resets.");
+                                }).response.help("MAKEUP", "adjust gain after compression.");
+                                if !master {
+                                    ui.menu_button("sidechain", |ui| {
+                                        changed |= Studio::draw_comp_key_row(ui,
+                                            key_choices.get(&index).map_or(&[][..], Vec::as_slice), id, index,
+                                            &mut effect.sidechain, key_level, effect.enabled);
+                                    }).response.help("SIDECHAIN", "choose the track driving the detector.");
+                                }
+                            });
                         }
                         BuiltinEffectKind::Delay
                         | BuiltinEffectKind::Filter
@@ -829,6 +905,7 @@ impl Studio {
                             });
                         }
                     }
+                    });
                 });
                 });
                 // Report the knobs this card moved to the automation gesture
@@ -853,6 +930,12 @@ impl Studio {
                     }
                 }
             }
+            if master {
+                let gap = channel_gap(ui, FX_CARD_HEIGHT, true);
+                if editing && let Some(TrackEffectRef::Builtin(uid)) = channel_move_target(ui, gap, id, None) {
+                    master_move = Some((uid, None));
+                }
+            }
             };
             if in_channel {
                 draw_cards(ui);
@@ -861,6 +944,9 @@ impl Studio {
                     .id_salt(("fx_chain_row", id))
                     .auto_shrink([false, true])
                     .show(ui, |ui| ui.horizontal_top(draw_cards));
+            }
+            if let Some((uid, before)) = master_move {
+                changed |= move_master_insert(chain, uid, before);
             }
         }
         self.spatial_ui.readers = analysis_readers;
@@ -974,21 +1060,6 @@ impl Studio {
             target,
             AutomationTarget::MasterDevice { .. } | AutomationTarget::DeviceParam { .. }
         ));
-    }
-}
-
-/// Width of one device card in the horizontal FX chain.
-fn fx_card_width(kind: BuiltinEffectKind) -> f32 {
-    match kind {
-        BuiltinEffectKind::Eq8 => 470.0,
-        BuiltinEffectKind::Gate | BuiltinEffectKind::Transient | BuiltinEffectKind::Glue | BuiltinEffectKind::Multiband | BuiltinEffectKind::DeEss => 440.0,
-        BuiltinEffectKind::Compressor => 430.0,
-        BuiltinEffectKind::Delay => 400.0,
-        BuiltinEffectKind::Filter => 400.0,
-        BuiltinEffectKind::Saturator => 330.0,
-        BuiltinEffectKind::Limiter => 430.0,
-        BuiltinEffectKind::Utility => 380.0,
-        _ => 300.0,
     }
 }
 
@@ -1232,6 +1303,8 @@ fn eg_device_knob(
         ui.allocate_ui_with_layout(Vec2::new(58.0, 84.0),
             egui::Layout::top_down(egui::Align::Center), |ui| {
             ui.set_width(58.0);
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.label(egui::RichText::new(label).font(eg_ui(11.0)).color(EG_BONE));
             let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
             let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
             if response.double_clicked() {
@@ -1247,8 +1320,7 @@ fn eg_device_knob(
             } else {
                 response.on_hover_text(hover);
             }
-            ui.label(egui::RichText::new(format(*value)).font(eg_mono(9.5)).color(EG_BONE));
-            ui.label(egui::RichText::new(label).font(eg_mono(8.5)).color(EG_ASH));
+            ui.label(egui::RichText::new(format(*value)).font(eg_mono(10.0)).color(color));
         });
     });
     changed

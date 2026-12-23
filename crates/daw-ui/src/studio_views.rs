@@ -611,6 +611,13 @@ fn hover_channel_selection_allowed(studio: &Studio, ctx: &egui::Context) -> bool
     if ctx.input(|input| input.pointer.any_down()) {
         return false;
     }
+    // Crossing the Arrangement on the way from the Library to the device
+    // dock must not take an explicitly opened Master or recipe bus away.
+    if studio.detail == Detail::Channel
+        && (studio.master_selected() || studio.editing_recipe_bus())
+    {
+        return false;
+    }
     if studio.recorder.is_some()
         || studio.midi_take.is_some()
         || studio.session_performance.is_some()
@@ -3830,6 +3837,7 @@ impl Studio {
         }
 
         if let Some(id) = selected_track {
+            self.master_focus = None;
             self.selected_track = Some(id);
             self.selected_tracks.retain(|track| *track == id);
             self.edit_focus = EditFocus::Clips;
