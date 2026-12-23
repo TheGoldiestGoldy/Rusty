@@ -17522,17 +17522,35 @@ mod library_dnd_tests {
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        studio.factory.volume = 0.0;
+        // The real decode worker runs; no output device is opened, so the
+        // voice stays playing until something stops or replaces it.
+        studio.factory.previewer.test_stream_ready = true;
         studio.audition_library_sample(wav.clone());
         let preview_owner = format!("sample:{}", wav.display());
-        let owner = |studio: &Studio| {
-            studio
-                .factory
-                .previewer
-                .track()
-                .map(|track| track.id.clone())
+        pump_full_frame_until(&ctx, &mut studio, &mut frame, |studio| {
+            studio.factory.previewer.is_playing()
+        });
+        let frames = |studio: &Studio| {
+            let playback = studio.factory.previewer.shared.playback.lock().unwrap();
+            playback.frames.clone().expect("decoded preview")
         };
-        assert_eq!(owner(&studio), Some(preview_owner.clone()));
+        let voice = frames(&studio);
+        // Still the same playing voice: not stopped, replaced or restarted
+        // with a fresh decode.
+        let owner = |studio: &Studio| {
+            (
+                studio
+                    .factory
+                    .previewer
+                    .track()
+                    .map(|track| track.id.clone()),
+                studio.factory.previewer.is_playing(),
+                studio.factory.previewer.is_loading(),
+                Arc::ptr_eq(&frames(studio), &voice),
+            )
+        };
+        let one_owner = (Some(preview_owner), true, false, true);
+        assert_eq!(owner(&studio), one_owner);
         let before = studio.project.clone();
         let selection = |studio: &Studio| {
             (
@@ -17573,7 +17591,7 @@ mod library_dnd_tests {
         assert_eq!(studio.project, before, "cancelled drag changes nothing");
         assert_eq!(studio.history.undo_len(), 0);
         assert_eq!(selection(&studio), selected);
-        assert_eq!(owner(&studio), Some(preview_owner.clone()));
+        assert_eq!(owner(&studio), one_owner);
 
         grab(&mut studio, &mut frame);
         step(&mut studio, &mut frame, vec![button(target, false)]);
@@ -17583,7 +17601,7 @@ mod library_dnd_tests {
         step(&mut studio, &mut frame, Vec::new());
         assert_eq!(studio.history.undo_len(), 1, "one drop is one undo step");
         assert_eq!(selection(&studio), selected);
-        assert_eq!(owner(&studio), Some(preview_owner));
+        assert_eq!(owner(&studio), one_owner);
         studio.history_step(false);
         assert_eq!(studio.project, before);
     }
