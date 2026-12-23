@@ -79,6 +79,10 @@ fn a_warm_restart_repeats_the_cold_pass_sample_for_sample() {
     let (mut ui, mut engine) = layer(sine());
     ui.immediate(EngineCommand::Play).unwrap();
     let cold = render(&mut engine, 40);
+    assert!(
+        cold.iter().any(|&f| f != (0.0, 0.0)),
+        "the cold pass was silent"
+    );
     // Stop in the middle of the tone, with the graph warm.
     ui.seek_arrangement(0, 1).unwrap();
     render(&mut engine, 7);
