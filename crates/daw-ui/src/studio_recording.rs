@@ -17573,6 +17573,30 @@ mod recorder_tests {
         }
     }
 
+    /// Whether the captured left channel holds `level` for 512 frames. The
+    /// unpaced private device renders an arbitrary number of start-up blocks
+    /// first, so no fixed sample position is meaningful.
+    fn settles_at(
+        capture: &daw_engine::media::test_gates::OutputCaptureGuard,
+        channels: usize,
+        level: f32,
+    ) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut run = 0;
+            for frame in capture.samples().chunks_exact(channels) {
+                run = if (frame[0] - level).abs() < 0.01 { run + 1 } else { 0 };
+                if run == 512 {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     #[test]
     fn failed_loop_publication_preserves_pending_refresh_and_renders_selected_comp() {
         let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
@@ -17692,7 +17716,7 @@ mod recorder_tests {
         assert!(studio.publication_rebuild_job.is_none());
         assert!(!studio.publication_rebuild_needed);
         let before_compiles = studio.graph_compiles;
-        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(1 << 20);
         studio.settings.media_budget_mb = 512;
         let deadline = Instant::now() + Duration::from_secs(10);
         while studio.publication_refresh_pending.is_some()
@@ -17726,38 +17750,20 @@ mod recorder_tests {
             assert!(Instant::now() < deadline, "live swap never acknowledged");
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert!(capture.wait_samples(8_192, Duration::from_secs(2)));
         let channels = usize::from(driver.info().channels).max(1);
-        let samples = capture.samples();
-        let tail: Vec<f32> = samples
-            .chunks_exact(channels)
-            .map(|frame| frame[0])
-            .rev()
-            .take(512)
-            .collect();
         assert!(
-            tail.iter().all(|sample| (*sample - 0.6).abs() < 0.01),
-            "recovered graph did not render the newly selected loop comp: {:?}",
-            tail.first()
+            settles_at(&capture, channels, 0.6),
+            "recovered graph did not render the newly selected loop comp"
         );
         // Explicit comp selection also refreshes the running graph to pass 1.
         let lane = studio.project.tracks[0].take_lanes[0].clone();
         let (start, end) = (lane.take.start.ticks(), lane.take.start.ticks() + lane.take.duration.ticks());
-        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
+        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(1 << 20);
         studio.comp_select(1, lane.id, start, end).unwrap();
         assert!(studio.error.is_none(), "{:?}", studio.error);
-        assert!(capture.wait_samples(8_192, Duration::from_secs(2)));
-        let samples = capture.samples();
-        let tail: Vec<f32> = samples
-            .chunks_exact(channels)
-            .map(|frame| frame[0])
-            .rev()
-            .take(512)
-            .collect();
         assert!(
-            tail.iter().all(|sample| (*sample - 0.25).abs() < 0.01),
-            "comp selection did not refresh the graph to pass 1: {:?}",
-            tail.first()
+            settles_at(&capture, channels, 0.25),
+            "comp selection did not refresh the graph to pass 1"
         );
         drop(capture);
         studio.stop_playback();
