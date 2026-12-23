@@ -1646,8 +1646,8 @@ fn arrangement_waveform_columns(
 ) -> Vec<(f32, f32)> {
     let WaveformViewport { clip_x, frames_per_pixel, length_frames, .. } = viewport;
     // Only the part on screen is summarised: spreading the columns over a
-    // long clip left a few isolated ticks in view. They stay on a grid fixed
-    // to the clip, so scrolling does not make the peaks shimmer.
+    // long clip left a few isolated ticks in view. The first column snaps to a
+    // grid fixed to the clip to limit shimmer while scrolling.
     let left = clip_span.start.max(view.start);
     let right = clip_span.end.min(view.end);
     if !(left < right && left.is_finite() && right.is_finite()) {
@@ -1655,29 +1655,53 @@ fn arrangement_waveform_columns(
     }
     let visible = clip_x + ((left - clip_x) / WAVEFORM_COLUMN_PX).floor() * WAVEFORM_COLUMN_PX..right;
     if let Some(capture) = &clip.session_capture {
-        // A performed Session clip repeats its own loop, starting at the phase
-        // the take began at. It never follows an Arrangement warp map.
-        let loop_frames = (capture.loop_duration() as f64 * frames_per_tick).round().max(1.0);
-        let phase = capture.phase() as f64 * frames_per_tick;
+        // A performed Session clip repeats its own loop and never follows an
+        // Arrangement warp map. This mirrors Session replay: each cycle starts
+        // on its tempo-mapped boundary, and the first one reads the source from
+        // the start unless the take saved the audio that was already sounding.
+        let loop_ticks = capture.loop_duration().max(1);
+        let phase = capture.phase();
+        let clip_start = clip.start.ticks();
+        let frame_at = |tick: i64| {
+            tempo_map
+                .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), sample_rate)
+                .ok()
+        };
+        let opening = capture.opening_audio.map(|state| state.playback_position(sample_rate));
         let columns = ((visible.end - visible.start) / WAVEFORM_COLUMN_PX) as usize;
         let columns = columns.clamp(1, MAX_WAVEFORM_COLUMNS);
         let step = (visible.end - visible.start) / columns as f32;
         let span = (f64::from(step) * frames_per_pixel * audio.playback_rate()).ceil() as u64;
         let ranges = (0..columns).filter_map(|column| {
             let x = visible.start + column as f32 * step;
-            let relative = f64::from(x - clip_x) * frames_per_pixel;
-            if relative < 0.0 {
+            let into_clip = f64::from(x - clip_x) * frames_per_pixel / frames_per_tick;
+            if into_clip.is_nan() || into_clip < 0.0 {
                 return None;
             }
-            let folded = (phase + relative).rem_euclid(loop_frames);
+            let tick = clip_start.saturating_add(into_clip as i64);
+            let cycle = (into_clip as i64).saturating_add(phase) / loop_ticks;
+            let origin = clip_start.saturating_sub(phase).saturating_add(cycle.saturating_mul(loop_ticks));
+            let cycle_frames = frame_at(origin.saturating_add(loop_ticks))?
+                .saturating_sub(frame_at(origin)?)
+                .max(1);
+            let elapsed = frame_at(tick)?.saturating_sub(frame_at(origin.max(clip_start))?);
+            // Only the cycle that was sounding at the cue resumes part way in.
+            let (position, length) = match opening {
+                Some((position, length)) if origin <= clip_start => {
+                    ((position + elapsed) % length, length)
+                }
+                _ => (elapsed, cycle_frames),
+            };
             let start = audio_clip_preview_source_frame(
                 audio,
-                clip_x + (folded / frames_per_pixel) as f32,
+                clip_x + (position as f64 / frames_per_pixel) as f32,
                 clip_x,
                 frames_per_pixel,
-                loop_frames as u64,
+                length,
                 media.frames(),
             )?;
+            // A column never reads past the wrap into source that is not played.
+            let span = span.min(length.saturating_sub(position).max(1));
             Some((x, column_source_range(audio, start, span, media.frames())))
         });
         return peak_columns(media, ranges.collect());
