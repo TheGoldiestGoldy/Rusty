@@ -113,6 +113,8 @@ pub(crate) fn maybe_block_read_ahead() {
 }
 
 pub struct OutputState {
+    /// Total warp underruns after each captured block, with its end sample.
+    pub(crate) underruns: Mutex<Vec<(usize, u32)>>,
     pub(crate) samples: Mutex<Vec<f32>>,
     pub(crate) ready: Condvar,
     pub(crate) capacity: usize,
@@ -149,6 +151,17 @@ impl OutputCaptureGuard {
             samples = next;
         }
         true
+    }
+
+    /// Warp underruns counted by the time the first `samples` were rendered.
+    pub fn warp_underruns_within(&self, samples: usize) -> u32 {
+        self.state
+            .underruns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .iter()
+            .find(|(end, _)| *end >= samples)
+            .map_or_else(warp_underrun_total, |(_, total)| *total)
     }
 
     pub fn samples(&self) -> Vec<f32> {
@@ -197,6 +210,7 @@ impl Drop for OutputCaptureGuard {
 /// Only that newly installed playback path records samples.
 pub fn arm_next_restart_output_capture(max_samples: usize) -> OutputCaptureGuard {
     let state = Arc::new(OutputState {
+        underruns: Mutex::new(Vec::new()),
         samples: Mutex::new(Vec::with_capacity(max_samples)),
         ready: Condvar::new(),
         capacity: max_samples,
@@ -240,6 +254,11 @@ pub(crate) fn maybe_capture_output(telemetry: &crate::engine::EngineTelemetry, d
     let take = data.len().min(remaining);
     if take > 0 {
         samples.extend_from_slice(&data[..take]);
+        state
+            .underruns
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push((samples.len(), warp_underrun_total()));
     }
     state.ready.notify_all();
     if samples.len() >= state.capacity {

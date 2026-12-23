@@ -399,7 +399,7 @@ fn autosaved_media(autosaves_root: &Path) -> Vec<PathBuf> {
     };
     folders
         .flatten()
-        .flat_map(|folder| list_autosaves(&folder.path()))
+        .flat_map(|folder| list_autosave_files(&folder.path()))
         .flat_map(|entry| project_file_media(&entry.path))
         .collect()
 }
@@ -1463,9 +1463,10 @@ impl Studio {
 
     /// Quitting ends a running take. Its file is safe, but its place in the
     /// song is not saved yet, so leave an autosave that Recover can open.
-    fn autosave_take_before_exit(&mut self) {
+    /// Returns whether it was written.
+    fn autosave_take_before_exit(&mut self) -> bool {
         if !self.dirty {
-            return;
+            return false;
         }
         let limit = Duration::from_secs(10);
         if let Some(running) = self.autosave_job.take() {
@@ -1475,7 +1476,7 @@ impl Studio {
         let saved = self.autosave_job.take().map(|job| job.rx.recv_timeout(limit));
         let Some(Ok(Ok(path))) = saved else {
             eprintln!("Rusty could not autosave the song before quitting");
-            return;
+            return false;
         };
         // The autosave may still play audio copied for a template. Keep that
         // folder; the start-up sweep removes it once no autosave needs it.
@@ -1483,6 +1484,23 @@ impl Studio {
             && project_file_media(&path).iter().any(|used| used.starts_with(dir))
         {
             self.template_instance = None;
+        }
+        true
+    }
+
+    /// Last step of quitting. `recording` says a take was running, so its place
+    /// in the song exists only in an autosave: the session lock then stays, and
+    /// the next start offers to recover it whatever song is open.
+    fn close_session(&mut self, recording: bool) {
+        let recoverable = recording && self.autosave_take_before_exit();
+        // A clean exit releases this window's lock and its template media
+        // copies; a crash leaves both for the next start to sweep.
+        self.discard_template_instance();
+        self.flush_deferred_instance_cleanup();
+        if recoverable {
+            self.write_own_lock();
+        } else {
+            self.release_own_lock();
         }
     }
 

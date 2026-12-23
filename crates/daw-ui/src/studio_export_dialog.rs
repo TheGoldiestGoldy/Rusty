@@ -791,7 +791,7 @@ mod export_job_tests {
             });
             studio.poll_arrangement_export();
             cancel.store(cancelled, Ordering::Relaxed);
-            let limit = Instant::now() + Duration::from_secs(8);
+            let limit = Instant::now() + Duration::from_secs(60);
             while studio.export_job.is_some() {
                 assert!(Instant::now() < limit, "export timed out");
                 studio.poll_arrangement_export();

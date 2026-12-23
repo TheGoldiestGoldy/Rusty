@@ -162,6 +162,9 @@ impl fmt::Display for DriverError {
 }
 impl std::error::Error for DriverError {}
 
+/// The longest a closing stream may hold the control thread for its fade.
+const CLOSE_FADE_LIMIT: Duration = Duration::from_millis(120);
+
 pub struct AudioDriver {
     // Dropped on the owning control thread when AudioDriver is dropped.
     _cpal: Option<Stream>,
@@ -224,6 +227,44 @@ impl StartupTiming {
 }
 
 impl AudioDriver {
+    /// Stop the transport and let its short fade reach the device, so that
+    /// closing the stream next does not cut a running sound. Waits for the
+    /// fade plus the output delay, and never longer than `CLOSE_FADE_LIMIT`.
+    /// Control thread only.
+    pub fn fade_out(&mut self) {
+        let telemetry = Arc::clone(self.telemetry());
+        if telemetry.health.panicked.load(Ordering::Relaxed)
+            || telemetry.health.device_lost.load(Ordering::Relaxed)
+            || self
+                .controller
+                .immediate(crate::EngineCommand::Stop)
+                .is_err()
+        {
+            return;
+        }
+        let deadline = std::time::Instant::now() + CLOSE_FADE_LIMIT;
+        // The block in progress may have read its commands already. The next
+        // one starts the fade; wait until it and the fade are rendered.
+        let block = u64::from(telemetry.health.last_buffer_frames.load(Ordering::Relaxed));
+        let rendered = telemetry.rendered_frames.load(Ordering::Relaxed);
+        let faded = rendered + 2 * block + u64::from(self.info.sample_rate) / 200 + 1;
+        while telemetry.rendered_frames.load(Ordering::Relaxed) < faded {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Rendered is not heard yet: the device still holds this much.
+        let delay = Duration::from_micros(
+            telemetry
+                .predicted_playback_delay_us
+                .load(Ordering::Relaxed),
+        );
+        std::thread::sleep(
+            delay.min(deadline.saturating_duration_since(std::time::Instant::now())),
+        );
+    }
+
     pub fn start(graph: AudioGraph, desired: &DriverConfig) -> Result<Self, DriverError> {
         if graph.has_blocking_media() {
             return Err(DriverError::InvalidConfig(

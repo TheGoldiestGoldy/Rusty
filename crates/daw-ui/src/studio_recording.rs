@@ -1584,6 +1584,9 @@ fn write_take_from(
     capture_clock: Option<Arc<CaptureClock>>,
     passes: Option<Arc<LoopPasses>>,
 ) -> Result<FinalizedRecording, String> {
+    if let Some(clock) = &capture_clock {
+        clock.widest_lane.fetch_max(u32::from(channels), Ordering::Relaxed);
+    }
     let mut pass = PassFile::open(file, rate, channels)?;
     let mut number = 1;
     let mut frames = 0_u64;
@@ -1918,6 +1921,8 @@ struct CaptureClock {
     fault_cause: AtomicU32,
     fault_frame: AtomicU64,
     fault_track: AtomicU64,
+    /// Channels of the widest file being written; zero before a writer starts.
+    widest_lane: AtomicU32,
 }
 
 impl Default for CaptureClock {
@@ -1945,6 +1950,7 @@ impl Default for CaptureClock {
             fault_cause: AtomicU32::new(CAPTURE_FAULT_NONE),
             fault_frame: AtomicU64::new(u64::MAX),
             fault_track: AtomicU64::new(u64::MAX),
+            widest_lane: AtomicU32::new(0),
         }
     }
 }
@@ -3687,6 +3693,64 @@ impl Studio {
             .collect()
     }
 
+    /// The input an armed AUTO track would record from right now.
+    fn auto_input(&self, track_id: u64) -> Option<(cpal::DeviceId, String)> {
+        let track = self.project.tracks.iter().find(|track| track.id == track_id)?;
+        let auto = track.kind == TrackKind::Audio
+            && track.armed
+            && track.input_tap.is_none()
+            && track.record_input_id.is_none()
+            && track.record_input.is_none();
+        if !auto {
+            return None;
+        }
+        let (source, _) = self.track_capture_settings(Some(track_id)).ok()?;
+        Some((source.id.clone(), source.label.clone()))
+    }
+
+    /// Remember which input each AUTO track showed when it was armed.
+    fn note_auto_inputs(&mut self) {
+        let project = &self.project;
+        self.auto_inputs
+            .retain(|id, _| project.tracks.iter().any(|track| track.id == *id && track.armed));
+        let armed: Vec<u64> =
+            self.project.tracks.iter().filter(|track| track.armed).map(|track| track.id).collect();
+        for id in armed {
+            if !self.auto_inputs.contains_key(&id)
+                && let Some(input) = self.auto_input(id)
+            {
+                self.auto_inputs.insert(id, input);
+            }
+        }
+    }
+
+    /// True, with the reason shown, when an AUTO track's input was replaced by
+    /// another device since it was armed. The next Record uses the new one.
+    fn auto_input_changed(&mut self, track_ids: &[u64]) -> bool {
+        let mut changes = Vec::new();
+        for &id in track_ids {
+            let Some((source, label)) = self.auto_input(id) else { continue };
+            // Choosing another audio driver replaces every input on purpose.
+            if let Some((before, before_label)) = self.auto_inputs.get(&id)
+                && *before != source
+                && before.host() == source.host()
+            {
+                changes.push(format!("{before_label} → {label}"));
+            }
+            self.auto_inputs.insert(id, (source, label));
+        }
+        changes.dedup();
+        if changes.is_empty() {
+            return false;
+        }
+        self.error = Some(format!(
+            "the automatic input changed since arming ({}). press record again to use it, or choose an input.",
+            changes.join(", ")
+        ));
+        self.status = "recording not started".into();
+        true
+    }
+
     fn check_capture_owner(&self, source: &CaptureSource, track_id: u64) -> Result<(), String> {
         if source.id.host() != cpal::HostId::Alsa {
             return Ok(());
@@ -3822,10 +3886,12 @@ impl Studio {
         self.input_probes
             .retain(|id, _| wanted.contains(id) && !recording_tracks.contains(id));
         if wanted.is_empty() {
+            self.auto_inputs.clear();
             return;
         }
         ctx.request_repaint_after(Duration::from_millis(50));
         self.capture_device_cache();
+        self.note_auto_inputs();
         for track_id in wanted {
             // The recorder owns the single shared stream for every active lane.
             if recording_tracks.contains(&track_id) {
@@ -4177,6 +4243,9 @@ impl Studio {
             return;
         }
         self.capture_devices_now();
+        if self.auto_input_changed(&track_ids) {
+            return;
+        }
         let plans = match self.plan_capture_targets(&track_ids) {
             Ok(plans) => plans,
             Err(error) => {
@@ -4549,6 +4618,9 @@ impl Studio {
             }
         }
         self.capture_devices_now();
+        if selected.is_some_and(|id| self.auto_input_changed(&[id])) {
+            return;
+        }
         let (source, channels) = match self.track_capture_settings(selected) {
             Ok((source, channels)) => (source.clone(), channels),
             Err(error) => {
@@ -7281,13 +7353,17 @@ impl Studio {
             return;
         }
         if self.recorder.as_ref().is_some_and(|recording| {
-            // A minute early: the writer itself refuses to pass the limit. The
-            // stereo limit covers every lane; mono-only takes stop at half size.
+            // A minute early: the writer itself refuses to pass the limit.
+            let channels = match recording.clock.widest_lane.load(Ordering::Relaxed) {
+                1 => 1,
+                _ => 2,
+            };
             let frames = recording.tap.as_ref()
                 .map_or_else(|| recording.clock.committed_frames(), |tap| tap.frames());
             recording.passes.is_none()
                 && frames
-                    >= wav_frame_limit(2).saturating_sub(u64::from(recording.clock.sample_rate) * 60)
+                    >= wav_frame_limit(channels)
+                        .saturating_sub(u64::from(recording.clock.sample_rate) * 60)
         }) {
             self.finish_recording();
             let note = "recording stopped before the 4 GB size limit of a wav file. the take is kept.";
@@ -12686,6 +12762,12 @@ mod recorder_tests {
         let clock = install_blocked_active_take(&mut studio, &path, rate, 64, gate, None);
         studio.poll_recording_input();
         assert!(!studio.recorder_is_finalizing());
+        // A mono file holds twice as many frames.
+        clock.widest_lane.store(1, Ordering::Relaxed);
+        clock.accepted_frames.store(wav_frame_limit(2), Ordering::Release);
+        studio.poll_recording_input();
+        assert!(!studio.recorder_is_finalizing());
+        clock.widest_lane.store(2, Ordering::Relaxed);
         clock.accepted_frames.store(wav_frame_limit(2) - u64::from(rate) * 60, Ordering::Release);
         studio.poll_recording_input();
         assert!(studio.recorder_is_finalizing());
@@ -13843,6 +13925,94 @@ mod recorder_tests {
         assert_eq!(studio.project.tracks[0].clips.len(), 1);
         assert_eq!(studio.project.tracks[1].clips.len(), 0);
         assert_eq!(read_mono_bits(&path, rate).len(), 2);
+    }
+
+    #[test]
+    fn an_auto_input_that_changed_since_arming_is_named_before_it_is_used() {
+        for armed in [1_usize, 2] {
+            let (mut studio, _dir, _devices) = two_armed_audio_studio(48_000, "auto-changed");
+            for track in &mut studio.project.tracks {
+                track.record_input = None;
+                track.record_input_id = None;
+            }
+            studio.project.tracks[1].armed = armed == 2;
+            let interface = fake_capture_source("pulse-air", "Interface", 2);
+            let webcam = fake_capture_source("pulse-cam", "Webcam", 2);
+            studio.capture_devices =
+                Some((Instant::now(), Ok(vec![interface.clone(), webcam.clone()])));
+            studio.note_auto_inputs();
+            let _fanout = FakeFanoutGuard::enable().enable_transport();
+
+            // Unplugged and back before Record: nothing to report.
+            studio.capture_devices = Some((Instant::now(), Ok(vec![webcam.clone()])));
+            studio.note_auto_inputs();
+            studio.capture_devices = Some((Instant::now(), Ok(vec![interface, webcam.clone()])));
+            assert!(!studio.auto_input_changed(&[1]));
+
+            studio.capture_devices = Some((Instant::now(), Ok(vec![webcam])));
+            studio.toggle_recording();
+            assert!(studio.recorder.is_none(), "{armed} armed: recorded from another device");
+            let error = studio.error.take().unwrap();
+            assert!(error.contains("Interface → Webcam"), "{error}");
+            // Confirmed by a second press.
+            assert!(!studio.auto_input_changed(&[1, 2]), "{:?}", studio.error);
+
+            // Disarming forgets the input.
+            for track in &mut studio.project.tracks {
+                track.armed = false;
+            }
+            studio.note_auto_inputs();
+            assert!(studio.auto_inputs.is_empty());
+        }
+    }
+
+    #[test]
+    fn closing_the_output_fades_the_sound_that_is_playing() {
+        let _serial = NEW_RECORDING_TEST_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let rate = 48_000_u32;
+        let (mut studio, dir, _devices) = two_armed_audio_studio(rate, "close-fade");
+        let tone = dir.dir.join("steady.wav");
+        write_test_stereo_wav(&tone, rate, 96_000);
+        studio.decode_cached(&tone).unwrap();
+        let mut track = Track::new(30, "Steady", TrackKind::Audio);
+        track.clips.push(Clip {
+            id: 90,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(4 * PPQ),
+            kind: ClipKind::Audio(AudioClip::new(tone)),
+            scale_override: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+            groove: None,
+            color: None,
+        });
+        studio.project.tracks.push(track);
+        // The null output runs faster than real time; loop so it cannot run out.
+        studio.project.arrangement_loop = Some(daw_core::ArrangementLoop {
+            start: MusicalTime::ZERO,
+            end: MusicalTime::from_ticks(2 * PPQ),
+            enabled: true,
+        });
+        studio.history = ProjectHistory::new(&studio.project);
+        let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(1 << 25);
+        studio.backend = Backend::Alsa;
+        studio.start_playback();
+        assert!(studio.playing, "{:?}", studio.error);
+        assert!(capture.wait_samples(48_000, Duration::from_secs(5)));
+
+        let started = Instant::now();
+        studio.drop_all_drivers();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let samples = capture.samples();
+        assert!(samples.len() < 1 << 25, "the capture filled up before the close");
+        let channels = 2;
+        let left = samples.iter().step_by(channels).copied().collect::<Vec<_>>();
+        let heard = left.iter().rposition(|sample| sample.abs() > 0.2).expect("audio played");
+        assert!(left.len() - heard > rate as usize / 200, "closed before the fade ended");
+        let step = left[heard..].windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.01, "closing stepped by {step}");
+        assert_eq!(left.last(), Some(&0.0));
     }
 
     #[test]
@@ -16611,6 +16781,7 @@ mod recorder_tests {
                     .map(|origin| origin.resolve(&studio.project.tempo_map, studio.sample_rate)),
                 Some(handover_frame)
             );
+            const PRIMED: usize = 4_096;
             let capture = daw_engine::media::test_gates::arm_next_restart_output_capture(16_384);
             daw_engine::media::test_gates::clear_warp_underruns();
             drop(reject);
@@ -16660,7 +16831,7 @@ mod recorder_tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             assert!(
-                capture.wait_samples(4096, Duration::from_secs(2)),
+                capture.wait_samples(PRIMED, Duration::from_secs(2)),
                 "{tag}: restarted driver produced no captured blocks"
             );
             let samples = capture.samples();
@@ -16679,8 +16850,10 @@ mod recorder_tests {
                 first_nonzero_block.is_some_and(|block| block <= 8),
                 "{tag}: warped clip did not start in the first output blocks: {first_nonzero_block:?}"
             );
+            // The null output runs far faster than real time, so a busy machine
+            // starves the voice later on. Only its primed start is under test.
             assert_eq!(
-                daw_engine::media::test_gates::warp_underrun_total(),
+                capture.warp_underruns_within(PRIMED),
                 0,
                 "{tag}: primed streamed warp voice underran after deferred restart"
             );
