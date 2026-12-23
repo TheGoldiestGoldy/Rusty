@@ -1086,6 +1086,8 @@ enum EgGlyph {
     Stack,
     /// Mixing: three fader lanes.
     Sliders,
+    Grip,
+    Lock,
     /// Mastering: a ceiling with a peak under it.
     Ceiling,
 }
@@ -1173,6 +1175,18 @@ fn eg_glyph_icon(painter: &egui::Painter, rect: Rect, glyph: EgGlyph, ink: Color
                     ink,
                 );
             }
+        }
+        EgGlyph::Grip => {
+            for x in [0.3, 0.7] {
+                for y in [0.1, 0.5, 0.9] {
+                    painter.circle_filled(at(x, y), 1.0, ink);
+                }
+            }
+        }
+        EgGlyph::Lock => {
+            painter.circle_stroke(at(0.5, 0.35), side * 0.27, stroke);
+            painter.rect_filled(Rect::from_min_max(at(0.1, 0.4), at(0.9, 0.97)), 0.0, ink);
+            painter.circle_filled(at(0.5, 0.64), 1.0, EG_VOID);
         }
         EgGlyph::Ceiling => {
             painter.line_segment([at(0.0, 0.12), at(1.0, 0.12)], stroke);
@@ -1276,7 +1290,10 @@ fn eg_row(ui: &mut egui::Ui, row: EgRow<'_>) -> egui::Response {
         painter.line_segment([Pos2::new(left, top), Pos2::new(left + 4.0, top)], bracket);
         painter.line_segment([Pos2::new(left, bottom), Pos2::new(left + 4.0, bottom)], bracket);
     }
-    let ink = if !enabled {
+    let locked = matches!(glyph, EgGlyph::Lock);
+    let ink = if locked {
+        EG_AMBER
+    } else if !enabled {
         EG_SMOKE
     } else if selected || progress.is_some() {
         EG_EMBER
@@ -1306,14 +1323,14 @@ fn eg_row(ui: &mut egui::Ui, row: EgRow<'_>) -> egui::Response {
         right
     } else {
         painter.text(Pos2::new(right, rect.center().y), egui::Align2::RIGHT_CENTER,
-            tag, eg_mono(9.5), if enabled { EG_ASH } else { EG_SMOKE }).left()
+            tag, eg_mono(9.5), if enabled || locked { EG_ASH } else { EG_SMOKE }).left()
     };
 
     let size = if nested { 11.5 } else { 12.0 };
     let name_left = rect.left() + inset + 28.0;
     let max_width = (tag_left - 8.0 - name_left).max(10.0);
     let (primary, secondary) = name.split_once("  ").unwrap_or((name, ""));
-    let primary_ink = if !enabled { EG_SMOKE } else if selected || hovered { EG_BONE } else { EG_BONE.gamma_multiply(0.85) };
+    let primary_ink = if locked { EG_ASH } else if !enabled { EG_SMOKE } else if selected || hovered { EG_BONE } else { EG_BONE.gamma_multiply(0.85) };
     let fits = |text: &str| ui.painter().layout_no_wrap(text.to_string(), eg_ui(size), EG_BONE).size().x;
     let primary_text = if fits(primary) > max_width {
         // Truncate with an ellipsis to the space left of the tag.

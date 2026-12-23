@@ -79,10 +79,10 @@ impl ChannelCard {
         match self {
             Self::Input => 292.0,
             Self::Instrument if track.instrument.is_none() => EG_CARD_SIZE.x,
-            Self::Instrument | Self::InstrumentRack(_) | Self::Rack(_) => 540.0,
+            Self::Instrument | Self::InstrumentRack(_) => 540.0,
             Self::MidiEffect(_) => 500.0,
-            Self::Plugin(_) | Self::PluginInstrument(_) => 424.0,
-            Self::Effect(index) => fx_card_width(track.effects[index].kind) + 10.0,
+            Self::PluginInstrument(_) => 424.0,
+            Self::Effect(_) | Self::Plugin(_) | Self::Rack(_) => FX_CARD_WIDTH,
         }
     }
 
@@ -135,6 +135,19 @@ impl Studio {
             self.master_channel_panel(ui);
             return;
         }
+        if self.editing_recipe_bus() {
+            egui::ScrollArea::vertical()
+                .id_salt(("bus-controls", self.selected_track))
+                .animated(ui.style().animation_time > 0.0)
+                .scroll_source(CHANNEL_SCROLL_SOURCE)
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.track_channel_controls(ui, true));
+        } else {
+            self.track_channel_controls(ui, false);
+        }
+    }
+
+    fn track_channel_controls(&mut self, ui: &mut egui::Ui, active_bus: bool) {
         let Some((track_id, kind, cards, has_instrument, devices)) = self
             .selected_track
             .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
@@ -221,7 +234,7 @@ impl Studio {
         let zone = ui.available_rect_before_wrap().intersect(ui.clip_rect());
         let mut drop = None;
         let mut move_effect = None;
-        let can_reorder = self.plugin_graph_editable() && strip.effects.len() > 1;
+        let can_reorder = self.insert_lock_reason().is_none() && strip.effects.len() > 1;
         let scroll = egui::ScrollArea::horizontal()
             .id_salt(("channel_chain", track_id))
             .scroll_source(CHANNEL_SCROLL_SOURCE)
@@ -229,7 +242,8 @@ impl Studio {
             .auto_shrink([false, false])
             .min_scrolled_height(0.0)
             .show(ui, |ui| {
-                let height = ui.available_height().max(0.0);
+                let min_height = if active_bus { FX_CARD_HEIGHT + 32.0 } else { 0.0 };
+                let height = ui.available_height().max(min_height);
                 if scroll_by != 0.0 {
                     ui.scroll_with_delta(Vec2::new(scroll_by, 0.0));
                 }
@@ -303,7 +317,15 @@ impl Studio {
                             .min_scrolled_height(0.0)
                             .scroll_source(CHANNEL_SCROLL_SOURCE)
                             .auto_shrink([false, false])
-                            .show(&mut column, |ui| self.draw_channel_card(ui, track_id, card, effect, has_instrument));
+                            .show(&mut column, |ui| {
+                                if matches!(card, ChannelCard::Plugin(_) | ChannelCard::Rack(_)) {
+                                    // Only the host frame is fixed. Keep the whole rack or plug-in
+                                    // editor reachable without resizing its external window.
+                                    fx_host_card(ui, |ui| self.draw_channel_card(ui, track_id, card, effect, has_instrument));
+                                } else {
+                                    self.draw_channel_card(ui, track_id, card, effect, has_instrument);
+                                }
+                            });
                     }
                     let gap = channel_gap(ui, height, true);
                     if let Some(item) = library_effect_drop_on(ui, gap) {
@@ -356,7 +378,7 @@ impl Studio {
     }
 
     fn move_channel_effect(&mut self, track_id: u64, effect: TrackEffectRef, before: Option<TrackEffectRef>) -> bool {
-        if !self.plugin_graph_editable() || Some(effect) == before {
+        if self.insert_lock_reason().is_some() || Some(effect) == before {
             return false;
         }
         let Some(track) = self.project.track_mut(track_id) else { return false };

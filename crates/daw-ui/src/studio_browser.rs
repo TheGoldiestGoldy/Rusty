@@ -136,7 +136,13 @@ impl Studio {
             let (id, item) = rows[index].clone();
             self.library_selected = Some(id);
             self.library.scroll_to_selected = true;
-            self.status = format!("{} selected · enter loads · space previews", item.label());
+            self.status = if matches!(item, LibraryItem::MasteringRecipe(_) | LibraryItem::Effect(_))
+                && let Some(reason) = self.insert_lock_reason()
+            {
+                reason.to_owned()
+            } else {
+                format!("{} selected · enter loads · space previews", item.label())
+            };
             ctx.request_repaint();
             return;
         }
@@ -198,7 +204,6 @@ impl Studio {
         // A single click only selects a Library row. `selected_row` is the
         // row id to highlight; nothing here changes the project.
         let mut selected_row: Option<String> = None;
-        let query = self.search.trim().to_lowercase();
 
         // Settings > ARRANGEMENT picks the edge; the id stays the same so
         // switching sides needs no restart and keeps the explicit width.
@@ -291,7 +296,7 @@ impl Studio {
                     None,
                     Some(BUILTIN_EFFECTS.len()),
                     Some(BUILTIN_EFFECTS.len() + MasteringRecipe::BUS.len()),
-                    Some(MasteringRecipe::MASTER.len() + 8),
+                    Some(MasteringRecipe::MASTER.len() + MASTER_TOOLS.len()),
                     Some(MIDI_FX_DEVICES.len()),
                     Some(self.visible_plugin_paths().count()),
                     Some(self.presets.user.len() + daw_core::factory_effect_preset_count()),
@@ -337,6 +342,7 @@ impl Studio {
                 }
                 ui.add_space(10.0);
 
+                let query = self.search.trim().to_lowercase();
                 let section = self.browser_section;
                 if !matches!(section, BrowserSection::Factory | BrowserSection::Places) {
                     let samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
@@ -370,9 +376,12 @@ impl Studio {
                 let show_samples = matches!(section, BrowserSection::All | BrowserSection::Samples);
                 let show_places = matches!(section, BrowserSection::All | BrowserSection::Places);
 
+                if show_mastering || show_mixing {
+                    self.mastering_library_header(ui);
+                }
                 let content_height = ui.available_height();
                 egui::ScrollArea::vertical()
-                    .id_salt("slate_browser_scroll")
+                    .id_salt(("slate_browser_scroll", show_mastering, show_mastering && self.mastering.tools_tab))
                     .max_height(content_height)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

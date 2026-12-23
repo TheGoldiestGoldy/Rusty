@@ -2,8 +2,7 @@
 // Mastering and bus chains: discovery, one-action insertion preview,
 // editable intent controls, master-chain variations in the existing preset
 // format, and the master readout row. All state here is session-local; the
-// inserted devices live in ordinary Project fields and save through the
-// existing schema.
+// inserted devices carry their own source labels in the project.
 
 use daw_core::mastering::{RecipeDestination, destination_label};
 use daw_core::{AppliedRecipe, DevicePreset, MasteringRecipe, RecipeTarget};
@@ -27,8 +26,17 @@ enum PendingMasteringApply {
     },
 }
 
+const MASTER_TOOLS: [BuiltinEffectKind; 8] = [
+    BuiltinEffectKind::Eq3, BuiltinEffectKind::Eq8, BuiltinEffectKind::Compressor,
+    BuiltinEffectKind::Saturator, BuiltinEffectKind::Limiter, BuiltinEffectKind::Utility,
+    BuiltinEffectKind::Spectrum, BuiltinEffectKind::Tuner,
+];
+
 #[derive(Default)]
 struct MasteringUi {
+    tools_tab: bool,
+    /// One-shot navigation in the dock, independent of the saved project.
+    jump_to_devices: Option<bool>,
     active: Option<ActiveMasteringRecipe>,
     pending: Option<PendingMasteringApply>,
     variation_name: Option<String>,
@@ -174,6 +182,60 @@ impl Studio {
             || self.session_performance.is_some()
             || self.session_record_target.is_some()
             || self.waiting_for_record_start()
+    }
+
+    fn insert_lock_reason(&self) -> Option<&'static str> {
+        if self.read_only.is_some() {
+            Some("read-only project. save an editable copy to add devices.")
+        } else if self.mastering_capture_active() {
+            Some("recording locks inserts. stop recording to drag or add devices.")
+        } else {
+            None
+        }
+    }
+
+    fn mastering_section_visible(&self, tools: bool) -> bool {
+        self.mastering.tools_tab == tools || !self.search.trim().is_empty() || self.library.filter.marks_only()
+    }
+
+    // Outside the scroll area so both the destination and the reason for
+    // a locked row remain visible even at the bottom of a small window.
+    fn mastering_library_header(&mut self, ui: &mut egui::Ui) {
+        let mastering = self.browser_section == BrowserSection::Mastering;
+        let filtered = !self.search.trim().is_empty() || self.library.filter.marks_only();
+        if mastering && !filtered {
+            ui.horizontal(|ui| {
+                let key = Vec2::new((ui.available_width() - ui.spacing().item_spacing.x) * 0.5, 26.0);
+                for (tools, title, count, help) in [
+                    (false, "chains", MasteringRecipe::MASTER.len(), "insert a chain on master before the fader. open the master channel to compare before and after."),
+                    (true, "tools", MASTER_TOOLS.len(), "insert a single device on the selected channel or drag it to a destination."),
+                ] {
+                    let label = format!("{title}  {count}");
+                    let selected = self.mastering.tools_tab == tools;
+                    let response = eg_key(ui, ("mastering-tab", tools), key, &label, selected, EgKeyStyle::Toggle)
+                        .help(title, help);
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, &label));
+                    if response.clicked() {
+                        self.mastering.tools_tab = tools;
+                    }
+                }
+            });
+        }
+        if let Some(reason) = self.insert_lock_reason() {
+            ui.label(egui::RichText::new(reason).font(eg_ui(12.0)).color(EG_AMBER))
+                .help("INSERTS LOCKED", reason);
+        } else {
+            let target = if mastering && !filtered && !self.mastering.tools_tab {
+                "drag to Master, double-click or use add".to_owned()
+            } else if mastering {
+                format!("tools → {}", self.mastering_target_label())
+            } else {
+                format!("insert target → {}", self.mastering_target_label())
+            };
+            ui.label(egui::RichText::new(target).font(eg_ui(12.0)).color(EG_EMBER))
+                .help("INSERT TARGET", "master chains always go before the master fader. tools use the selected channel. drag onto a different destination, double-click or press Enter over the library.");
+        }
+        ui.add_space(4.0);
     }
 
     /// Live attenuated monitoring gain for the current audition when Match
@@ -322,7 +384,7 @@ impl Studio {
         }
     }
 
-    /// The active recipe's modules in signal order, looked up by their stable
+    /// The active recipe's modules in control mapping order, looked up by their stable
     /// module ids. Reordering or adding devices elsewhere in the chain cannot
     /// make a control write to the wrong effect.
     fn active_recipe_effects(&self, active: &ActiveMasteringRecipe) -> Option<Vec<BuiltinEffect>> {
@@ -425,8 +487,8 @@ impl Studio {
     /// Apply a raw effect inserted from the Mixing/Mastering Library categories
     /// to the same destination a drag would use.
     fn insert_effect_from_library_keyboard(&mut self, kind: BuiltinEffectKind) {
-        if self.mastering_capture_active() || self.read_only.is_some() {
-            self.status = "finish the take before changing devices".into();
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
             return;
         }
         if self.master_selected() || self.selected_track.is_some() {
@@ -439,12 +501,8 @@ impl Studio {
     /// Ask for a recipe on its valid destination, with a preview when the
     /// destination already has devices or a limiter conflict.
     fn request_recipe(&mut self, recipe: MasteringRecipe, dropped: Option<RecipeTarget>) {
-        if self.mastering_capture_active() || self.read_only.is_some() {
-            self.status = if self.read_only.is_some() {
-                "this project is open read-only; save a copy to edit its master chain".into()
-            } else {
-                "finish the take before changing the master or bus chain".into()
-            };
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
             return;
         }
         let target = match (recipe.destination(), dropped) {
@@ -499,12 +557,8 @@ impl Studio {
         target: RecipeTarget,
         replace_limiters: bool,
     ) -> bool {
-        if self.mastering_capture_active() || self.read_only.is_some() {
-            self.status = if self.read_only.is_some() {
-                "this project is open read-only; save a copy to edit its master chain".into()
-            } else {
-                "finish the take before changing the master or bus chain".into()
-            };
+        if let Some(reason) = self.insert_lock_reason() {
+            self.status = reason.into();
             return false;
         }
         match daw_core::apply_recipe(&mut self.project, target, recipe, replace_limiters) {
@@ -847,6 +901,23 @@ impl Studio {
         }
     }
 
+    fn editing_recipe_bus(&self) -> bool {
+        self.mastering.active.as_ref().is_some_and(|active| {
+            matches!(active.target, RecipeTarget::Track(id) if self.selected_track == Some(id))
+                && self.recipe_target_effects(active.target).is_some_and(|effects| {
+                    active.module_ids.iter().zip(active.recipe.def().modules)
+                        .all(|(uid, module)| effects.iter().any(|fx| fx.uid == *uid && fx.kind == module.kind))
+                })
+        })
+    }
+
+    fn recipe_signal_order(&self, active: &ActiveMasteringRecipe) -> String {
+        let kinds = self.recipe_target_effects(active.target).into_iter().flatten()
+            .filter(|effect| active.module_ids.contains(&effect.uid))
+            .map(|effect| effect.kind).collect::<Vec<_>>();
+        module_list(&kinds)
+    }
+
     fn mastering_recipe_panel(&mut self, ui: &mut egui::Ui, target: RecipeTarget) {
         let Some(active) = self.mastering.active.clone() else {
             return;
@@ -873,7 +944,7 @@ impl Studio {
                     ui.label(egui::RichText::new(format!(
                         "{} · {}",
                         destination_label(&self.project, target),
-                        module_list(&active.recipe.def().modules.iter().map(|module| module.kind).collect::<Vec<_>>())
+                        self.recipe_signal_order(&active)
                     )).font(eg_mono(8.5)).color(EG_ASH))
                         .help("RECIPE MODULES", "ordinary built-in effects in signal order. open devices below to edit every module.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -952,12 +1023,16 @@ impl Studio {
         match action {
             Some(MasteringPanelAction::Undo) => self.history_step(false),
             Some(MasteringPanelAction::OpenDevices) => match target {
-                RecipeTarget::Master => self.select_master(),
+                RecipeTarget::Master => {
+                    self.select_master();
+                    self.mastering.jump_to_devices = Some(true);
+                }
                 RecipeTarget::Track(id) => {
                     self.selected_track = Some(id);
                     self.master_focus = None;
                     self.detail = Detail::Channel;
                     self.status = "channel devices".into();
+                    ui.scroll_to_cursor(Some(egui::Align::Min));
                 }
             },
             None => {}
@@ -1001,17 +1076,6 @@ impl Studio {
     }
 
 
-    fn mastering_target_row(ui: &mut egui::Ui, target_label: &str) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(format!("insert target: {target_label}"))
-                .font(eg_mono(8.5)).color(EG_EMBER))
-                .help("INSERT TARGET", "master chains go on the master inserts; bus chains go on an audio, midi or group track. drag a row onto a destination, double-click it, or select it and press Enter with the pointer over the library (Ctrl+Enter anywhere).");
-            ui.label(egui::RichText::new("drag or double-click a row · enter inserts selected")
-                .font(eg_mono(8.5)).color(EG_SMOKE))
-                .help("KEYBOARD INSERTION", "double-click a row, or press Enter while the pointer is over the library (Ctrl+Enter works anywhere). In Session, plain Enter still launches clips unless Ctrl is held.");
-        });
-    }
-
     fn recipe_browser_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -1029,23 +1093,38 @@ impl Studio {
         if !self.recipe_library_matches(recipe, query) {
             return None;
         }
-        let idle = !self.mastering_capture_active() && self.read_only.is_none();
+        let lock = self.insert_lock_reason();
+        let idle = lock.is_none();
         let is_selected = self.library_selected.as_deref() == Some(id.as_str());
-        let row = eg_list_row(
-            ui,
-            EgGlyph::Stack,
-            &marked_name(&self.library.marks, &id, def.name),
-            tag,
-            is_selected,
-            idle,
-        )
-        .help(def.name, format!(
+        let name = marked_name(&self.library.marks, &id, def.name);
+        let mut add = false;
+        let row = if idle && def.destination == RecipeDestination::Master
+            && self.browser_section == BrowserSection::Mastering
+        {
+            // Keep selection separate from activation. A visible single-click
+            // action also works when a double-click is missed on a slow frame.
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x - 42.0).max(0.0);
+                let row = ui.allocate_ui_with_layout(Vec2::new(width, 28.0),
+                    egui::Layout::top_down(egui::Align::Min), |ui| {
+                        eg_list_row(ui, EgGlyph::Grip, &name, "", is_selected, true)
+                    }).inner;
+                let button = ui.add_sized(Vec2::new(42.0, 23.0), egui::Button::new("add"))
+                    .help("ADD TO MASTER", format!("add {} before the master fader. review existing effects first.", def.name));
+                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true,
+                    format!("add {} to Master", def.name)));
+                add = button.clicked();
+                row
+            }).inner
+        } else {
+            eg_list_row(ui, if idle { EgGlyph::Grip } else { EgGlyph::Lock }, &name, tag, is_selected, idle)
+        }
+        .help(def.name, lock.map(str::to_owned).unwrap_or_else(|| format!(
             "{}: {}. when: {}. listen: {}. bypass if {}. inserts {}. Drag to its destination, double-click, or press Enter while the pointer is over the library.",
             match def.destination { RecipeDestination::Master => "master chain", RecipeDestination::Bus => "bus chain" },
             def.summary, def.when, def.listen, def.bypass_reason,
             recipe_effects_label(recipe),
-        ))
-        .on_disabled_hover_text("finish the take to change devices.");
+        )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
         row.context_menu(|ui| {
             eg_menu_body(ui);
@@ -1058,7 +1137,7 @@ impl Studio {
             row.scroll_to_me(Some(egui::Align::Center));
         }
         visible.push((id.clone(), LibraryItem::MasteringRecipe(recipe)));
-        if row.double_clicked() {
+        if add || row.double_clicked() {
             return Some(RowTrigger::ApplyRecipe(recipe));
         }
         if row.clicked() {
@@ -1081,7 +1160,7 @@ impl Studio {
         let category = match self.browser_section {
             BrowserSection::All => true,
             BrowserSection::Mixing => recipe.def().destination == RecipeDestination::Bus,
-            BrowserSection::Mastering => recipe.def().destination == RecipeDestination::Master,
+            BrowserSection::Mastering => self.mastering_section_visible(false) && recipe.def().destination == RecipeDestination::Master,
             _ => false,
         };
         category && self.recipe_library_matches(recipe, &self.search.trim().to_lowercase())
@@ -1097,10 +1176,7 @@ impl Studio {
         };
         let category = match self.browser_section {
             BrowserSection::All | BrowserSection::Effects | BrowserSection::Mixing => true,
-            BrowserSection::Mastering => matches!(kind,
-                BuiltinEffectKind::Eq3 | BuiltinEffectKind::Eq8 | BuiltinEffectKind::Compressor |
-                BuiltinEffectKind::Saturator | BuiltinEffectKind::Limiter | BuiltinEffectKind::Utility |
-                BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner),
+            BrowserSection::Mastering => self.mastering_section_visible(true) && MASTER_TOOLS.contains(&kind),
             _ => false,
         };
         let text = if matches!(self.browser_section, BrowserSection::All | BrowserSection::Effects) {
@@ -1125,7 +1201,8 @@ impl Studio {
         if !self.library_matches(&id, &text, query) {
             return None;
         }
-        let idle = !self.mastering_capture_active() && self.read_only.is_none();
+        let lock = self.insert_lock_reason();
+        let idle = lock.is_none();
         let is_selected = self.library_selected.as_deref() == Some(id.as_str());
         let tag = match kind {
             BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner => "MEASURE",
@@ -1134,13 +1211,13 @@ impl Studio {
         };
         let row = eg_list_row(
             ui,
-            EgGlyph::Circle,
+            if idle { EgGlyph::Grip } else { EgGlyph::Lock },
             &marked_name(&self.library.marks, &id, kind.label()),
             tag,
             is_selected,
             idle,
         )
-        .help(kind.label(), format!(
+        .help(kind.label(), lock.map(str::to_owned).unwrap_or_else(|| format!(
             "{}: {}. {}. drag onto a track, bus or the master; double-click or press Enter while over the library.",
             role, effect_description(kind),
             if kind == BuiltinEffectKind::Spectrum || kind == BuiltinEffectKind::Tuner {
@@ -1150,8 +1227,7 @@ impl Studio {
             } else {
                 "processes sound"
             }
-        ))
-        .on_disabled_hover_text("finish the take to change devices.");
+        )));
         paint_row_marks(ui, &row, &self.library.marks, &id);
         row.context_menu(|ui| {
             eg_menu_body(ui);
@@ -1228,9 +1304,6 @@ impl Studio {
     }
 
     fn mixing_browser(&mut self, ui: &mut egui::Ui, query: &str, visible: &mut Vec<(String, LibraryItem)>) {
-        let target_label = self.mastering_target_label();
-        Self::mastering_target_row(ui, &target_label);
-        ui.add_space(6.0);
         let mut mark: Option<MarkAction> = None;
         let mut trigger = None;
         eg_group_row(ui, "bus chains · one drop", Some(MasteringRecipe::BUS.len()));
@@ -1273,48 +1346,37 @@ impl Studio {
     }
 
     fn mastering_browser(&mut self, ui: &mut egui::Ui, query: &str, visible: &mut Vec<(String, LibraryItem)>) {
-        let target_label = self.mastering_target_label();
-        Self::mastering_target_row(ui, &target_label);
-        ui.label(egui::RichText::new("master chains always go on master inserts, before the master fader. compare before/after and match level in the master channel; measure the bounced file after export.")
-            .font(eg_mono(8.5)).color(EG_SMOKE))
-            .help("MASTERING GUIDE", "one drop inserts ordinary built-in modules you can edit below. changes are one undo step. the live meters show gain reduction, integrated loudness, true peak and latency.");
-        ui.add_space(6.0);
-        let mut mark: Option<MarkAction> = None;
+        let mut mark = None;
         let mut trigger = None;
-        eg_group_row(ui, "master chains · one drop", Some(MasteringRecipe::MASTER.len()));
-        for recipe in MasteringRecipe::MASTER {
-            if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark, visible) {
-                trigger = Some(t);
+        if self.mastering_section_visible(false) {
+            eg_group_row(ui, "master chains", Some(MasteringRecipe::MASTER.len()));
+            for recipe in MasteringRecipe::MASTER {
+                if let Some(t) = self.recipe_browser_row(ui, query, recipe, &mut mark, visible) {
+                    trigger = Some(t);
+                }
             }
         }
-        ui.add_space(4.0);
-        for (name, reason) in MasteringRecipe::WITHHELD {
-            ui.label(egui::RichText::new(format!("{name} · withheld: {reason}"))
-                .font(eg_mono(8.5)).color(EG_SMOKE))
-                .help("WITHHELD RECIPE", reason);
+        if self.mastering_section_visible(true) {
+            eg_group_row(ui, "master tools", Some(MASTER_TOOLS.len()));
+            for kind in MASTER_TOOLS {
+                let role = if matches!(kind, BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner) {
+                    "measures only"
+                } else if kind == BuiltinEffectKind::Utility {
+                    "channel utility"
+                } else {
+                    "processes sound"
+                };
+                if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark, visible) {
+                    trigger = Some(t);
+                }
+            }
         }
-        ui.add_space(8.0);
-        let tools = [
-            BuiltinEffectKind::Eq3,
-            BuiltinEffectKind::Eq8,
-            BuiltinEffectKind::Compressor,
-            BuiltinEffectKind::Saturator,
-            BuiltinEffectKind::Limiter,
-            BuiltinEffectKind::Utility,
-            BuiltinEffectKind::Spectrum,
-            BuiltinEffectKind::Tuner,
-        ];
-        eg_group_row(ui, "master tools · role labelled", Some(tools.len()));
-        for kind in tools {
-            let role = if matches!(kind, BuiltinEffectKind::Spectrum | BuiltinEffectKind::Tuner) {
-                "measures only"
-            } else if kind == BuiltinEffectKind::Utility {
-                "channel utility"
-            } else {
-                "processes sound"
-            };
-            if let Some(t) = self.effect_browser_row(ui, query, kind, role, &mut mark, visible) {
-                trigger = Some(t);
+        if self.mastering_section_visible(false) {
+            ui.add_space(4.0);
+            for (name, reason) in MasteringRecipe::WITHHELD {
+                ui.label(egui::RichText::new(format!("{name} · withheld: {reason}"))
+                    .font(eg_ui(10.0)).color(EG_ASH))
+                    .help("WITHHELD RECIPE", reason);
             }
         }
         if let Some(action) = mark {
@@ -1384,6 +1446,234 @@ mod mastering_ui_tests {
         studio.master_focus = None;
         studio.history = ProjectHistory::new(&studio.project);
         studio
+    }
+
+    #[test]
+    fn locked_library_explains_the_actual_reason_and_unlocks_after_the_take() {
+        for tools in [false, true] {
+            for readonly in [false, true] {
+                let mut studio = studio_with_master();
+                studio.select_master();
+                studio.browser_section = BrowserSection::Mastering;
+                studio.mastering.tools_tab = tools;
+                let name = if tools { "EQ3" } else { "Clean Finish" };
+                if readonly {
+                    studio.read_only = Some("newer project".into());
+                } else {
+                    studio.midi_take = Some(MidiTake::new(1, 0, 48_000, daw_core::TempoMap::default()));
+                }
+                let ctx = eg_test_context();
+                let draw = |studio: &mut Studio, events| ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 680.0))),
+                    events, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        studio.mastering_library_header(ui);
+                        studio.mastering_browser(ui, "", &mut Vec::new());
+                    });
+                });
+                let frame = draw(&mut studio, vec![]);
+                let reason = studio.insert_lock_reason().unwrap();
+                assert!(reason.contains(if readonly { "read-only" } else { "stop recording" }));
+                let labels = frame.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text(), t.pos + t.galley.size() * 0.5)),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert!(labels.iter().any(|(s, _)| *s == reason), "{labels:?}");
+                let pos = labels.iter().find(|(s, _)| *s == name).unwrap().1;
+                let help = || ctx.data(|d| d.get_temp::<HoverHelpPass>(hover_help_pass_id()))
+                    .unwrap().explicit.unwrap().text.body;
+                let _ = draw(&mut studio, vec![egui::Event::PointerMoved(pos)]);
+                assert_eq!(help(), reason);
+                let before = studio.project.clone();
+                for pressed in [true, false, true, false] {
+                    let _ = draw(&mut studio, vec![egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+                assert_eq!(studio.project, before);
+                studio.midi_take = None;
+                studio.read_only = None;
+                let _ = draw(&mut studio, vec![]);
+                let _ = draw(&mut studio, vec![egui::Event::PointerMoved(pos)]);
+                assert!(help().contains("double-click"), "{}", help());
+            }
+        }
+    }
+
+    #[test]
+    fn clean_finish_cards_share_a_frame_and_keep_names_through_reorder_and_bypass() {
+        let mut studio = studio_with_master();
+        studio.request_recipe(MasteringRecipe::CleanFinish, None);
+        studio.project.master.effects.swap(0, 1);
+        studio.project.master.effects[0].enabled = false;
+        assert_eq!(studio.recipe_signal_order(studio.mastering.active.as_ref().unwrap()),
+            "COMP → EQ3 → LIMITER");
+        let bytes = daw_core::project_to_json(&studio.project, false).unwrap();
+        let mut studio = studio_with_master();
+        studio.project = daw_core::load_project_bytes(&bytes).unwrap().project;
+        studio.select_master();
+        assert!(studio.mastering.active.is_none());
+        let before = studio.project.clone();
+        let ctx = eg_test_context();
+        let frame = ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 500.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+        });
+        let mut titles = Vec::new();
+        let mut names = 0;
+        let mut cards = Vec::new();
+        for s in &frame.shapes {
+            match &s.shape {
+                egui::Shape::Text(t) if ["COMP", "EQ3", "LIMITER"].contains(&t.galley.text()) =>
+                    titles.push(t.galley.text()),
+                egui::Shape::Text(t) if t.galley.text().starts_with("Clean Finish") => names += 1,
+                egui::Shape::Rect(r) if r.fill == EG_CARBON && r.rect.width() > 200.0 => cards.push(r.rect),
+                _ => {}
+            }
+        }
+        assert_eq!(titles, ["COMP", "EQ3", "LIMITER"]);
+        assert_eq!(names, 3);
+        assert_eq!(cards.len(), 3, "{cards:?}");
+        for rect in &cards {
+            assert!((rect.width() - FX_CARD_WIDTH).abs() <= 1.0, "{cards:?}");
+            assert!((rect.height() - FX_CARD_HEIGHT).abs() <= 1.0, "{cards:?}");
+        }
+        assert_eq!(studio.project, before);
+    }
+
+    #[test]
+    fn drag_moves_one_master_device_without_swapping_or_losing_its_neighbours() {
+        let mut chain = daw_core::mastering::recipe_effects(MasteringRecipe::CleanFinish);
+        let original = chain.clone();
+        let first = original[0].uid;
+        assert!(move_master_insert(&mut chain, first, None));
+        assert_eq!(chain, [original[1].clone(), original[2].clone(), original[0].clone()]);
+        assert!(move_master_insert(&mut chain, first, Some(original[1].uid)));
+        for (uid, gap) in [(0, None), (first, Some(0)), (first, Some(first)), (first, Some(original[1].uid))] {
+            assert!(!move_master_insert(&mut chain, uid, gap));
+        }
+        assert_eq!(chain, original);
+    }
+
+    #[test]
+    fn native_inserts_share_one_frame_even_for_wide_or_long_editors() {
+        let mut studio = studio_with_master();
+        studio.select_master();
+        for kind in BUILTIN_EFFECTS {
+            studio.project.master.effects = vec![BuiltinEffect::new(kind)];
+            let ctx = eg_test_context();
+            for _ in 0..2 {
+                let frame = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 500.0))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| studio.draw_effect_chain(ui));
+                });
+                let card = frame.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r) if r.fill == EG_CARBON && r.rect.width() > 200.0 => Some(r.rect),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing face for {kind:?}"));
+                assert!((card.width() - FX_CARD_WIDTH).abs() <= 1.0, "{kind:?} {card:?}");
+                assert!((card.height() - FX_CARD_HEIGHT).abs() <= 1.0, "{kind:?} {card:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_add_opens_master_and_crossing_an_arrangement_lane_keeps_it_open() {
+        let ctx = eg_test_context();
+        let mut studio = studio_with_master();
+        studio.browser_section = BrowserSection::Mastering;
+        studio.project.tracks.push(Track::new(4, "Drums", TrackKind::Audio));
+        studio.selected_track = Some(4);
+        let mut draw = |events| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(230.0, 420.0))),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                studio.mastering_browser(ui, "", &mut Vec::new());
+            });
+        });
+        let frame = draw(vec![]);
+        let pos = frame.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "add" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("visible add action");
+        for pressed in [true, false] {
+            let _ = draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(studio.project.master.effects.len(), 3);
+        assert!(studio.master_selected());
+        assert!(!hover_channel_selection_allowed(&studio, &ctx));
+        studio.master_focus = None;
+        assert!(hover_channel_selection_allowed(&studio, &ctx));
+        studio.request_recipe(MasteringRecipe::DrumGlue, Some(RecipeTarget::Track(4)));
+        assert!(!hover_channel_selection_allowed(&studio, &ctx));
+        studio.project.tracks[0].effects.clear();
+        assert!(hover_channel_selection_allowed(&studio, &ctx));
+    }
+
+    #[test]
+    fn small_master_dock_can_reach_devices_and_return_to_audition() {
+        let mut studio = studio_with_master();
+        studio.request_recipe(MasteringRecipe::CleanFinish, None);
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let frame = |studio: &mut Studio| ctx.run(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1060.0, 245.0))),
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.master_channel_panel(ui));
+        });
+        let _ = frame(&mut studio);
+        for (devices, expected) in [(true, "EQ3"), (false, "MASTER")] {
+            studio.mastering.jump_to_devices = Some(devices);
+            let _ = frame(&mut studio);
+            let _ = frame(&mut studio);
+            let visible = frame(&mut studio).shapes.into_iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.text() == expected && s.clip_rect.contains(t.pos + t.galley.size() * 0.5))
+            });
+            assert!(visible, "cannot navigate to {expected} in a short dock");
+        }
+    }
+
+    #[test]
+    fn clean_finish_stages_are_distinct_without_labels_and_sleep_at_rest() {
+        use std::time::{Duration, Instant};
+        let ctx = eg_test_context();
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let mut drawings = Vec::new();
+        for effect in daw_core::mastering::recipe_effects(MasteringRecipe::CleanFinish) {
+            let mut total = Duration::ZERO;
+            for pass in 0..64 {
+                let frame = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(312.0, 150.0))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = fx_stage(ui);
+                        let start = Instant::now();
+                        paint_fx_stage(ui, rect, &effect);
+                        if pass >= 4 { total += start.elapsed(); }
+                    });
+                });
+                if pass == 63 {
+                    assert_eq!(frame.viewport_output[&egui::ViewportId::ROOT].repaint_delay, Duration::MAX);
+                    assert!(frame.shapes.iter().all(|s| !matches!(s.shape, egui::Shape::Text(_))));
+                    assert!(!drawings.contains(&frame.shapes));
+                    drawings.push(frame.shapes);
+                }
+            }
+            eprintln!("Clean Finish {:?} stage paint {:?}", effect.kind, total / 60);
+            assert!(total / 60 < Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -1812,6 +2102,11 @@ mod mastering_ui_tests {
             studio.select_master();
             studio.browser_section = BrowserSection::Mastering;
             studio.library_selected = Some(id.into());
+            studio.mastering.tools_tab = id.starts_with("recipe:");
+            let before = studio.project.clone();
+            enter(&mut studio);
+            assert_eq!(studio.project, before, "hidden {id} inserted from another tab");
+            studio.mastering.tools_tab = !studio.mastering.tools_tab;
             enter(&mut studio);
             assert!(!studio.project.master.effects.is_empty(), "visible {id} did not insert");
         }
@@ -1873,7 +2168,12 @@ mod mastering_ui_tests {
             assert!(text.contains(name), "mastering library missed {name}: {text}");
         }
         assert!(text.contains("peak guard") && text.contains("withheld"), "withheld note missing: {text}");
+        assert!(!text.contains("spectrum"), "tool on the chains tab: {text}");
+        studio.mastering.tools_tab = true;
+        let text = browser_texts(&mut studio, &ctx).join(" | ").to_lowercase();
+        assert!(text.contains("spectrum") && !text.contains("clean finish"), "{text}");
         assert!(text.contains("measure") && text.contains("process"), "role legend missing: {text}");
+        studio.mastering.tools_tab = false;
 
         studio.browser_section = BrowserSection::Mixing;
         let labels = browser_texts(&mut studio, &ctx);
