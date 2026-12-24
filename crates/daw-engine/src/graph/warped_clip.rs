@@ -948,7 +948,6 @@ impl WarpedLaneClip {
         };
         let shared = &self.job.shared;
         if position != self.expected_position {
-            self.generation = (self.generation + 1) & 0xFFFF;
             self.seam_window = None;
             let seam = shared.seam_request.load(Ordering::Acquire);
             if seam >> GENERATION_SHIFT != 0 && seam & POSITION_MASK == relative {
@@ -959,12 +958,9 @@ impl WarpedLaneClip {
                     self.seam_window = Some((seam >> GENERATION_SHIFT, relative));
                 }
             }
-            shared.consumed.store(relative, Ordering::Release);
-            shared
-                .request
-                .store(pack(self.generation, relative), Ordering::Release);
-            self.published = relative;
+            self.request_restart(relative);
         }
+        let shared = &self.job.shared;
         self.expected_position = position.saturating_add(1);
         if self.last_block != Some(block) || relative.abs_diff(self.published) >= PUBLISH_EVERY {
             self.last_block = Some(block);
@@ -995,6 +991,33 @@ impl WarpedLaneClip {
             std::thread::yield_now();
         };
         self.placement.apply_envelope(pcm, position)
+    }
+
+    /// Asks the worker to restart at clip-relative frame `relative`.
+    /// Realtime safe: atomic stores only.
+    fn request_restart(&mut self, relative: u64) {
+        self.generation = (self.generation + 1) & 0xFFFF;
+        let shared = &self.job.shared;
+        shared.consumed.store(relative, Ordering::Release);
+        shared
+            .request
+            .store(pack(self.generation, relative), Ordering::Release);
+        self.published = relative;
+    }
+
+    /// Restarts a voice left elsewhere by an earlier pass at the clip's first
+    /// frame, before the playhead gets there. A loop entry that already has a
+    /// prepared seam keeps it. Realtime safe: atomic loads and stores only.
+    pub(super) fn cue_start(&mut self) {
+        let start = self.placement.start_frame;
+        let seam = self.job.shared.seam_request.load(Ordering::Acquire);
+        let prepared = seam >> GENERATION_SHIFT != 0 && seam & POSITION_MASK == 0;
+        if self.expected_position == start || prepared {
+            return;
+        }
+        self.seam_window = None;
+        self.request_restart(0);
+        self.expected_position = start;
     }
 
     /// Prepares a standby algorithm at clip-relative frame `target`, so a later
@@ -1528,6 +1551,7 @@ pub(crate) fn test_serial() -> MutexGuard<'static, ()> {
 mod tests {
     use super::*;
     use crate::graph::ClipPlayback;
+    use crate::graph::{ClipLane, LaneClipSource};
     use daw_core::CrossfadeCurve;
 
     #[test]
@@ -2253,6 +2277,51 @@ mod tests {
         };
         assert!(run(true), "the prepared entry was not used on re-entry");
         assert!(!run(false), "re-entry used a seam nobody prepared");
+    }
+
+    /// Rewinding to before a clip that has already played leaves its voice at the
+    /// old position. The lane must restart it while the playhead approaches, so
+    /// the clip's first frames (often a downbeat) are not lost to priming.
+    #[test]
+    fn a_rewound_clip_is_ready_before_the_playhead_reaches_it() {
+        let _serial = serial();
+        let source = burst_source(80_000, 1_000);
+        let start = 30_000u64;
+        let mut reference = voice_at(&source, 1.0, 0.0, WarpMode::Offline, start, start);
+        let want = render(&mut reference, start, 4000);
+
+        let voice = voice_at(&source, 1.0, 0.0, WarpMode::Realtime, start, 0);
+        let shared = Arc::clone(&voice.job.shared);
+        let clip = LaneClipSource::Warped(Box::new(voice));
+        let mut lane = ClipLane::new(vec![clip]);
+        let mut play = |from: u64, frames: u64| -> Vec<StereoFrame> {
+            (from..from + frames)
+                .map(|position| {
+                    lane.block = position / 128;
+                    lane.sample(position)
+                })
+                .collect()
+        };
+        let _ = play(start, 6_000);
+        let _ = play(start - 12_000, 12_000);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let ready = || {
+            let produced = shared.produced.load(Ordering::Acquire);
+            let request = shared.request.load(Ordering::Acquire);
+            request & POSITION_MASK == 0
+                && produced >> GENERATION_SHIFT == request >> GENERATION_SHIFT
+                && produced & POSITION_MASK >= 4000
+                && request >> GENERATION_SHIFT > 1
+        };
+        while !ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(ready(), "the clip was not restarted before its entry");
+        let before = shared.underruns.load(Ordering::Relaxed);
+        let got = play(start, 4000);
+        assert_eq!(shared.underruns.load(Ordering::Relaxed), before);
+        assert_eq!(bits(&got), bits(&want));
     }
 
     #[test]
