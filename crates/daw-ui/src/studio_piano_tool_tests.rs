@@ -1284,6 +1284,96 @@ fn folded_phrase_studio() -> (Studio, u64, egui::Context) {
     (studio, clip_id, ctx)
 }
 
+/// Selected note bodies carry the existing ember fill, independent of
+/// toolbar chrome and the width of the current time zoom.
+fn zoomed_selected_note_rects(output: &egui::FullOutput, row_height: f32) -> Vec<Rect> {
+    output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect)
+                if rect.fill == EG_EMBER
+                    && (rect.rect.height() - (row_height - 3.0)).abs() < 0.1
+                    && rect.rect.width() > 6.0 =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pitch_row_zoom_is_view_only_and_selected_notes_drag_one_zoomed_row() {
+    let (mut studio, clip_id, ctx) = phrase_studio();
+    select_phrase_notes(&mut studio, clip_id);
+    studio.fold = false;
+    prime_editor(&mut studio, &ctx);
+    let before = studio.project.clone();
+    let before_notes = clip_notes(&studio, clip_id);
+    let selection = studio.piano_selection.clone();
+    let initial = editor_frame(&mut studio, &ctx, vec![]);
+    let rects = zoomed_selected_note_rects(&initial, PIANO_ROW_H);
+    assert_eq!(rects.len(), 3);
+    let before_center = rects[1].center();
+    let zoom_in = text_shape_center(&initial, "PITCH +").expect("pitch zoom-in control");
+    click_at(&mut studio, &ctx, zoom_in);
+    prime_editor(&mut studio, &ctx);
+    let zoomed = editor_frame(&mut studio, &ctx, vec![]);
+    let height = PIANO_ROW_H + 4.0;
+    let rects = zoomed_selected_note_rects(&zoomed, height);
+    assert_eq!(rects.len(), 3, "all selected notes still visible");
+    assert_eq!(studio.project, before, "zoom must not edit the project");
+    assert_eq!(studio.piano_selection, selection);
+    assert_eq!(studio.history.undo_len(), 0, "zoom is not an edit");
+    assert!((rects[1].center().y - before_center.y).abs() < 100.0);
+
+    let note = rects[0].center();
+    drag_band(&mut studio, &ctx, note, note - Vec2::new(0.0, height));
+    let after = clip_notes(&studio, clip_id);
+    assert_eq!(after.len(), before_notes.len());
+    for (index, note) in after.iter().enumerate() {
+        let baseline = &before_notes[index];
+        assert_eq!(note.start, baseline.start);
+        assert_eq!(note.duration, baseline.duration);
+        assert_eq!(note.pitch, baseline.pitch + u8::from(index < 3));
+    }
+    assert_eq!(studio.history.undo_len(), 1, "one selected-note drag, one undo");
+}
+
+#[test]
+fn pitch_row_zoom_out_restores_the_default_without_moving_time_or_notes() {
+    let (mut studio, clip_id, ctx) = phrase_studio();
+    studio.fold = true;
+    select_phrase_notes(&mut studio, clip_id);
+    prime_editor(&mut studio, &ctx);
+    let before = studio.project.clone();
+    let selection = studio.piano_selection.clone();
+    let time_zoom = studio.piano_zoom;
+    let initial = editor_frame(&mut studio, &ctx, vec![]);
+    let original = zoomed_selected_note_rects(&initial, PIANO_ROW_H);
+    assert!(!original.is_empty(), "selected notes in folded rows");
+    let zoom_in = text_shape_center(&initial, "PITCH +").expect("pitch zoom-in control");
+    click_at(&mut studio, &ctx, zoom_in);
+    prime_editor(&mut studio, &ctx);
+    let enlarged = editor_frame(&mut studio, &ctx, vec![]);
+    assert_eq!(
+        zoomed_selected_note_rects(&enlarged, PIANO_ROW_H + 4.0).len(),
+        original.len()
+    );
+    let zoom_out = text_shape_center(&enlarged, "PITCH -").expect("pitch zoom-out control");
+    click_at(&mut studio, &ctx, zoom_out);
+    prime_editor(&mut studio, &ctx);
+    let restored = editor_frame(&mut studio, &ctx, vec![]);
+    assert_eq!(
+        zoomed_selected_note_rects(&restored, PIANO_ROW_H).len(),
+        original.len(),
+    );
+    assert_eq!(studio.project, before);
+    assert_eq!(studio.piano_selection, selection);
+    assert_eq!(studio.piano_zoom, time_zoom);
+}
+
 #[test]
 fn real_band_drag_then_note_keys_work_without_refocusing() {
     let (mut studio, clip_id, ctx) = phrase_studio();
