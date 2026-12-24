@@ -8,7 +8,7 @@ use daw_engine::{
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -62,7 +62,9 @@ fn a_panicking_instrument_leaves_the_process_alive_silent_and_flagged() {
 struct Threads {
     audio_entered: AtomicBool,
     worker_entered: AtomicBool,
-    worker_left: AtomicBool,
+    /// Frames the worker finished rendering in its node.
+    worker_frames: AtomicUsize,
+    worker_panicked: AtomicBool,
 }
 
 /// Two of these on one level hold each other until the audio thread and the
@@ -92,11 +94,14 @@ impl Instrument for Meeting {
             std::thread::yield_now();
         }
         if on_worker == self.worker_panics {
+            self.threads
+                .worker_panicked
+                .store(on_worker, Ordering::Release);
             std::panic::resume_unwind(Box::new("test node blew up"));
         }
         if on_worker {
             std::thread::sleep(Duration::from_millis(50));
-            self.threads.worker_left.store(true, Ordering::Release);
+            self.threads.worker_frames.fetch_add(1, Ordering::Release);
         }
     }
     fn note_on(&mut self, _: u8, _: u8) {}
@@ -108,6 +113,8 @@ impl Instrument for Meeting {
     fn reset(&mut self) {}
 }
 
+/// The smallest block that uses the pool; a single frame renders alone.
+const FRAMES: usize = 2;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn meeting_graph(worker_panics: bool) -> (AudioGraph, Arc<Threads>) {
@@ -154,10 +161,14 @@ fn guarded_pool_callbacks(worker_panics: bool) -> ([bool; 2], bool, bool) {
         let health = StreamHealth::default();
         let mut worker_left = false;
         let silent = [0, 1].map(|callback| {
-            let mut output = [1.0_f32; 256];
+            let mut output = [1.0_f32; FRAMES * 2];
             health.guarded_process(&mut engine, &mut output, 2);
             if callback == 0 {
-                worker_left = threads.worker_left.load(Ordering::Acquire);
+                worker_left = threads.worker_frames.load(Ordering::Acquire) == FRAMES;
+                assert_eq!(
+                    threads.worker_panicked.load(Ordering::Acquire),
+                    worker_panics
+                );
             }
             output.iter().all(|sample| *sample == 0.0)
         });
@@ -187,14 +198,14 @@ fn a_panic_on_the_audio_thread_waits_for_the_workers() {
 #[test]
 fn a_panic_on_an_offline_worker_ends_the_render() {
     let panicked = finishes(|| {
-        let (graph, _) = meeting_graph(true);
+        let (graph, threads) = meeting_graph(true);
         let (mut controller, mut engine) = create_engine(graph);
         engine.set_render_pool(RenderPool::start_offline(1));
         controller.immediate(EngineCommand::Play).unwrap();
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            engine.process_interleaved_unclamped(&mut [0.0; 256], 2);
-        }))
-        .is_err()
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            engine.process_interleaved_unclamped(&mut [0.0; FRAMES * 2], 2);
+        }));
+        ended.is_err() && threads.worker_panicked.load(Ordering::Acquire)
     });
     assert!(panicked);
 }
