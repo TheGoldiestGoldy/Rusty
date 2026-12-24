@@ -364,7 +364,14 @@ fn plugin_card_lists_and_filters_parameters_headless() {
             true,
         );
         studio.selected_track = Some(track);
-        studio.param_search = "foll".into();
+        let uid = studio.param_search_uid(track, 0).unwrap();
+        studio.param_search.insert(
+            (track, uid),
+            ParamSearch {
+                text: "foll".into(),
+                ..Default::default()
+            },
+        );
         let ctx = eg_test_context();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {

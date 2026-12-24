@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Plug-in parameter searches stay with their device
+
+- Each plug-in card keeps its own search, focus and scroll position when you reorder, close or reopen the card. Removing or replacing a plug-in discards its search. Searches are not saved to the project.
+
 ## 24 December 2026 · `--check-project` judges files as the app does
 
 - `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.
