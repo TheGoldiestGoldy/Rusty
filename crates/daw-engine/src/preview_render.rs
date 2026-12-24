@@ -583,7 +583,10 @@ fn decode_preview_source(path: &Path, rate: u32) -> Result<Source, String> {
                     right: f32::from(*samples.get(1).unwrap_or(&samples[0])) / 32768.0,
                 })
                 .collect();
-            let frames = crate::audio_file::resample_band_limited(&frames, zone.rate, rate)
+            // The file names its own rate, and an absurd one must not reach
+            // the resampler.
+            let frames = crate::audio_file::check_chunked_resampler_workspace(zone.rate, rate)
+                .and_then(|()| crate::audio_file::resample_band_limited(&frames, zone.rate, rate))
                 .map_err(|error| format!("Resample {}: {error}", path.display()))?;
             Ok(Source::Samples {
                 frames: frames.into(),

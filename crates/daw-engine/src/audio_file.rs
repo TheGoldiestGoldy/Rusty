@@ -160,6 +160,9 @@ fn decode_resident(
     let frames = if input_sample_rate == project_sample_rate {
         frames
     } else {
+        // The sample rate comes from the file. An absurd one would ask the
+        // resampler for gigabytes.
+        check_chunked_resampler_workspace(input_sample_rate, project_sample_rate)?;
         resample_band_limited(&frames, input_sample_rate, project_sample_rate)?
     };
     Ok(Source::Samples {
@@ -466,9 +469,6 @@ pub fn resample_band_limited(
     if input.is_empty() || input_rate == output_rate {
         return Ok(input.to_vec());
     }
-    // The sample rate comes from the file. An absurd one would ask the
-    // resampler for gigabytes.
-    check_chunked_resampler_workspace(input_rate, output_rate)?;
     let frames = (input.len() as u128 * u128::from(output_rate)).div_ceil(u128::from(input_rate));
     let frames = usize::try_from(frames).map_err(|_| AudioLoadError::TooLong)?;
     if frames > MAX_FRAMES {
