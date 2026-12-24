@@ -318,6 +318,9 @@ use studio_plugin_discovery::*;
 #[path = "studio_plugin_manager.rs"]
 mod studio_plugin_manager;
 use studio_plugin_manager::*;
+#[path = "studio_plugin_limits.rs"]
+mod studio_plugin_limits;
+use studio_plugin_limits::*;
 
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;
@@ -5485,7 +5488,14 @@ impl Studio {
             ));
         }
         let started = warm.take(identity, insert).unwrap_or_else(|| {
-            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)
+            prepare_live_plugin_with_transport(
+                insert,
+                rate,
+                instrument,
+                false,
+                false,
+                plugin_limits_on(),
+            )
         });
         let (mut effect, control, mut runtime) = started?;
         runtime.identity = identity;

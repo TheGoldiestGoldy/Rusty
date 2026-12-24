@@ -173,7 +173,14 @@ impl RackPluginBuild<'_> {
             .then(|| self.warm.take(identity, insert))
             .flatten();
         let started = warm.unwrap_or_else(|| {
-            prepare_live_plugin_with_transport(insert, self.rate, instrument, offline, false)
+            prepare_live_plugin_with_transport(
+                insert,
+                self.rate,
+                instrument,
+                offline,
+                false,
+                plugin_limits_on(),
+            )
         });
         let (mut effect, _, mut runtime) = started?;
         runtime.identity = identity;

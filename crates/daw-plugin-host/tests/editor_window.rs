@@ -144,7 +144,11 @@ impl Drop for Worker {
 }
 
 fn spawn(display: &str) -> Worker {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"))
+    spawn_from(Command::new(env!("CARGO_BIN_EXE_daw-plugin-host")), display)
+}
+
+fn spawn_from(mut command: Command, display: &str) -> Worker {
+    let mut child = command
         .arg("stream-clap-effect")
         .arg(fixture_clap())
         .arg(rusty_test_clap::PLUGIN_ID)
@@ -361,4 +365,28 @@ fn a_plugin_without_an_editor_says_so_and_audio_continues() {
     }
     assert_eq!(notices[0].kind, notice::EDITOR_FAILED);
     exchange(&mut worker, None, false);
+}
+
+#[test]
+fn the_window_opens_and_audio_flows_with_plugin_limits_on() {
+    const LIMITED_TITLE: &str = "Limited · Rusty DC Param";
+    if !daw_engine::plugin_sandbox::supported() {
+        eprintln!("skipped: this kernel cannot limit plug-ins");
+        return;
+    }
+    let Some(x) = x_server() else { return };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_daw-plugin-host"));
+    command.env(daw_engine::plugin_sandbox::LIMITS_ENV, "1");
+    let mut worker = spawn_from(command, &x.display);
+    let open = EditorCommand::Open {
+        title: LIMITED_TITLE.into(),
+    };
+    let (mut notices, _) = exchange(&mut worker, Some(open), false);
+    let asked = Instant::now();
+    while !notices.iter().any(|n| n.kind == notice::EDITOR_OPEN) {
+        assert!(asked.elapsed() < Duration::from_secs(2), "{notices:?}");
+        std::thread::sleep(Duration::from_millis(5));
+        notices = exchange(&mut worker, None, false).0;
+    }
+    assert!(editor_window_mapped(&x.display, LIMITED_TITLE));
 }
