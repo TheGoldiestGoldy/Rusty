@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Card pages are view state. The saved values and the automation controls
 // use the same stable bank indices and ranges as the audio engine.
+
+use super::*;
+
 fn dynamics_pages(kind: BuiltinEffectKind) -> &'static [(&'static str, &'static [u16])] {
     use BuiltinEffectKind::*;
     match kind {
@@ -26,7 +29,11 @@ fn dynamics_pages(kind: BuiltinEffectKind) -> &'static [(&'static str, &'static 
     }
 }
 
-fn draw_dynamics(ui: &mut egui::Ui, effect: &mut BuiltinEffect, master: bool) -> (bool, bool) {
+pub(super) fn draw_dynamics(
+    ui: &mut egui::Ui,
+    effect: &mut BuiltinEffect,
+    master: bool,
+) -> (bool, bool) {
     use daw_core::params::{ParamUnit, effect_param_info};
     let mut pages = dynamics_pages(effect.kind);
     if master && effect.kind == BuiltinEffectKind::Gate {

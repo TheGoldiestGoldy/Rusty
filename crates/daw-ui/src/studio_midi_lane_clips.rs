@@ -2,50 +2,52 @@
 // UX19-02: empty MIDI lane creation gestures, validation, preview and reveal.
 // Included by studio_views.rs so it shares the Studio module and private fields.
 
+use super::*;
+
 const MIDI_LANE_DRAG_STATE_ID: &str = "arrangement_midi_lane_clip_drag";
 /// A collapsed editor is restored to its normal height when a new clip opens.
 const MIDI_CLIP_COLLAPSED_DETAIL_HEIGHT: f32 = 220.0;
 
 #[derive(Clone, Debug)]
-struct MidiLaneClipDrag {
-    track: u64,
-    origin: Pos2,
-    origin_raw_tick: i64,
-    lane_top: f32,
-    lane_bottom: f32,
-    snap: EditGestureSnap<ArrangeGrid>,
-    signature: TimeSignature,
-    meters: Vec<(u32, TimeSignature)>,
-    project_token: u64,
+pub(super) struct MidiLaneClipDrag {
+    pub(super) track: u64,
+    pub(super) origin: Pos2,
+    pub(super) origin_raw_tick: i64,
+    pub(super) lane_top: f32,
+    pub(super) lane_bottom: f32,
+    pub(super) snap: EditGestureSnap<ArrangeGrid>,
+    pub(super) signature: TimeSignature,
+    pub(super) meters: Vec<(u32, TimeSignature)>,
+    pub(super) project_token: u64,
     /// The pointer left the originating row, so the gesture is a marquee.
-    band_fallback: bool,
+    pub(super) band_fallback: bool,
 }
 
 fn midi_lane_drag_id() -> egui::Id {
     egui::Id::new(MIDI_LANE_DRAG_STATE_ID)
 }
 
-fn midi_lane_menu_x_id(track_id: u64) -> egui::Id {
+pub(super) fn midi_lane_menu_x_id(track_id: u64) -> egui::Id {
     egui::Id::new(("arrangement_midi_lane_menu_x", track_id))
 }
 
-fn midi_lane_drag_state(ctx: &egui::Context) -> Option<MidiLaneClipDrag> {
+pub(super) fn midi_lane_drag_state(ctx: &egui::Context) -> Option<MidiLaneClipDrag> {
     ctx.data(|data| data.get_temp::<MidiLaneClipDrag>(midi_lane_drag_id()))
 }
 
-fn store_midi_lane_drag_state(ctx: &egui::Context, state: MidiLaneClipDrag) {
+pub(super) fn store_midi_lane_drag_state(ctx: &egui::Context, state: MidiLaneClipDrag) {
     ctx.data_mut(|data| data.insert_temp(midi_lane_drag_id(), state));
 }
 
-fn clear_midi_lane_drag_state(ctx: &egui::Context) {
+pub(super) fn clear_midi_lane_drag_state(ctx: &egui::Context) {
     ctx.data_mut(|data| data.remove::<MidiLaneClipDrag>(midi_lane_drag_id()));
 }
 
-fn midi_lane_drag_active(ctx: &egui::Context) -> bool {
+pub(super) fn midi_lane_drag_active(ctx: &egui::Context) -> bool {
     midi_lane_drag_state(ctx).is_some()
 }
 
-fn midi_lane_project_prefix(
+pub(super) fn midi_lane_project_prefix(
     identity: u64,
     project_name: &str,
     track_count: usize,
@@ -72,7 +74,7 @@ fn midi_lane_project_prefix(
     hasher.finish()
 }
 
-fn midi_lane_track_token(prefix: u64, track: &Track) -> u64 {
+pub(super) fn midi_lane_track_token(prefix: u64, track: &Track) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     prefix.hash(&mut hasher);
@@ -96,7 +98,7 @@ fn midi_lane_track_token(prefix: u64, track: &Track) -> u64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn midi_lane_drag_token(
+pub(super) fn midi_lane_drag_token(
     identity: u64,
     project_name: &str,
     time_signature: TimeSignature,
@@ -124,7 +126,7 @@ fn midi_lane_drag_token(
 /// Same clip hit area as the lane click fallback, shared by the drag start so
 /// dragging a clip never begins a new clip gesture.
 #[allow(clippy::too_many_arguments)]
-fn lane_pointer_over_clip(
+pub(super) fn lane_pointer_over_clip(
     track: &Track,
     pos: Pos2,
     canvas_left: f32,
@@ -166,7 +168,7 @@ fn lane_pointer_over_clip(
     })
 }
 
-fn midi_lane_drag_range(drag: &MidiLaneClipDrag, pointer_x: f32) -> (i64, i64) {
+pub(super) fn midi_lane_drag_range(drag: &MidiLaneClipDrag, pointer_x: f32) -> (i64, i64) {
     let raw_other = drag
         .origin_raw_tick
         .saturating_add(drag.snap.raw_ticks(pointer_x - drag.origin.x));
@@ -207,7 +209,7 @@ fn midi_clip_position_label(
     }
 }
 
-fn midi_clip_duration_label(
+pub(super) fn midi_clip_duration_label(
     meters: &[(u32, TimeSignature)],
     signature: TimeSignature,
     start: i64,
@@ -247,7 +249,7 @@ fn midi_clip_duration_label(
     format!("{length} ticks")
 }
 
-fn midi_clip_range_label(
+pub(super) fn midi_clip_range_label(
     meters: &[(u32, TimeSignature)],
     signature: TimeSignature,
     start: i64,
@@ -262,7 +264,7 @@ fn midi_clip_range_label(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_midi_lane_drag_preview(
+pub(super) fn paint_midi_lane_drag_preview(
     painter: &egui::Painter,
     lanes_left: f32,
     row_y: f32,
@@ -347,7 +349,7 @@ fn midi_lane_overlap_message(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn midi_lane_span_problem_for(
+pub(super) fn midi_lane_span_problem_for(
     tracks: &[Track],
     time_signature: TimeSignature,
     meter_changes: &[(u32, TimeSignature)],
@@ -428,7 +430,7 @@ impl Studio {
     }
 
     /// One validated creation path for a custom-length empty MIDI clip.
-    fn create_midi_clip_span(&mut self, track_id: u64, start: i64, end: i64) -> bool {
+    pub(super) fn create_midi_clip_span(&mut self, track_id: u64, start: i64, end: i64) -> bool {
         let start = start.max(0);
         let end = end.max(0);
         if let Some(error) = self.midi_lane_span_problem(track_id, start, end) {
@@ -482,7 +484,7 @@ impl Studio {
     /// One-bar creation wrapper used by double-click, the lane menu and the
     /// keyboard shortcut. It reuses `create_empty_midi_clip_at` and adds the
     /// same recording/kind preflight and editor reveal.
-    fn create_midi_clip_from_lane(&mut self, track_id: u64, x_offset: f32) -> bool {
+    pub(super) fn create_midi_clip_from_lane(&mut self, track_id: u64, x_offset: f32) -> bool {
         if self.read_only.is_some() {
             self.error = Some("this project is open read-only".into());
             return false;
@@ -574,7 +576,7 @@ impl Studio {
 
     /// Ctrl+I at the playhead on the selected MIDI track. Returns the lane
     /// request; all modal/text/typing guards match the editor shortcuts.
-    fn midi_lane_keyboard_request(&mut self, ctx: &egui::Context) -> Option<(u64, f32)> {
+    pub(super) fn midi_lane_keyboard_request(&mut self, ctx: &egui::Context) -> Option<(u64, f32)> {
         if ctx.wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return None;
         }

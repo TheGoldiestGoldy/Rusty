@@ -9,7 +9,7 @@
 ## 24 December 2026 · File windows no longer stop the interface
 
 - While a file or folder window is open, meters, the playhead, recording and automatic saves keep running on screen. Before, Rusty's window froze until you chose a file.
-- Until you answer the file window, Rusty takes no other clicks or keys, so the answer always applies to what you had selected. Press Esc in Rusty to cancel it. Closing Rusty waits for the answer.
+- Until you answer the file window, Rusty takes no other clicks or keys, so the answer always applies to what you had selected. Press Esc in Rusty to cancel it. Closing Rusty waits for the answer. The status bar says so for as long as the window is open.
 - A cancelled folder window returns to the export choices.
 
 ## 24 December 2026 · Plug-ins from shared projects ask first

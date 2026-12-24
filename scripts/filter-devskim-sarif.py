@@ -52,7 +52,7 @@ URI_LINES = {
     "crates/daw-core/src/preset.rs": {
         'class_id: "http://example.com/plugin".into(),',  # DevSkim: ignore DS137138
     },
-    "crates/daw-ui/src/studio_live_plugins.rs": {
+    "crates/daw-ui/src/studio_live_clap_tests.rs": {
         '"http://lsp-plug.in/plugins/lv2/compressor_stereo",',  # DevSkim: ignore DS137138
         '"http://gareus.org/oss/lv2/dpl#stereo",',  # DevSkim: ignore DS137138
     },

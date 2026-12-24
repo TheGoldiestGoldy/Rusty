@@ -7,25 +7,27 @@
 // through the engine's lock-free graph swap. A silent stream is also opened at
 // startup so the first Play is fast too.
 
+use super::*;
+
 /// Whether an open output stream is kept running silently between plays.
-struct ParkedDriver {
-    driver: AudioDriver,
-    parked_at: Instant,
-    callbacks_at_park: u64,
-    buffer_frames: u32,
+pub(super) struct ParkedDriver {
+    pub(super) driver: AudioDriver,
+    pub(super) parked_at: Instant,
+    pub(super) callbacks_at_park: u64,
+    pub(super) buffer_frames: u32,
 }
 
 #[cfg(test)]
 thread_local! {
     /// Force the next parking stop to be rejected, for the queued-take
     /// cancellation regression without racing a real command ring.
-    static TEST_REJECT_PARK_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_REJECT_PARK_STOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Whether a parked stream is the requested route itself. A fallback that
 /// happened to open is retried on the next Play, never adopted silently as
 /// the requested backend.
-fn parked_route_matches(
+pub(super) fn parked_route_matches(
     requested: Backend,
     actual_backend: &str,
     fallback_reason: Option<&str>,
@@ -34,14 +36,16 @@ fn parked_route_matches(
 }
 
 impl Studio {
-    fn current_audio_driver(&self) -> Option<&AudioDriver> {
-        self.driver.as_ref().or_else(|| self.parked_driver.as_ref().map(|parked| &parked.driver))
+    pub(super) fn current_audio_driver(&self) -> Option<&AudioDriver> {
+        self.driver
+            .as_ref()
+            .or_else(|| self.parked_driver.as_ref().map(|parked| &parked.driver))
     }
 
     /// Stop the transport but keep the device stream open for the next Play.
     /// Returns false when the renderer could not be sent the stop, in which
     /// case the stream is closed and the error is reported.
-    fn park_driver(&mut self) -> bool {
+    pub(super) fn park_driver(&mut self) -> bool {
         self.observe_clock_adoption();
         self.external_clock.pending = None;
         self.external_clock.last_queued = None;
@@ -88,7 +92,7 @@ impl Studio {
     }
 
     /// Forget every open stream, e.g. after a stall or a device change.
-    fn drop_all_drivers(&mut self) {
+    pub(super) fn drop_all_drivers(&mut self) {
         // A Session take keeps its own stop and trace order below.
         if self.session_performance.is_none()
             && !self.audio_health.stream_stalled
@@ -121,13 +125,16 @@ impl Studio {
 
     /// Reuse the parked stream when it is alive and matches; otherwise open a
     /// new one. The returned driver plays `graph`, stopped, ready for Seek/Play.
-    fn acquire_driver(
+    pub(super) fn acquire_driver(
         &mut self,
         graph: daw_engine::AudioGraph,
         config: &DriverConfig,
     ) -> Result<AudioDriver, String> {
         if let Some(lost) = &self.audio_health.lost_device {
-            return Err(format!("waiting for playback output {}. reconnect it or choose another audio route.", lost.label));
+            return Err(format!(
+                "waiting for playback output {}. reconnect it or choose another audio route.",
+                lost.label
+            ));
         }
         let mut graph = graph;
         let spatial = SpatialGraphUi::take(&mut graph);
@@ -166,7 +173,7 @@ impl Studio {
                         self.seed_master_monitor_for_driver(&mut driver)?;
                         self.spatial_ui.activate(spatial, true);
                         return Ok(driver);
-                    },
+                    }
                     Err(returned) => graph = *returned,
                 }
             }
@@ -177,7 +184,11 @@ impl Studio {
         Ok(driver)
     }
 
-    fn open_playback_route(&mut self, graph: daw_engine::AudioGraph, config: &DriverConfig) -> Result<AudioDriver, String> {
+    pub(super) fn open_playback_route(
+        &mut self,
+        graph: daw_engine::AudioGraph,
+        config: &DriverConfig,
+    ) -> Result<AudioDriver, String> {
         let driver = AudioDriver::start(graph, config).map_err(|error| error.to_string())?;
         // A fresh, open stream supersedes a previous stall or panic report.
         self.audio_health.engine_failed = false;
@@ -185,7 +196,11 @@ impl Studio {
         self.audio_health.logged_stall = false;
         self.audio_health.callback_watch = None;
         if let Some(previous) = &self.audio_health.jack_output_to_restore {
-            let current = driver.info().jack_route.as_ref().ok_or("cannot reopen the previous jack playback route")?;
+            let current = driver
+                .info()
+                .jack_route
+                .as_ref()
+                .ok_or("cannot reopen the previous jack playback route")?;
             current.restore(previous, false)?;
             self.audio_health.jack_output_to_restore = None;
         }
@@ -199,7 +214,7 @@ impl Studio {
     }
 
     /// Open a silent stream once at startup so the first Play reuses it.
-    fn warm_output_once(&mut self) {
+    pub(super) fn warm_output_once(&mut self) {
         if self.output_warm_attempted
             || self.playing
             || self.publication_rebuild_job.is_some()
@@ -239,7 +254,7 @@ impl Studio {
     }
 
     /// Free graphs the audio callback has swapped out. Called every frame.
-    fn collect_retired_graphs(&mut self) {
+    pub(super) fn collect_retired_graphs(&mut self) {
         let mut retired = 0;
         if let Some(driver) = self.driver.as_mut() {
             retired += driver.controller().collect_retired();

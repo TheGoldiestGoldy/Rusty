@@ -7,7 +7,7 @@
 // keeps painting. Every stage has a timeout and a failure path with RETRY and
 // CONTINUE. There are no fake timers: the bar moves only when work completes.
 
-use std::sync::atomic::AtomicUsize;
+use super::*;
 
 const BOOT_WINDOW_SIZE: Vec2 = Vec2::new(420.0, 140.0);
 const MAIN_WINDOW_SIZE: Vec2 = Vec2::new(1540.0, 940.0);
@@ -20,7 +20,7 @@ const BOOT_MIN_VISIBLE: Duration = Duration::from_millis(1500);
 const BOOT_PRELOAD_SOUNDFONT_LIMIT: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BootStage {
+pub(super) enum BootStage {
     Fonts,
     AudioEngine,
     Library,
@@ -31,7 +31,7 @@ enum BootStage {
 }
 
 impl BootStage {
-    const ALL: [BootStage; 7] = [
+    pub(super) const ALL: [BootStage; 7] = [
         BootStage::Fonts,
         BootStage::AudioEngine,
         BootStage::Library,
@@ -41,11 +41,11 @@ impl BootStage {
         BootStage::Ready,
     ];
 
-    fn index(self) -> usize {
+    pub(super) fn index(self) -> usize {
         self as usize
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             BootStage::Fonts => "FONTS",
             BootStage::AudioEngine => "AUDIO ENGINE",
@@ -58,7 +58,7 @@ impl BootStage {
     }
 
     /// Longest a stage may run before the window offers RETRY / CONTINUE.
-    fn timeout(self) -> Duration {
+    pub(super) fn timeout(self) -> Duration {
         Duration::from_secs(match self {
             BootStage::Fonts => 10,
             BootStage::AudioEngine => 12,
@@ -71,9 +71,12 @@ impl BootStage {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum StageState {
+pub(super) enum StageState {
     Pending,
-    Running { since: Instant, fraction: f32 },
+    Running {
+        since: Instant,
+        fraction: f32,
+    },
     Done,
     /// Failed, then the user chose CONTINUE.
     Skipped,
@@ -83,20 +86,20 @@ enum StageState {
 /// Startup stage state machine. Pure: no threads, no egui, so it is tested
 /// directly. The displayed progress never moves backwards, even on RETRY.
 #[derive(Debug)]
-struct BootSequence {
-    states: Vec<StageState>,
-    shown: f32,
+pub(super) struct BootSequence {
+    pub(super) states: Vec<StageState>,
+    pub(super) shown: f32,
 }
 
 impl BootSequence {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             states: vec![StageState::Pending; BootStage::ALL.len()],
             shown: 0.0,
         }
     }
 
-    fn state(&self, stage: BootStage) -> &StageState {
+    pub(super) fn state(&self, stage: BootStage) -> &StageState {
         &self.states[stage.index()]
     }
 
@@ -109,11 +112,11 @@ impl BootSequence {
     }
 
     /// Done, or failed and continued past.
-    fn resolved(&self, stage: BootStage) -> bool {
+    pub(super) fn resolved(&self, stage: BootStage) -> bool {
         matches!(self.state(stage), StageState::Done | StageState::Skipped)
     }
 
-    fn start(&mut self, stage: BootStage, now: Instant) {
+    pub(super) fn start(&mut self, stage: BootStage, now: Instant) {
         if self.is_pending(stage) {
             self.states[stage.index()] = StageState::Running {
                 since: now,
@@ -123,14 +126,14 @@ impl BootSequence {
     }
 
     /// Report partial progress (0..1) of a running stage. Never decreases.
-    fn advance(&mut self, stage: BootStage, value: f32) {
+    pub(super) fn advance(&mut self, stage: BootStage, value: f32) {
         if let StageState::Running { fraction, .. } = &mut self.states[stage.index()] {
             *fraction = fraction.max(value.clamp(0.0, 1.0));
         }
     }
 
     /// Mark a stage done. READY only completes once every other stage has.
-    fn finish(&mut self, stage: BootStage) {
+    pub(super) fn finish(&mut self, stage: BootStage) {
         if stage == BootStage::Ready && !self.work_resolved() {
             return;
         }
@@ -142,7 +145,7 @@ impl BootSequence {
         }
     }
 
-    fn fail(&mut self, stage: BootStage, message: impl Into<String>) {
+    pub(super) fn fail(&mut self, stage: BootStage, message: impl Into<String>) {
         if matches!(
             self.state(stage),
             StageState::Pending | StageState::Running { .. }
@@ -168,7 +171,7 @@ impl BootSequence {
     }
 
     /// The first failure, in stage order.
-    fn failure(&self) -> Option<(BootStage, &str)> {
+    pub(super) fn failure(&self) -> Option<(BootStage, &str)> {
         BootStage::ALL
             .into_iter()
             .find_map(|stage| match self.state(stage) {
@@ -178,14 +181,14 @@ impl BootSequence {
     }
 
     /// RETRY: the first failed stage becomes pending again.
-    fn retry(&mut self) -> Option<BootStage> {
+    pub(super) fn retry(&mut self) -> Option<BootStage> {
         let (stage, _) = self.failure()?;
         self.states[stage.index()] = StageState::Pending;
         Some(stage)
     }
 
     /// CONTINUE: accept the first failure and go on without that stage.
-    fn skip(&mut self) -> Option<(BootStage, String)> {
+    pub(super) fn skip(&mut self) -> Option<(BootStage, String)> {
         let (stage, message) = self.failure()?;
         let message = message.to_owned();
         self.states[stage.index()] = StageState::Skipped;
@@ -205,7 +208,7 @@ impl BootSequence {
     }
 
     /// The stage named on the window: the earliest one not yet resolved.
-    fn current(&self) -> BootStage {
+    pub(super) fn current(&self) -> BootStage {
         BootStage::ALL
             .into_iter()
             .find(|stage| !self.resolved(*stage))
@@ -213,7 +216,7 @@ impl BootSequence {
     }
 
     /// Displayed progress 0..1. Monotonic, and 1.0 only when READY is done.
-    fn progress(&mut self) -> f32 {
+    pub(super) fn progress(&mut self) -> f32 {
         let total = BootStage::ALL.len() as f32;
         let sum: f32 = self
             .states
@@ -235,7 +238,12 @@ impl BootSequence {
     }
 }
 
-fn boot_audio_rate(backend: Backend, preferred: Option<u32>, jack_rate: Option<u32>, desktop: impl FnOnce() -> u32) -> u32 {
+fn boot_audio_rate(
+    backend: Backend,
+    preferred: Option<u32>,
+    jack_rate: Option<u32>,
+    desktop: impl FnOnce() -> u32,
+) -> u32 {
     match backend {
         Backend::PipeWire => preferred.unwrap_or(48_000),
         Backend::Alsa => preferred.unwrap_or_else(desktop),
@@ -245,46 +253,48 @@ fn boot_audio_rate(backend: Backend, preferred: Option<u32>, jack_rate: Option<u
 }
 
 fn audio_open_failure_message(error: &str) -> String {
-    let reason = error.strip_prefix("no supported audio output: ").unwrap_or(error);
+    let reason = error
+        .strip_prefix("no supported audio output: ")
+        .unwrap_or(error);
     format!("no supported audio output opened: {reason}")
 }
 
-enum AudioBootMessage {
+pub(super) enum AudioBootMessage {
     Rate(u32),
     Driver(Result<Box<AudioDriver>, String>),
 }
 
-struct LoadedProject {
-    path: PathBuf,
-    project: Project,
-    media: HashMap<PathBuf, PreparedAudio>,
-    missing: Vec<crate::project_media::MissingMedia>,
+pub(super) struct LoadedProject {
+    pub(super) path: PathBuf,
+    pub(super) project: Project,
+    pub(super) media: HashMap<PathBuf, PreparedAudio>,
+    pub(super) missing: Vec<crate::project_media::MissingMedia>,
     /// Why the file opened read-only (saved by a newer Rusty).
-    read_only: Option<String>,
+    pub(super) read_only: Option<String>,
     /// Non-fatal repairs made while opening (dropped dead SAMPLER layers).
-    warnings: Vec<String>,
+    pub(super) warnings: Vec<String>,
 }
 
 /// Decoded-file counter shared with the project worker for the detail line.
 #[derive(Default)]
-struct BootCounter {
-    done: AtomicUsize,
-    total: AtomicUsize,
+pub(super) struct BootCounter {
+    pub(super) done: AtomicUsize,
+    pub(super) total: AtomicUsize,
 }
 
 /// The loading window and the half-built Studio it prepares.
-struct Boot {
-    seq: BootSequence,
-    studio: Box<Studio>,
+pub(super) struct Boot {
+    pub(super) seq: BootSequence,
+    pub(super) studio: Box<Studio>,
     initial_project: Option<PathBuf>,
     /// Open the explicit example song instead of the ordinary empty project.
     initial_demo: bool,
     /// The owner chose SETTINGS on a failed audio stage.
     open_audio_settings_on_handoff: bool,
-    details: Vec<String>,
-    frames: u64,
+    pub(super) details: Vec<String>,
+    pub(super) frames: u64,
     /// Sample rate chosen by the audio stage, once known.
-    rate: Option<u32>,
+    pub(super) rate: Option<u32>,
     audio_rx: Option<mpsc::Receiver<AudioBootMessage>>,
     /// Bounded wait for the second output buffer once the first arrived.
     second_buffer_deadline: Option<Instant>,
@@ -333,7 +343,7 @@ fn poll_boot_worker<T>(slot: &mut Option<mpsc::Receiver<T>>) -> Result<Option<T>
 }
 
 impl Boot {
-    fn new(
+    pub(super) fn new(
         cc: &eframe::CreationContext<'_>,
         initial_project: Option<PathBuf>,
         initial_demo: bool,
@@ -370,12 +380,12 @@ impl Boot {
             && self.studio.settings.default_template.is_empty()
     }
 
-    fn detail(&mut self, stage: BootStage, text: impl Into<String>) {
+    pub(super) fn detail(&mut self, stage: BootStage, text: impl Into<String>) {
         self.details[stage.index()] = text.into();
     }
 
     /// Start pending stages whose inputs are ready and collect finished work.
-    fn pump(&mut self, now: Instant) {
+    pub(super) fn pump(&mut self, now: Instant) {
         self.pump_audio(now);
         self.pump_library(now);
         self.pump_plugins(now);
@@ -419,7 +429,12 @@ impl Boot {
                     let jack_rate = (config.backend_preference == Backend::Jack)
                         .then(daw_engine::driver::jack_sample_rate)
                         .flatten();
-                    let rate = boot_audio_rate(config.backend_preference, preferred_rate, jack_rate, Studio::negotiate_sample_rate);
+                    let rate = boot_audio_rate(
+                        config.backend_preference,
+                        preferred_rate,
+                        jack_rate,
+                        Studio::negotiate_sample_rate,
+                    );
                     config.sample_rate = rate;
                     let _ = sender.send(AudioBootMessage::Rate(rate));
                     let mut builder = GraphBuilder::new(rate);
@@ -460,7 +475,9 @@ impl Boot {
         for message in messages {
             match message {
                 AudioBootMessage::Rate(rate) => {
-                    if self.studio.backend != Backend::Alsa || self.studio.settings.preferred_sample_rate.is_none() {
+                    if self.studio.backend != Backend::Alsa
+                        || self.studio.settings.preferred_sample_rate.is_none()
+                    {
                         self.studio.audio_health.server_rate = Some(rate);
                     }
                     self.accept_rate(rate);
@@ -573,7 +590,12 @@ impl Boot {
             return;
         }
         self.studio.pump_library_index();
-        let died = self.studio.library.workers.as_ref().is_some_and(|w| w.scanner.is_finished());
+        let died = self
+            .studio
+            .library
+            .workers
+            .as_ref()
+            .is_some_and(|w| w.scanner.is_finished());
         if died && self.studio.library.index_revision == 0 {
             self.seq.fail(stage, "library index stopped");
             return;
@@ -598,7 +620,10 @@ impl Boot {
             let roots = plugin_scan_roots(&self.studio.settings.plugin_folders);
             match spawn_boot_worker("plugins", move || scan_plugin_roots(&roots)) {
                 Ok(receiver) if self.launching_blank() => {
-                    self.studio.boot_plugin_catalog = Some(BootCatalogJob { started: now, receiver });
+                    self.studio.boot_plugin_catalog = Some(BootCatalogJob {
+                        started: now,
+                        receiver,
+                    });
                     self.detail(stage, "INDEXING IN THE BACKGROUND");
                     self.seq.finish(stage);
                     self.mark_browser_ready();
@@ -646,7 +671,10 @@ impl Boot {
             self.detail(stage, "FINDING .SF2 BANKS");
             match spawn_boot_worker("soundfonts", Studio::find_soundfont_banks) {
                 Ok(receiver) if self.launching_blank() => {
-                    self.studio.boot_soundfont_catalog = Some(BootCatalogJob { started: now, receiver });
+                    self.studio.boot_soundfont_catalog = Some(BootCatalogJob {
+                        started: now,
+                        receiver,
+                    });
                     self.detail(stage, "FINDING BANKS IN THE BACKGROUND");
                     self.seq.finish(stage);
                 }
@@ -681,7 +709,11 @@ impl Boot {
             let Some(path) = self.initial_project.clone() else {
                 self.detail(
                     stage,
-                    if self.initial_demo { "DEMO SONG" } else { "NEW PROJECT" },
+                    if self.initial_demo {
+                        "DEMO SONG"
+                    } else {
+                        "NEW PROJECT"
+                    },
                 );
                 self.seq.finish(stage);
                 return;
@@ -782,8 +814,13 @@ impl Boot {
         if self.soundfont_requested.is_none() {
             // Project banks gate handoff. On a blank launch the optional
             // default bank loads on demand when an instrument uses it.
-            let mut banks = self.studio.project_soundfont_banks().into_iter().collect::<Vec<_>>();
-            if !self.launching_blank() && let Some(default) = self.studio.default_bank_name()
+            let mut banks = self
+                .studio
+                .project_soundfont_banks()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if !self.launching_blank()
+                && let Some(default) = self.studio.default_bank_name()
                 && self.studio.soundfont_path(&default).is_some_and(|path| {
                     fs::metadata(path).is_ok_and(|m| m.len() <= BOOT_PRELOAD_SOUNDFONT_LIMIT)
                 })
@@ -820,7 +857,10 @@ impl Boot {
             .collect::<Vec<_>>();
         if failed.is_empty() {
             let text = if requested.is_empty() {
-                format!("{} BANKS · NONE NEEDED YET", self.studio.soundfont_banks.len())
+                format!(
+                    "{} BANKS · NONE NEEDED YET",
+                    self.studio.soundfont_banks.len()
+                )
             } else {
                 format!("{loaded} BANK(S) READY")
             };
@@ -832,8 +872,10 @@ impl Boot {
                 .soundfont_error
                 .clone()
                 .unwrap_or_else(|| "the file could not be parsed".into());
-            self.seq
-                .fail(stage, format!("Could not load {}: {reason}", failed.join(", ")));
+            self.seq.fail(
+                stage,
+                format!("Could not load {}: {reason}", failed.join(", ")),
+            );
         }
     }
 
@@ -879,7 +921,7 @@ impl Boot {
         }
     }
 
-    fn retry(&mut self) {
+    pub(super) fn retry(&mut self) {
         let Some(stage) = self.seq.retry() else {
             return;
         };
@@ -904,7 +946,7 @@ impl Boot {
     }
 
     /// Paint the loading window. Returns true once the app may open.
-    fn ui(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn ui(&mut self, ctx: &egui::Context) -> bool {
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum BootAction {
             Retry,
@@ -950,8 +992,7 @@ impl Boot {
                     let key = Vec2::new(92.0, 24.0);
                     let right = rect.right() - 16.0;
                     let y = rect.bottom() - 16.0 - key.y;
-                    let continue_rect =
-                        Rect::from_min_size(Pos2::new(right - key.x, y), key);
+                    let continue_rect = Rect::from_min_size(Pos2::new(right - key.x, y), key);
                     let retry_rect = continue_rect.translate(Vec2::new(-key.x - 8.0, 0.0));
                     let retry = ui
                         .put(retry_rect, |ui: &mut egui::Ui| {
@@ -960,20 +1001,37 @@ impl Boot {
                         .on_hover_text("run this startup step again.");
                     let skip = ui
                         .put(continue_rect, |ui: &mut egui::Ui| {
-                            eg_key(ui, "boot_continue", key, "CONTINUE", false, EgKeyStyle::Toggle)
+                            eg_key(
+                                ui,
+                                "boot_continue",
+                                key,
+                                "CONTINUE",
+                                false,
+                                EgKeyStyle::Toggle,
+                            )
                         })
                         .on_hover_text("open rusty without this step; you can fix it later.");
                     // A device that will not open gets a direct way to its
                     // settings instead of only retry or an endless wait.
-                    if failure.as_ref().is_some_and(|(stage, _)| *stage == BootStage::AudioEngine) {
-                        let settings_rect =
-                            retry_rect.translate(Vec2::new(-key.x - 8.0, 0.0));
+                    if failure
+                        .as_ref()
+                        .is_some_and(|(stage, _)| *stage == BootStage::AudioEngine)
+                    {
+                        let settings_rect = retry_rect.translate(Vec2::new(-key.x - 8.0, 0.0));
                         let settings = ui
                             .put(settings_rect, |ui: &mut egui::Ui| {
-                                eg_key(ui, "boot_settings", key, "SETTINGS", false,
-                                    EgKeyStyle::Toggle)
+                                eg_key(
+                                    ui,
+                                    "boot_settings",
+                                    key,
+                                    "SETTINGS",
+                                    false,
+                                    EgKeyStyle::Toggle,
+                                )
                             })
-                            .on_hover_text("open rusty with audio settings, without waiting for this device.");
+                            .on_hover_text(
+                                "open rusty with audio settings, without waiting for this device.",
+                            );
                         if settings.clicked() {
                             action = Some(BootAction::Settings);
                         }
@@ -1046,18 +1104,20 @@ impl Boot {
 }
 
 /// A catalog worker that can finish after the blank editor opens.
-struct BootCatalogJob {
-    started: Instant,
-    receiver: mpsc::Receiver<Vec<PathBuf>>,
+pub(super) struct BootCatalogJob {
+    pub(super) started: Instant,
+    pub(super) receiver: mpsc::Receiver<Vec<PathBuf>>,
 }
 
 impl BootCatalogJob {
-    fn poll(
+    pub(super) fn poll(
         slot: &mut Option<Self>,
         stage: BootStage,
         ctx: &egui::Context,
     ) -> Result<Option<Vec<PathBuf>>, ()> {
-        let Some(job) = slot.as_ref() else { return Ok(None) };
+        let Some(job) = slot.as_ref() else {
+            return Ok(None);
+        };
         let result = match job.receiver.try_recv() {
             Ok(paths) => Ok(Some(paths)),
             Err(TryRecvError::Empty) if job.started.elapsed() < stage.timeout() => {
@@ -1072,11 +1132,14 @@ impl BootCatalogJob {
 }
 
 impl Studio {
-    fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_boot_catalogs(&mut self, ctx: &egui::Context) {
         match BootCatalogJob::poll(&mut self.boot_plugin_catalog, BootStage::PluginScan, ctx) {
             Ok(Some(paths)) => self.install_plugin_scan(paths),
             Ok(None) => {}
-            Err(()) => self.error = Some("plug-in catalog did not finish. use Library rescan to retry.".into()),
+            Err(()) => {
+                self.error =
+                    Some("plug-in catalog did not finish. use Library rescan to retry.".into())
+            }
         }
         match BootCatalogJob::poll(&mut self.boot_soundfont_catalog, BootStage::SoundFonts, ctx) {
             Ok(Some(banks)) => {
@@ -1085,7 +1148,10 @@ impl Studio {
                 self.load_project_soundfonts();
             }
             Ok(None) => {}
-            Err(()) => self.soundfont_error = Some("SoundFont search did not finish. use instrument rescan to retry.".into()),
+            Err(()) => {
+                self.soundfont_error =
+                    Some("SoundFont search did not finish. use instrument rescan to retry.".into())
+            }
         }
     }
 }
@@ -1096,7 +1162,7 @@ fn sentence(message: &str) -> String {
 }
 
 /// Worker-thread project load: parse, validate and decode every audio file.
-fn load_project_for_boot(
+pub(super) fn load_project_for_boot(
     path: PathBuf,
     rate: u32,
     streaming: bool,
@@ -1106,8 +1172,8 @@ fn load_project_for_boot(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    let (project, read_only, warnings) =
-        Studio::read_project_file(&path).map_err(|error| format!("could not open {name}: {error}"))?;
+    let (project, read_only, warnings) = Studio::read_project_file(&path)
+        .map_err(|error| format!("could not open {name}: {error}"))?;
     // A damaged manifest must never stop a project from opening. Without a
     // record the file can still be skipped, but relink needs a checksum.
     let manifest = crate::project_media::read_manifest(&path).unwrap_or_default();
@@ -1122,11 +1188,13 @@ fn load_project_for_boot(
             Ok(prepared) => {
                 media.insert(source, prepared);
             }
-            Err(reason) if !missing.iter().any(|entry| entry.path == source) => missing.push(crate::project_media::MissingMedia {
-                path: source,
-                reason,
-                expected,
-            }),
+            Err(reason) if !missing.iter().any(|entry| entry.path == source) => {
+                missing.push(crate::project_media::MissingMedia {
+                    path: source,
+                    reason,
+                    expected,
+                })
+            }
             Err(_) => {}
         }
         counter.done.fetch_add(1, Ordering::Relaxed);
@@ -1141,12 +1209,12 @@ fn load_project_for_boot(
     })
 }
 
-struct BootView<'a> {
-    progress: f32,
-    stage: BootStage,
-    detail: &'a str,
-    failure: Option<&'a str>,
-    resolved: [bool; 7],
+pub(super) struct BootView<'a> {
+    pub(super) progress: f32,
+    pub(super) stage: BootStage,
+    pub(super) detail: &'a str,
+    pub(super) failure: Option<&'a str>,
+    pub(super) resolved: [bool; 7],
 }
 
 /// Number of segments in the progress bar.
@@ -1167,7 +1235,14 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
 
     // Wordmark and identity.
     let mark_top = rect.top() + 14.0;
-    eg_dot_matrix(painter, Pos2::new(left, mark_top), "RUSTY", 3.4, EG_EMBER, true);
+    eg_dot_matrix(
+        painter,
+        Pos2::new(left, mark_top),
+        "RUSTY",
+        3.4,
+        EG_EMBER,
+        true,
+    );
     let sha: String = crate::RUSTY_BUILD_SHA.chars().take(7).collect();
     painter.text(
         Pos2::new(right, mark_top - 2.0),
@@ -1208,14 +1283,20 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
     );
 
     // Segmented bar with stage boundary ticks.
-    let bar = Rect::from_min_max(Pos2::new(left, row_y + 11.0), Pos2::new(right, row_y + 21.0));
+    let bar = Rect::from_min_max(
+        Pos2::new(left, row_y + 11.0),
+        Pos2::new(right, row_y + 21.0),
+    );
     painter.rect_filled(bar.expand(2.0), 2.0, EG_CARBON);
     let gap = 2.0;
     let segment_width = (bar.width() - gap * (BOOT_SEGMENTS as f32 - 1.0)) / BOOT_SEGMENTS as f32;
     let lit = view.progress * BOOT_SEGMENTS as f32;
     for index in 0..BOOT_SEGMENTS {
         let x = bar.left() + index as f32 * (segment_width + gap);
-        let segment = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new(segment_width, bar.height()));
+        let segment = Rect::from_min_size(
+            Pos2::new(x, bar.top()),
+            Vec2::new(segment_width, bar.height()),
+        );
         let fill = lit - index as f32;
         let color = if fill >= 1.0 {
             accent
@@ -1250,14 +1331,13 @@ fn paint_boot_window(painter: &egui::Painter, rect: Rect, view: &BootView<'_>) {
     // Detail or error text.
     let text_top = bar.bottom() + 14.0;
     if let Some(message) = view.failure {
-        let keys = if view.stage == BootStage::AudioEngine { 3.0 } else { 2.0 };
+        let keys = if view.stage == BootStage::AudioEngine {
+            3.0
+        } else {
+            2.0
+        };
         let width = (right - left - keys * 92.0 - (keys - 1.0) * 8.0 - 12.0).max(1.0);
-        let galley = painter.layout(
-            message.to_string(),
-            eg_mono(9.5),
-            EG_BONE,
-            width,
-        );
+        let galley = painter.layout(message.to_string(), eg_mono(9.5), EG_BONE, width);
         // Two lines at most; the full text is in the main window's error bar.
         let clip = Rect::from_min_size(Pos2::new(left, text_top), Vec2::new(width, 26.0));
         painter
@@ -1346,7 +1426,7 @@ fn open_main_window(ctx: &egui::Context) {
     ctx.request_repaint();
 }
 
-enum AppPhase {
+pub(super) enum AppPhase {
     Loading(Box<Boot>),
     Running(Box<Studio>),
     /// Momentary placeholder while switching phases.
@@ -1356,7 +1436,7 @@ enum AppPhase {
 /// One-shot startup timings, appended to `~/.cache/rusty/startup.log`.
 /// `cold` means this profile had no saved window size yet, so it is the
 /// first launch; a later launch is warm. Times are measured, never assumed.
-struct StartupTrace {
+pub(super) struct StartupTrace {
     process_start: Instant,
     splash_at: Option<Instant>,
     handoff_at: Option<Instant>,
@@ -1391,7 +1471,7 @@ fn append_startup_log(line: &str) {
 }
 
 impl StartupTrace {
-    fn new(process_start: Instant) -> Self {
+    pub(super) fn new(process_start: Instant) -> Self {
         Self {
             process_start,
             splash_at: None,
@@ -1455,9 +1535,15 @@ impl StartupTrace {
             "unix={} boot profile={} process_to_splash_ms={:.1} splash_to_handoff_ms={:.1} process_to_handoff_ms={:.1}",
             unix_seconds(),
             if self.cold { "cold" } else { "warm" },
-            splash.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0,
+            splash
+                .saturating_duration_since(self.process_start)
+                .as_secs_f64()
+                * 1000.0,
             handoff.saturating_duration_since(splash).as_secs_f64() * 1000.0,
-            handoff.saturating_duration_since(self.process_start).as_secs_f64() * 1000.0,
+            handoff
+                .saturating_duration_since(self.process_start)
+                .as_secs_f64()
+                * 1000.0,
         ));
     }
 }
@@ -1469,10 +1555,10 @@ fn unix_seconds() -> u64 {
 }
 
 /// The eframe app: the loading window first, then the Studio.
-pub struct RustyApp {
-    phase: AppPhase,
-    last_size: Option<Vec2>,
-    startup: StartupTrace,
+pub(crate) struct RustyApp {
+    pub(super) phase: AppPhase,
+    pub(super) last_size: Option<Vec2>,
+    pub(super) startup: StartupTrace,
 }
 
 impl RustyApp {
@@ -1569,230 +1655,5 @@ impl eframe::App for RustyApp {
 }
 
 #[cfg(test)]
-mod boot_tests {
-    use super::*;
-
-    #[test]
-    fn the_main_window_stays_on_the_loading_windows_monitor() {
-        let size = Vec2::new(1000.0, 600.0);
-        let monitor = Some(Vec2::new(1920.0, 1080.0));
-        let splash = Rect::from_center_size(Pos2::new(2880.0, 540.0), Vec2::new(400.0, 200.0));
-        assert_eq!(
-            main_window_position(monitor, Some(splash), size),
-            Some(Pos2::new(2380.0, 240.0))
-        );
-        assert_eq!(
-            main_window_position(monitor, None, size),
-            Some(Pos2::new(460.0, 240.0))
-        );
-        assert_eq!(main_window_position(None, None, size), None);
-    }
-
-    #[test]
-    fn boot_honors_the_selected_alsa_rate_before_opening_the_pcm() {
-        assert_eq!(boot_audio_rate(Backend::Alsa, Some(48_000), None, || 44_100), 48_000);
-        assert_eq!(boot_audio_rate(Backend::Alsa, None, None, || 44_100), 44_100);
-        assert_eq!(boot_audio_rate(Backend::Jack, Some(48_000), Some(96_000), || 44_100), 96_000);
-    }
-
-    #[test]
-    fn no_output_boot_failure_keeps_the_stage_and_backend_reason() {
-        let message = audio_open_failure_message(
-            "no supported audio output: JACK: server is not running",
-        );
-        let now = Instant::now();
-        let mut seq = BootSequence::new();
-        seq.start(BootStage::AudioEngine, now);
-        seq.fail(BootStage::AudioEngine, message);
-
-        assert_eq!(
-            seq.failure(),
-            Some((
-                BootStage::AudioEngine,
-                "no supported audio output opened: JACK: server is not running",
-            ))
-        );
-    }
-
-    fn finish_work(seq: &mut BootSequence, now: Instant) {
-        for stage in BootStage::ALL {
-            if stage != BootStage::Ready {
-                seq.start(stage, now);
-                seq.finish(stage);
-            }
-        }
-    }
-
-    #[test]
-    fn progress_is_monotonic_and_full_only_when_ready() {
-        let now = Instant::now();
-        let mut seq = BootSequence::new();
-        let mut last = seq.progress();
-        assert_eq!(last, 0.0);
-        for stage in BootStage::ALL {
-            if stage == BootStage::Ready {
-                continue;
-            }
-            seq.start(stage, now);
-            seq.advance(stage, 0.5);
-            let mid = seq.progress();
-            assert!(mid >= last, "{stage:?} moved the bar back");
-            seq.advance(stage, 0.2);
-            assert!(seq.progress() >= mid, "advance must not move back");
-            seq.finish(stage);
-            let next = seq.progress();
-            assert!(next > mid);
-            assert!(next < 1.0, "bar is full before READY");
-            last = next;
-        }
-        assert!(!seq.is_ready());
-        seq.start(BootStage::Ready, now);
-        seq.finish(BootStage::Ready);
-        assert!(seq.is_ready());
-        assert_eq!(seq.progress(), 1.0);
-    }
-
-    #[test]
-    fn ready_only_after_every_stage() {
-        let now = Instant::now();
-        let mut seq = BootSequence::new();
-        for stage in BootStage::ALL.into_iter().filter(|s| *s != BootStage::SoundFonts) {
-            if stage != BootStage::Ready {
-                seq.start(stage, now);
-                seq.finish(stage);
-            }
-        }
-        seq.finish(BootStage::Ready);
-        assert!(!seq.is_ready(), "READY with SoundFonts still pending");
-        assert_eq!(seq.current(), BootStage::SoundFonts);
-        seq.start(BootStage::SoundFonts, now);
-        seq.finish(BootStage::SoundFonts);
-        assert!(seq.work_resolved());
-        seq.finish(BootStage::Ready);
-        assert!(seq.is_ready());
-        assert_eq!(seq.current(), BootStage::Ready);
-    }
-
-    #[test]
-    fn failure_offers_retry_and_continue_without_losing_progress() {
-        let now = Instant::now();
-        let mut seq = BootSequence::new();
-        seq.start(BootStage::Fonts, now);
-        seq.finish(BootStage::Fonts);
-        seq.start(BootStage::AudioEngine, now);
-        seq.advance(BootStage::AudioEngine, 0.6);
-        let before = seq.progress();
-        seq.fail(BootStage::AudioEngine, "No audio output: device busy");
-        assert_eq!(
-            seq.failure(),
-            Some((BootStage::AudioEngine, "No audio output: device busy"))
-        );
-        assert_eq!(seq.progress(), before, "a failure must not move the bar back");
-        // RETRY makes the stage pending again; the bar holds.
-        assert_eq!(seq.retry(), Some(BootStage::AudioEngine));
-        assert!(seq.is_pending(BootStage::AudioEngine));
-        assert!(seq.failure().is_none());
-        assert_eq!(seq.progress(), before);
-        // Fail again and CONTINUE: the stage counts as resolved.
-        seq.start(BootStage::AudioEngine, now);
-        seq.fail(BootStage::AudioEngine, "still busy");
-        let (stage, message) = seq.skip().expect("a failure to skip");
-        assert_eq!(stage, BootStage::AudioEngine);
-        assert_eq!(message, "still busy");
-        assert!(seq.resolved(BootStage::AudioEngine));
-        finish_work(&mut seq, now);
-        seq.finish(BootStage::Ready);
-        assert!(seq.is_ready());
-    }
-
-    #[test]
-    fn running_stages_time_out_into_a_failure() {
-        let now = Instant::now();
-        let mut seq = BootSequence::new();
-        seq.start(BootStage::Library, now);
-        seq.expire(now + Duration::from_secs(1));
-        assert!(seq.failure().is_none());
-        seq.expire(now + BootStage::Library.timeout() + Duration::from_secs(1));
-        let (stage, message) = seq.failure().expect("timed out");
-        assert_eq!(stage, BootStage::Library);
-        assert!(message.contains("did not finish"), "{message}");
-        // Done stages never expire.
-        seq.start(BootStage::Fonts, now);
-        seq.finish(BootStage::Fonts);
-        seq.expire(now + Duration::from_secs(3600));
-        assert!(seq.resolved(BootStage::Fonts));
-    }
-
-    #[test]
-    fn saved_window_size_is_clamped() {
-        assert_eq!(parse_window_size("1600 1000", None), Some(Vec2::new(1600.0, 1000.0)));
-        assert_eq!(parse_window_size("200 100", None), Some(MAIN_WINDOW_MIN));
-        assert_eq!(
-            parse_window_size("4000 3000", Some(Vec2::new(1920.0, 1080.0))),
-            Some(Vec2::new(1920.0, 1080.0))
-        );
-        assert_eq!(parse_window_size("wide", None), None);
-        assert_eq!(parse_window_size("NaN 900", None), None);
-    }
-
-    #[test]
-    fn main_window_clears_the_loading_maximum_before_raising_the_minimum() {
-        let ctx = egui::Context::default();
-        let output = ctx.run(egui::RawInput::default(), open_main_window);
-        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        let position = |wanted: fn(&egui::ViewportCommand) -> bool| {
-            commands.iter().position(wanted).expect("command sent")
-        };
-        let clear_max = position(|c| {
-            matches!(c, egui::ViewportCommand::MaxInnerSize(s) if *s == Vec2::INFINITY)
-        });
-        let resizable = position(|c| matches!(c, egui::ViewportCommand::Resizable(true)));
-        let min = position(|c| matches!(c, egui::ViewportCommand::MinInnerSize(_)));
-        // Wayland rejects min > max; the loading window left max at 420x140.
-        assert!(clear_max < resizable && clear_max < min, "{commands:?}");
-    }
-
-    #[test]
-    fn boot_project_loader_reports_bad_files() {
-        let dir = std::env::temp_dir().join(format!("rusty-boot-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let bad = dir.join("broken.rusty");
-        fs::write(&bad, b"{ not json").unwrap();
-        let counter = BootCounter::default();
-        let error = load_project_for_boot(bad, 48_000, true, &counter)
-            .err()
-            .expect("broken file is an error");
-        assert!(error.contains("broken.rusty"), "{error}");
-
-        let good = dir.join("starter.rusty");
-        let studio = Studio::with_sample_rate(48_000);
-        fs::write(&good, serde_json::to_vec(&studio.project).unwrap()).unwrap();
-        let loaded = load_project_for_boot(good, 48_000, true, &counter).expect("valid project");
-        assert_eq!(loaded.project.tracks.len(), studio.project.tracks.len());
-        assert!(loaded.missing.is_empty());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn boot_window_paints_every_stage_and_the_failure() {
-        let ctx = eg_test_context();
-        for (index, stage) in BootStage::ALL.into_iter().enumerate() {
-            let failure = (index == 1).then_some("No audio output: no device");
-            let _ = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    paint_boot_window(
-                        ui.painter(),
-                        Rect::from_min_size(Pos2::ZERO, BOOT_WINDOW_SIZE),
-                        &BootView {
-                            progress: index as f32 / 7.0,
-                            stage,
-                            detail: "DETAIL",
-                            failure,
-                            resolved: [false; 7],
-                        },
-                    );
-                });
-            });
-        }
-    }
-}
+#[path = "studio_boot_tests.rs"]
+mod boot_tests;

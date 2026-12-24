@@ -8,16 +8,10 @@
 // virtualised, so tens of thousands of sounds stay responsive. Audition uses
 // its own small output stream, so it works whether or not the project plays.
 
-use daw_core::content::{AssetRecord, ContentLibrary, InstalledPack, content_root};
-use daw_core::preview::{PreviewItem, PreviewManifest, instrument_id, kit_id, native_preset_id};
-use daw_core::{MULTISAMPLER_BANK, MultiSamplerState};
+use super::*;
+
 use daw_core::recorded::{LoadBudget, RecordedCatalogue};
-use daw_engine::multisample::{
-    LoadProgress, MultiSampleSet, MultiSamplerHandle, MultiSamplerInstrument, MultiSamplerShared,
-    load_multisample,
-};
-use rubato::Resampler as _;
-use std::io::ErrorKind;
+
 use std::sync::{
     Condvar as PreviewCondvar, Mutex as PreviewMutex,
     atomic::{AtomicBool as PreviewAtomicBool, AtomicU64 as PreviewAtomicU64},
@@ -39,9 +33,9 @@ const PREVIEW_ANALYSIS_CHUNK: usize = 65_536;
 
 /// Tempo metadata known by the caller for one preview row.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct PreviewSoundHint {
+pub(super) struct PreviewSoundHint {
     loop_kind: Option<bool>,
-    bpm: Option<f64>,
+    pub(super) bpm: Option<f64>,
 }
 
 /// Tempo-match request for the next preview when the transport plays.
@@ -63,32 +57,36 @@ fn preview_tempo_request(
 /// Shared between the UI and the audition stream's callback. The callback
 /// only reads atomics and `try_lock`s, so it never waits on the UI.
 #[derive(Default)]
-struct PreviewShared {
-    playback: std::sync::Mutex<PreviewPlayback>,
-    looping: std::sync::atomic::AtomicBool,
+pub(super) struct PreviewShared {
+    pub(super) playback: std::sync::Mutex<PreviewPlayback>,
+    pub(super) looping: std::sync::atomic::AtomicBool,
     volume_bits: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Default)]
-struct PreviewPlayback {
-    frames: Option<Arc<[StereoFrame]>>,
-    position: usize,
-    playing: bool,
+pub(super) struct PreviewPlayback {
+    pub(super) frames: Option<Arc<[StereoFrame]>>,
+    pub(super) position: usize,
+    pub(super) playing: bool,
 }
 
 impl PreviewShared {
-    fn stop(&self) {
+    pub(super) fn stop(&self) {
         let mut playback = self.playback.lock().unwrap();
         playback.playing = false;
         playback.position = 0;
     }
 
-    fn render(&self, data: &mut [f32], channels: usize) {
+    pub(super) fn render(&self, data: &mut [f32], channels: usize) {
         let Ok(mut playback) = self.playback.try_lock() else {
             data.fill(0.0);
             return;
         };
-        let PreviewPlayback { frames, position, playing } = &mut *playback;
+        let PreviewPlayback {
+            frames,
+            position,
+            playing,
+        } = &mut *playback;
         let Some(frames) = frames.as_deref().filter(|_| *playing) else {
             data.fill(0.0);
             return;
@@ -103,10 +101,10 @@ impl PreviewShared {
 /// How a preview should follow the running project tempo. Only built while
 /// the transport plays; stopping or a plain click previews the raw sound.
 #[derive(Clone, Debug, PartialEq)]
-struct TempoMatchRequest {
-    project_bpm: f64,
+pub(super) struct TempoMatchRequest {
+    pub(super) project_bpm: f64,
     /// Tempo metadata from the asset, when the library already knows it.
-    source_bpm: Option<f64>,
+    pub(super) source_bpm: Option<f64>,
     /// `Some(true)` for loops and musical previews, `Some(false)` for
     /// one-shots, `None` to decide from duration and detected tempo.
     loop_kind: Option<bool>,
@@ -114,34 +112,34 @@ struct TempoMatchRequest {
 
 /// What the player announces when a preview was time-matched.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PreviewTempoMatch {
-    source_bpm: f64,
+pub(super) struct PreviewTempoMatch {
+    pub(super) source_bpm: f64,
     target_bpm: f64,
-    speed: f64,
+    pub(super) speed: f64,
 }
 
 /// One finished audition decode, peaks and tempo already measured off the
 /// UI thread.
-struct PreviewDecoded {
-    frames: Arc<[StereoFrame]>,
-    peaks: Arc<[f32]>,
+pub(super) struct PreviewDecoded {
+    pub(super) frames: Arc<[StereoFrame]>,
+    pub(super) peaks: Arc<[f32]>,
     /// `Some(None)` means the sound has no clear tempo.
-    tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
-    matched: Option<PreviewTempoMatch>,
+    pub(super) tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
+    pub(super) matched: Option<PreviewTempoMatch>,
 }
 
-type PreviewLoad = mpsc::Receiver<Result<PreviewDecoded, String>>;
+pub(super) type PreviewLoad = mpsc::Receiver<Result<PreviewDecoded, String>>;
 
 /// One preview decode/analysis/warp failure. Cancellation is normal when a
 /// newer click or Stop supersedes a job; it is never shown as an error.
 #[derive(Debug)]
-enum PreviewFailure {
+pub(super) enum PreviewFailure {
     Cancelled,
     Message(String),
 }
 
 impl PreviewFailure {
-    fn message(error: impl ToString) -> Self {
+    pub(super) fn message(error: impl ToString) -> Self {
         Self::Message(error.to_string())
     }
 }
@@ -152,7 +150,7 @@ fn preview_cancelled(cancel: &PreviewAtomicBool) -> bool {
 
 /// User-facing status context for an asynchronous preview attempt.
 #[derive(Clone, Debug)]
-struct PreviewPresentation {
+pub(super) struct PreviewPresentation {
     loading_status: String,
     playing_status: String,
     failure_prefix: String,
@@ -161,10 +159,10 @@ struct PreviewPresentation {
 
 /// The item named in the player under the factory credits box.
 #[derive(Clone, Debug)]
-struct PreviewTrack {
-    id: String,
-    name: String,
-    path: PathBuf,
+pub(super) struct PreviewTrack {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) path: PathBuf,
     /// Canonical pack boundary for raw-fallback sources; reopened playback
     /// must stay inside this boundary off the UI thread.
     source_pack_root: Option<PathBuf>,
@@ -173,43 +171,43 @@ struct PreviewTrack {
     /// Tempo metadata from the browsed row, kept so PLAY can recompute the
     /// match from the current transport position instead of reusing a stale
     /// tempo from an earlier playhead.
-    hint: PreviewSoundHint,
+    pub(super) hint: PreviewSoundHint,
 }
 
 /// One preview request handled by the single persistent audition worker.
-struct PreviewJob {
-    path: PathBuf,
+pub(super) struct PreviewJob {
+    pub(super) path: PathBuf,
     source_pack_root: Option<PathBuf>,
-    rate: u32,
-    tempo_match: Option<TempoMatchRequest>,
-    cancel: Arc<PreviewAtomicBool>,
-    result: mpsc::Sender<Result<PreviewDecoded, String>>,
+    pub(super) rate: u32,
+    pub(super) tempo_match: Option<TempoMatchRequest>,
+    pub(super) cancel: Arc<PreviewAtomicBool>,
+    pub(super) result: mpsc::Sender<Result<PreviewDecoded, String>>,
 }
 
 #[derive(Default)]
-struct PreviewQueueState {
-    pending: Option<PreviewJob>,
-    current: Option<Arc<PreviewAtomicBool>>,
-    shutdown: bool,
+pub(super) struct PreviewQueueState {
+    pub(super) pending: Option<PreviewJob>,
+    pub(super) current: Option<Arc<PreviewAtomicBool>>,
+    pub(super) shutdown: bool,
 }
 
 /// At most one running job and one latest pending job. Submitting a newer
 /// audition cancels both the running and any queued earlier request, so rapid
 /// clicks cannot accumulate detached decode/analysis/warp workers.
-struct PreviewQueue {
-    state: PreviewMutex<PreviewQueueState>,
-    ready: PreviewCondvar,
+pub(super) struct PreviewQueue {
+    pub(super) state: PreviewMutex<PreviewQueueState>,
+    pub(super) ready: PreviewCondvar,
 }
 
 impl PreviewQueue {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: PreviewMutex::new(PreviewQueueState::default()),
             ready: PreviewCondvar::new(),
         })
     }
 
-    fn submit(&self, job: PreviewJob) {
+    pub(super) fn submit(&self, job: PreviewJob) {
         let mut state = self.state.lock().unwrap();
         if let Some(pending) = state.pending.take() {
             pending.cancel.store(true, Ordering::Release);
@@ -231,7 +229,7 @@ impl PreviewQueue {
         }
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.shutdown = true;
         if let Some(pending) = state.pending.take() {
@@ -243,7 +241,7 @@ impl PreviewQueue {
         self.ready.notify_all();
     }
 
-    fn next_job(&self) -> Option<PreviewJob> {
+    pub(super) fn next_job(&self) -> Option<PreviewJob> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.shutdown {
@@ -260,7 +258,7 @@ impl PreviewQueue {
         }
     }
 
-    fn finish_current(&self, cancel: &Arc<PreviewAtomicBool>) {
+    pub(super) fn finish_current(&self, cancel: &Arc<PreviewAtomicBool>) {
         let mut state = self.state.lock().unwrap();
         if state
             .current
@@ -273,29 +271,29 @@ impl PreviewQueue {
 }
 
 #[derive(Default)]
-struct PreviewWorkerStats {
-    started: PreviewAtomicU64,
-    finished: PreviewAtomicU64,
-    cancelled: PreviewAtomicU64,
-    active: PreviewAtomicU64,
-    max_active: PreviewAtomicU64,
+pub(super) struct PreviewWorkerStats {
+    pub(super) started: PreviewAtomicU64,
+    pub(super) finished: PreviewAtomicU64,
+    pub(super) cancelled: PreviewAtomicU64,
+    pub(super) active: PreviewAtomicU64,
+    pub(super) max_active: PreviewAtomicU64,
     /// Worker threads that have left the queue loop (including after a
     /// nonblocking teardown detached them).
-    exited: PreviewAtomicU64,
+    pub(super) exited: PreviewAtomicU64,
 }
 
-struct PreviewWorker {
-    queue: Arc<PreviewQueue>,
-    handle: Option<std::thread::JoinHandle<()>>,
+pub(super) struct PreviewWorker {
+    pub(super) queue: Arc<PreviewQueue>,
+    pub(super) handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl PreviewWorker {
-    fn spawn() -> std::io::Result<Self> {
+    pub(super) fn spawn() -> std::io::Result<Self> {
         let (worker, _stats) = Self::spawn_with(execute_preview_job)?;
         Ok(worker)
     }
 
-    fn spawn_with(
+    pub(super) fn spawn_with(
         run: impl Fn(&PreviewJob) + Send + 'static,
     ) -> std::io::Result<(Self, Arc<PreviewWorkerStats>)> {
         let queue = PreviewQueue::new();
@@ -487,7 +485,7 @@ fn execute_preview_job_with(
 
 /// What a fallback lookup needs to resolve off the UI thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RawFallbackTarget {
+pub(super) enum RawFallbackTarget {
     Instrument { pack: usize, index: usize },
     Kit { pack: usize, index: usize },
 }
@@ -495,7 +493,7 @@ enum RawFallbackTarget {
 /// Outcome of resolving a raw fallback source. Missing assets and mapping
 /// errors stay distinct so a broken mapping is never offered to the decoder.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RawFallbackResult {
+pub(super) enum RawFallbackResult {
     Audio(RawFallbackAudio),
     MissingSource(PathBuf),
     Error(String),
@@ -504,41 +502,41 @@ enum RawFallbackResult {
 /// A validated raw fallback source with the canonical pack boundary that must
 /// still contain it when the decode worker reopens it (including on replay).
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RawFallbackAudio {
-    path: PathBuf,
+pub(super) struct RawFallbackAudio {
+    pub(super) path: PathBuf,
     pack_root: PathBuf,
 }
 
-struct RawFallbackJob {
-    library: Arc<ContentLibrary>,
-    target: RawFallbackTarget,
-    cancel: Arc<PreviewAtomicBool>,
-    result: mpsc::Sender<RawFallbackResult>,
+pub(super) struct RawFallbackJob {
+    pub(super) library: Arc<ContentLibrary>,
+    pub(super) target: RawFallbackTarget,
+    pub(super) cancel: Arc<PreviewAtomicBool>,
+    pub(super) result: mpsc::Sender<RawFallbackResult>,
 }
 
 #[derive(Default)]
-struct RawFallbackQueueState {
-    pending: Option<RawFallbackJob>,
-    current: Option<Arc<PreviewAtomicBool>>,
-    shutdown: bool,
+pub(super) struct RawFallbackQueueState {
+    pub(super) pending: Option<RawFallbackJob>,
+    pub(super) current: Option<Arc<PreviewAtomicBool>>,
+    pub(super) shutdown: bool,
 }
 
 /// Single-worker, latest-only queue for raw fallback mapping. Mirrors the
 /// audition queue: a newer click cancels the running and queued lookup.
-struct RawFallbackQueue {
-    state: PreviewMutex<RawFallbackQueueState>,
-    ready: PreviewCondvar,
+pub(super) struct RawFallbackQueue {
+    pub(super) state: PreviewMutex<RawFallbackQueueState>,
+    pub(super) ready: PreviewCondvar,
 }
 
 impl RawFallbackQueue {
-    fn new() -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: PreviewMutex::new(RawFallbackQueueState::default()),
             ready: PreviewCondvar::new(),
         })
     }
 
-    fn submit(&self, job: RawFallbackJob) {
+    pub(super) fn submit(&self, job: RawFallbackJob) {
         let mut state = self.state.lock().unwrap();
         if let Some(pending) = state.pending.take() {
             pending.cancel.store(true, Ordering::Release);
@@ -560,7 +558,7 @@ impl RawFallbackQueue {
         }
     }
 
-    fn shutdown(&self) {
+    pub(super) fn shutdown(&self) {
         let mut state = self.state.lock().unwrap();
         state.shutdown = true;
         if let Some(pending) = state.pending.take() {
@@ -572,7 +570,7 @@ impl RawFallbackQueue {
         self.ready.notify_all();
     }
 
-    fn next_job(&self) -> Option<RawFallbackJob> {
+    pub(super) fn next_job(&self) -> Option<RawFallbackJob> {
         let mut state = self.state.lock().unwrap();
         loop {
             if state.shutdown {
@@ -589,7 +587,7 @@ impl RawFallbackQueue {
         }
     }
 
-    fn finish_current(&self, cancel: &Arc<PreviewAtomicBool>) {
+    pub(super) fn finish_current(&self, cancel: &Arc<PreviewAtomicBool>) {
         let mut state = self.state.lock().unwrap();
         if state
             .current
@@ -601,13 +599,13 @@ impl RawFallbackQueue {
     }
 }
 
-struct RawFallbackWorker {
-    queue: Arc<RawFallbackQueue>,
-    handle: Option<std::thread::JoinHandle<()>>,
+pub(super) struct RawFallbackWorker {
+    pub(super) queue: Arc<RawFallbackQueue>,
+    pub(super) handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RawFallbackWorker {
-    fn spawn() -> std::io::Result<Self> {
+    pub(super) fn spawn() -> std::io::Result<Self> {
         let queue = RawFallbackQueue::new();
         let thread_queue = Arc::clone(&queue);
         let handle = std::thread::Builder::new()
@@ -702,12 +700,11 @@ fn canonical_pack_root(pack: &InstalledPack) -> Result<PathBuf, RawFallbackResul
 }
 
 #[cfg(test)]
-type TextReadHook = Option<(PathBuf, std::sync::mpsc::Sender<()>)>;
+pub(super) type TextReadHook = Option<(PathBuf, std::sync::mpsc::Sender<()>)>;
 
 #[cfg(test)]
 fn text_read_hook() -> &'static std::sync::Mutex<TextReadHook> {
-    static HOOK: std::sync::OnceLock<std::sync::Mutex<TextReadHook>> =
-        std::sync::OnceLock::new();
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<TextReadHook>> = std::sync::OnceLock::new();
     HOOK.get_or_init(|| std::sync::Mutex::new(None))
 }
 
@@ -905,11 +902,9 @@ fn resolve_instrument_raw_fallback(
         .map(Some)
         .map_err(|error| format!("cannot read include {name}: {error}"))
     };
-    let parsed = match daw_core::sfz::parse_sfz_cancellable(
-        &text,
-        &mut include,
-        &|| preview_cancelled(cancel),
-    ) {
+    let parsed = match daw_core::sfz::parse_sfz_cancellable(&text, &mut include, &|| {
+        preview_cancelled(cancel)
+    }) {
         Ok(parsed) => parsed,
         Err(error) => {
             if preview_cancelled(cancel) {
@@ -1010,10 +1005,7 @@ fn resolve_kit_raw_fallback(
             return RawFallbackResult::Error("preview source lookup cancelled".into());
         }
         let Some(path) = pack.file(&pad.path) else {
-            return RawFallbackResult::Error(format!(
-                "kit pad path is unsafe: {}",
-                pad.path
-            ));
+            return RawFallbackResult::Error(format!("kit pad path is unsafe: {}", pad.path));
         };
         match path.canonicalize() {
             Ok(canonical) => {
@@ -1048,15 +1040,17 @@ fn resolve_kit_raw_fallback(
     }
     first_missing
         .map(RawFallbackResult::MissingSource)
-        .unwrap_or_else(|| RawFallbackResult::Error(format!("drum kit {} has no pad samples", kit.name)))
+        .unwrap_or_else(|| {
+            RawFallbackResult::Error(format!("drum kit {} has no pad samples", kit.name))
+        })
 }
 
-struct RawFallbackPending {
-    id: String,
-    name: String,
-    hint: PreviewSoundHint,
-    receiver: mpsc::Receiver<RawFallbackResult>,
-    cancel: Arc<PreviewAtomicBool>,
+pub(super) struct RawFallbackPending {
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) hint: PreviewSoundHint,
+    pub(super) receiver: mpsc::Receiver<RawFallbackResult>,
+    pub(super) cancel: Arc<PreviewAtomicBool>,
     presentation: PreviewPresentation,
 }
 
@@ -1096,27 +1090,27 @@ fn fill_preview_block(
     true
 }
 
-struct SamplePreviewer {
-    stream: Option<cpal::Stream>,
-    rate: u32,
-    shared: Arc<PreviewShared>,
-    loading: Option<(PathBuf, PreviewLoad)>,
+pub(super) struct SamplePreviewer {
+    pub(super) stream: Option<cpal::Stream>,
+    pub(super) rate: u32,
+    pub(super) shared: Arc<PreviewShared>,
+    pub(super) loading: Option<(PathBuf, PreviewLoad)>,
     /// Peak envelope of the last auditioned file, for the waveform view.
-    peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
-    track: Option<PreviewTrack>,
-    looping: bool,
+    pub(super) peaks: Option<(PathBuf, Arc<[f32]>, usize)>,
+    pub(super) track: Option<PreviewTrack>,
+    pub(super) looping: bool,
     /// Set by the stream error callback. Polling drops the stream and lets
     /// the next PLAY recreate it after a device change.
     stream_error: Arc<std::sync::atomic::AtomicBool>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     /// Tempo of the last auditioned file, measured in its decode thread.
     /// Display only: previewing never changes a project.
-    tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
+    pub(super) tempo: Option<Option<daw_engine::tempo::TempoEstimate>>,
     /// The last preview's tempo match, when the transport was playing.
-    tempo_match: Option<PreviewTempoMatch>,
+    pub(super) tempo_match: Option<PreviewTempoMatch>,
     /// One persistent worker for all auditions. It cancels superseded work
     /// instead of spawning a detached thread per click.
-    worker: Option<PreviewWorker>,
+    pub(super) worker: Option<PreviewWorker>,
     /// Cancellation token of the newest loading request.
     current_cancel: Option<Arc<PreviewAtomicBool>>,
     /// Latest completed audition result with its presentation context.
@@ -1128,16 +1122,18 @@ struct SamplePreviewer {
     /// Bumped by `clear()`, which project installation also calls. Pending
     /// pad-load requests remember this generation so a stale decode cannot
     /// land in a replacement project with reused track or pad IDs.
-    clear_generation: u64,
+    pub(super) clear_generation: u64,
     /// Tests exercise the real decode worker without opening a sound device.
     #[cfg(test)]
-    test_stream_ready: bool,
+    pub(super) test_stream_ready: bool,
 }
 
 impl Default for SamplePreviewer {
     fn default() -> Self {
         let shared = Arc::new(PreviewShared::default());
-        shared.volume_bits.store(0.7_f32.to_bits(), Ordering::Relaxed);
+        shared
+            .volume_bits
+            .store(0.7_f32.to_bits(), Ordering::Relaxed);
         Self {
             stream: None,
             rate: 0,
@@ -1197,7 +1193,9 @@ impl SamplePreviewer {
             return Ok(());
         }
         let host = cpal::default_host();
-        let device = host.default_output_device().ok_or("no audio output for audition")?;
+        let device = host
+            .default_output_device()
+            .ok_or("no audio output for audition")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         if config.sample_format() != cpal::SampleFormat::F32 {
             return Err("audition needs a float output".into());
@@ -1226,7 +1224,7 @@ impl SamplePreviewer {
     /// cancelled before the new file is submitted to the single worker, so
     /// rapid clicks never layer two items or accumulate detached jobs.
     #[allow(clippy::too_many_arguments)]
-    fn play_track(
+    pub(super) fn play_track(
         &mut self,
         path: PathBuf,
         source_pack_root: Option<PathBuf>,
@@ -1292,8 +1290,10 @@ impl SamplePreviewer {
         self.error = None;
     }
 
-    fn replay(&mut self, tempo_match: Option<TempoMatchRequest>) {
-        let Some(track) = self.track.clone() else { return };
+    pub(super) fn replay(&mut self, tempo_match: Option<TempoMatchRequest>) {
+        let Some(track) = self.track.clone() else {
+            return;
+        };
         self.play_track(
             track.path,
             track.source_pack_root,
@@ -1305,7 +1305,7 @@ impl SamplePreviewer {
         );
     }
 
-    fn stop(&mut self) {
+    pub(super) fn stop(&mut self) {
         self.loading = None;
         self.last_completion = None;
         if let Some(token) = self.current_cancel.take() {
@@ -1397,7 +1397,7 @@ impl SamplePreviewer {
     }
 
     /// Stop and forget the named item (project switch or a missing preview).
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.forget_item();
         self.clear_generation = self.clear_generation.wrapping_add(1);
     }
@@ -1415,20 +1415,22 @@ impl SamplePreviewer {
 
     /// Detected tempo of the auditioned file: `Some(None)` when the file has
     /// no clear tempo.
-    fn tempo(&self) -> Option<Option<daw_engine::tempo::TempoEstimate>> {
+    pub(super) fn tempo(&self) -> Option<Option<daw_engine::tempo::TempoEstimate>> {
         self.tempo.clone()
     }
 
     /// Source and project tempo of the last matched preview, if any.
-    fn tempo_match(&self) -> Option<PreviewTempoMatch> {
+    pub(super) fn tempo_match(&self) -> Option<PreviewTempoMatch> {
         self.tempo_match
     }
 
-    fn set_volume(&self, volume: f32) {
-        self.shared.volume_bits.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    pub(super) fn set_volume(&self, volume: f32) {
+        self.shared
+            .volume_bits
+            .store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    fn set_loop(&mut self, looping: bool) {
+    pub(super) fn set_loop(&mut self, looping: bool) {
         self.looping = looping;
         self.shared.looping.store(looping, Ordering::Relaxed);
     }
@@ -1437,19 +1439,19 @@ impl SamplePreviewer {
         self.looping
     }
 
-    fn track(&self) -> Option<&PreviewTrack> {
+    pub(super) fn track(&self) -> Option<&PreviewTrack> {
         self.track.as_ref()
     }
 
-    fn is_playing(&self) -> bool {
+    pub(super) fn is_playing(&self) -> bool {
         self.shared.playback.lock().unwrap().playing
     }
 
-    fn is_loading(&self) -> bool {
+    pub(super) fn is_loading(&self) -> bool {
         self.loading.is_some()
     }
 
-    fn is_active(&self) -> bool {
+    pub(super) fn is_active(&self) -> bool {
         self.is_playing() || self.is_loading() || self.is_resolving_raw()
     }
 
@@ -1458,7 +1460,7 @@ impl SamplePreviewer {
     }
 
     /// Start playback once a decode finishes. Returns true while busy.
-    fn poll(&mut self) -> bool {
+    pub(super) fn poll(&mut self) -> bool {
         if self.stream_error.swap(false, Ordering::AcqRel) {
             let presentation = self
                 .track
@@ -1489,11 +1491,14 @@ impl SamplePreviewer {
             match receiver.try_recv() {
                 Ok(Ok(decoded)) => {
                     let length = decoded.frames.len();
-                    let old = std::mem::replace(&mut *self.shared.playback.lock().unwrap(), PreviewPlayback {
-                        frames: Some(decoded.frames),
-                        position: 0,
-                        playing: true,
-                    });
+                    let old = std::mem::replace(
+                        &mut *self.shared.playback.lock().unwrap(),
+                        PreviewPlayback {
+                            frames: Some(decoded.frames),
+                            position: 0,
+                            playing: true,
+                        },
+                    );
                     drop(old);
                     self.peaks = Some((path.clone(), decoded.peaks, length));
                     self.tempo = decoded.tempo;
@@ -1528,14 +1533,14 @@ impl SamplePreviewer {
 
     /// Playback position as a fraction of the auditioned file, including when
     /// stopped (0 at the start, 1 at the end).
-    fn progress_fraction(&self) -> Option<f32> {
+    pub(super) fn progress_fraction(&self) -> Option<f32> {
         let (_, _, length) = self.peaks.as_ref()?;
         let length = (*length).max(1) as f32;
         Some((self.shared.playback.lock().unwrap().position as f32 / length).clamp(0.0, 1.0))
     }
 
     /// Playback position as a fraction of the auditioned file.
-    fn progress(&self) -> Option<f32> {
+    pub(super) fn progress(&self) -> Option<f32> {
         self.progress_fraction()
     }
 }
@@ -1589,11 +1594,10 @@ fn wav_sample_from_bytes(
     Ok(match (tag, width) {
         (1, 1) => (f32::from(bytes[0]) - 128.0) / 128.0,
         (1, 2) => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32768.0,
-        (1, 3) => {
-            (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32 / 8_388_608.0
+        (1, 3) => (i32::from_le_bytes([0, bytes[0], bytes[1], bytes[2]]) >> 8) as f32 / 8_388_608.0,
+        (1, 4) => {
+            i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32 / 2_147_483_648.0
         }
-        (1, 4) => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32
-            / 2_147_483_648.0,
         (3, 4) => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
         (3, 8) => f64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -1606,27 +1610,26 @@ fn wav_sample_from_bytes(
     })
 }
 
-struct PlainWavResampler {
-    resampler: rubato::FftFixedInOut<f32>,
+pub(super) struct PlainWavResampler {
+    pub(super) resampler: rubato::FftFixedInOut<f32>,
     wave_in: Vec<Vec<f32>>,
     wave_out: Vec<Vec<f32>>,
     discard: usize,
     emitted: u64,
-    output: Vec<StereoFrame>,
-    pending: usize,
+    pub(super) output: Vec<StereoFrame>,
+    pub(super) pending: usize,
     chunk_in: usize,
 }
 
 impl PlainWavResampler {
-    fn new(input_rate: u32, output_rate: u32) -> Result<Self, daw_engine::AudioLoadError> {
+    pub(super) fn new(
+        input_rate: u32,
+        output_rate: u32,
+    ) -> Result<Self, daw_engine::AudioLoadError> {
         use daw_engine::AudioLoadError;
-        let resampler = rubato::FftFixedInOut::<f32>::new(
-            input_rate as usize,
-            output_rate as usize,
-            4096,
-            2,
-        )
-        .map_err(|_| AudioLoadError::InvalidSampleRate)?;
+        let resampler =
+            rubato::FftFixedInOut::<f32>::new(input_rate as usize, output_rate as usize, 4096, 2)
+                .map_err(|_| AudioLoadError::InvalidSampleRate)?;
         let chunk_in = resampler.input_frames_next();
         let chunk_out = resampler.output_frames_next();
         let discard = resampler.output_delay();
@@ -1642,17 +1645,17 @@ impl PlainWavResampler {
         })
     }
 
-    fn push(&mut self, frame: StereoFrame) {
+    pub(super) fn push(&mut self, frame: StereoFrame) {
         self.wave_in[0][self.pending] = frame.left;
         self.wave_in[1][self.pending] = frame.right;
         self.pending += 1;
     }
 
-    fn full(&self) -> bool {
+    pub(super) fn full(&self) -> bool {
         self.pending == self.chunk_in
     }
 
-    fn process(
+    pub(super) fn process(
         &mut self,
         limit: u64,
         cancel: &PreviewAtomicBool,
@@ -1686,7 +1689,7 @@ impl PlainWavResampler {
         Ok(())
     }
 
-    fn flush(
+    pub(super) fn flush(
         &mut self,
         target: u64,
         cancel: &PreviewAtomicBool,
@@ -1759,9 +1762,7 @@ fn decode_plain_wav_preview(
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(error) => {
-                return Err(AudioLoadError::Decode(format!(
-                    "wav chunk header: {error}"
-                )));
+                return Err(AudioLoadError::Decode(format!("wav chunk header: {error}")));
             }
         }
         let id = [
@@ -1822,17 +1823,23 @@ fn decode_plain_wav_preview(
         let (tag, file_channels, input_rate, bits) =
             fmt.ok_or_else(|| AudioLoadError::Decode("wav: data before fmt".into()))?;
         if file_channels == 0 || file_channels > 2 {
-            return Err(AudioLoadError::Decode("wav: unsupported channel count".into()));
+            return Err(AudioLoadError::Decode(
+                "wav: unsupported channel count".into(),
+            ));
         }
         if input_rate == 0 {
             return Err(AudioLoadError::InvalidSampleRate);
         }
         if bits == 0 || bits % 8 != 0 {
-            return Err(AudioLoadError::Decode("wav: unsupported sample format".into()));
+            return Err(AudioLoadError::Decode(
+                "wav: unsupported sample format".into(),
+            ));
         }
         let width = bits / 8;
         if !matches!((tag, width), (1, 1..=4) | (3, 4 | 8)) {
-            return Err(AudioLoadError::Decode("wav: unsupported sample format".into()));
+            return Err(AudioLoadError::Decode(
+                "wav: unsupported sample format".into(),
+            ));
         }
         daw_engine::audio_file::check_chunked_resampler_workspace(input_rate, output_rate)?;
         let frame_bytes = width * file_channels;
@@ -1974,7 +1981,9 @@ fn decode_preview_file_with(
     before_fallback: impl FnOnce(),
 ) -> Result<PreviewDecoded, PreviewFailure> {
     if rate == 0 {
-        return Err(PreviewFailure::message("invalid file or project sample rate"));
+        return Err(PreviewFailure::message(
+            "invalid file or project sample rate",
+        ));
     }
     if preview_cancelled(cancel) {
         return Err(PreviewFailure::Cancelled);
@@ -2038,9 +2047,7 @@ fn decode_preview_file_with(
                                 &mut consume,
                             ) {
                                 Ok(()) => Ok(()),
-                                Err(daw_engine::AudioLoadError::TooLong)
-                                    if limit_reached.get() =>
-                                {
+                                Err(daw_engine::AudioLoadError::TooLong) if limit_reached.get() => {
                                     Ok(())
                                 }
                                 Err(fallback_error) => Err(fallback_error),
@@ -2079,7 +2086,7 @@ fn decode_preview_file_with(
     })
 }
 
-type PreparedPreview = (
+pub(super) type PreparedPreview = (
     Arc<[StereoFrame]>,
     Option<Option<daw_engine::tempo::TempoEstimate>>,
     Option<PreviewTempoMatch>,
@@ -2274,10 +2281,13 @@ fn tempo_match_frames_cancellable(
 
 // ------------------------------------------------------------------ multisample cache
 
-enum MultiSlot {
+pub(super) enum MultiSlot {
     /// Waiting its turn: one instrument decodes at a time.
     Queued,
-    Loading(mpsc::Receiver<Result<MultiSampleSet, String>>, Arc<LoadProgress>),
+    Loading(
+        mpsc::Receiver<Result<MultiSampleSet, String>>,
+        Arc<LoadProgress>,
+    ),
     Ready(Arc<MultiSampleSet>),
     Failed(String),
 }
@@ -2290,11 +2300,11 @@ enum MultiSlot {
 /// and the track keeps whatever it was playing. Instruments no track uses any
 /// more are dropped (queued ones cancelled, an in-flight one discarded on
 /// arrival), so a late result can never take the place of a newer choice.
-struct MultiSampleCache {
-    slots: HashMap<SampleRef, MultiSlot>,
-    queue: std::collections::VecDeque<SampleRef>,
-    budget: Arc<std::sync::Mutex<LoadBudget>>,
-    abandoned: HashSet<SampleRef>,
+pub(super) struct MultiSampleCache {
+    pub(super) slots: HashMap<SampleRef, MultiSlot>,
+    pub(super) queue: std::collections::VecDeque<SampleRef>,
+    pub(super) budget: Arc<std::sync::Mutex<LoadBudget>>,
+    pub(super) abandoned: HashSet<SampleRef>,
 }
 
 impl Default for MultiSampleCache {
@@ -2304,13 +2314,13 @@ impl Default for MultiSampleCache {
 }
 
 /// Status of one MULTI-SAMPLER instrument for the UI.
-enum MultiStatus {
+pub(super) enum MultiStatus {
     Loading(usize, usize),
     Ready(Arc<MultiSampleSet>),
     Failed(String),
 }
 
-fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
+pub(super) fn sfz_location(sfz: &SampleRef) -> Option<(PathBuf, Option<PathBuf>)> {
     match sfz {
         SampleRef::Content { pack, .. } => {
             let path = sfz.file_path()?;
@@ -2329,16 +2339,26 @@ fn estimate_sfz_decoded_bytes(path: &Path) -> Result<u64, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
     let parsed = daw_core::sfz::parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
-    let mut names: Vec<&str> = parsed.regions.iter()
+    let mut names: Vec<&str> = parsed
+        .regions
+        .iter()
         .filter(|r| r.lochan <= 1 && r.hichan >= 1)
-        .map(|r| r.sample.as_str()).collect();
+        .map(|r| r.sample.as_str())
+        .collect();
     names.sort_unstable();
     names.dedup();
     let mut total = 0u64;
     for name in names {
         // A missing file is reported by the decoder; it adds nothing here.
-        let Ok(meta) = std::fs::metadata(dir.join(name)) else { continue };
-        let factor = match Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        let Ok(meta) = std::fs::metadata(dir.join(name)) else {
+            continue;
+        };
+        let factor = match Path::new(name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
             Some("wav") => 1,
             Some("flac") => 3,
             _ => 12,
@@ -2364,16 +2384,19 @@ impl MultiSampleCache {
 
     /// Decoded bytes currently reserved or held, and the budget.
     fn budget_use(&self) -> (u64, u64) {
-        self.budget.lock().map_or((0, 0), |b| (b.in_use(), b.limit()))
+        self.budget
+            .lock()
+            .map_or((0, 0), |b| (b.in_use(), b.limit()))
     }
 
-    fn request(&mut self, sfz: &SampleRef) {
+    pub(super) fn request(&mut self, sfz: &SampleRef) {
         if self.slots.contains_key(sfz) {
             self.abandoned.remove(sfz);
             return;
         }
         if sfz_location(sfz).is_none() {
-            self.slots.insert(sfz.clone(), MultiSlot::Failed("not an sfz file".into()));
+            self.slots
+                .insert(sfz.clone(), MultiSlot::Failed("not an sfz file".into()));
             return;
         }
         self.slots.insert(sfz.clone(), MultiSlot::Queued);
@@ -2382,19 +2405,25 @@ impl MultiSampleCache {
     }
 
     /// Start the next queued load when none is running.
-    fn pump(&mut self) {
-        if self.slots.values().any(|slot| matches!(slot, MultiSlot::Loading(..))) {
+    pub(super) fn pump(&mut self) {
+        if self
+            .slots
+            .values()
+            .any(|slot| matches!(slot, MultiSlot::Loading(..)))
+        {
             return;
         }
         while let Some(sfz) = self.queue.pop_front() {
             if !matches!(self.slots.get(&sfz), Some(MultiSlot::Queued)) {
                 continue; // cancelled while waiting
             }
-            let Some((path, boundary)) = sfz_location(&sfz) else { continue };
+            let Some((path, boundary)) = sfz_location(&sfz) else {
+                continue;
+            };
             let estimate = match &sfz {
-                SampleRef::Content { pack, path } => {
-                    RecordedCatalogue::embedded().get(pack, path).map(|patch| patch.decoded_bytes)
-                }
+                SampleRef::Content { pack, path } => RecordedCatalogue::embedded()
+                    .get(pack, path)
+                    .map(|patch| patch.decoded_bytes),
                 _ => None,
             };
             let progress = Arc::new(LoadProgress::default());
@@ -2402,9 +2431,18 @@ impl MultiSampleCache {
             let job_progress = Arc::clone(&progress);
             let budget = Arc::clone(&self.budget);
             let key = budget_key(&sfz);
-            let spawned = std::thread::Builder::new().name("rusty-sfz-load".into()).spawn(move || {
-                let _ = sender.send(load_within_budget(&path, boundary.as_deref(), &job_progress, &budget, &key, estimate));
-            });
+            let spawned = std::thread::Builder::new()
+                .name("rusty-sfz-load".into())
+                .spawn(move || {
+                    let _ = sender.send(load_within_budget(
+                        &path,
+                        boundary.as_deref(),
+                        &job_progress,
+                        &budget,
+                        &key,
+                        estimate,
+                    ));
+                });
             let slot = match spawned {
                 Ok(_) => MultiSlot::Loading(receiver, progress),
                 Err(error) => MultiSlot::Failed(error.to_string()),
@@ -2414,19 +2452,22 @@ impl MultiSampleCache {
         }
     }
 
-    fn settle(&mut self, sfz: &SampleRef, result: Result<MultiSampleSet, String>) {
+    pub(super) fn settle(&mut self, sfz: &SampleRef, result: Result<MultiSampleSet, String>) {
         if self.abandoned.remove(sfz) {
             self.slots.remove(sfz);
             self.release(sfz);
             return;
         }
-        self.slots.insert(sfz.clone(), match result {
-            Ok(set) => MultiSlot::Ready(Arc::new(set)),
-            Err(error) => MultiSlot::Failed(error),
-        });
+        self.slots.insert(
+            sfz.clone(),
+            match result {
+                Ok(set) => MultiSlot::Ready(Arc::new(set)),
+                Err(error) => MultiSlot::Failed(error),
+            },
+        );
     }
 
-    fn release(&self, sfz: &SampleRef) {
+    pub(super) fn release(&self, sfz: &SampleRef) {
         if let Ok(mut budget) = self.budget.lock() {
             budget.release(&budget_key(sfz));
         }
@@ -2441,15 +2482,22 @@ impl MultiSampleCache {
         if let Some(key) = running
             && let Some(MultiSlot::Loading(receiver, _)) = self.slots.get(&key)
         {
-            let result = receiver.recv().unwrap_or_else(|_| Err("loader stopped".into()));
+            let result = receiver
+                .recv()
+                .unwrap_or_else(|_| Err("loader stopped".into()));
             self.settle(&key, result);
         }
         self.pump();
     }
 
-    fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
+    pub(super) fn get(&mut self, sfz: &SampleRef, wait: bool) -> Option<Arc<MultiSampleSet>> {
         self.request(sfz);
-        while wait && matches!(self.slots.get(sfz), Some(MultiSlot::Queued | MultiSlot::Loading(..))) {
+        while wait
+            && matches!(
+                self.slots.get(sfz),
+                Some(MultiSlot::Queued | MultiSlot::Loading(..))
+            )
+        {
             self.wait_loading();
         }
         match self.slots.get(sfz)? {
@@ -2458,7 +2506,7 @@ impl MultiSampleCache {
         }
     }
 
-    fn status(&self, sfz: &SampleRef) -> MultiStatus {
+    pub(super) fn status(&self, sfz: &SampleRef) -> MultiStatus {
         match self.slots.get(sfz) {
             Some(MultiSlot::Ready(set)) => MultiStatus::Ready(Arc::clone(set)),
             Some(MultiSlot::Failed(error)) => MultiStatus::Failed(error.clone()),
@@ -2470,15 +2518,21 @@ impl MultiSampleCache {
         }
     }
 
-    fn poll(&mut self) -> (bool, bool) {
+    pub(super) fn poll(&mut self) -> (bool, bool) {
         let mut loaded = false;
-        let finished: Vec<(SampleRef, Result<MultiSampleSet, String>)> = self.slots.iter()
+        let finished: Vec<(SampleRef, Result<MultiSampleSet, String>)> = self
+            .slots
+            .iter()
             .filter_map(|(key, slot)| {
-                let MultiSlot::Loading(receiver, _) = slot else { return None };
+                let MultiSlot::Loading(receiver, _) = slot else {
+                    return None;
+                };
                 match receiver.try_recv() {
                     Ok(result) => Some((key.clone(), result)),
                     Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => Some((key.clone(), Err("loader stopped".into()))),
+                    Err(TryRecvError::Disconnected) => {
+                        Some((key.clone(), Err("loader stopped".into())))
+                    }
                 }
             })
             .collect();
@@ -2487,14 +2541,22 @@ impl MultiSampleCache {
             self.settle(&key, result);
         }
         self.pump();
-        let busy = self.slots.values().any(|slot| matches!(slot, MultiSlot::Queued | MultiSlot::Loading(..)));
+        let busy = self
+            .slots
+            .values()
+            .any(|slot| matches!(slot, MultiSlot::Queued | MultiSlot::Loading(..)));
         (loaded, busy)
     }
 
     /// Drop instruments no track uses any more, to free their memory. Queued
     /// ones are cancelled; a running decode is discarded when it finishes.
-    fn retain(&mut self, used: &[SampleRef]) {
-        let unused: Vec<SampleRef> = self.slots.keys().filter(|key| !used.contains(key)).cloned().collect();
+    pub(super) fn retain(&mut self, used: &[SampleRef]) {
+        let unused: Vec<SampleRef> = self
+            .slots
+            .keys()
+            .filter(|key| !used.contains(key))
+            .cloned()
+            .collect();
         for key in unused {
             if matches!(self.slots.get(&key), Some(MultiSlot::Loading(..))) {
                 self.abandoned.insert(key);
@@ -2517,8 +2579,11 @@ fn load_within_budget(
     catalogue_estimate: Option<u64>,
 ) -> Result<MultiSampleSet, String> {
     let reserve = |bytes: u64| -> Result<(), String> {
-        budget.lock().map_err(|_| "memory budget unavailable".to_string())?
-            .try_reserve(key, bytes).map_err(|error| error.to_string())
+        budget
+            .lock()
+            .map_err(|_| "memory budget unavailable".to_string())?
+            .try_reserve(key, bytes)
+            .map_err(|error| error.to_string())
     };
     let estimate = match catalogue_estimate {
         Some(bytes) => bytes,
@@ -2527,7 +2592,9 @@ fn load_within_budget(
     reserve(estimate)?;
     let outcome = load_multisample(path, boundary, progress)
         .and_then(|set| reserve(set.memory_bytes as u64).map(|()| set));
-    if outcome.is_err() && let Ok(mut budget) = budget.lock() {
+    if outcome.is_err()
+        && let Ok(mut budget) = budget.lock()
+    {
         budget.release(key);
     }
     outcome
@@ -2537,8 +2604,14 @@ fn load_within_budget(
 /// What to tell the user when a track names a pack that is not installed. The
 /// saved reference stays in the project; nothing else is substituted.
 fn missing_pack_notice(pack: &str, sfz_path: &str) -> String {
-    let size = RecordedCatalogue::embedded().get(pack, sfz_path)
-        .map_or(String::new(), |patch| format!(" (about {:.0} MB of audio)", patch.decoded_bytes as f64 / 1e6));
+    let size = RecordedCatalogue::embedded()
+        .get(pack, sfz_path)
+        .map_or(String::new(), |patch| {
+            format!(
+                " (about {:.0} MB of audio)",
+                patch.decoded_bytes as f64 / 1e6
+            )
+        });
     format!(
         "the pack \"{pack}\" is not installed{size}. this track keeps its reference and stays silent until you install it: \
 python3 tools/content/rusty_content.py build {pack}  (sources are listed in CONTENT_SOURCES.json), then reopen the project."
@@ -2557,10 +2630,15 @@ fn family_label(family: &str) -> String {
     family.replace('_', " ")
 }
 
-fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
+pub(super) fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
     let mut samples = Vec::new();
     let mut collect = |device: &BuiltinInstrument| {
-        samples.extend(device.multisampler.as_ref().and_then(|state| state.sfz.clone()));
+        samples.extend(
+            device
+                .multisampler
+                .as_ref()
+                .and_then(|state| state.sfz.clone()),
+        );
     };
     for track in &project.tracks {
         track.instrument.iter().for_each(&mut collect);
@@ -2574,7 +2652,7 @@ fn project_multisamplers(project: &Project) -> Vec<SampleRef> {
 // ------------------------------------------------------------------ browser state
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FactoryKind {
+pub(super) enum FactoryKind {
     All,
     /// Verified recorded instruments only (the flagship entry, 400-B).
     Real,
@@ -2587,7 +2665,7 @@ enum FactoryKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FactoryLicence {
+pub(super) enum FactoryLicence {
     Any,
     Cc0,
     By,
@@ -2595,7 +2673,7 @@ enum FactoryLicence {
 }
 
 impl FactoryLicence {
-    fn accepts(self, id: &str) -> bool {
+    pub(super) fn accepts(self, id: &str) -> bool {
         match self {
             Self::Any => true,
             Self::Cc0 => id == "CC0-1.0",
@@ -2607,34 +2685,34 @@ impl FactoryLicence {
 
 /// A row the factory list can show.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FactoryRow {
+pub(super) enum FactoryRow {
     Instrument(u16, u16),
     Kit(u16, u16),
     Sound(u16, u32),
 }
 
-type FactoryLoad = (ContentLibrary, f64, PreviewManifest, Option<String>);
+pub(super) type FactoryLoad = (ContentLibrary, f64, PreviewManifest, Option<String>);
 
-struct FactoryUi {
-    library: Option<Arc<ContentLibrary>>,
+pub(super) struct FactoryUi {
+    pub(super) library: Option<Arc<ContentLibrary>>,
     /// Generated preview manifest (empty when the install has no previews).
-    previews: Option<Arc<PreviewManifest>>,
+    pub(super) previews: Option<Arc<PreviewManifest>>,
     /// Why an existing preview manifest could not be read. A missing manifest
     /// is just "not generated yet"; this is a broken preview install path.
     preview_error: Option<String>,
-    loading: Option<mpsc::Receiver<FactoryLoad>>,
+    pub(super) loading: Option<mpsc::Receiver<FactoryLoad>>,
     index_ms: f64,
-    kind: FactoryKind,
-    licence: FactoryLicence,
-    family: Option<String>,
-    pack: Option<String>,
-    rows: Vec<FactoryRow>,
+    pub(super) kind: FactoryKind,
+    pub(super) licence: FactoryLicence,
+    pub(super) family: Option<String>,
+    pub(super) pack: Option<String>,
+    pub(super) rows: Vec<FactoryRow>,
     rows_key: String,
-    selected: Option<FactoryRow>,
-    favourites: BTreeSet<String>,
+    pub(super) selected: Option<FactoryRow>,
+    pub(super) favourites: BTreeSet<String>,
     recent: Vec<String>,
-    previewer: SamplePreviewer,
-    volume: f32,
+    pub(super) previewer: SamplePreviewer,
+    pub(super) volume: f32,
     show_credits: bool,
     credits_text: Option<String>,
 }
@@ -2666,17 +2744,30 @@ impl Default for FactoryUi {
 }
 
 fn factory_prefs_path() -> Option<PathBuf> {
-    content_root()?.parent().map(|dir| dir.join("factory-browser.json"))
+    content_root()?
+        .parent()
+        .map(|dir| dir.join("factory-browser.json"))
 }
 
 fn load_factory_prefs() -> (BTreeSet<String>, Vec<String>) {
-    let Some(path) = factory_prefs_path() else { return Default::default() };
-    let Ok(text) = fs::read_to_string(path) else { return Default::default() };
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
+    let Some(path) = factory_prefs_path() else {
+        return Default::default();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return Default::default();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Default::default();
+    };
     let list = |key: &str| -> Vec<String> {
         value[key]
             .as_array()
-            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default()
     };
     (list("favourites").into_iter().collect(), list("recent"))
@@ -2702,7 +2793,9 @@ fn load_preview_manifest(root: &Path) -> (PreviewManifest, Option<String>) {
 
 impl FactoryUi {
     fn save_prefs(&self) {
-        let Some(path) = factory_prefs_path() else { return };
+        let Some(path) = factory_prefs_path() else {
+            return;
+        };
         let value = serde_json::json!({
             "favourites": self.favourites.iter().collect::<Vec<_>>(),
             "recent": self.recent,
@@ -2719,21 +2812,23 @@ impl FactoryUi {
     fn start_loading(&mut self) {
         let Some(root) = content_root() else { return };
         let (sender, receiver) = mpsc::channel();
-        let _ = std::thread::Builder::new().name("rusty-content-index".into()).spawn(move || {
-            let started = std::time::Instant::now();
-            let library = ContentLibrary::load(&root);
-            let (previews, preview_error) = load_preview_manifest(&root);
-            let _ = sender.send((
-                library,
-                started.elapsed().as_secs_f64() * 1000.0,
-                previews,
-                preview_error,
-            ));
-        });
+        let _ = std::thread::Builder::new()
+            .name("rusty-content-index".into())
+            .spawn(move || {
+                let started = std::time::Instant::now();
+                let library = ContentLibrary::load(&root);
+                let (previews, preview_error) = load_preview_manifest(&root);
+                let _ = sender.send((
+                    library,
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    previews,
+                    preview_error,
+                ));
+            });
         self.loading = Some(receiver);
     }
 
-    fn poll(&mut self) -> bool {
+    pub(super) fn poll(&mut self) -> bool {
         if self.library.is_none() && self.loading.is_none() {
             self.start_loading();
         }
@@ -2754,7 +2849,7 @@ impl FactoryUi {
         false
     }
 
-    fn remember(&mut self, id: &str) {
+    pub(super) fn remember(&mut self, id: &str) {
         self.recent.retain(|existing| existing != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(40);
@@ -2795,14 +2890,22 @@ impl FactoryUi {
 
     /// Recompute the visible rows when the query or a filter changed.
     fn refresh_rows(&mut self, query: &str) {
-        let key = format!("{query}|{:?}|{:?}|{:?}|{:?}|{}", self.kind, self.licence, self.family, self.pack,
-            self.favourites.len() + self.recent.len() * 1000);
+        let key = format!(
+            "{query}|{:?}|{:?}|{:?}|{:?}|{}",
+            self.kind,
+            self.licence,
+            self.family,
+            self.pack,
+            self.favourites.len() + self.recent.len() * 1000
+        );
         if key == self.rows_key {
             return;
         }
         self.rows_key = key;
         self.rows.clear();
-        let Some(library) = self.library.clone() else { return };
+        let Some(library) = self.library.clone() else {
+            return;
+        };
         let words: Vec<&str> = query.split_whitespace().collect();
         let matches = |text: &str| {
             let text = text.to_lowercase();
@@ -2810,16 +2913,28 @@ impl FactoryUi {
         };
         for (p, pack) in library.packs.iter().enumerate() {
             let m = &pack.manifest;
-            if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
+            if self.pack.as_ref().is_some_and(|id| id != &m.id)
+                || !self.licence.accepts(&m.license.id)
+            {
                 continue;
             }
             let pack_text = format!("{} {} {}", m.name, m.category, m.publisher);
             if self.kind == FactoryKind::Real {
                 let catalogue = RecordedCatalogue::embedded();
                 for (i, inst) in m.instruments.iter().enumerate() {
-                    let Some(patch) = catalogue.get(&m.id, &inst.sfz).filter(|patch| patch.accepted) else { continue };
+                    let Some(patch) = catalogue
+                        .get(&m.id, &inst.sfz)
+                        .filter(|patch| patch.accepted)
+                    else {
+                        continue;
+                    };
                     if self.family.as_ref().is_none_or(|f| f == &patch.family)
-                        && matches(&format!("{} {} {} {pack_text}", inst.name, patch.patch_name, family_label(&patch.family)))
+                        && matches(&format!(
+                            "{} {} {} {pack_text}",
+                            inst.name,
+                            patch.patch_name,
+                            family_label(&patch.family)
+                        ))
                     {
                         self.rows.push(FactoryRow::Instrument(p as u16, i as u16));
                     }
@@ -2844,10 +2959,15 @@ impl FactoryUi {
                 }
             }
         }
-        if !matches!(self.kind, FactoryKind::Instruments | FactoryKind::Kits | FactoryKind::Real) {
+        if !matches!(
+            self.kind,
+            FactoryKind::Instruments | FactoryKind::Kits | FactoryKind::Real
+        ) {
             for (p, pack) in library.packs.iter().enumerate() {
                 let m = &pack.manifest;
-                if self.pack.as_ref().is_some_and(|id| id != &m.id) || !self.licence.accepts(&m.license.id) {
+                if self.pack.as_ref().is_some_and(|id| id != &m.id)
+                    || !self.licence.accepts(&m.license.id)
+                {
                     continue;
                 }
                 for (a, asset) in pack.assets.iter().enumerate() {
@@ -2864,16 +2984,26 @@ impl FactoryUi {
                     if kind_ok
                         && self.family.as_ref().is_none_or(|f| f == &asset.family)
                         && (words.is_empty()
-                            || matches(&format!("{} {} {} {} {}", asset.name, asset.family,
-                                asset.tags.join(" "), asset.path, m.name)))
+                            || matches(&format!(
+                                "{} {} {} {} {}",
+                                asset.name,
+                                asset.family,
+                                asset.tags.join(" "),
+                                asset.path,
+                                m.name
+                            )))
                     {
                         self.rows.push(FactoryRow::Sound(p as u16, a as u32));
                     }
                 }
             }
             if self.kind == FactoryKind::Recent {
-                let order: HashMap<&str, usize> =
-                    self.recent.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+                let order: HashMap<&str, usize> = self
+                    .recent
+                    .iter()
+                    .enumerate()
+                    .map(|(i, id)| (id.as_str(), i))
+                    .collect();
                 self.rows.sort_by_key(|row| match row {
                     FactoryRow::Sound(p, a) => order
                         .get(library.packs[*p as usize].assets[*a as usize].id.as_str())
@@ -2916,7 +3046,7 @@ fn instrument_preview_gate(pack_id: &str, sfz: &str) -> Result<(), String> {
 /// playback so callers can resolve generated previews before doing any raw
 /// mapping work.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum GeneratedPreviewState {
+pub(super) enum GeneratedPreviewState {
     Ready(PathBuf),
     MissingFile(PathBuf),
     Problem(String),
@@ -3006,7 +3136,10 @@ fn drum_rack_from_content_kit(pack: &str, kit: &daw_core::content::KitDef) -> Dr
     };
     let mut pending = Vec::new();
     for pad in &kit.pads {
-        let sample = SampleRef::Content { pack: pack.to_string(), path: pad.path.clone() };
+        let sample = SampleRef::Content {
+            pack: pack.to_string(),
+            path: pad.path.clone(),
+        };
         match rack.pad_for_note(pad.note) {
             Some(index) if rack.pads[index].sample.is_none() => {
                 rack.pads[index].sample = Some(sample);
@@ -3036,12 +3169,19 @@ fn project_content_refs(project: &Project) -> BTreeSet<(String, String)> {
     for track in &project.tracks {
         if let Some(instrument) = &track.instrument {
             if let Some(rack) = &instrument.drum_rack {
-                rack.pads.iter().filter_map(|p| p.sample.as_ref()).for_each(|s| add(&mut used, s));
+                rack.pads
+                    .iter()
+                    .filter_map(|p| p.sample.as_ref())
+                    .for_each(|s| add(&mut used, s));
             }
             if let Some(sample) = instrument.sampler.as_ref().and_then(|s| s.sample.as_ref()) {
                 add(&mut used, sample);
             }
-            if let Some(sfz) = instrument.multisampler.as_ref().and_then(|m| m.sfz.as_ref()) {
+            if let Some(sfz) = instrument
+                .multisampler
+                .as_ref()
+                .and_then(|m| m.sfz.as_ref())
+            {
                 add(&mut used, sfz);
             }
         }
@@ -3082,13 +3222,20 @@ fn project_credits(project: &Project, library: &ContentLibrary) -> String {
             Some(pack) => {
                 let m = &pack.manifest;
                 sharealike |= m.license.sharealike;
-                out.push_str(&format!("- {} ({} file{}). {}\n", m.name, count,
-                    if count == 1 { "" } else { "s" }, m.attribution));
+                out.push_str(&format!(
+                    "- {} ({} file{}). {}\n",
+                    m.name,
+                    count,
+                    if count == 1 { "" } else { "s" },
+                    m.attribution
+                ));
                 if !m.license.attribution_required {
                     out.push_str("  (public domain dedication; credit is voluntary.)\n");
                 }
             }
-            None => out.push_str(&format!("- {id} ({count} files): pack not installed, credit unknown.\n")),
+            None => out.push_str(&format!(
+                "- {id} ({count} files): pack not installed, credit unknown.\n"
+            )),
         }
     }
     if sharealike {
@@ -3102,7 +3249,7 @@ own work, but include the credit above.\n");
 // ------------------------------------------------------------------ Studio integration
 
 impl Studio {
-    fn poll_factory(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_factory(&mut self, ctx: &egui::Context) {
         // Per-frame History gesture lifecycle cleanup, independent of pad-load
         // polling optimizations.
         self.release_effect_pointer_ownership(ctx);
@@ -3118,8 +3265,15 @@ impl Studio {
         if self.factory.poll() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
-        let library_sample = self.factory.previewer.loading.as_ref().is_some_and(|(path, _)|
-            self.library_selected.as_deref() == Some(format!("sample:{}", path.display()).as_str()));
+        let library_sample = self
+            .factory
+            .previewer
+            .loading
+            .as_ref()
+            .is_some_and(|(path, _)| {
+                self.library_selected.as_deref()
+                    == Some(format!("sample:{}", path.display()).as_str())
+            });
         let resolved_fallback = self.poll_preview_fallback();
         let preview_busy = self.factory.previewer.poll();
         if let Some((Some(presentation), outcome)) = self.factory.previewer.take_completion() {
@@ -3161,23 +3315,37 @@ impl Studio {
 
     /// Load a factory multisample instrument on the selected MIDI track, or a
     /// new one.
-    fn load_factory_instrument(&mut self, target: Option<u64>, pack: &str, sfz: &str, name: &str) {
+    pub(super) fn load_factory_instrument(
+        &mut self,
+        target: Option<u64>,
+        pack: &str,
+        sfz: &str,
+        name: &str,
+    ) {
         if self.recorder.is_some() || self.midi_take.is_some() {
             self.status = "finish the take before changing devices".into();
             return;
         }
         let track_id = match target.filter(|id| {
-            self.project.tracks.iter().any(|t| t.id == *id && t.kind == TrackKind::Midi)
+            self.project
+                .tracks
+                .iter()
+                .any(|t| t.id == *id && t.kind == TrackKind::Midi)
         }) {
             Some(id) => id,
             None => {
                 self.add_midi_track();
-                let Some(id) = self.selected_track else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
                 id
             }
         };
         let state = MultiSamplerState {
-            sfz: Some(SampleRef::Content { pack: pack.into(), path: sfz.into() }),
+            sfz: Some(SampleRef::Content {
+                pack: pack.into(),
+                path: sfz.into(),
+            }),
             name: name.to_string(),
             ..MultiSamplerState::default()
         };
@@ -3200,9 +3368,17 @@ impl Studio {
 
     /// Load a factory kit into a DRUM RACK on the selected MIDI track or a new one.
     /// Returns false without touching the project when the loader refuses.
-    fn load_factory_kit(&mut self, target: Option<u64>, pack: &str, kit: &daw_core::content::KitDef) -> bool {
+    pub(super) fn load_factory_kit(
+        &mut self,
+        target: Option<u64>,
+        pack: &str,
+        kit: &daw_core::content::KitDef,
+    ) -> bool {
         let target = target.filter(|id| {
-            self.project.tracks.iter().any(|t| t.id == *id && t.kind == TrackKind::Midi)
+            self.project
+                .tracks
+                .iter()
+                .any(|t| t.id == *id && t.kind == TrackKind::Midi)
         });
         if let Some(track_id) = target
             && !self.can_assign_flat_instrument(track_id)
@@ -3227,7 +3403,9 @@ impl Studio {
         let track_count_before = self.project.tracks.len();
         let selected_before = self.selected_track;
         self.load_native_device(target, DRUM_RACK_BANK);
-        let Some(track_id) = self.selected_track else { return false };
+        let Some(track_id) = self.selected_track else {
+            return false;
+        };
         if target.is_none()
             && (self.project.tracks.len() != track_count_before + 1
                 || self.selected_track == selected_before)
@@ -3271,7 +3449,10 @@ impl Studio {
             .unwrap_or(120.0)
     }
 
-    fn preview_tempo_request_for(&self, hint: PreviewSoundHint) -> Option<TempoMatchRequest> {
+    pub(super) fn preview_tempo_request_for(
+        &self,
+        hint: PreviewSoundHint,
+    ) -> Option<TempoMatchRequest> {
         preview_tempo_request(self.playing, self.preview_project_bpm(), hint)
     }
 
@@ -3404,7 +3585,7 @@ impl Studio {
                         true,
                     );
                 }
-            }
+            },
             RawFallbackResult::Error(message) => {
                 self.report_raw_fallback_failure(
                     &name,
@@ -3515,15 +3696,7 @@ impl Studio {
                 };
                 let presentation =
                     raw_fallback_presentation(name, &generated_state, manifest_error.as_deref());
-                self.start_presented_preview(
-                    path,
-                    None,
-                    id,
-                    name,
-                    tempo_match,
-                    hint,
-                    presentation,
-                );
+                self.start_presented_preview(path, None, id, name, tempo_match, hint, presentation);
             } else {
                 self.factory.previewer.forget_item();
                 let mut errors = Vec::new();
@@ -3570,26 +3743,41 @@ impl Studio {
     }
 
     /// Preview a built-in PNO-1/EPN-1/SYN-1/FM-1 preset by index.
-    fn start_native_preview(&mut self, kind: daw_engine::NativeKind, preset: usize) {
-        let Some(preset) = kind.presets().get(preset) else { return };
+    pub(super) fn start_native_preview(&mut self, kind: daw_engine::NativeKind, preset: usize) {
+        let Some(preset) = kind.presets().get(preset) else {
+            return;
+        };
         let id = native_preset_id(kind.bank(), preset.name);
         let name = format!("{} · {}", kind.code(), preset.name);
         self.start_factory_preview_with(
             &id,
             &name,
             None,
-            PreviewSoundHint { loop_kind: Some(true), bpm: None },
+            PreviewSoundHint {
+                loop_kind: Some(true),
+                bpm: None,
+            },
         );
     }
 
     /// Space on a selected built-in preset (including while the project is
     /// playing) toggles its cue preview. The cue stream is independent of the
     /// transport, so playback never stops to audition a preset.
-    fn toggle_native_preview(&mut self, kind: daw_engine::NativeKind, preset: usize) -> bool {
-        let Some(preset_ref) = kind.presets().get(preset) else { return false };
+    pub(super) fn toggle_native_preview(
+        &mut self,
+        kind: daw_engine::NativeKind,
+        preset: usize,
+    ) -> bool {
+        let Some(preset_ref) = kind.presets().get(preset) else {
+            return false;
+        };
         let id = native_preset_id(kind.bank(), preset_ref.name);
         if self.factory.previewer.is_active()
-            && self.factory.previewer.track().is_some_and(|track| track.id == id)
+            && self
+                .factory
+                .previewer
+                .track()
+                .is_some_and(|track| track.id == id)
         {
             self.factory.previewer.stop();
             self.status = "preview stopped".into();
@@ -3601,8 +3789,10 @@ impl Studio {
 
     /// The compact cue transport and waveform beneath the factory detail box
     /// and every other Library section while a preview is active.
-    fn factory_preview_player(&mut self, ui: &mut egui::Ui) {
-        let Some(track) = self.factory.previewer.track().cloned() else { return };
+    pub(super) fn factory_preview_player(&mut self, ui: &mut egui::Ui) {
+        let Some(track) = self.factory.previewer.track().cloned() else {
+            return;
+        };
         let playing = self.factory.previewer.is_playing();
         let loading = self.factory.previewer.is_loading();
         let mut looping = self.factory.previewer.loop_enabled();
@@ -3743,30 +3933,60 @@ impl Studio {
     }
 
     /// The FACTORY section of the Library.
-    fn factory_browser(&mut self, ui: &mut egui::Ui, query: &str) {
+    pub(super) fn factory_browser(&mut self, ui: &mut egui::Ui, query: &str) {
         let Some(library) = self.factory.library.clone() else {
             eg_empty_state(ui, EgGlyph::Crate, "reading the factory library…", None);
             return;
         };
         if library.packs.is_empty() {
             eg_group_row(ui, "factory", Some(0));
-            eg_empty_state(ui, EgGlyph::Crate, "the crate is empty. install the factory packs to fill it.", None);
-            ui.label(egui::RichText::new(format!(
-                "tools/content/rusty_content.py build --tier core  →  {}",
-                library.root.display())).font(eg_mono(9.5)).color(EG_ASH));
+            eg_empty_state(
+                ui,
+                EgGlyph::Crate,
+                "the crate is empty. install the factory packs to fill it.",
+                None,
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "tools/content/rusty_content.py build --tier core  →  {}",
+                    library.root.display()
+                ))
+                .font(eg_mono(9.5))
+                .color(EG_ASH),
+            );
             return;
         }
         // ---- filter keys
         let key = |ui: &mut egui::Ui, label: &str, on: bool, hint: &str| {
-            eg_key(ui, ("factory-filter", label), Vec2::new(0.0_f32.max(label.len() as f32 * 7.0 + 14.0), 20.0),
-                label, on, EgKeyStyle::Toggle).on_hover_text(hint).clicked()
+            eg_key(
+                ui,
+                ("factory-filter", label),
+                Vec2::new(0.0_f32.max(label.len() as f32 * 7.0 + 14.0), 20.0),
+                label,
+                on,
+                EgKeyStyle::Toggle,
+            )
+            .on_hover_text(hint)
+            .clicked()
         };
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
             for (kind, label, hint) in [
-                (FactoryKind::Real, "REAL", "recorded acoustic and electric instruments that passed the catalogue audit."),
-                (FactoryKind::All, "ALL", "everything in the factory library."),
-                (FactoryKind::Instruments, "INSTR", "playable multisampled instruments (MULTI-SAMPLER)."),
+                (
+                    FactoryKind::Real,
+                    "REAL",
+                    "recorded acoustic and electric instruments that passed the catalogue audit.",
+                ),
+                (
+                    FactoryKind::All,
+                    "ALL",
+                    "everything in the factory library.",
+                ),
+                (
+                    FactoryKind::Instruments,
+                    "INSTR",
+                    "playable multisampled instruments (MULTI-SAMPLER).",
+                ),
                 (FactoryKind::Kits, "KITS", "ready-made DRUM RACK kits."),
                 (FactoryKind::OneShots, "SHOTS", "one-shot samples."),
                 (FactoryKind::Loops, "LOOPS", "loops and ambience beds."),
@@ -3786,8 +4006,16 @@ impl Studio {
             for (licence, label, hint) in [
                 (FactoryLicence::Any, "ANY LICENCE", "show every licence."),
                 (FactoryLicence::Cc0, "CC0", "public domain: no conditions."),
-                (FactoryLicence::By, "CC BY", "free to use; credit the author when you share your work."),
-                (FactoryLicence::BySa, "CC BY-SA", "credit the author; modified copies of the recordings must stay cc by-sa."),
+                (
+                    FactoryLicence::By,
+                    "CC BY",
+                    "free to use; credit the author when you share your work.",
+                ),
+                (
+                    FactoryLicence::BySa,
+                    "CC BY-SA",
+                    "credit the author; modified copies of the recordings must stay cc by-sa.",
+                ),
             ] {
                 if key(ui, label, self.factory.licence == licence, hint) {
                     self.factory.licence = licence;
@@ -3795,12 +4023,21 @@ impl Studio {
             }
         });
         ui.horizontal(|ui| {
-            let packs = library.packs.iter().map(|p| (p.manifest.id.clone(), p.manifest.name.clone()));
-            let current = self.factory.pack.as_ref().and_then(|id| library.pack(id)).map_or("all packs".to_string(), |p| p.manifest.name.clone());
+            let packs = library
+                .packs
+                .iter()
+                .map(|p| (p.manifest.id.clone(), p.manifest.name.clone()));
+            let current = self
+                .factory
+                .pack
+                .as_ref()
+                .and_then(|id| library.pack(id))
+                .map_or("all packs".to_string(), |p| p.manifest.name.clone());
             egui::ComboBox::from_id_salt("factory_pack")
                 .selected_text(current)
                 .width(ui.available_width() * 0.55)
-                .show_ui(ui, |ui| { eg_menu_body(ui);
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
                     ui.selectable_value(&mut self.factory.pack, None, "all packs");
                     for (id, name) in packs {
                         ui.selectable_value(&mut self.factory.pack, Some(id), name);
@@ -3808,17 +4045,33 @@ impl Studio {
                 });
             let mut families: BTreeSet<String> = BTreeSet::new();
             if self.factory.kind == FactoryKind::Real {
-                families.extend(RecordedCatalogue::embedded().families_present().into_iter().map(String::from));
+                families.extend(
+                    RecordedCatalogue::embedded()
+                        .families_present()
+                        .into_iter()
+                        .map(String::from),
+                );
             } else {
                 for pack in &library.packs {
                     families.extend(pack.manifest.instruments.iter().map(|i| i.family.clone()));
-                    families.extend(pack.assets.iter().filter(|a| a.kind != "zone").map(|a| a.family.clone()));
+                    families.extend(
+                        pack.assets
+                            .iter()
+                            .filter(|a| a.kind != "zone")
+                            .map(|a| a.family.clone()),
+                    );
                 }
             }
             egui::ComboBox::from_id_salt("factory_family")
-                .selected_text(self.factory.family.as_deref().map_or("all families".to_string(), family_label))
+                .selected_text(
+                    self.factory
+                        .family
+                        .as_deref()
+                        .map_or("all families".to_string(), family_label),
+                )
                 .width(ui.available_width())
-                .show_ui(ui, |ui| { eg_menu_body(ui);
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
                     ui.selectable_value(&mut self.factory.family, None, "all families");
                     for family in families.into_iter().filter(|f| !f.is_empty()) {
                         let label = family_label(&family);
@@ -3829,7 +4082,11 @@ impl Studio {
         ui.add_space(4.0);
         self.factory.refresh_rows(query);
         let rows = self.factory.rows.clone();
-        eg_group_row(ui, &format!("factory · {} packs", library.packs.len()), Some(rows.len()));
+        eg_group_row(
+            ui,
+            &format!("factory · {} packs", library.packs.len()),
+            Some(rows.len()),
+        );
 
         // Reserve room for the detail, credits and preview transport.
         let list_height = (ui.available_height() - 258.0).max(120.0);
@@ -3925,7 +4182,10 @@ impl Studio {
                     format!("{} {}", pack.manifest.name, inst.name),
                 ))
             }
-            FactoryRow::Kit(_, k) => Some(LibraryItem::FactoryKit(pack.manifest.id.clone(), k as usize)),
+            FactoryRow::Kit(_, k) => Some(LibraryItem::FactoryKit(
+                pack.manifest.id.clone(),
+                k as usize,
+            )),
             FactoryRow::Sound(_, a) => {
                 let asset = pack.assets.get(a as usize)?;
                 Some(LibraryItem::FactorySample(
@@ -3938,7 +4198,9 @@ impl Studio {
     }
 
     fn factory_row_label(&self, row: FactoryRow) -> String {
-        let Some(library) = self.factory.library.as_ref() else { return String::new() };
+        let Some(library) = self.factory.library.as_ref() else {
+            return String::new();
+        };
         let pack = row_pack(library, row);
         match row {
             FactoryRow::Instrument(_, i) => pack
@@ -4004,8 +4266,9 @@ impl Studio {
                 };
                 if let Err(reason) = gate {
                     self.factory.previewer.forget_item();
-                    self.factory.previewer.error =
-                        Some(format!("{name} is not an accepted recorded patch: {reason}"));
+                    self.factory.previewer.error = Some(format!(
+                        "{name} is not an accepted recorded patch: {reason}"
+                    ));
                     self.status = format!("no preview for {name}: {reason}");
                     return;
                 }
@@ -4063,7 +4326,7 @@ impl Studio {
     }
 
     /// Space in a focused Factory section toggles the selected row's preview.
-    fn toggle_factory_row_preview(&mut self, row: FactoryRow) -> bool {
+    pub(super) fn toggle_factory_row_preview(&mut self, row: FactoryRow) -> bool {
         let library = match self.factory.library.as_ref() {
             Some(library) => library,
             None => return false,
@@ -4084,7 +4347,11 @@ impl Studio {
         };
         let Some(id) = id else { return false };
         if (self.factory.previewer.is_active()
-            && self.factory.previewer.track().is_some_and(|track| track.id == id))
+            && self
+                .factory
+                .previewer
+                .track()
+                .is_some_and(|track| track.id == id))
             || self.factory.previewer.is_resolving_raw_id(&id)
         {
             self.factory.previewer.stop();
@@ -4105,11 +4372,22 @@ impl Studio {
 
     /// Arrow/Enter/Space handling while the Factory section owns keyboard
     /// focus. Keys were consumed before the global shortcut pass.
-    fn factory_keyboard(&mut self, ctx: &egui::Context, down: bool, up: bool, enter: bool, space: bool) {
+    pub(super) fn factory_keyboard(
+        &mut self,
+        ctx: &egui::Context,
+        down: bool,
+        up: bool,
+        enter: bool,
+        space: bool,
+    ) {
         let rows = self.factory.rows.clone();
         if rows.is_empty() {
             if space {
-                if self.playing { self.stop_playback(); } else { self.start_playback(); }
+                if self.playing {
+                    self.stop_playback();
+                } else {
+                    self.start_playback();
+                }
             }
             return;
         }
@@ -4141,7 +4419,11 @@ impl Studio {
         if space {
             if let Some(row) = self.factory.selected.filter(|row| rows.contains(row)) {
                 if !self.toggle_factory_row_preview(row) {
-                    if self.playing { self.stop_playback(); } else { self.start_playback(); }
+                    if self.playing {
+                        self.stop_playback();
+                    } else {
+                        self.start_playback();
+                    }
                 }
             } else if self.playing {
                 self.stop_playback();
@@ -4158,19 +4440,30 @@ impl Studio {
                 if ui.small_button("credits & licences").clicked() {
                     self.factory.show_credits = true;
                 }
-                ui.label(egui::RichText::new(format!("{} sounds · index {:.0} ms",
-                    library.asset_count(), self.factory.index_ms)).size(10.0).color(STUDIO_DIM));
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} sounds · index {:.0} ms",
+                        library.asset_count(),
+                        self.factory.index_ms
+                    ))
+                    .size(10.0)
+                    .color(STUDIO_DIM),
+                );
             });
             return;
         };
-        if !matches!(row, FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) if (p as usize) < library.packs.len()) {
+        if !matches!(row, FactoryRow::Instrument(p, _) | FactoryRow::Kit(p, _) | FactoryRow::Sound(p, _) if (p as usize) < library.packs.len())
+        {
             self.factory.selected = None;
             return;
         }
         let pack = row_pack(library, row);
         let m = &pack.manifest;
-        let frame = egui::Frame::new().fill(EG_CARBON).stroke(Stroke::new(1.0_f32, EG_LINE2))
-            .inner_margin(egui::Margin::same(8)).corner_radius(3.0);
+        let frame = egui::Frame::new()
+            .fill(EG_CARBON)
+            .stroke(Stroke::new(1.0_f32, EG_LINE2))
+            .inner_margin(egui::Margin::same(8))
+            .corner_radius(3.0);
         frame.show(ui, |ui| {
             ui.set_width(ui.available_width());
             let title = match row {
@@ -4310,7 +4603,7 @@ impl Studio {
     }
 
     /// The Credits & Licences window.
-    fn factory_credits_window(&mut self, ctx: &egui::Context) {
+    pub(super) fn factory_credits_window(&mut self, ctx: &egui::Context) {
         if !self.factory.show_credits {
             return;
         }
@@ -4381,14 +4674,23 @@ the people named, each under its own licence. Rusty does not put any licence on 
         }
     }
 
-    fn draw_multisampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
-        let Some(state) = self.project.tracks.iter().find(|t| t.id == track_id)
-            .and_then(|t| t.instrument.as_ref()).and_then(|i| i.multisampler.clone()) else { return };
+    pub(super) fn draw_multisampler_device(&mut self, ui: &mut egui::Ui, track_id: u64) {
+        let Some(state) = self
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == track_id)
+            .and_then(|t| t.instrument.as_ref())
+            .and_then(|i| i.multisampler.clone())
+        else {
+            return;
+        };
         let mut edited = state.clone();
         let status = state.sfz.as_ref().map(|sfz| self.multi_samples.status(sfz));
-        let handle = self.instrument_key(track_id).and_then(|key| self.multi_handles.get(&key));
-        let voices = handle
-            .map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
+        let handle = self
+            .instrument_key(track_id)
+            .and_then(|key| self.multi_handles.get(&key));
+        let voices = handle.map_or(0, |h| h.active_voices.load(Ordering::Relaxed));
         if voices > 0 || matches!(status, Some(MultiStatus::Loading(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(60));
         }
@@ -4456,7 +4758,11 @@ the people named, each under its own licence. Rusty does not put any licence on 
             if let Some(handle) = handle {
                 handle.set(&edited);
             }
-            if let Some(instrument) = self.project.track_mut(track_id).and_then(|t| t.instrument.as_mut()) {
+            if let Some(instrument) = self
+                .project
+                .track_mut(track_id)
+                .and_then(|t| t.instrument.as_mut())
+            {
                 instrument.multisampler = Some(edited);
             }
             self.dirty = true;
@@ -4465,7 +4771,7 @@ the people named, each under its own licence. Rusty does not put any licence on 
 }
 
 /// Build the MULTI-SAMPLER source for a graph node (studio_instrument_sources.rs).
-fn build_multisampler_source(
+pub(super) fn build_multisampler_source(
     cache: &mut MultiSampleCache,
     handles: &mut HashMap<InstrumentKey, MultiSamplerHandle>,
     sample_rate: u32,
@@ -4485,2950 +4791,5 @@ fn build_multisampler_source(
 }
 
 #[cfg(test)]
-mod factory_tests {
-    use super::*;
-    use daw_core::content::{InstrumentDef, KitDef, KitPadDef};
-
-    #[test]
-    fn library_sample_async_decode_failure_reaches_the_status() {
-        let ctx = eg_test_context();
-        let mut studio = Studio::with_sample_rate(44_100);
-        let path = PathBuf::from("/tmp/broken-preview.wav");
-        studio.library_selected = Some(format!("sample:{}", path.display()));
-        let (send, receive) = mpsc::channel();
-        studio.factory.previewer.loading = Some((path, receive));
-        send.send(Err("invalid WAV".into())).unwrap();
-        studio.poll_factory(&ctx);
-        assert!(studio.status.contains("preview unavailable: invalid WAV"), "{}", studio.status);
-    }
-
-    #[test]
-    fn double_clicking_factory_rows_never_changes_the_project() {
-        use egui::{Event, PointerButton, RawInput};
-        let ctx = eg_test_context();
-        install_midnight_ember_theme(&ctx);
-        let mut studio = Studio::with_sample_rate(44_100);
-        studio.factory.kind = FactoryKind::All;
-        studio.factory.library = Some(Arc::new(ContentLibrary {
-            root: PathBuf::from("/test"),
-            packs: vec![InstalledPack {
-                dir: PathBuf::from("/test/p"),
-                manifest: daw_core::content::PackManifest {
-                    id: "p".into(), name: "Fixture".into(),
-                    instruments: vec![InstrumentDef { name: "Test Piano".into(), sfz: "p.sfz".into(), family: "Keys".into(), preview_role: String::new() }],
-                    kits: vec![KitDef { name: "Test Kit".into(), pads: vec![], mapping: String::new(), preview_role: String::new() }],
-                    ..Default::default()
-                },
-                assets: vec![AssetRecord { id: "p:s".into(), name: "Test Sample".into(), path: "s.wav".into(), kind: "one-shot".into(), ..Default::default() }],
-            }],
-            errors: vec![],
-        }));
-        let before = studio.project.clone();
-        let mut time = 0.0;
-        for (label, expected) in [("Test Piano", FactoryRow::Instrument(0, 0)),
-            ("Test Kit", FactoryRow::Kit(0, 0)), ("Test Sample", FactoryRow::Sound(0, 0))] {
-            let mut frame = |events: Vec<Event>| {
-                time += 0.05;
-                ctx.run(RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
-                    time: Some(time), events, ..Default::default()
-                }, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| studio.factory_browser(ui, ""));
-                })
-            };
-            let output = frame(vec![]);
-            let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-                egui::epaint::Shape::Text(text) if text.galley.text() == label => Some(text.pos + Vec2::new(4.0, 5.0)),
-                _ => None,
-            }).unwrap_or_else(|| panic!("missing factory row {label}"));
-            let _ = frame(vec![Event::PointerMoved(pos)]);
-            for _ in 0..2 {
-                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
-                let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-            }
-            assert_eq!(studio.factory.selected, Some(expected), "click must select {label}");
-            assert_eq!(studio.project, before, "double-clicking {label} must not insert content");
-        }
-    }
-
-    #[test]
-    fn a_preview_click_never_edits_the_project_or_compiles_a_graph() {
-        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut studio = Studio::new(&creation, None);
-        let before = studio.project.clone();
-        let revision = studio.history.revision();
-        let compiles = studio.graph_compiles;
-        let dirty = studio.dirty;
-        studio.start_native_preview(daw_engine::NativeKind::Poly, 0);
-        assert_eq!(studio.project, before);
-        assert_eq!(studio.history.revision(), revision, "no undo step");
-        assert_eq!(studio.graph_compiles, compiles, "no graph rebuild");
-        assert_eq!(studio.dirty, dirty, "no dirty project");
-        assert!(studio.status.contains("no preview"), "{}", studio.status);
-        assert!(studio.factory.previewer.error.is_some());
-    }
-
-    #[test]
-    fn preview_transport_keeps_its_item_stops_at_zero_and_loops_on_request() {
-        let mut previewer = SamplePreviewer::default();
-        let path = PathBuf::from("preview.ogg");
-        previewer.track = Some(PreviewTrack {
-            id: "native:rusty-syn-1:Mono Glide".into(),
-            name: "SYN-1 · Mono Glide".into(),
-            path: path.clone(),
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint::default(),
-        });
-        previewer.peaks = Some((path, Arc::from(vec![0.1_f32; 100]), 100));
-        previewer.shared.playback.lock().unwrap().position = 40;
-        assert_eq!(previewer.progress_fraction(), Some(0.4));
-        previewer.set_loop(true);
-        assert!(previewer.loop_enabled());
-        previewer.stop();
-        assert_eq!(previewer.shared.playback.lock().unwrap().position, 0);
-        assert!(!previewer.is_playing());
-        assert!(previewer.track().is_some(), "STOP keeps the item named for PLAY");
-    }
-
-    #[test]
-    fn stopping_wins_over_an_in_flight_preview_callback() {
-        let previewer = SamplePreviewer::default();
-        let shared = &previewer.shared;
-        // Hold the same guard a callback takes while it renders a block.
-        let mut in_flight = shared.playback.lock().unwrap();
-        in_flight.playing = true;
-        in_flight.frames = Some(Arc::from([StereoFrame { left: 1.0, right: 1.0 }; 8]));
-        let (stopping, started) = mpsc::channel();
-        let (stopped, done) = mpsc::channel();
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                stopping.send(()).unwrap();
-                shared.stop();
-                stopped.send(()).unwrap();
-            });
-            started.recv().unwrap();
-            let completed_before_callback = done.recv_timeout(Duration::from_millis(50));
-            in_flight.position = 4;
-            in_flight.playing = true;
-            drop(in_flight);
-            assert_eq!(completed_before_callback, Err(mpsc::RecvTimeoutError::Timeout));
-            done.recv().unwrap();
-        });
-        let mut output = [1.0; 4];
-        shared.render(&mut output, 2);
-        assert_eq!(output, [0.0; 4]);
-        assert_eq!(shared.playback.lock().unwrap().position, 0);
-        assert!(!previewer.is_playing());
-    }
-
-    #[test]
-    fn escape_cancels_a_preview_even_when_its_decode_is_ready() {
-        let ctx = eg_test_context();
-        let mut studio = Studio::with_sample_rate(44_100);
-        let (send, receive) = mpsc::channel();
-        studio.factory.previewer.loading = Some((PathBuf::from("preview.ogg"), receive));
-        send.send(Ok(PreviewDecoded {
-            frames: Arc::from([StereoFrame { left: 1.0, right: 1.0 }]),
-            peaks: Arc::from(vec![1.0_f32]),
-            tempo: None,
-            matched: None,
-        })).unwrap();
-        let _ = ctx.run(egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }, |ctx| studio.poll_factory(ctx));
-        assert!(!studio.factory.previewer.is_active());
-        assert_eq!(studio.status, "preview stopped");
-    }
-
-    #[test]
-    fn preview_block_stops_at_the_end_and_wraps_only_when_looping() {
-        let frames = [
-            StereoFrame { left: 1.0, right: 2.0 },
-            StereoFrame { left: 3.0, right: 4.0 },
-        ];
-        let mut position = 0;
-        let mut data = [0.0_f32; 8];
-        assert!(!fill_preview_block(&mut data, 2, &frames, 0.5, false, &mut position));
-        assert_eq!(position, 2);
-        assert_eq!(data, [0.5, 1.0, 1.5, 2.0, 0.0, 0.0, 0.0, 0.0]);
-        let mut position = 0;
-        let mut data = [0.0_f32; 8];
-        assert!(fill_preview_block(&mut data, 2, &frames, 0.5, true, &mut position));
-        assert_eq!(position, 2, "two full loops leave the cursor at the loop end");
-        assert_eq!(data, [0.5, 1.0, 1.5, 2.0, 0.5, 1.0, 1.5, 2.0]);
-        let mut position = 0;
-        let mut mono = [0.0_f32; 4];
-        assert!(fill_preview_block(&mut mono, 1, &frames, 1.0, true, &mut position));
-        assert_eq!(mono, [1.0, 3.0, 1.0, 3.0]);
-        let mut position = 0;
-        let mut empty = [0.0_f32; 2];
-        assert!(!fill_preview_block(&mut empty, 2, &[], 1.0, true, &mut position));
-    }
-
-    #[test]
-    fn a_missing_preview_is_reported_without_fake_player_state() {
-        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut studio = Studio::new(&creation, None);
-        studio.start_factory_preview_with("missing:id", "missing sound", None, PreviewSoundHint::default());
-        assert!(studio.factory.previewer.track().is_none());
-        assert!(!studio.factory.previewer.is_playing());
-        assert!(studio.factory.previewer.error.as_deref().unwrap_or_default().contains("no preview generated"));
-        assert!(studio.status.contains("no preview for missing sound"));
-    }
-
-    fn q18_plain_wav(
-        tag: u16,
-        channels: u16,
-        rate: u32,
-        bits: u16,
-        frames: u32,
-    ) -> Vec<u8> {
-        let width = usize::from(bits).div_ceil(8).max(1);
-        let frame_bytes = width * usize::from(channels).max(1);
-        let data_bytes = frames as usize * frame_bytes;
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&((4 + 28 + 8 + data_bytes) as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&20_u32.to_le_bytes());
-        wav.extend_from_slice(&tag.to_le_bytes());
-        wav.extend_from_slice(&channels.to_le_bytes());
-        wav.extend_from_slice(&rate.to_le_bytes());
-        wav.extend_from_slice(&(rate.saturating_mul(2)).to_le_bytes());
-        wav.extend_from_slice(&((frame_bytes as u16).max(1)).to_le_bytes());
-        wav.extend_from_slice(&bits.to_le_bytes());
-        wav.extend_from_slice(&[0, 0, 0, 0]);
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-        for frame in 0..frames {
-            let sample = ((frame as f32 * 0.12).sin() * 15_000.0) as i16;
-            let bytes = sample.to_le_bytes();
-            for channel in 0..channels.max(1) {
-                for byte in 0..width {
-                    wav.push(if byte < 2 { bytes[byte] } else if channel == 0 { 0 } else { bytes[0] });
-                }
-            }
-        }
-        wav
-    }
-
-    fn q18_plain_stereo_24bit_wav(rate: u32, frames: u32, amplitude: f64) -> Vec<u8> {
-        let data_bytes = frames as usize * 6;
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&((4 + 28 + 8 + data_bytes) as u32).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&20_u32.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes());
-        wav.extend_from_slice(&rate.to_le_bytes());
-        wav.extend_from_slice(&(rate * 6).to_le_bytes());
-        wav.extend_from_slice(&6_u16.to_le_bytes());
-        wav.extend_from_slice(&24_u16.to_le_bytes());
-        wav.extend_from_slice(&[0, 0, 0, 0]);
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&(data_bytes as u32).to_le_bytes());
-        for frame in 0..frames {
-            let phase = frame as f64 * 0.08;
-            let left = (phase.sin() * amplitude * 8_388_607.0) as i32;
-            let right = (phase.cos() * amplitude * 8_388_607.0) as i32;
-            for sample in [left, right] {
-                wav.extend_from_slice(&sample.to_le_bytes()[..3]);
-            }
-        }
-        wav
-    }
-
-    fn q18_test_wav(path: &Path) {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 48_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(path, spec).unwrap();
-        for frame in 0..4_800 {
-            writer
-                .write_sample(((frame as f32 * 0.08).sin() * 12_000.0) as i16)
-                .unwrap();
-        }
-        writer.finalize().unwrap();
-    }
-
-    fn q18_temp_dir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rusty-q18-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn q18_library(root: &Path) -> (ContentLibrary, PathBuf, PathBuf) {
-        let ganjo_dir = root.join("ganjo");
-        fs::create_dir_all(&ganjo_dir).unwrap();
-        q18_test_wav(&ganjo_dir.join("tone.wav"));
-        fs::write(ganjo_dir.join("ganjo.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
-        let kit_dir = root.join("octal-house-core");
-        fs::create_dir_all(&kit_dir).unwrap();
-        q18_test_wav(&kit_dir.join("kick.wav"));
-        let library = ContentLibrary {
-            root: root.to_path_buf(),
-            packs: vec![
-                InstalledPack {
-                    dir: ganjo_dir.clone(),
-                    manifest: daw_core::content::PackManifest {
-                        id: "ganjo".into(),
-                        name: "Ganjo".into(),
-                        instruments: vec![InstrumentDef {
-                            name: "ganjo".into(),
-                            sfz: "ganjo.sfz".into(),
-                            family: "Guitar".into(),
-                            preview_role: String::new(),
-                        }],
-                        ..Default::default()
-                    },
-                    assets: Vec::new(),
-                },
-                InstalledPack {
-                    dir: kit_dir.clone(),
-                    manifest: daw_core::content::PackManifest {
-                        id: "octal-house-core".into(),
-                        name: "Octal".into(),
-                        kits: vec![KitDef {
-                            name: "Octal House 1".into(),
-                            pads: vec![KitPadDef {
-                                note: 36,
-                                path: "kick.wav".into(),
-                                role: "kick".into(),
-                                choke: None,
-                            }],
-                            mapping: String::new(),
-                            preview_role: String::new(),
-                        }],
-                        ..Default::default()
-                    },
-                    assets: Vec::new(),
-                },
-            ],
-            errors: Vec::new(),
-        };
-        (library, ganjo_dir, kit_dir)
-    }
-
-    fn settle_raw_preview(studio: &mut Studio) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while studio.factory.previewer.is_resolving_raw() {
-            studio.poll_preview_fallback();
-            if !studio.factory.previewer.is_resolving_raw() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "raw fallback resolution timed out"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn settle_preview_decode(studio: &mut Studio, ctx: &egui::Context) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while studio.factory.previewer.is_loading() {
-            studio.poll_factory(ctx);
-            if !studio.factory.previewer.is_loading() {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "preview decode worker completion timed out"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    #[test]
-    fn load_preview_manifest_distinguishes_missing_and_corrupt_manifest() {
-        let root = q18_temp_dir("manifest");
-        let (missing, error) = load_preview_manifest(&root);
-        assert!(missing.items.is_empty());
-        assert!(
-            error.is_none(),
-            "an absent previews folder is not a broken manifest"
-        );
-        fs::create_dir_all(root.join("previews")).unwrap();
-        fs::write(root.join("previews/manifest.json"), "{not json").unwrap();
-        let (corrupt, error) = load_preview_manifest(&root);
-        assert!(corrupt.items.is_empty());
-        assert!(
-            error.as_deref().unwrap_or_default().contains("Parse"),
-            "{error:?}"
-        );
-        let link_root = q18_temp_dir("manifest-link");
-        fs::create_dir_all(link_root.join("previews")).unwrap();
-        std::os::unix::fs::symlink(
-            link_root.join("defaults-to-missing-target"),
-            link_root.join("previews/manifest.json"),
-        )
-        .unwrap();
-        let (broken_link, error) = load_preview_manifest(&link_root);
-        assert!(broken_link.items.is_empty());
-        assert!(
-            error.as_deref().unwrap_or_default().contains("Read"),
-            "an existing broken manifest link must not look absent: {error:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-        let _ = fs::remove_dir_all(&link_root);
-    }
-
-    #[test]
-    fn accepted_instrument_and_kit_rows_fall_back_to_raw_source_when_previews_are_missing() {
-        let root = q18_temp_dir("raw-fallback");
-        let (library, ganjo_dir, kit_dir) = q18_library(&root);
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        assert!(
-            studio.factory.previewer.is_resolving_raw(),
-            "raw lookup must run off the UI thread first"
-        );
-        settle_raw_preview(&mut studio);
-        let track = studio
-            .factory
-            .previewer
-            .track()
-            .expect("accepted instrument fallback");
-        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
-        assert_eq!(
-            track.path,
-            ganjo_dir.join("tone.wav").canonicalize().unwrap()
-        );
-        assert_eq!(
-            track.source_pack_root,
-            Some(ganjo_dir.canonicalize().unwrap())
-        );
-        assert!(
-            studio.status.contains("no generated preview"),
-            "{}",
-            studio.status
-        );
-        studio.preview_factory_row(FactoryRow::Kit(1, 0));
-        settle_raw_preview(&mut studio);
-        let track = studio
-            .factory
-            .previewer
-            .track()
-            .expect("kit raw pad fallback");
-        assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
-        assert_eq!(track.path, kit_dir.join("kick.wav").canonicalize().unwrap());
-        assert_eq!(
-            track.source_pack_root,
-            Some(kit_dir.canonicalize().unwrap())
-        );
-        assert!(
-            studio.status.contains("no generated preview"),
-            "{}",
-            studio.status
-        );
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn rejected_instrument_row_gets_no_generated_or_raw_audio_and_stops_prior_preview() {
-        let rejected = RecordedCatalogue::embedded()
-            .patches()
-            .iter()
-            .find(|patch| !patch.accepted)
-            .expect("a non-accepted catalogue row")
-            .clone();
-        let root = q18_temp_dir("rejected-row");
-        let dir = root.join(&rejected.pack_id);
-        fs::create_dir_all(&dir).unwrap();
-        let rejected_id = instrument_id(&rejected.pack_id, &rejected.sfz_path);
-        let stale_rel = "previews/rejected-stale.ogg";
-        fs::create_dir_all(root.join("previews")).unwrap();
-        fs::write(root.join(stale_rel), b"legacy preview audio").unwrap();
-        let library = ContentLibrary {
-            root: root.clone(),
-            packs: vec![InstalledPack {
-                dir: dir.clone(),
-                manifest: daw_core::content::PackManifest {
-                    id: rejected.pack_id.clone(),
-                    name: "Unaccepted".into(),
-                    instruments: vec![InstrumentDef {
-                        name: "unaccepted".into(),
-                        sfz: rejected.sfz_path.clone(),
-                        family: "Keys".into(),
-                        preview_role: String::new(),
-                    }],
-                    ..Default::default()
-                },
-                assets: Vec::new(),
-            }],
-            errors: Vec::new(),
-        };
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: rejected_id.clone(),
-                path: stale_rel.into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        studio.factory.previewer.track = Some(PreviewTrack {
-            id: "previous".into(),
-            name: "Previous".into(),
-            path: root.join("previous.ogg"),
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint::default(),
-        });
-        studio.factory.previewer.shared.playback.lock().unwrap().playing = true;
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        assert!(
-            studio.factory.previewer.track().is_none(),
-            "rejected row must clear the previous audition"
-        );
-        assert!(!studio.factory.previewer.is_playing());
-        assert!(!studio.factory.previewer.is_resolving_raw());
-        assert!(
-            studio
-                .factory
-                .previewer
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("not an accepted recorded patch"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        assert!(studio.status.contains("no preview for"), "{}", studio.status);
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn generated_preview_is_used_before_the_instrument_raw_fallback() {
-        let root = q18_temp_dir("precedence");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let generated = root.join("previews/ganjo-custom.wav");
-        fs::create_dir_all(generated.parent().unwrap()).unwrap();
-        q18_test_wav(&generated);
-        // An unavailable raw mapping must not be consulted when the generated
-        // preview is already ready.
-        fs::remove_file(ganjo_dir.join("ganjo.sfz")).unwrap();
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: "ganjo:instrument:ganjo.sfz".into(),
-                path: "previews/ganjo-custom.wav".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        studio.factory.previewer.test_stream_ready = true;
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        let track = studio.factory.previewer.track().expect("generated preview");
-        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
-        assert_eq!(track.path, generated);
-        assert!(studio.status.contains("loading preview"), "{}", studio.status);
-        assert!(!studio.status.contains("playing"), "{}", studio.status);
-        assert!(!studio.factory.previewer.is_resolving_raw());
-        assert!(studio.factory.previewer.raw_worker.is_none());
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn raw_fallback_resolution_cancels_and_keeps_the_newest_request() {
-        let root = q18_temp_dir("raw-async");
-        let (library, _ganjo_dir, kit_dir) = q18_library(&root);
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        assert!(studio.factory.previewer.is_resolving_raw());
-        studio.preview_factory_row(FactoryRow::Kit(1, 0));
-        settle_raw_preview(&mut studio);
-        let track = studio
-            .factory
-            .previewer
-            .track()
-            .expect("newest raw resolution");
-        assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
-        assert_eq!(track.path, kit_dir.join("kick.wav").canonicalize().unwrap());
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        studio.factory.previewer.stop();
-        assert!(!studio.factory.previewer.is_resolving_raw());
-        assert!(!studio.poll_preview_fallback());
-        assert!(
-            studio.factory.previewer.track().is_none(),
-            "cancelled raw resolution never lands"
-        );
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn raw_fallback_rejects_escapes_unreadable_mappings_and_missing_includes() {
-        let root = q18_temp_dir("source-errors");
-        let pack_dir = root.join("ganjo");
-        fs::create_dir_all(&pack_dir).unwrap();
-        let outside = root.join("outside.wav");
-        q18_test_wav(&outside);
-        std::os::unix::fs::symlink(&outside, pack_dir.join("escape.wav")).unwrap();
-        fs::write(
-            pack_dir.join("ganjo.sfz"),
-            "<region> sample=escape.wav key=60\n",
-        )
-        .unwrap();
-        let inst = InstrumentDef {
-            name: "ganjo".into(),
-            sfz: "ganjo.sfz".into(),
-            family: "Guitar".into(),
-            preview_role: String::new(),
-        };
-        let installed = InstalledPack {
-            dir: pack_dir.clone(),
-            manifest: daw_core::content::PackManifest {
-                id: "ganjo".into(),
-                name: "Ganjo".into(),
-                instruments: vec![inst.clone()],
-                ..Default::default()
-            },
-            assets: Vec::new(),
-        };
-        let never = PreviewAtomicBool::new(false);
-        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("escapes the content pack")),
-            "{result:?}"
-        );
-        fs::write(pack_dir.join("ganjo.sfz"), [0xff_u8, 0xfe, 0xfd]).unwrap();
-        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("cannot read instrument mapping")),
-            "{result:?}"
-        );
-        q18_test_wav(&pack_dir.join("tone.wav"));
-        fs::write(
-            pack_dir.join("ganjo.sfz"),
-            "#include \"missing.inc\"\n<region> sample=tone.wav key=60\n",
-        )
-        .unwrap();
-        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("include is unavailable") && message.contains("missing include")),
-            "{result:?}"
-        );
-        let outside_include = root.join("outside.inc");
-        fs::write(&outside_include, "<region> sample=tone.wav key=60\n").unwrap();
-        std::os::unix::fs::symlink(&outside_include, pack_dir.join("escape.inc")).unwrap();
-        fs::write(
-            pack_dir.join("ganjo.sfz"),
-            "#include \"escape.inc\"\n<region> sample=tone.wav key=60\n",
-        )
-        .unwrap();
-        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("include escapes the content pack")),
-            "{result:?}"
-        );
-        let kit_dir = root.join("octal-house-core");
-        fs::create_dir_all(&kit_dir).unwrap();
-        std::os::unix::fs::symlink(&outside, kit_dir.join("escape.wav")).unwrap();
-        let kit = KitDef {
-            name: "Kit".into(),
-            pads: vec![KitPadDef {
-                note: 36,
-                path: "escape.wav".into(),
-                role: "kick".into(),
-                choke: None,
-            }],
-            mapping: String::new(),
-            preview_role: String::new(),
-        };
-        let kit_pack = InstalledPack {
-            dir: kit_dir,
-            manifest: daw_core::content::PackManifest {
-                id: "octal-house-core".into(),
-                name: "Octal".into(),
-                kits: vec![kit.clone()],
-                ..Default::default()
-            },
-            assets: Vec::new(),
-        };
-        let result = resolve_kit_raw_fallback(&kit_pack, &kit, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("kit pad escapes the content pack")),
-            "{result:?}"
-        );
-        // In-pack symlink is validated and delivered as its canonical path.
-        let inside_link = pack_dir.join("link.wav");
-        std::os::unix::fs::symlink(pack_dir.join("tone.wav"), &inside_link).unwrap();
-        fs::write(
-            pack_dir.join("ganjo.sfz"),
-            "<region> sample=link.wav key=60\n",
-        )
-        .unwrap();
-        let result = resolve_instrument_raw_fallback(&installed, &inst, &never);
-        let expected = pack_dir.join("tone.wav").canonicalize().unwrap();
-        let pack_root = pack_dir.canonicalize().unwrap();
-        assert!(
-            matches!(&result, RawFallbackResult::Audio(audio) if audio.path == expected && audio.pack_root == pack_root),
-            "{result:?}"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn plain_wav_with_20_byte_fmt_chunk_decodes_audible_preview_frames() {
-        let root = q18_temp_dir("fmt20-wav");
-        let path = root.join("ball-whistle.wav");
-        let frames = 4_800_u32;
-        let data_bytes = frames * 2;
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(4 + 28 + 8 + data_bytes).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&20_u32.to_le_bytes()); // length Symphonia rejects
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
-        wav.extend_from_slice(&44_100_u32.to_le_bytes());
-        wav.extend_from_slice(&88_200_u32.to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes());
-        wav.extend_from_slice(&16_u16.to_le_bytes());
-        wav.extend_from_slice(&[0, 0, 0, 0]);
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_bytes.to_le_bytes());
-        for frame in 0..frames {
-            let sample = ((frame as f32 * 0.12).sin() * 15_000.0) as i16;
-            wav.extend_from_slice(&sample.to_le_bytes());
-        }
-        fs::write(&path, wav).unwrap();
-        let decoded = decode_preview(&path, 48_000, None).expect("20-byte fmt WAV decodes");
-        assert!(decoded.frames.len() > 4_000, "{}", decoded.frames.len());
-        let peak = decoded
-            .frames
-            .iter()
-            .fold(0.0_f32, |peak, frame| peak.max(frame.left.abs().max(frame.right.abs())));
-        assert!(peak > 0.1, "peak {peak}");
-        assert!(decoded.peaks.iter().any(|peak| *peak > 0.1));
-        let cancel = PreviewAtomicBool::new(true);
-        let cancelled = decode_preview_job(&path, 48_000, None, &cancel);
-        assert!(matches!(cancelled, Err(PreviewFailure::Cancelled)));
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn plain_wav_fallback_rejects_unbounded_formats_and_cancels_during_resampling() {
-        let root = q18_temp_dir("fmt20-bounds");
-        // Unsupported channel count is rejected before allocating a frame buffer.
-        let channels = root.join("channels.wav");
-        fs::write(&channels, q18_plain_wav(1, 3, 48_000, 16, 120)).unwrap();
-        let error = match decode_preview(&channels, 48_000, None) {
-            Err(error) => error,
-            Ok(_) => panic!("unsupported channel count must fail"),
-        };
-        assert!(error.contains("unsupported channel count"), "{error}");
-        // Unsupported sample width is rejected before conversion.
-        let width = root.join("width.wav");
-        fs::write(&width, q18_plain_wav(1, 1, 48_000, 12, 120)).unwrap();
-        let error = match decode_preview(&width, 48_000, None) {
-            Err(error) => error,
-            Ok(_) => panic!("unsupported sample width must fail"),
-        };
-        assert!(error.contains("unsupported sample format"), "{error}");
-        // Malformed rate ratio fails through the existing workspace guard.
-        let ratio = root.join("ratio.wav");
-        fs::write(&ratio, q18_plain_wav(1, 1, 1, 16, 120)).unwrap();
-        let error = match decode_preview(&ratio, 48_000, None) {
-            Err(error) => error,
-            Ok(_) => panic!("malformed sample-rate ratio must fail"),
-        };
-        assert!(error.contains("sample rate"), "{error}");
-        // Mid-conversion cancellation stops a long 20-byte-fmt resampling job.
-        let long = root.join("long-resample.wav");
-        fs::write(&long, q18_plain_wav(1, 1, 44_100, 16, 20_000)).unwrap();
-        let cancel = PreviewAtomicBool::new(false);
-        let mut chunks = 0_usize;
-        let mut delivered_frames = 0_usize;
-        let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
-            chunks += 1;
-            delivered_frames += frames.len();
-            cancel.store(true, Ordering::Release);
-            Ok(())
-        };
-        let result = decode_plain_wav_preview(
-            std::fs::File::open(&long).unwrap(),
-            48_000,
-            &cancel,
-            &mut consume,
-        );
-        let error = result.expect_err("cancellation during conversion must stop the fallback");
-        assert!(error.to_string().contains("preview cancelled"), "{error}");
-        assert_eq!(chunks, 1, "the first converted chunk requested cancellation");
-        assert!(delivered_frames > 0);
-        // Control: the same file without cancellation exceeds one chunk and decodes.
-        let mut decoded = 0_usize;
-        let never = PreviewAtomicBool::new(false);
-        let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
-            decoded += frames.len();
-            Ok(())
-        };
-        decode_plain_wav_preview(
-            std::fs::File::open(&long).unwrap(),
-            48_000,
-            &never,
-            &mut consume,
-        )
-        .unwrap();
-        assert!(decoded > delivered_frames);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn open_file_identity_survives_replacement_between_decoder_attempts() {
-        let root = q18_temp_dir("open-identity");
-        let in_pack = root.join("in-pack.wav");
-        let external = root.join("external.wav");
-        fs::write(&in_pack, q18_plain_stereo_24bit_wav(44_100, 4_800, 0.25)).unwrap();
-        fs::write(&external, q18_plain_wav(1, 1, 48_000, 16, 2_400)).unwrap();
-        let file = std::fs::File::open(&in_pack).unwrap();
-        let cancel = PreviewAtomicBool::new(false);
-        let replaced = std::cell::Cell::new(false);
-        let decoded = decode_preview_file_with(&file, &in_pack, 48_000, None, &cancel, || {
-            fs::remove_file(&in_pack).unwrap();
-            std::os::unix::fs::symlink(&external, &in_pack).unwrap();
-            replaced.set(true);
-        })
-        .expect("fallback must decode the originally opened in-pack descriptor");
-        assert!(
-            replaced.get(),
-            "the decoder attempts were split by replacement"
-        );
-        assert!(
-            decoded.frames.len() > 4_000,
-            "original 44.1k source resampled to {} frames",
-            decoded.frames.len()
-        );
-        let external_decoded = decode_preview(&in_pack, 48_000, None).unwrap();
-        assert!(
-            external_decoded.frames.len() < 3_000,
-            "replacement external source is shorter ({} frames)",
-            external_decoded.frames.len()
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn named_pipe_mapping_does_not_block_superseding_raw_lookup() {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-
-        let root = q18_temp_dir("mapping-fifo");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let sfz = ganjo_dir.join("ganjo.sfz");
-        fs::remove_file(&sfz).unwrap();
-        let c_path = CString::new(sfz.as_os_str().as_bytes()).unwrap();
-        let created = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-        assert_eq!(created, 0, "mkfifo for test mapping");
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
-        let (opened_tx, opened_rx) = mpsc::channel();
-        set_text_read_hook(sfz.clone(), opened_tx);
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        opened_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("first lookup must actually attempt to open the FIFO mapping");
-        clear_text_read_hook();
-        studio.preview_factory_row(FactoryRow::Kit(1, 0));
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while studio.factory.previewer.is_resolving_raw() && std::time::Instant::now() < deadline {
-            studio.poll_preview_fallback();
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert!(
-            !studio.factory.previewer.is_resolving_raw(),
-            "superseding valid lookup must finish after non-regular mapping is rejected"
-        );
-        let track = studio
-            .factory
-            .previewer
-            .track()
-            .expect("superseding kit lookup delivered");
-        assert_eq!(track.id, "octal-house-core:kit:Octal House 1");
-        drop(studio);
-        fs::remove_file(&sfz).unwrap();
-
-        // Oversized mapping files are rejected before reading unbounded content.
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let installed = &library.packs[0];
-        let inst = &installed.manifest.instruments[0];
-        let sfz = ganjo_dir.join("ganjo.sfz");
-        let oversized = std::fs::File::create(&sfz).unwrap();
-        oversized.set_len(MAX_SFZ_READ_BYTES as u64 + 1).unwrap();
-        let never = PreviewAtomicBool::new(false);
-        let result = resolve_instrument_raw_fallback(installed, inst, &never);
-        assert!(
-            matches!(&result, RawFallbackResult::Error(message) if message.contains("exceeds")),
-            "{result:?}"
-        );
-        drop(oversized);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn mapping_and_include_open_validate_the_actual_descriptor_boundary() {
-        let root = q18_temp_dir("mapping-descriptor-swap");
-        let pack = root.join("pack");
-        fs::create_dir_all(pack.join("sub")).unwrap();
-        let outside = root.join("outside.sfz");
-        fs::write(&outside, "<region> sample=external.wav key=60\n").unwrap();
-        let mapping = pack.join("mapping.sfz");
-        fs::write(&mapping, "<region> sample=internal.wav key=60\n").unwrap();
-        let include = pack.join("sub/inc.sfz");
-        fs::write(&include, "<region> sample=internal.wav key=60\n").unwrap();
-        let pack_root = pack.canonicalize().unwrap();
-        let never = PreviewAtomicBool::new(false);
-        let mut budget = MAX_SFZ_READ_BYTES * 4;
-        assert!(
-            read_regular_text_bounded(
-                &mapping,
-                &pack_root,
-                MAX_SFZ_READ_BYTES,
-                &mut budget,
-                &never
-            )
-            .unwrap()
-            .contains("internal.wav")
-        );
-
-        // Simulate a path replaced after canonical validation: mapping and
-        // include opens must verify the actual descriptor, never consume the
-        // outside file.
-        fs::remove_file(&mapping).unwrap();
-        std::os::unix::fs::symlink(&outside, &mapping).unwrap();
-        let mut budget = MAX_SFZ_READ_BYTES * 4;
-        let error = read_regular_text_bounded(
-            &mapping,
-            &pack_root,
-            MAX_SFZ_READ_BYTES,
-            &mut budget,
-            &never,
-        )
-        .unwrap_err();
-        assert!(error.contains("escapes the content pack"), "{error}");
-
-        let outside_dir = root.join("outside-dir");
-        fs::create_dir_all(&outside_dir).unwrap();
-        fs::write(
-            outside_dir.join("inc.sfz"),
-            "<region> sample=external.wav key=60\n",
-        )
-        .unwrap();
-        fs::remove_dir_all(pack.join("sub")).unwrap();
-        std::os::unix::fs::symlink(&outside_dir, pack.join("sub")).unwrap();
-        let mut budget = MAX_SFZ_READ_BYTES * 4;
-        let error = read_regular_text_bounded(
-            &include,
-            &pack_root,
-            MAX_SFZ_READ_BYTES,
-            &mut budget,
-            &never,
-        )
-        .unwrap_err();
-        assert!(error.contains("escapes the content pack"), "{error}");
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn raw_fallback_replay_revalidates_pack_boundary_off_ui_thread() {
-        let root = q18_temp_dir("raw-boundary-replay");
-        let pack = root.join("pack");
-        fs::create_dir_all(&pack).unwrap();
-        let sample = pack.join("tone.wav");
-        q18_test_wav(&sample);
-        let outside = root.join("outside.wav");
-        q18_test_wav(&outside);
-        let installed = InstalledPack {
-            dir: pack.clone(),
-            manifest: daw_core::content::PackManifest {
-                id: "ganjo".into(),
-                name: "Ganjo".into(),
-                ..Default::default()
-            },
-            assets: Vec::new(),
-        };
-        let inst = InstrumentDef {
-            name: "ganjo".into(),
-            sfz: "ganjo.sfz".into(),
-            family: "Guitar".into(),
-            preview_role: String::new(),
-        };
-        fs::write(pack.join("ganjo.sfz"), "<region> sample=tone.wav key=60\n").unwrap();
-        let never = PreviewAtomicBool::new(false);
-        let RawFallbackResult::Audio(audio) = resolve_instrument_raw_fallback(&installed, &inst, &never)
-        else {
-            panic!("accepted raw fallback must resolve");
-        };
-        assert_eq!(audio.path, sample.canonicalize().unwrap());
-        assert_eq!(audio.pack_root, pack.canonicalize().unwrap());
-        let make_job = |path: PathBuf, pack_root: PathBuf| {
-            let (sender, receiver) = mpsc::channel();
-            (
-                PreviewJob {
-                    path,
-                    source_pack_root: Some(pack_root),
-                    rate: 48_000,
-                    tempo_match: None,
-                    cancel: Arc::new(PreviewAtomicBool::new(false)),
-                    result: sender,
-                },
-                receiver,
-            )
-        };
-        // Control: the resolved in-pack source decodes through the worker.
-        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
-        execute_preview_job(&job);
-        assert!(receiver.try_recv().unwrap().is_ok());
-        // Stop then replace the canonical in-pack sample with an external symlink.
-        fs::remove_file(&audio.path).unwrap();
-        std::os::unix::fs::symlink(&outside, &audio.path).unwrap();
-        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
-        execute_preview_job(&job);
-        let error = match receiver.try_recv().unwrap() {
-            Err(error) => error,
-            Ok(_) => panic!("external symlink must be rejected"),
-        };
-        assert!(
-            error.contains("raw preview source is not a regular file")
-                || error.contains("escapes the content pack"),
-            "{error}"
-        );
-        assert!(outside.is_file(), "external source remains untouched");
-        // A symlinked parent directory escaping the pack is also rejected.
-        fs::remove_file(&audio.path).unwrap();
-        let outside_pack = root.join("outside-pack");
-        fs::create_dir_all(&outside_pack).unwrap();
-        q18_test_wav(&outside_pack.join("tone.wav"));
-        fs::remove_file(pack.join("ganjo.sfz")).unwrap();
-        fs::remove_dir(&pack).unwrap();
-        std::os::unix::fs::symlink(&outside_pack, &pack).unwrap();
-        let (job, receiver) = make_job(audio.path.clone(), audio.pack_root.clone());
-        execute_preview_job(&job);
-        let error = match receiver.try_recv().unwrap() {
-            Err(error) => error,
-            Ok(_) => panic!("escaping parent symlink must be rejected"),
-        };
-        assert!(error.contains("escapes the content pack"), "{error}");
-        fs::remove_file(&pack).unwrap();
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn raw_preview_status_distinguishes_loading_playback_and_terminal_failure() {
-        let ctx = eg_test_context();
-        let root = q18_temp_dir("raw-status");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let manifest = PreviewManifest {
-            items: vec![PreviewItem {
-                id: "ganjo:instrument:ganjo.sfz".into(),
-                path: "previews/missing-ganjo.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library.clone()));
-        studio.factory.previews = Some(Arc::new(manifest.clone()));
-        studio.factory.previewer.test_stream_ready = true;
-
-        // Initial mapping delivery is loading, not claimed playback. The
-        // actual decode worker then promotes it to playing on success.
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        settle_raw_preview(&mut studio);
-        let track = studio.factory.previewer.track().cloned().expect("track");
-        let presentation = track.presentation.clone().expect("raw presentation");
-        assert!(
-            presentation.loading_status.contains("loading raw preview")
-                && presentation.loading_status.contains("preview file missing"),
-            "{}",
-            presentation.loading_status
-        );
-        assert!(
-            !studio.status.contains("playing raw source")
-                && !studio.status.contains("auditioning")
-                && studio.status.contains("loading raw preview"),
-            "{}",
-            studio.status
-        );
-        settle_preview_decode(&mut studio, &ctx);
-        assert!(
-            studio.status.contains("playing raw preview")
-                && studio.status.contains("preview file missing"),
-            "{}",
-            studio.status
-        );
-        assert!(!studio.status.contains("loading"), "{}", studio.status);
-
-        // Actually decode an undecodable raw WAV through the worker; its
-        // terminal failure reaches Studio.status with generated diagnostics.
-        let tone = ganjo_dir.join("tone.wav");
-        fs::write(&tone, b"not a decodable wav").unwrap();
-        let mut failure_studio = Studio::with_sample_rate(48_000);
-        failure_studio.factory.library = Some(Arc::new(library));
-        failure_studio.factory.previews = Some(Arc::new(manifest));
-        failure_studio.factory.previewer.test_stream_ready = true;
-        failure_studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        settle_raw_preview(&mut failure_studio);
-        assert!(
-            failure_studio.status.contains("loading raw preview"),
-            "{}",
-            failure_studio.status
-        );
-        settle_preview_decode(&mut failure_studio, &ctx);
-        assert!(
-            failure_studio.status.contains("raw preview failed"),
-            "{}",
-            failure_studio.status
-        );
-        assert!(
-            failure_studio
-                .status
-                .contains("preview file is missing"),
-            "{}",
-            failure_studio.status
-        );
-        assert!(
-            !failure_studio.status.contains("playing")
-                && !failure_studio.status.contains("loading"),
-            "{}",
-            failure_studio.status
-        );
-        let error = failure_studio
-            .factory
-            .previewer
-            .error
-            .clone()
-            .unwrap_or_default();
-        assert!(error.contains("preview file is missing"), "{error}");
-        assert!(
-            error.contains("audio input") || error.contains("audio decoder"),
-            "{error}"
-        );
-        drop(studio);
-        drop(failure_studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    fn fmt20_wav(rate: u32, declared_frames: u32, present_frames: u32) -> Vec<u8> {
-        let declared_data = declared_frames * 2;
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(4 + 28 + 8 + declared_data).to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&20_u32.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes());
-        wav.extend_from_slice(&rate.to_le_bytes());
-        wav.extend_from_slice(&(rate * 2).to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes());
-        wav.extend_from_slice(&16_u16.to_le_bytes());
-        wav.extend_from_slice(&[0, 0, 0, 0]);
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&declared_data.to_le_bytes());
-        for frame in 0..present_frames {
-            let sample = ((frame as f32 * 0.08).sin() * 15_000.0) as i16;
-            wav.extend_from_slice(&sample.to_le_bytes());
-        }
-        wav
-    }
-
-    #[test]
-    fn plain_wav_fallback_rejects_truncated_data_but_keeps_prefix_completion() {
-        let root = q18_temp_dir("wav-truncated");
-        // Declared data extends beyond the file after a complete initial chunk.
-        let truncated = root.join("truncated.wav");
-        fs::write(&truncated, fmt20_wav(8_000, 100_000, 5_000)).unwrap();
-        let error = match decode_preview(&truncated, 48_000, None) {
-            Err(error) => error,
-            Ok(_) => panic!("truncated WAV must fail decoding"),
-        };
-        assert!(error.contains("truncated data chunk"), "{error}");
-
-        // Control: the same declared length is accepted when the file really
-        // contains all declared audio.
-        let complete = root.join("complete.wav");
-        fs::write(&complete, fmt20_wav(8_000, 5_000, 5_000)).unwrap();
-        assert!(decode_preview(&complete, 48_000, None).is_ok());
-
-        // Intentional 60-second prefix completion stops before a later
-        // truncated tail only because the preview limit was reached.
-        let prefix = root.join("prefix.wav");
-        fs::write(&prefix, fmt20_wav(8_000, 600_000, 500_000)).unwrap();
-        let never = PreviewAtomicBool::new(false);
-        let mut decoded = 0_usize;
-        let mut consume = |frames: &[StereoFrame]| -> Result<(), daw_engine::AudioLoadError> {
-            decoded += frames.len();
-            Ok(())
-        };
-        decode_plain_wav_preview(
-            std::fs::File::open(&prefix).unwrap(),
-            8_000,
-            &never,
-            &mut consume,
-        )
-        .unwrap();
-        assert_eq!(decoded, 8_000 * MAX_PREVIEW_SECONDS);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn generated_and_ordinary_factory_auditions_report_actual_worker_and_stream_failures() {
-        let ctx = eg_test_context();
-
-        // An existing but undecodable generated preview must not remain
-        // "previewing" after the real decode worker fails.
-        let generated_root = q18_temp_dir("generated-bad-worker");
-        let bad_ogg = generated_root.join("previews/ganjo/bad.ogg");
-        fs::create_dir_all(bad_ogg.parent().unwrap()).unwrap();
-        fs::write(&bad_ogg, b"not an Ogg Vorbis preview").unwrap();
-        let generated_id = "ganjo:instrument:ganjo.sfz";
-        let mut generated = Studio::with_sample_rate(48_000);
-        generated.factory.library = Some(Arc::new(ContentLibrary {
-            root: generated_root.clone(),
-            packs: Vec::new(),
-            errors: Vec::new(),
-        }));
-        generated.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: generated_id.into(),
-                path: "previews/ganjo/bad.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        generated.factory.previewer.test_stream_ready = true;
-        generated.start_factory_preview_with(
-            generated_id,
-            "Ganjo",
-            None,
-            PreviewSoundHint::default(),
-        );
-        assert!(
-            generated.status.contains("loading preview")
-                && !generated.status.contains("previewing")
-                && !generated.status.contains("playing"),
-            "{}",
-            generated.status
-        );
-        settle_preview_decode(&mut generated, &ctx);
-        assert!(
-            generated.status.contains("preview playback failed")
-                && !generated.status.contains("playing")
-                && !generated.status.contains("loading"),
-            "{}",
-            generated.status
-        );
-        let error = generated
-            .factory
-            .previewer
-            .error
-            .clone()
-            .unwrap_or_default();
-        assert!(
-            error.contains("audio input") || error.contains("audio decoder"),
-            "{error}"
-        );
-
-        // An ordinary factory one-shot with a missing generated preview and
-        // an existing but undecodable raw file follows the same status path.
-        let sound_root = q18_temp_dir("sound-bad-worker");
-        let pack_dir = sound_root.join("p");
-        fs::create_dir_all(&pack_dir).unwrap();
-        fs::write(pack_dir.join("bad.wav"), b"not a decodable wav").unwrap();
-        let asset_id = "p:bad";
-        let mut sound = Studio::with_sample_rate(48_000);
-        sound.factory.library = Some(Arc::new(ContentLibrary {
-            root: sound_root.clone(),
-            packs: vec![InstalledPack {
-                dir: pack_dir,
-                manifest: daw_core::content::PackManifest {
-                    id: "p".into(),
-                    name: "Fixture".into(),
-                    ..Default::default()
-                },
-                assets: vec![AssetRecord {
-                    id: asset_id.into(),
-                    name: "Bad One Shot".into(),
-                    path: "bad.wav".into(),
-                    kind: "one-shot".into(),
-                    ..Default::default()
-                }],
-            }],
-            errors: Vec::new(),
-        }));
-        sound.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: asset_id.into(),
-                path: "previews/p/missing.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        sound.factory.previewer.test_stream_ready = true;
-        sound.preview_factory_row(FactoryRow::Sound(0, 0));
-        assert!(
-            sound.status.contains("loading raw preview")
-                && sound.status.contains("preview file missing")
-                && !sound.status.contains("auditioning")
-                && !sound.status.contains("playing"),
-            "{}",
-            sound.status
-        );
-        settle_preview_decode(&mut sound, &ctx);
-        assert!(
-            sound.status.contains("raw preview failed")
-                && sound.status.contains("preview file missing")
-                && !sound.status.contains("playing")
-                && !sound.status.contains("loading"),
-            "{}",
-            sound.status
-        );
-        let error = sound
-            .factory
-            .previewer
-            .error
-            .clone()
-            .unwrap_or_default();
-        assert!(error.contains("preview file is missing"), "{error}");
-        assert!(
-            error.contains("audio input") || error.contains("audio decoder"),
-            "{error}"
-        );
-
-        // A stream error while a raw audition is still loading reaches the
-        // same failure presentation instead of leaving a stale claim.
-        let stream_root = q18_temp_dir("stream-error-worker");
-        let (library, _ganjo_dir, _kit_dir) = q18_library(&stream_root);
-        let mut interrupted = Studio::with_sample_rate(48_000);
-        interrupted.factory.library = Some(Arc::new(library));
-        interrupted.factory.previews = Some(Arc::new(PreviewManifest::default()));
-        interrupted.factory.previewer.test_stream_ready = true;
-        interrupted.preview_factory_row(FactoryRow::Instrument(0, 0));
-        settle_raw_preview(&mut interrupted);
-        assert!(
-            interrupted.status.contains("loading raw preview"),
-            "{}",
-            interrupted.status
-        );
-        interrupted
-            .factory
-            .previewer
-            .stream_error
-            .store(true, Ordering::Release);
-        interrupted.poll_factory(&ctx);
-        assert!(
-            interrupted.status.contains("raw preview failed")
-                && interrupted.status.contains("audio output stopped")
-                && !interrupted.status.contains("playing")
-                && !interrupted.status.contains("loading"),
-            "{}",
-            interrupted.status
-        );
-
-        // Starting a newer factory audition clears the older completion and
-        // reports only the new request's loading/playing state.
-        let supersede_root = q18_temp_dir("supersede-preview");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&supersede_root);
-        let second_ogg = supersede_root.join("previews/second.ogg");
-        fs::create_dir_all(second_ogg.parent().unwrap()).unwrap();
-        let pcm: Vec<f32> = (0..4_800)
-            .flat_map(|index| {
-                let sample = (index as f32 * 0.08).sin() * 0.4;
-                [sample, sample]
-            })
-            .collect();
-        let ogg = daw_engine::preview_render::encode_ogg(&pcm, 48_000).unwrap();
-        fs::write(&second_ogg, ogg).unwrap();
-        let mut superseding = Studio::with_sample_rate(48_000);
-        superseding.factory.library = Some(Arc::new(library));
-        superseding.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: "fixture:second".into(),
-                path: "previews/second.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        superseding.factory.previewer.test_stream_ready = true;
-        superseding.start_factory_preview_with(
-            "fixture:first",
-            "First Sound",
-            Some(ganjo_dir.join("tone.wav")),
-            PreviewSoundHint::default(),
-        );
-        assert!(
-            superseding.status.contains("loading raw preview"),
-            "{}",
-            superseding.status
-        );
-        superseding.start_factory_preview_with(
-            "fixture:second",
-            "Second Sound",
-            None,
-            PreviewSoundHint::default(),
-        );
-        assert!(
-            superseding.status.contains("loading preview for Second Sound")
-                && !superseding.status.contains("First Sound"),
-            "{}",
-            superseding.status
-        );
-        settle_preview_decode(&mut superseding, &ctx);
-        assert!(
-            superseding.status.contains("playing preview for Second Sound")
-                && !superseding.status.contains("failed"),
-            "{}",
-            superseding.status
-        );
-        assert!(
-            superseding
-                .factory
-                .previewer
-                .track()
-                .is_some_and(|track| track.id == "fixture:second")
-        );
-
-        drop(second_ogg);
-        drop(generated);
-        drop(sound);
-        drop(interrupted);
-        drop(superseding);
-        let _ = fs::remove_dir_all(&generated_root);
-        let _ = fs::remove_dir_all(&sound_root);
-        let _ = fs::remove_dir_all(&stream_root);
-        let _ = fs::remove_dir_all(&supersede_root);
-    }
-
-    #[test]
-    fn missing_mapping_outcome_stays_terminal_if_source_appears_before_delivery() {
-        let root = q18_temp_dir("missing-terminal");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let sfz = ganjo_dir.join("ganjo.sfz");
-        fs::remove_file(&sfz).unwrap();
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest::default()));
-        let (sender, receiver) = mpsc::channel();
-        sender
-            .send(RawFallbackResult::MissingSource(sfz.clone()))
-            .unwrap();
-        studio.factory.previewer.raw_fallback = Some(RawFallbackPending {
-            id: "ganjo:instrument:ganjo.sfz".into(),
-            name: "Ganjo ganjo".into(),
-            hint: PreviewSoundHint {
-                loop_kind: Some(true),
-                bpm: None,
-            },
-            receiver,
-            cancel: Arc::new(PreviewAtomicBool::new(false)),
-            presentation: PreviewPresentation {
-                loading_status: "resolving raw source for Ganjo ganjo".into(),
-                playing_status: "playing raw preview for Ganjo ganjo".into(),
-                failure_prefix: "Ganjo ganjo: raw preview lookup failed".into(),
-                diagnostics: None,
-            },
-        });
-        // The source appears after resolution but before the UI consumes it.
-        fs::write(&sfz, "<region> sample=tone.wav key=60\n").unwrap();
-        assert!(sfz.is_file());
-        assert!(studio.poll_preview_fallback());
-        assert!(
-            studio.factory.previewer.track().is_none(),
-            "missing mapping must stay terminal, not become raw audio"
-        );
-        assert!(
-            studio
-                .factory
-                .previewer
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("source file is missing"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        assert!(studio.status.contains("source file is missing"), "{}", studio.status);
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn missing_raw_source_uses_ready_generated_preview() {
-        let root = q18_temp_dir("missing-source-generated");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        let generated = root.join("previews/ganjo-custom.wav");
-        fs::create_dir_all(generated.parent().unwrap()).unwrap();
-        q18_test_wav(&generated);
-        let sfz = ganjo_dir.join("ganjo.sfz");
-        fs::remove_file(&sfz).unwrap();
-
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: "ganjo:instrument:ganjo.sfz".into(),
-                path: "previews/ganjo-custom.wav".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        studio.factory.previewer.test_stream_ready = true;
-        let (sender, receiver) = mpsc::channel();
-        sender
-            .send(RawFallbackResult::MissingSource(sfz))
-            .unwrap();
-        studio.factory.previewer.raw_fallback = Some(RawFallbackPending {
-            id: "ganjo:instrument:ganjo.sfz".into(),
-            name: "Ganjo ganjo".into(),
-            hint: PreviewSoundHint {
-                loop_kind: Some(true),
-                bpm: None,
-            },
-            receiver,
-            cancel: Arc::new(PreviewAtomicBool::new(false)),
-            presentation: PreviewPresentation {
-                loading_status: "resolving raw source for Ganjo ganjo".into(),
-                playing_status: "playing raw preview for Ganjo ganjo".into(),
-                failure_prefix: "Ganjo ganjo: raw preview lookup failed".into(),
-                diagnostics: None,
-            },
-        });
-
-        assert!(studio.poll_preview_fallback());
-        let track = studio.factory.previewer.track().expect("generated preview");
-        assert_eq!(track.id, "ganjo:instrument:ganjo.sfz");
-        assert_eq!(track.path, generated);
-        assert!(studio.factory.previewer.error.is_none());
-        assert!(studio.status.contains("loading preview"), "{}", studio.status);
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-    #[test]
-    fn broken_generated_preview_diagnostic_survives_raw_mapping_error() {
-        let root = q18_temp_dir("combined-diagnostics");
-        let (library, ganjo_dir, _kit_dir) = q18_library(&root);
-        fs::write(ganjo_dir.join("ganjo.sfz"), [0xff_u8, 0xfe, 0xfd]).unwrap();
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.factory.library = Some(Arc::new(library));
-        studio.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: "ganjo:instrument:ganjo.sfz".into(),
-                path: "previews/missing-ganjo.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        studio.preview_factory_row(FactoryRow::Instrument(0, 0));
-        settle_raw_preview(&mut studio);
-        assert!(studio.factory.previewer.track().is_none());
-        let error = studio.factory.previewer.error.clone().unwrap_or_default();
-        assert!(error.contains("preview file is missing"), "{error}");
-        assert!(error.contains("cannot read instrument mapping"), "{error}");
-        assert!(studio.status.contains("preview file missing"), "{}", studio.status);
-        assert!(studio.status.contains("source mapping failed"), "{}", studio.status);
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn broken_preview_path_and_missing_source_asset_are_reported_distinctly() {
-        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut studio = Studio::new(&creation, None);
-        let root = q18_temp_dir("failure-paths");
-        let raw = root.join("raw.wav");
-        q18_test_wav(&raw);
-        studio.factory.library = Some(Arc::new(ContentLibrary {
-            root: root.clone(),
-            packs: Vec::new(),
-            errors: Vec::new(),
-        }));
-        studio.factory.previews = Some(Arc::new(PreviewManifest {
-            items: vec![PreviewItem {
-                id: "fixture:broken-preview".into(),
-                path: "previews/missing-preview.ogg".into(),
-                fingerprint: "0123456789abcdef".into(),
-                ..Default::default()
-            }],
-            ..Default::default()
-        }));
-        studio.start_factory_preview_with(
-            "fixture:broken-preview",
-            "Broken Preview",
-            None,
-            PreviewSoundHint::default(),
-        );
-        assert!(studio.factory.previewer.track().is_none());
-        assert_eq!(studio.status, "preview file missing for Broken Preview");
-        assert!(
-            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("preview file is missing"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        studio.start_factory_preview_with(
-            "fixture:missing-source",
-            "Missing Source",
-            Some(PathBuf::from("/definitely/not/installed/rusty-source.wav")),
-            PreviewSoundHint::default(),
-        );
-        assert!(studio.factory.previewer.track().is_none());
-        assert_eq!(studio.status, "Missing Source: source file is missing");
-        assert!(
-            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("source file is missing"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        studio.factory.preview_error = Some("Parse manifest.json: expected value".into());
-        studio.start_factory_preview_with(
-            "fixture:no-manifest",
-            "Unreadable Manifest",
-            None,
-            PreviewSoundHint::default(),
-        );
-        assert_eq!(studio.status, "preview manifest unreadable for Unreadable Manifest");
-        assert!(
-            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("unreadable"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        studio.start_factory_preview_with(
-            "fixture:manifest-and-missing-source",
-            "Broken Source",
-            Some(root.join("missing.wav")),
-            PreviewSoundHint::default(),
-        );
-        assert!(studio.factory.previewer.track().is_none());
-        assert!(
-            studio.status.contains("preview manifest unreadable")
-                && studio.status.contains("source file is missing"),
-            "{}",
-            studio.status
-        );
-        let error = studio.factory.previewer.error.clone().unwrap_or_default();
-        assert!(
-            error.contains("preview manifest is unreadable")
-                && error.contains("source file is missing"),
-            "{error}"
-        );
-        studio.start_factory_preview_with(
-            "fixture:manifest-raw-play",
-            "Raw Still Plays",
-            Some(raw.clone()),
-            PreviewSoundHint::default(),
-        );
-        let track = studio.factory.previewer.track().expect("raw fallback plays");
-        assert_eq!(track.path, raw);
-        assert!(studio.status.contains("preview manifest unreadable"), "{}", studio.status);
-        assert!(
-            studio.factory.previewer.error.as_deref().unwrap_or_default().contains("preview manifest is unreadable"),
-            "{:?}",
-            studio.factory.previewer.error
-        );
-        drop(studio);
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn content_kits_fill_gm_pads_and_keep_chokes() {
-        let kit = KitDef {
-            name: "Test".into(),
-            pads: vec![
-                KitPadDef { note: 36, path: "k.wav".into(), role: "kick".into(), choke: None },
-                KitPadDef { note: 42, path: "ch.wav".into(), role: "closed hat".into(), choke: Some(1) },
-                KitPadDef { note: 70, path: "x.wav".into(), role: "perc".into(), choke: None },
-            ],
-            mapping: String::new(),
-            preview_role: String::new(),
-        };
-        let rack = drum_rack_from_content_kit("pack", &kit);
-        assert_eq!(rack.pads[0].sample, Some(SampleRef::Content { pack: "pack".into(), path: "k.wav".into() }));
-        assert_eq!(rack.pads[6].choke, Some(1));
-        assert!(rack.pads.iter().any(|p| p.sample == Some(SampleRef::Content { pack: "pack".into(), path: "x.wav".into() })),
-            "a note outside the pads still gets a pad");
-    }
-
-    #[test]
-    fn licence_filter_separates_families() {
-        assert!(FactoryLicence::Cc0.accepts("CC0-1.0"));
-        assert!(FactoryLicence::By.accepts("CC-BY-4.0"));
-        assert!(!FactoryLicence::By.accepts("CC-BY-SA-3.0"));
-        assert!(FactoryLicence::BySa.accepts("CC-BY-SA-3.0"));
-    }
-
-    #[test]
-    fn search_over_twenty_thousand_sounds_is_fast() {
-        let assets: Vec<AssetRecord> = (0..20_000)
-            .map(|i| AssetRecord {
-                id: format!("p:{i}"),
-                path: format!("Drums/kick-{i}.wav"),
-                name: format!("Kick {i}"),
-                kind: if i % 3 == 0 { "loop".into() } else { "one-shot".into() },
-                family: "Drums".into(),
-                tags: vec!["kick".into(), "punchy".into()],
-                ..Default::default()
-            })
-            .collect();
-        let library = ContentLibrary {
-            root: PathBuf::from("/c"),
-            packs: vec![InstalledPack {
-                dir: PathBuf::from("/c/p"),
-                manifest: daw_core::content::PackManifest { id: "p".into(), name: "P".into(), ..Default::default() },
-                assets,
-            }],
-            errors: Vec::new(),
-        };
-        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi { kind: FactoryKind::All, ..FactoryUi::default() } };
-        let started = std::time::Instant::now();
-        ui.refresh_rows("kick 19");
-        let elapsed = started.elapsed();
-        let expected = (0..20_000).filter(|i| i.to_string().contains("19")).count();
-        assert_eq!(ui.rows.len(), expected);
-        ui.kind = FactoryKind::Loops;
-        ui.refresh_rows("");
-        assert_eq!(ui.rows.len(), 6_667);
-        assert!(elapsed < Duration::from_millis(250), "search took {elapsed:?}");
-    }
-
-    #[test]
-    fn project_credits_name_each_pack_and_sharealike() {
-        let mut project = Project::new("t", Tempo::from_bpm(120.0).unwrap());
-        let mut track = Track::new(1, "Kit", TrackKind::Midi);
-        let mut rack = DrumRackState::default();
-        rack.pads[0].sample = Some(SampleRef::Content { pack: "sa".into(), path: "k.wav".into() });
-        track.instrument = Some(BuiltinInstrument::drum_rack(rack));
-        project.tracks.push(track);
-        let library = ContentLibrary {
-            root: PathBuf::from("/c"),
-            packs: vec![InstalledPack {
-                dir: PathBuf::from("/c/sa"),
-                manifest: daw_core::content::PackManifest {
-                    id: "sa".into(),
-                    name: "Share Kit".into(),
-                    attribution: "Share Kit by Someone, CC BY-SA 3.0.".into(),
-                    license: daw_core::content::PackLicense { id: "CC-BY-SA-3.0".into(), sharealike: true, attribution_required: true, url: String::new() },
-                    ..Default::default()
-                },
-                assets: Vec::new(),
-            }],
-            errors: Vec::new(),
-        };
-        let text = project_credits(&project, &library);
-        assert!(text.contains("Share Kit by Someone"), "{text}");
-        assert!(text.contains("ShareAlike"), "{text}");
-    }
-
-    // ---------------------------------------------------------- 400-B load budget
-
-    fn wav_bytes(frames: usize) -> Vec<u8> {
-        let data = (frames * 2) as u32;
-        let mut out = Vec::new();
-        out.extend(b"RIFF");
-        out.extend((36 + data).to_le_bytes());
-        out.extend(b"WAVEfmt ");
-        out.extend(16u32.to_le_bytes());
-        out.extend(1u16.to_le_bytes());
-        out.extend(1u16.to_le_bytes());
-        out.extend(44_100u32.to_le_bytes());
-        out.extend(88_200u32.to_le_bytes());
-        out.extend(2u16.to_le_bytes());
-        out.extend(16u16.to_le_bytes());
-        out.extend(b"data");
-        out.extend(data.to_le_bytes());
-        out.extend((0..frames).flat_map(|i| (((i % 50) as i16 - 25) * 300).to_le_bytes()));
-        out
-    }
-
-    /// A one-sample instrument whose decoded size is exactly 1000 bytes.
-    fn fixture_instrument(dir: &Path, name: &str) -> SampleRef {
-        std::fs::create_dir_all(dir).unwrap();
-        std::fs::write(dir.join(format!("{name}.wav")), wav_bytes(500)).unwrap();
-        let sfz = dir.join(format!("{name}.sfz"));
-        std::fs::write(&sfz, format!("<region> sample={name}.wav key=60\n")).unwrap();
-        SampleRef::File { path: sfz }
-    }
-
-    fn fixture_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("rusty-400b-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    fn settle_all(cache: &mut MultiSampleCache) {
-        while cache.slots.values().any(|s| matches!(s, MultiSlot::Queued | MultiSlot::Loading(..))) {
-            cache.wait_loading();
-        }
-    }
-
-    #[test]
-    fn over_budget_load_fails_before_decoding_and_holds_no_memory() {
-        let dir = fixture_dir("over");
-        let big = fixture_instrument(&dir, "big");
-        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(500));
-        assert!(cache.get(&big, true).is_none());
-        let MultiStatus::Failed(error) = cache.status(&big) else { panic!("expected failure") };
-        assert!(error.contains("nothing was loaded"), "{error}");
-        assert_eq!(cache.budget_use().0, 0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn aggregate_over_budget_refuses_the_second_and_keeps_the_first_playing() {
-        let dir = fixture_dir("aggregate");
-        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
-        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1500));
-        assert!(cache.get(&a, true).is_some());
-        assert_eq!(cache.budget_use().0, 1000, "the estimate is replaced by the measured size");
-        assert!(cache.get(&b, true).is_none());
-        assert!(matches!(cache.status(&b), MultiStatus::Failed(_)));
-        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)), "an active set is never evicted");
-        assert_eq!(cache.budget_use().0, 1000);
-        // Freeing the first makes room for the second.
-        cache.retain(&[]);
-        assert_eq!(cache.budget_use().0, 0);
-        assert!(cache.get(&b, true).is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn loads_run_one_at_a_time_in_request_order() {
-        let dir = fixture_dir("serial");
-        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
-        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
-        cache.request(&a);
-        cache.request(&b);
-        let loading = cache.slots.values().filter(|s| matches!(s, MultiSlot::Loading(..))).count();
-        assert_eq!(loading, 1);
-        assert!(matches!(cache.slots.get(&b), Some(MultiSlot::Queued)));
-        settle_all(&mut cache);
-        assert!(matches!(cache.status(&a), MultiStatus::Ready(_)));
-        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
-        assert_eq!(cache.budget_use().0, 2000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_choice_that_is_dropped_never_lands_and_frees_its_reservation() {
-        let dir = fixture_dir("stale");
-        let (a, b) = (fixture_instrument(&dir, "a"), fixture_instrument(&dir, "b"));
-        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
-        cache.request(&a);
-        cache.request(&b);
-        cache.retain(std::slice::from_ref(&b)); // the track moved on from a while it decodes
-        settle_all(&mut cache);
-        assert!(!cache.slots.contains_key(&a), "the stale result is discarded");
-        assert!(matches!(cache.status(&b), MultiStatus::Ready(_)));
-        assert_eq!(cache.budget_use().0, 1000);
-        let c = fixture_instrument(&dir, "c");
-        let d = fixture_instrument(&dir, "d");
-        cache.request(&c); // starts decoding at once
-        cache.request(&d); // waits behind it
-        cache.retain(std::slice::from_ref(&b));
-        assert!(!cache.slots.contains_key(&d), "a queued request that is dropped never starts");
-        settle_all(&mut cache);
-        assert!(!cache.slots.contains_key(&c), "the running one is discarded on arrival");
-        assert_eq!(cache.budget_use().0, 1000);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_failed_load_releases_its_reservation() {
-        let missing = SampleRef::File { path: PathBuf::from("/nonexistent/rusty-400b/none.sfz") };
-        let mut cache = MultiSampleCache::with_budget(LoadBudget::new(1 << 20));
-        assert!(cache.get(&missing, true).is_none());
-        assert!(matches!(cache.status(&missing), MultiStatus::Failed(_)));
-        assert_eq!(cache.budget_use().0, 0);
-    }
-
-    fn library_with(instruments: Vec<(&str, &str, &str)>) -> ContentLibrary {
-        let mut by_pack: Vec<(String, Vec<InstrumentDef>)> = Vec::new();
-        for (pack, name, sfz) in instruments {
-            let def = InstrumentDef { name: name.into(), sfz: sfz.into(), family: "Piano".into(), preview_role: String::new() };
-            match by_pack.iter_mut().find(|(id, _)| id == pack) {
-                Some((_, list)) => list.push(def),
-                None => by_pack.push((pack.into(), vec![def])),
-            }
-        }
-        ContentLibrary {
-            root: PathBuf::from("/c"),
-            packs: by_pack.into_iter().map(|(id, instruments)| InstalledPack {
-                dir: PathBuf::from(format!("/c/{id}")),
-                manifest: daw_core::content::PackManifest { id: id.clone(), name: id, instruments, ..Default::default() },
-                assets: Vec::new(),
-            }).collect(),
-            errors: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn real_mode_lists_only_accepted_catalogued_patches_and_filters_by_family() {
-        let rejected = RecordedCatalogue::embedded().patches().iter().find(|p| !p.accepted).expect("a rejected patch");
-        let library = library_with(vec![
-            ("ganjo", "ganjo", "ganjo.sfz"),
-            ("ganjo", "not catalogued", "other.sfz"),
-            (rejected.pack_id.as_str(), "rejected", rejected.sfz_path.as_str()),
-        ]);
-        let mut ui = FactoryUi { library: Some(Arc::new(library)), ..FactoryUi::default() };
-        assert_eq!(ui.kind, FactoryKind::Real, "the flagship browser opens on REAL");
-        ui.refresh_rows("");
-        assert_eq!(ui.rows.len(), 1, "{:?}", ui.rows);
-        ui.family = Some("guitars".into());
-        ui.refresh_rows("");
-        assert_eq!(ui.rows.len(), 1);
-        ui.family = Some("brass".into());
-        ui.refresh_rows("");
-        assert!(ui.rows.is_empty());
-        ui.family = None;
-        ui.kind = FactoryKind::All;
-        ui.refresh_rows("");
-        assert!(ui.rows.len() > 1, "ALL still shows what the catalogue does not list");
-    }
-
-    #[test]
-    fn loading_a_real_patch_is_one_undoable_assignment() {
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.project.tracks.push(Track::new(1, "Keys", TrackKind::Midi));
-        studio.selected_track = Some(1);
-        let selection = studio.editor_selection();
-        studio.history.observe(&mut studio.project, selection, false);
-        let before = studio.project.clone();
-        studio.load_factory_instrument(Some(1), "ganjo", "ganjo.sfz", "Ganjo");
-        let after = studio.project.clone();
-        let selection = studio.editor_selection();
-        studio.history.observe(&mut studio.project, selection, false);
-        studio.history_step(false);
-        assert_eq!(studio.project, before, "one undo restores the previous instrument");
-        studio.history_step(true);
-        assert_eq!(studio.project, after, "redo brings the patch back");
-        let loaded = studio.project.track_mut(1).and_then(|t| t.instrument.clone()).and_then(|i| i.multisampler);
-        let state = loaded.expect("a MULTI-SAMPLER was assigned");
-        assert_eq!(state.sfz, Some(SampleRef::Content { pack: "ganjo".into(), path: "ganjo.sfz".into() }));
-        assert_eq!(state.name, "Ganjo");
-    }
-
-    #[test]
-    fn a_missing_pack_names_the_pack_size_and_install_command() {
-        let notice = missing_pack_notice("ganjo", "ganjo.sfz");
-        assert!(notice.contains("\"ganjo\" is not installed"), "{notice}");
-        assert!(notice.contains("MB of audio"), "{notice}");
-        assert!(notice.contains("rusty_content.py build ganjo"), "{notice}");
-        assert!(!missing_pack_notice("unknown-pack", "x.sfz").contains("MB of audio"));
-    }
-
-    // ---------------------------------------------------------- 460 cue preview
-
-    const PREVIEW_RATE: u32 = 48_000;
-
-    fn preview_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "rusty-460-preview-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    /// Decaying sine bursts on every beat at `bpm`, so both onset spacing and
-    /// pitch can be measured from the stretched preview.
-    fn beat_bursts(rate: u32, bpm: f64, beats: usize, burst_hz: f32, burst_frames: usize) -> Arc<[StereoFrame]> {
-        let beat_frames = (rate as f64 * 60.0 / bpm).round() as usize;
-        let mut frames = vec![StereoFrame::ZERO; beat_frames * beats];
-        for beat in 0..beats {
-            let start = beat * beat_frames;
-            for offset in 0..burst_frames.min(beat_frames) {
-                let env = (1.0 - offset as f32 / burst_frames as f32).max(0.0);
-                let sample = (std::f32::consts::TAU * burst_hz * offset as f32 / rate as f32).sin()
-                    * 0.8
-                    * env;
-                frames[start + offset] = StereoFrame { left: sample, right: sample };
-            }
-        }
-        frames.into()
-    }
-
-    fn burst_onsets(frames: &[StereoFrame], threshold: f32, min_gap: usize) -> Vec<usize> {
-        let mut onsets = Vec::new();
-        let mut last: Option<usize> = None;
-        let mut index = 0;
-        while index < frames.len() {
-            if frames[index].left.abs() > threshold
-                && last.is_none_or(|previous| index >= previous + min_gap)
-            {
-                onsets.push(index);
-                last = Some(index);
-                index += min_gap;
-            } else {
-                index += 1;
-            }
-        }
-        onsets
-    }
-
-    #[test]
-    fn tempo_match_scales_a_loop_to_the_playing_project_and_keeps_pitch() {
-        let source = beat_bursts(PREVIEW_RATE, 90.0, 8, 1_000.0, 1_500);
-        let request = TempoMatchRequest {
-            project_bpm: 120.0,
-            source_bpm: Some(90.0),
-            loop_kind: Some(true),
-        };
-        let (matched, tempo, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&request));
-        let info = info.expect("the loop matched the project tempo");
-        assert_eq!(info.source_bpm, 90.0);
-        assert_eq!(info.target_bpm, 120.0);
-        assert!((info.speed - 4.0 / 3.0).abs() < 1.0e-6);
-        assert!(tempo.is_some(), "tempo is measured for the player label");
-        let expected = (source.len() as f64 / info.speed).round() as usize;
-        assert!(
-            matched.len().abs_diff(expected) <= 64,
-            "stretched length {} vs expected {expected}",
-            matched.len()
-        );
-        // 90 -> 120 BPM shortens every beat from 0.667 s to 0.5 s (24,000 frames).
-        let onsets = burst_onsets(&matched, 0.08, 12_000);
-        assert!(onsets.len() >= 6, "detected onsets: {onsets:?}");
-        let span = (onsets[onsets.len() - 1] - onsets[0]) as f64;
-        let mean_gap = span / (onsets.len() - 1) as f64;
-        assert!(
-            (mean_gap - 24_000.0).abs() <= 128.0,
-            "mean beat gap {mean_gap:.1} frames, onsets {onsets:?}"
-        );
-        for pair in onsets.windows(2) {
-            let gap = pair[1] - pair[0];
-            assert!((gap as i64 - 24_000).abs() <= 512, "beat gap {gap} frames");
-        }
-        // The 1 kHz burst stays at 1 kHz; plain resampling to 1.333x would
-        // move it to about 1.33 kHz. Measure zero crossings inside one burst.
-        let second = onsets[1];
-        let window = &matched[second + 200..second + 800];
-        let crossings = window.windows(2).filter(|pair| {
-            (pair[0].left >= 0.0) != (pair[1].left >= 0.0)
-        }).count();
-        let seconds = (window.len() - 1) as f32 / PREVIEW_RATE as f32;
-        let hz = crossings as f32 / (2.0 * seconds);
-        assert!((850.0..=1_150.0).contains(&hz), "stretched burst pitch {hz:.0} Hz");
-
-        // One-shots and already-matching tempos stay raw; unknown/out-of-range
-        // ratios are left plain rather than failing the audition.
-        let one_shot = TempoMatchRequest { loop_kind: Some(false), ..request.clone() };
-        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&one_shot));
-        assert!(info.is_none());
-        assert_eq!(plain.len(), source.len());
-        let same = TempoMatchRequest { project_bpm: 90.0, ..request.clone() };
-        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&same));
-        assert!(info.is_none());
-        assert_eq!(plain.len(), source.len());
-        let extreme = TempoMatchRequest { project_bpm: 400.0, ..request };
-        let (plain, _, info) = prepare_preview_frames(source.clone(), PREVIEW_RATE, Some(&extreme));
-        assert!(info.is_none());
-        assert_eq!(plain.len(), source.len());
-        // Stopped transport sends no request at all.
-        assert_eq!(preview_tempo_request(false, 120.0, PreviewSoundHint::default()), None);
-        assert_eq!(
-            preview_tempo_request(true, 120.0, PreviewSoundHint { loop_kind: Some(true), bpm: Some(90.0) }),
-            Some(TempoMatchRequest { project_bpm: 120.0, source_bpm: Some(90.0), loop_kind: Some(true) })
-        );
-    }
-
-    fn write_preview_wav(path: &Path, rate: u32, frames: usize, hz: f32) {
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let mut writer = hound::WavWriter::create(path, spec).unwrap();
-        for index in 0..frames {
-            let sample = (std::f32::consts::TAU * hz * index as f32 / rate as f32).sin() * 0.4;
-            writer.write_sample(sample).unwrap();
-            writer.write_sample(sample).unwrap();
-        }
-        writer.finalize().unwrap();
-    }
-
-    #[test]
-    fn preview_tempo_follows_the_playhead_across_a_tempo_change() {
-        let mut studio = Studio::with_sample_rate(PREVIEW_RATE);
-        let mut map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
-        let change_tick = 4 * PPQ;
-        map.insert(MusicalTime::from_ticks(change_tick), Tempo::from_bpm(90.0).unwrap())
-            .unwrap();
-        studio.project.tempo_map = map;
-        studio.playing = true;
-        studio.playhead_frame = 0;
-        assert!((studio.preview_project_bpm() - 120.0).abs() < 1.0e-9);
-        let change_frame = studio
-            .project
-            .tempo_map
-            .sample_frame_at(MusicalTime::from_ticks(change_tick), PREVIEW_RATE)
-            .unwrap();
-        studio.playhead_frame = change_frame + PREVIEW_RATE as u64;
-        let bpm = studio.preview_project_bpm();
-        assert!(
-            (bpm - 90.0).abs() < 1.0e-6,
-            "the preview must follow the playhead tempo after the change, got {bpm}"
-        );
-        let request = studio
-            .preview_tempo_request_for(PreviewSoundHint { loop_kind: Some(true), bpm: Some(90.0) })
-            .expect("playing sends a tempo request");
-        assert!((request.project_bpm - 90.0).abs() < 1.0e-6, "{request:?}");
-    }
-
-    #[test]
-    fn replay_recomputes_the_tempo_match_at_the_current_playhead() {
-        let mut studio = Studio::with_sample_rate(PREVIEW_RATE);
-        let mut map = daw_core::TempoMap::new(Tempo::from_bpm(120.0).unwrap());
-        let change_tick = 4 * PPQ;
-        map.insert(MusicalTime::from_ticks(change_tick), Tempo::from_bpm(90.0).unwrap())
-            .unwrap();
-        studio.project.tempo_map = map;
-        studio.playing = true;
-        studio.factory.previewer.track = Some(PreviewTrack {
-            id: "p:loop".into(),
-            name: "Loop".into(),
-            path: PathBuf::from("loop.wav"),
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint { loop_kind: Some(true), bpm: None },
-        });
-        studio.playhead_frame = 0;
-        let first = studio.replay_preview_request().expect("playing sends a request");
-        assert!((first.project_bpm - 120.0).abs() < 1.0e-6);
-        let change_frame = studio
-            .project
-            .tempo_map
-            .sample_frame_at(MusicalTime::from_ticks(change_tick), PREVIEW_RATE)
-            .unwrap();
-        studio.playhead_frame = change_frame + PREVIEW_RATE as u64;
-        let replay = studio.replay_preview_request().expect("playing sends a request");
-        assert!(
-            (replay.project_bpm - 90.0).abs() < 1.0e-6,
-            "replay must follow the current playhead tempo, got {replay:?}"
-        );
-        assert_eq!(replay.source_bpm, None);
-        assert_eq!(replay.loop_kind, Some(true));
-    }
-
-    fn write_sparse_long_wav(dir: &Path, name: &str, rate: u32, minutes: usize) -> PathBuf {
-        use std::io::Write as _;
-        let path = dir.join(name);
-        let input_frames = minutes * 60 * rate as usize;
-        let data_len = (input_frames * 2) as u32;
-        let mut header = Vec::new();
-        header.extend(b"RIFF");
-        header.extend((36 + data_len).to_le_bytes());
-        header.extend(b"WAVEfmt ");
-        header.extend(16u32.to_le_bytes());
-        header.extend(1u16.to_le_bytes());
-        header.extend(1u16.to_le_bytes());
-        header.extend(rate.to_le_bytes());
-        header.extend((rate * 2).to_le_bytes());
-        header.extend(2u16.to_le_bytes());
-        header.extend(16u16.to_le_bytes());
-        header.extend(b"data");
-        header.extend(data_len.to_le_bytes());
-        let mut file = fs::File::create(&path).unwrap();
-        file.write_all(&header).unwrap();
-        file.set_len(header.len() as u64 + u64::from(data_len)).unwrap();
-        path
-    }
-
-    fn preview_job_for_test(
-        path: &Path,
-        cancel: Arc<PreviewAtomicBool>,
-    ) -> (PreviewJob, mpsc::Receiver<Result<PreviewDecoded, String>>) {
-        let (sender, receiver) = mpsc::channel();
-        (
-            PreviewJob {
-                path: path.to_owned(),
-                source_pack_root: None,
-                rate: PREVIEW_RATE,
-                tempo_match: None,
-                cancel,
-                result: sender,
-            },
-            receiver,
-        )
-    }
-
-    #[test]
-    fn long_preview_decodes_a_bounded_prefix_before_any_analysis() {
-        let dir = preview_dir("long-prefix");
-        let wav = write_sparse_long_wav(&dir, "thirty-minutes.wav", 8_000, 30);
-        let input_frames = 30 * 60 * 8_000;
-        let started = std::time::Instant::now();
-        let decoded = decode_preview(&wav, PREVIEW_RATE, None).unwrap();
-        let elapsed = started.elapsed();
-        println!(
-            "460 long preview: {input_frames} input frames decoded to {} preview frames in {elapsed:?}",
-            decoded.frames.len()
-        );
-        assert_eq!(
-            decoded.frames.len(),
-            PREVIEW_RATE as usize * MAX_PREVIEW_SECONDS,
-            "the preview keeps the bounded sixty-second prefix"
-        );
-        assert!(
-            elapsed < Duration::from_millis(8_000),
-            "a long source must not be fully decoded before trimming: {elapsed:?} (pre-repair took about 18 s for ten minutes)"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cancelled_long_preview_stops_promptly_and_never_delivers_a_result() {
-        let dir = preview_dir("cancel-long");
-        let wav = write_sparse_long_wav(&dir, "thirty-minutes.wav", 8_000, 30);
-        let cancel = Arc::new(PreviewAtomicBool::new(false));
-        let (job, receiver) = preview_job_for_test(&wav, Arc::clone(&cancel));
-        let (worker, stats) = PreviewWorker::spawn_with(execute_preview_job).unwrap();
-        worker.queue.submit(job);
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while stats.started.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(stats.started.load(Ordering::Acquire), 1, "the long decode started");
-        let cancelled_at = std::time::Instant::now();
-        worker.queue.cancel_current();
-        let deadline = cancelled_at + Duration::from_secs(3);
-        while stats.cancelled.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        let stop_latency = cancelled_at.elapsed();
-        println!("460 cancellation latency: {stop_latency:?} for a 30-minute source");
-        assert_eq!(stats.cancelled.load(Ordering::Acquire), 1, "cancelled job observed");
-        assert_eq!(stats.finished.load(Ordering::Acquire), 0, "cancelled job is not a finished result");
-        assert!(
-            stop_latency < Duration::from_millis(1_500),
-            "cancellation latency {stop_latency:?}"
-        );
-        assert!(
-            receiver.try_recv().is_err(),
-            "a cancelled preview never delivers audio to the UI"
-        );
-        drop(worker);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_pre_cancelled_preview_job_does_no_decode_or_analysis() {
-        let cancel = PreviewAtomicBool::new(true);
-        let started = std::time::Instant::now();
-        let result = decode_preview_job(
-            Path::new("/nonexistent/rusty-460-pre-cancelled.wav"),
-            PREVIEW_RATE,
-            None,
-            &cancel,
-        );
-        assert!(matches!(result, Err(PreviewFailure::Cancelled)));
-        assert!(started.elapsed() < Duration::from_millis(100));
-    }
-
-    #[test]
-    fn tempo_warp_checks_cancellation_while_rendering() {
-        // 30 seconds of 1 kHz beat bursts: long enough for a real offline warp.
-        let source = beat_bursts(PREVIEW_RATE, 90.0, 45, 1_000.0, 1_500);
-        let cancel = Arc::new(PreviewAtomicBool::new(false));
-        let canceller = Arc::clone(&cancel);
-        let handle = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(5));
-            canceller.store(true, Ordering::Release);
-        });
-        let started = std::time::Instant::now();
-        let result = tempo_match_frames_cancellable(source, PREVIEW_RATE, 4.0 / 3.0, &cancel);
-        let elapsed = started.elapsed();
-        handle.join().unwrap();
-        println!("460 warp cancellation latency: {elapsed:?}");
-        assert!(
-            matches!(result, Err(PreviewFailure::Cancelled)),
-            "cancellation must stop the offline warp and discard its output"
-        );
-        assert!(elapsed < Duration::from_secs(2), "warp cancellation latency {elapsed:?}");
-    }
-
-    #[test]
-    fn rapid_preview_requests_coalesce_to_one_pending_job_and_cancel_the_rest() {
-        let queue = PreviewQueue::new();
-        let mut receivers = Vec::new();
-        let mut tokens = Vec::new();
-        for index in 0..=50 {
-            let token = Arc::new(PreviewAtomicBool::new(false));
-            let (job, receiver) =
-                preview_job_for_test(Path::new(&format!("rapid-{index}.wav")), Arc::clone(&token));
-            queue.submit(job);
-            receivers.push(receiver);
-            tokens.push(token);
-        }
-        {
-            let state = queue.state.lock().unwrap();
-            assert_eq!(state.pending.as_ref().map(|job| job.path.clone()), Some(PathBuf::from("rapid-50.wav")));
-        }
-        for index in 0..50 {
-            assert!(tokens[index].load(Ordering::Acquire), "superseded request {index} cancelled");
-            assert!(
-                matches!(receivers[index].try_recv(), Err(TryRecvError::Disconnected)),
-                "superseded request {index} sender dropped"
-            );
-        }
-        assert!(!tokens[50].load(Ordering::Acquire), "newest request stays live");
-        let job = queue.next_job().expect("newest job runs");
-        assert_eq!(job.path, PathBuf::from("rapid-50.wav"));
-        queue.cancel_current();
-        assert!(tokens[50].load(Ordering::Acquire), "stop cancels the running job");
-        queue.shutdown();
-        assert!(queue.next_job().is_none());
-    }
-
-    #[test]
-    fn preview_worker_runs_one_job_at_a_time_and_cancels_superseded_work() {
-        let (entered, entered_rx) = mpsc::channel::<PathBuf>();
-        let (worker, stats) = PreviewWorker::spawn_with(move |job| {
-            entered.send(job.path.clone()).unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !preview_cancelled(&job.cancel) && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        })
-        .unwrap();
-        let first_cancel = Arc::new(PreviewAtomicBool::new(false));
-        let (first, _first_rx) = preview_job_for_test(Path::new("first.wav"), Arc::clone(&first_cancel));
-        worker.queue.submit(first);
-        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), PathBuf::from("first.wav"));
-        let second_cancel = Arc::new(PreviewAtomicBool::new(false));
-        let (second, _second_rx) =
-            preview_job_for_test(Path::new("second.wav"), Arc::clone(&second_cancel));
-        worker.queue.submit(second);
-        assert_eq!(entered_rx.recv_timeout(Duration::from_secs(2)).unwrap(), PathBuf::from("second.wav"));
-        assert_eq!(stats.started.load(Ordering::Acquire), 2, "both requests ran, in order");
-        assert_eq!(stats.active.load(Ordering::Acquire), 1, "only the newer request is active");
-        assert_eq!(stats.max_active.load(Ordering::Acquire), 1, "never more than one job active");
-        assert!(first_cancel.load(Ordering::Acquire), "running request cancelled");
-        assert!(!second_cancel.load(Ordering::Acquire), "new request stays live");
-        worker.queue.cancel_current();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while stats.active.load(Ordering::Acquire) != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        assert_eq!(stats.active.load(Ordering::Acquire), 0);
-        assert_eq!(stats.cancelled.load(Ordering::Acquire), 2, "both superseded jobs observed cancellation");
-        println!(
-            "460 rapid supersession: started {} max_active {} cancelled {}",
-            stats.started.load(Ordering::Acquire),
-            stats.max_active.load(Ordering::Acquire),
-            stats.cancelled.load(Ordering::Acquire)
-        );
-        drop(worker);
-    }
-
-    #[test]
-    fn previewer_teardown_does_not_wait_for_a_blocked_file_read() {
-        let (read_started_tx, read_started_rx) = mpsc::channel::<()>();
-        let (release_read_tx, release_read_rx) = mpsc::channel::<()>();
-        // Inject a read that blocks inside the real job pipeline until this
-        // test releases it, like File::open/read on a stalled removable or
-        // network library mount.
-        let (worker, stats) = PreviewWorker::spawn_with(move |job| {
-            execute_preview_job_with(job, |_path, _rate, _tempo_match, _cancel| {
-                let _ = read_started_tx.send(());
-                let _ = release_read_rx.recv();
-                Err(PreviewFailure::Message("blocked read returned".into()))
-            });
-        })
-        .unwrap();
-        let (current_job, current_rx) = preview_job_for_test(
-            Path::new("stalled-removable.wav"),
-            Arc::new(PreviewAtomicBool::new(false)),
-        );
-        let current_cancel = Arc::clone(&current_job.cancel);
-        let (pending_job, pending_rx) = preview_job_for_test(
-            Path::new("queued-after-stall.wav"),
-            Arc::new(PreviewAtomicBool::new(false)),
-        );
-        let pending_cancel = Arc::clone(&pending_job.cancel);
-        worker.queue.submit(current_job);
-        read_started_rx
-            .recv_timeout(Duration::from_secs(2))
-            .expect("the injected blocked read entered");
-        worker.queue.submit(pending_job);
-
-        let mut previewer = SamplePreviewer::default();
-        previewer.loading = Some((PathBuf::from("stalled-removable.wav"), current_rx));
-        previewer.current_cancel = Some(Arc::clone(&current_cancel));
-        previewer.worker = Some(worker);
-
-        let (teardown_tx, teardown_rx) = mpsc::channel::<Duration>();
-        let teardown = std::thread::spawn(move || {
-            let started = std::time::Instant::now();
-            drop(previewer);
-            let _ = teardown_tx.send(started.elapsed());
-        });
-        let elapsed = match teardown_rx.recv_timeout(Duration::from_millis(1_000)) {
-            Ok(elapsed) => elapsed,
-            Err(_) => {
-                // Release the stalled read so a joining implementation fails
-                // cleanly instead of hanging the test or leaking its thread.
-                let _ = release_read_tx.send(());
-                let _ = teardown.join();
-                panic!("SamplePreviewer teardown waited for the blocked file read");
-            }
-        };
-        teardown.join().unwrap();
-        println!("460 blocked-read teardown latency: {elapsed:?}");
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "UI teardown must not wait for blocked I/O: {elapsed:?}"
-        );
-        assert!(current_cancel.load(Ordering::Acquire), "running read cancelled");
-        assert!(pending_cancel.load(Ordering::Acquire), "queued preview cancelled");
-        assert_eq!(stats.started.load(Ordering::Acquire), 1);
-        assert_eq!(stats.active.load(Ordering::Acquire), 1, "worker is still blocked in the read");
-        assert_eq!(stats.exited.load(Ordering::Acquire), 0, "teardown must not join the blocked worker");
-        assert!(
-            matches!(pending_rx.try_recv(), Err(TryRecvError::Disconnected)),
-            "the queued preview's sender is dropped on shutdown"
-        );
-
-        // Let the stalled syscall return: the single detached worker must
-        // observe shutdown/cancellation, exit once, and never start the
-        // queued job.
-        release_read_tx.send(()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while stats.exited.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(stats.exited.load(Ordering::Acquire), 1, "worker exits after the blocked read returns");
-        assert_eq!(stats.started.load(Ordering::Acquire), 1, "queued job never starts after teardown");
-        assert_eq!(stats.finished.load(Ordering::Acquire), 0, "no finished result after teardown");
-        assert_eq!(stats.cancelled.load(Ordering::Acquire), 1, "blocked job observed cancellation");
-        assert!(matches!(pending_rx.try_recv(), Err(TryRecvError::Disconnected)));
-    }
-
-    #[test]
-    fn repeated_previewer_teardown_exits_each_worker_without_accumulating_threads() {
-        for index in 0..16 {
-            let (worker, stats) = PreviewWorker::spawn_with(execute_preview_job).unwrap();
-            let (job, _receiver) = preview_job_for_test(
-                Path::new(&format!("missing-teardown-{index}.wav")),
-                Arc::new(PreviewAtomicBool::new(false)),
-            );
-            worker.queue.submit(job);
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while stats.finished.load(Ordering::Acquire) == 0
-                && stats.cancelled.load(Ordering::Acquire) == 0
-                && std::time::Instant::now() < deadline
-            {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let mut previewer = SamplePreviewer::default();
-            previewer.worker = Some(worker);
-            let started = std::time::Instant::now();
-            drop(previewer);
-            assert!(
-                started.elapsed() < Duration::from_millis(100),
-                "teardown {index} stalled: {:?}",
-                started.elapsed()
-            );
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
-            while stats.exited.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(stats.exited.load(Ordering::Acquire), 1, "worker {index} exited");
-        }
-    }
-
-    #[test]
-    fn preview_callback_never_blocks_when_the_playback_lock_is_held() {
-        let previewer = SamplePreviewer::default();
-        let guard = previewer.shared.playback.lock().unwrap();
-        let started = std::time::Instant::now();
-        let mut output = [1.0_f32; 8];
-        previewer.shared.render(&mut output, 2);
-        assert_eq!(output, [0.0; 8], "a contended callback renders silence");
-        assert!(started.elapsed() < Duration::from_millis(50), "the callback must not wait");
-        drop(guard);
-    }
-
-    #[test]
-    fn decoding_a_loop_measures_tempo_and_computes_waveform_peaks_off_thread() {
-        let dir = preview_dir("decode");
-        let wav = dir.join("loop90.wav");
-        // 8 beats at 90 BPM = 5.333 s.
-        write_preview_wav(&wav, PREVIEW_RATE, 256_000, 440.0);
-        let request = TempoMatchRequest {
-            project_bpm: 120.0,
-            source_bpm: Some(90.0),
-            loop_kind: Some(true),
-        };
-        let decoded = decode_preview(&wav, PREVIEW_RATE, Some(&request)).unwrap();
-        assert!(!decoded.frames.is_empty());
-        assert!(decoded.frames.len() < 256_000, "tempo match shortened the loop");
-        assert!(decoded.matched.is_some());
-        assert!(!decoded.peaks.is_empty() && decoded.peaks.len() <= 384);
-        let loudest = decoded.peaks.iter().copied().fold(0.0_f32, f32::max);
-        assert!(loudest > 0.1, "waveform peaks reflect the real audio: {loudest}");
-        assert!(decoded.tempo.is_some());
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn cue_level_scales_only_the_dedicated_preview_output() {
-        let shared = PreviewShared::default();
-        shared.volume_bits.store(0.7_f32.to_bits(), Ordering::Relaxed);
-        let frames: Arc<[StereoFrame]> = Arc::from([
-            StereoFrame { left: 1.0, right: -2.0 },
-            StereoFrame { left: 0.5, right: 0.25 },
-        ]);
-        *shared.playback.lock().unwrap() = PreviewPlayback {
-            frames: Some(frames),
-            position: 0,
-            playing: true,
-        };
-        let mut block = [0.0_f32; 8];
-        shared.render(&mut block, 2);
-        assert_eq!(&block[..4], &[0.7, -1.4, 0.35, 0.175]);
-        shared.volume_bits.store(0.25_f32.to_bits(), Ordering::Relaxed);
-        shared.stop();
-        *shared.playback.lock().unwrap() = PreviewPlayback {
-            frames: Some(Arc::from([StereoFrame { left: 1.0, right: 1.0 }])),
-            position: 0,
-            playing: true,
-        };
-        let mut block = [0.0_f32; 2];
-        shared.render(&mut block, 2);
-        assert_eq!(block, [0.25, 0.25], "cue level is the only gain on the cue path");
-    }
-
-    #[test]
-    fn cue_audio_never_reaches_an_exported_stem() {
-        let dir = preview_dir("cue-stem");
-        let evidence = std::env::var_os("RUSTY_460_EVIDENCE").map(PathBuf::from);
-        let out_dir = evidence.unwrap_or_else(|| dir.clone());
-        fs::create_dir_all(&out_dir).unwrap();
-        let loop_wav = dir.join("stem-source.wav");
-        write_preview_wav(&loop_wav, PREVIEW_RATE, PREVIEW_RATE as usize, 220.0);
-        let mut studio = Studio::with_sample_rate(PREVIEW_RATE);
-        studio.view = View::Arrangement;
-        studio.project = Project::new("cue-proof", Tempo::from_bpm(120.0).unwrap());
-        studio.decode_cached(&loop_wav).unwrap();
-        let mut track = Track::new(91, "TONE", TrackKind::Audio);
-        let ticks = PPQ * 2;
-        track.clips.push(Clip {
-            id: 700,
-            start: MusicalTime::ZERO,
-            duration: MusicalTime::from_ticks(ticks),
-            kind: ClipKind::Audio(AudioClip::new(loop_wav.clone())),
-            scale_override: None,
-            envelopes: Vec::new(),
-            session_capture: None,
-            take_id: None,
-            groove: None,
-            color: None,
-        });
-        studio.project.tracks.push(track);
-        studio.next_id = 1_000;
-        let frames = studio.tick_to_frame(ticks);
-        assert!(frames > 0);
-        let before_project = studio.project.clone();
-
-        let base_path = out_dir.join("stem-before-cue.wav");
-        let schedule = studio.compiled_arrangement_schedule();
-        let graph = studio.compiled_graph_with_live(false).unwrap();
-        let peak = render_mix_to_wav(graph, &schedule, frames, &base_path, PREVIEW_RATE).unwrap();
-        assert!(peak > 0.01, "the synthetic stem has real signal: {peak}");
-        let bytes_before = fs::read(&base_path).unwrap();
-
-        // A loud 1 kHz cue voice in the separate preview stream, playing at
-        // 70% while the stem renders again.
-        let cue_frames: Arc<[StereoFrame]> = (0..PREVIEW_RATE as usize)
-            .map(|index| {
-                let sample = (std::f32::consts::TAU * 1_000.0 * index as f32 / PREVIEW_RATE as f32).sin() * 0.5;
-                StereoFrame { left: sample, right: sample }
-            })
-            .collect::<Vec<_>>()
-            .into();
-        studio.factory.volume = 0.7;
-        studio.factory.previewer.set_volume(0.7);
-        studio.factory.previewer.track = Some(PreviewTrack {
-            id: "cue:proof".into(),
-            name: "cue proof tone".into(),
-            path: loop_wav.clone(),
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint::default(),
-        });
-        studio.factory.previewer.peaks = Some((
-            loop_wav.clone(),
-            native_sample_peaks(&cue_frames),
-            cue_frames.len(),
-        ));
-        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
-            frames: Some(Arc::clone(&cue_frames)),
-            position: 0,
-            playing: true,
-        };
-        assert!(studio.factory.previewer.is_playing());
-        let mut cue_block = vec![0.0_f32; 512 * 2];
-        studio.factory.previewer.shared.render(&mut cue_block, 2);
-        let cue_peak = cue_block.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        assert!(cue_peak > 0.2, "the cue stream is audibly active: {cue_peak}");
-
-        let with_cue_path = out_dir.join("stem-with-cue.wav");
-        let schedule = studio.compiled_arrangement_schedule();
-        let graph = studio.compiled_graph_with_live(false).unwrap();
-        render_mix_to_wav(graph, &schedule, frames, &with_cue_path, PREVIEW_RATE).unwrap();
-        let bytes_after = fs::read(&with_cue_path).unwrap();
-        assert_eq!(bytes_before, bytes_after, "cue audio must not reach a rendered stem");
-        assert_eq!(studio.project, before_project, "previewing never edits the project");
-        assert!(studio.factory.previewer.is_playing(), "the cue stayed active through the export");
-
-        // Save a short cue capture next to the stem pair as synthetic audio
-        // evidence (private temp only unless the evidence directory is set).
-        let cue_path = out_dir.join("cue-output.wav");
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: PREVIEW_RATE,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let mut writer = hound::WavWriter::create(&cue_path, spec).unwrap();
-        let mut rendered = Vec::new();
-        let mut block = vec![0.0_f32; 480 * 2];
-        for _ in 0..10 {
-            studio.factory.previewer.shared.render(&mut block, 2);
-            rendered.extend_from_slice(&block);
-        }
-        let cue_render_peak = rendered.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        assert!(cue_render_peak > 0.2);
-        for sample in &rendered {
-            writer.write_sample(*sample).unwrap();
-        }
-        writer.finalize().unwrap();
-        println!(
-            "460 cue proof: stem {frames} frames peak {peak:.4}, cue block peak {cue_peak:.4}, cue capture peak {cue_render_peak:.4}, bytes equal {}",
-            bytes_before.len()
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn auto_preview_off_keeps_rows_selectable_and_changes_no_project_state() {
-        use egui::{Event, PointerButton, RawInput};
-        let ctx = eg_test_context();
-        install_midnight_ember_theme(&ctx);
-        let mut studio = Studio::with_sample_rate(44_100);
-        studio.library.auto_preview = false;
-        studio.factory.kind = FactoryKind::All;
-        studio.factory.library = Some(Arc::new(ContentLibrary {
-            root: PathBuf::from("/test"),
-            packs: vec![InstalledPack {
-                dir: PathBuf::from("/test/p"),
-                manifest: daw_core::content::PackManifest {
-                    id: "p".into(),
-                    name: "Fixture".into(),
-                    ..Default::default()
-                },
-                assets: vec![AssetRecord {
-                    id: "p:s".into(),
-                    name: "Test Sample".into(),
-                    path: "s.wav".into(),
-                    kind: "one-shot".into(),
-                    ..Default::default()
-                }],
-            }],
-            errors: vec![],
-        }));
-        let before = studio.project.clone();
-        let mut time = 0.0;
-        let mut frame = |events: Vec<Event>| {
-            time += 0.05;
-            ctx.run(RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 900.0))),
-                time: Some(time),
-                events,
-                ..Default::default()
-            }, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| studio.factory_browser(ui, ""));
-            })
-        };
-        let output = frame(vec![]);
-        let pos = output.shapes.iter().find_map(|shape| match &shape.shape {
-            egui::epaint::Shape::Text(text) if text.galley.text() == "Test Sample" => Some(text.pos + Vec2::new(4.0, 5.0)),
-            _ => None,
-        }).expect("fixture row is drawn");
-        let _ = frame(vec![Event::PointerMoved(pos)]);
-        for _ in 0..2 {
-            let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() }]);
-            let _ = frame(vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() }]);
-        }
-        assert_eq!(studio.factory.selected, Some(FactoryRow::Sound(0, 0)));
-        assert!(studio.factory.previewer.track().is_none(), "click only selects when auto-preview is off");
-        assert!(!studio.factory.previewer.is_loading());
-        assert!(studio.factory.previewer.error.is_none());
-        assert_eq!(studio.project, before);
-    }
-
-    #[test]
-    fn preview_player_draws_the_real_waveform_and_matched_tempo() {
-        let ctx = eg_test_context();
-        let mut studio = Studio::with_sample_rate(48_000);
-        let wav = PathBuf::from("matched.wav");
-        let peaks: Arc<[f32]> = Arc::from(vec![0.1_f32, 0.8, 0.4, 0.2, 0.9, 0.05, 0.3, 0.6]);
-        studio.factory.volume = 0.7;
-        studio.factory.previewer.set_volume(0.7);
-        studio.factory.previewer.track = Some(PreviewTrack {
-            id: "p:loop".into(),
-            name: "Test Loop".into(),
-            path: wav.clone(),
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint::default(),
-        });
-        studio.factory.previewer.peaks = Some((wav, Arc::clone(&peaks), 48_000));
-        studio.factory.previewer.tempo_match = Some(PreviewTempoMatch {
-            source_bpm: 90.0,
-            target_bpm: 120.0,
-            speed: 4.0 / 3.0,
-        });
-        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
-            frames: Some(Arc::from(vec![StereoFrame { left: 0.5, right: 0.5 }; 48_000])),
-            position: 12_000,
-            playing: true,
-        };
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 120.0))),
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| studio.factory_preview_player(ui));
-            },
-        );
-        let mut labels = Vec::new();
-        fn collect(shape: &egui::epaint::Shape, labels: &mut Vec<String>, segments: &mut usize) {
-            match shape {
-                egui::epaint::Shape::Text(text) => labels.push(text.galley.text().to_string()),
-                egui::epaint::Shape::LineSegment { .. } => *segments += 1,
-                egui::epaint::Shape::Vec(shapes) => {
-                    for shape in shapes {
-                        collect(shape, labels, segments);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut segments = 0usize;
-        for shape in &output.shapes {
-            collect(&shape.shape, &mut labels, &mut segments);
-        }
-        assert!(labels.iter().any(|label| label == "120 bpm"), "{labels:?}");
-        assert!(labels.iter().any(|label| label == "Test Loop"), "{labels:?}");
-        assert!(segments >= peaks.len(), "waveform bars are drawn from the peaks: {segments}");
-    }
-
-    fn run_production_stems_job(studio: &mut Studio, destination: &Path) -> Vec<Vec<u8>> {
-        let stage = destination.join(".stage");
-        fs::create_dir_all(&stage).unwrap();
-        studio.export_job = Some(ArrangementExportJob {
-            options: ExportOptions {
-                content: ExportContent::Stems,
-                ..ExportOptions::default()
-            },
-            project: studio.project.clone(),
-            rate: 48_000,
-            project_path: None,
-            start: 0,
-            end: 4_000,
-            outputs: [1, 2]
-                .into_iter()
-                .map(|id| ExportOutput {
-                    channel: Some(id),
-                    name: format!("stem-{id}.wav"),
-                })
-                .collect(),
-            rendered: Vec::new(),
-            completed: Vec::new(),
-            stage,
-            destination: destination.to_path_buf(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            result: None,
-        });
-        studio.poll_arrangement_export();
-        let deadline = std::time::Instant::now() + Duration::from_secs(15);
-        while studio.export_job.is_some() {
-            assert!(std::time::Instant::now() < deadline, "stems export timed out");
-            studio.poll_arrangement_export();
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(studio.error.is_none(), "{:?}", studio.error);
-        (1..=2)
-            .map(|id| fs::read(destination.join(format!("stem-{id}.wav"))).unwrap())
-            .collect()
-    }
-
-    fn stem_fixture(dir: &Path, name: &str, hz: f32, amplitude: f32) -> PathBuf {
-        let path = dir.join(name);
-        let mut interleaved = Vec::with_capacity(9_600);
-        for index in 0..4_800 {
-            let sample = (std::f32::consts::TAU * hz * index as f32 / 48_000.0).sin() * amplitude;
-            interleaved.push(sample);
-            interleaved.push(sample);
-        }
-        write_export_wav(
-            &path,
-            48_000,
-            None,
-            DitherMode::Truncation,
-            std::iter::once(Ok(interleaved)),
-        )
-        .unwrap();
-        path
-    }
-
-    /// Decode the exported float WAV and report left-channel first-4000-frame
-    /// RMS, peak and zero crossings so silence or identical fixtures fail.
-    fn stem_pcm_stats(bytes: &[u8]) -> (f32, f32, usize) {
-        let mut reader = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
-        assert_eq!(reader.spec().channels, 2);
-        assert_eq!(reader.spec().sample_rate, 48_000);
-        let left: Vec<f32> = reader
-            .samples::<f32>()
-            .map(|sample| sample.unwrap())
-            .collect::<Vec<_>>()
-            .chunks_exact(2)
-            .map(|channels| channels[0])
-            .take(4_000)
-            .collect();
-        assert_eq!(left.len(), 4_000);
-        let peak = left.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        let rms = (left.iter().map(|sample| sample * sample).sum::<f32>() / left.len() as f32).sqrt();
-        let crossings = left
-            .windows(2)
-            .filter(|pair| pair[0].is_sign_positive() != pair[1].is_sign_positive())
-            .count();
-        (rms, peak, crossings)
-    }
-
-    #[test]
-    fn production_per_channel_stems_are_isolated_from_an_active_cue() {
-        let dir = preview_dir("production-stems-cue");
-        let low = stem_fixture(&dir, "track-low-220.wav", 220.0, 0.4);
-        let high = stem_fixture(&dir, "track-high-660.wav", 660.0, 0.15);
-        let mut studio = Studio::with_sample_rate(48_000);
-        studio.view = View::Arrangement;
-        studio.project = Project::new("stems cue proof", Tempo::from_bpm(120.0).unwrap());
-        for (track_id, wav) in [(1, low.clone()), (2, high.clone())] {
-            let mut track = Track::new(track_id, format!("Track {track_id}"), TrackKind::Audio);
-            track.clips.push(printed_clip(track_id + 10, wav.clone(), 0, PPQ * 2));
-            studio.project.tracks.push(track);
-        }
-        let before_project = studio.project.clone();
-        let baseline_dir = dir.join("baseline");
-        let cue_dir = dir.join("with-cue");
-        fs::create_dir_all(&baseline_dir).unwrap();
-        fs::create_dir_all(&cue_dir).unwrap();
-        let baseline = run_production_stems_job(&mut studio, &baseline_dir);
-        assert_ne!(baseline[0], baseline[1], "the two tracks carry distinct exported PCM");
-        let (low_rms, low_peak, low_crossings) = stem_pcm_stats(&baseline[0]);
-        let (high_rms, high_peak, high_crossings) = stem_pcm_stats(&baseline[1]);
-        assert!(
-            low_peak > 0.15 && low_rms > 0.15 && high_peak > 0.05 && high_rms > 0.05,
-            "decoded PCM must be non-silent (low peak {low_peak}, rms {low_rms}; high peak {high_peak}, rms {high_rms})"
-        );
-        assert!(
-            low_rms > high_rms * 2.0,
-            "distinct fixture levels survive export: low rms {low_rms}, high rms {high_rms}"
-        );
-        assert!(
-            high_crossings > low_crossings * 2 && low_crossings > 10,
-            "distinct fixture pitches survive export: low {low_crossings}, high {high_crossings} crossings"
-        );
-
-        // A loud cue tone on the dedicated preview output while the production
-        // per-channel stem job renders and publishes each requested stem.
-        let cue_frames: Arc<[StereoFrame]> = (0..48_000)
-            .map(|index| {
-                let sample = (std::f32::consts::TAU * 1_000.0 * index as f32 / 48_000.0).sin() * 0.5;
-                StereoFrame { left: sample, right: sample }
-            })
-            .collect::<Vec<_>>()
-            .into();
-        studio.factory.volume = 0.7;
-        studio.factory.previewer.set_volume(0.7);
-        studio.factory.previewer.track = Some(PreviewTrack {
-            id: "cue:stem-proof".into(),
-            name: "cue proof tone".into(),
-            path: low,
-            source_pack_root: None,
-            presentation: None,
-            hint: PreviewSoundHint::default(),
-        });
-        *studio.factory.previewer.shared.playback.lock().unwrap() = PreviewPlayback {
-            frames: Some(Arc::clone(&cue_frames)),
-            position: 0,
-            playing: true,
-        };
-        let mut cue_block = vec![0.0_f32; 512 * 2];
-        studio.factory.previewer.shared.render(&mut cue_block, 2);
-        let cue_peak = cue_block.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
-        assert!(cue_peak > 0.2, "the cue output is active: {cue_peak}");
-
-        studio.export_summary = None;
-        studio.error = None;
-        let with_cue = run_production_stems_job(&mut studio, &cue_dir);
-        assert_eq!(baseline, with_cue, "per-channel stems must be bit-identical with an active cue");
-        let (cue_low_rms, _, _) = stem_pcm_stats(&with_cue[0]);
-        let (cue_high_rms, _, _) = stem_pcm_stats(&with_cue[1]);
-        assert!((cue_low_rms - low_rms).abs() < 1.0e-6 && (cue_high_rms - high_rms).abs() < 1.0e-6);
-        assert_eq!(studio.project, before_project, "rendering stems with a cue never edits the project");
-        assert!(studio.factory.previewer.is_playing(), "the cue stays active through stem export");
-        assert!(
-            studio
-                .export_summary
-                .as_ref()
-                .is_some_and(|summary| summary.len() == 2),
-            "both production stems were published"
-        );
-        let _ = fs::remove_dir_all(dir);
-    }
-}
+#[path = "studio_factory_tests.rs"]
+mod factory_tests;
