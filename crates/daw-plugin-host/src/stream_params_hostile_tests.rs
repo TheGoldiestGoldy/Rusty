@@ -3,9 +3,7 @@
 //! with `daw-engine` are tested there.
 use super::*;
 
-#[path = "../../daw-core/tests/support/hostile.rs"]
-mod hostile;
-use hostile::{damage_bytes, survive};
+use crate::hostile::{damage_bytes, survive};
 
 #[test]
 fn damaged_parameter_packets_are_refused_or_bounded() {

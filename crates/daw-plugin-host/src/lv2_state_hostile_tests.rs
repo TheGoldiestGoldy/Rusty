@@ -4,9 +4,7 @@
 use super::*;
 use std::cell::RefCell;
 
-#[path = "../../daw-core/tests/support/hostile.rs"]
-mod hostile;
-use hostile::{damage_bytes, survive};
+use crate::hostile::{damage_bytes, survive};
 
 #[derive(Default)]
 struct Table(RefCell<Vec<String>>);

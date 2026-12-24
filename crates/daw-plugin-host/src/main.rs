@@ -14,6 +14,9 @@ mod clap_host;
 mod clap_render;
 mod clap_stream;
 mod editor_window;
+#[cfg(test)]
+#[path = "../../daw-core/tests/support/hostile.rs"]
+mod hostile;
 mod lv2_host;
 mod lv2_render;
 mod lv2_state;
