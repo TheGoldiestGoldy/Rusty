@@ -1179,14 +1179,7 @@ pub struct Studio {
     piano_velocity_colors: bool,
     piano_show_ghosts: bool,
     piano_ghost_tracks: Option<BTreeSet<u64>>,
-    piano_lane: PianoLane,
-    piano_lane_height: f32,
-    piano_lane_draw: bool,
-    piano_lane_gesture: Option<(u64, LaneGesture)>,
-    piano_cc_custom: u8,
-    piano_vel_set: u8,
-    piano_vel_random: (u8, u8),
-    piano_vel_seed: u64,
+    piano_lanes: PianoLaneState,
     browser_section: BrowserSection,
     browser_ready: bool,
     browser_width: f32,
@@ -2180,14 +2173,7 @@ impl Studio {
             piano_velocity_colors: false,
             piano_show_ghosts: false,
             piano_ghost_tracks: None,
-            piano_lane: PianoLane::Velocity,
-            piano_lane_height: LANE_HEIGHT_DEFAULT,
-            piano_lane_draw: false,
-            piano_lane_gesture: None,
-            piano_cc_custom: 74,
-            piano_vel_set: 100,
-            piano_vel_random: (60, 120),
-            piano_vel_seed: 1,
+            piano_lanes: PianoLaneState::default(),
             browser_section: BrowserSection::Instruments,
             browser_ready: false,
             browser_width: 252.0,
@@ -5884,7 +5870,7 @@ impl Studio {
         // Release can arrive in the replacement project, where a new clip
         // may have the same ID as the one that owned the gesture.
         self.piano_note_drag = None;
-        self.piano_lane_gesture = None;
+        self.piano_lanes.reset_for_project();
         self.piano_rubber = None;
         self.piano_ghost_tracks = None;
         self.warp_marker_selected = None;
@@ -7049,7 +7035,7 @@ impl Studio {
             // its own stop handler; never leave its frozen snap behind.
             ctx.data_mut(clear_tempo_drag_freeze);
             self.cancel_clip_gesture();
-            self.piano_lane_gesture = None;
+            self.piano_lanes.cancel_gesture();
             self.piano_rubber = None;
             self.piano_note_drag = None;
         }

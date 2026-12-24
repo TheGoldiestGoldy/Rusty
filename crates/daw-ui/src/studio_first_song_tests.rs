@@ -210,18 +210,18 @@ fn replacing_project_cancels_controller_preview_even_if_clip_id_is_reused() {
     let mut studio = midi_studio("swap-controller", TimeSignature::default());
     studio.create_empty_midi_clip_at(1, 0.0);
     let id = studio.selected_clip.unwrap();
-    studio.piano_lane_gesture = Some((
+    studio.piano_lanes.set_gesture(
         id,
         LaneGesture::Controller {
             lane: ControllerLane::new(ControllerTarget::Cc(1)),
             mode: CcGesture::Paint { last: (0, 0.5) },
         },
-    ));
+    );
     studio.piano_rubber = Some(Pos2::ZERO);
     let replacement = studio.project.clone();
     studio.install_project_at(None, replacement, HashMap::new(), vec![]);
     assert_eq!(studio.selected_clip, Some(id));
-    assert!(studio.piano_lane_gesture.is_none());
+    assert!(studio.piano_lanes.gesture().is_none());
     assert!(studio.piano_rubber.is_none());
 }
 

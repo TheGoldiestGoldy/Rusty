@@ -365,7 +365,7 @@ impl Studio {
             self.piano_selection_clips = clips;
             self.piano_selected = None;
             self.piano_note_drag = None;
-            self.piano_lane_gesture = None;
+            self.piano_lanes.cancel_gesture();
             self.piano_rubber = None;
             self.piano_span = None;
             self.piano_insertion = None;
@@ -700,12 +700,7 @@ impl Studio {
         let mut mode = scale.mode;
         let mut changed_scale = false;
         let mut action: Option<PianoEdit> = None;
-        let velocity_preview = self
-            .piano_lane_gesture
-            .as_ref()
-            .filter(|(id, _)| *id == clip.id)
-            .and_then(|(_, gesture)| gesture.velocity_preview())
-            .unwrap_or_default();
+        let velocity_preview = self.piano_lanes.velocity_preview(clip.id);
         let playhead = self.piano_playhead(&roll, clip);
         let mut groove = BTreeMap::new();
         for range in &roll.clips {
@@ -957,7 +952,8 @@ impl Studio {
         // The grid keeps at least ~110 px; the lane gives way first.
         let lane_chrome = LANE_GRIP_H + LANE_HEADER_H + 8.0;
         let lane_h = self
-            .piano_lane_height
+            .piano_lanes
+            .height()
             .clamp(LANE_HEIGHT_MIN, LANE_HEIGHT_MAX)
             .min((ui.available_height() - lane_chrome - 110.0).max(LANE_HEIGHT_MIN));
         let lane_area = lane_chrome + lane_h;
@@ -1154,9 +1150,7 @@ impl Studio {
                          let end = note_end(note).min(range.offset.saturating_add(range.length));
                          let Some(bounds) = rect_of(note.pitch, start, end) else { continue };
                          let captured = self.piano_note_drag.is_some_and(|drag| drag.id == id)
-                             || matches!(self.piano_lane_gesture.as_ref(),
-                                 Some((_, LaneGesture::Stems { anchor, units_per_px, .. }))
-                                     if *anchor == id && *units_per_px == 0.5);
+                             || self.piano_lanes.drags_note_stems(id);
                          let hit_rect = bounds.intersect(grid_visible);
                          if !hit_rect.is_positive() && !captured { continue; }
                          note_rects.push((id, hit_rect));
@@ -1175,10 +1169,7 @@ impl Studio {
                                  let press = pos - response.total_drag_delta().unwrap_or(Vec2::ZERO);
                                  if ui.input(|input| input.modifiers.alt) {
                                      let base = self.velocity_targets(&roll.notes);
-                                     self.piano_lane_gesture = Some((clip.id, LaneGesture::Stems {
-                                         anchor: id, origin_y: press.y, scale: false,
-                                         preview: base.clone(), base, units_per_px: 0.5,
-                                     }));
+                                     self.piano_lanes.begin_note_stems(clip.id, id, press.y, base);
                                  } else {
                                      let resize = press.x >= bounds.right() - (bounds.width() / 3.0).clamp(2.0, 9.0);
                                      self.piano_note_drag = Some(PianoNoteDrag { id, resize, press,
@@ -1223,14 +1214,11 @@ impl Studio {
                                          if stopped { action = Some(PianoEdit::Positions(positions)); }
                                      }
                                      if stopped { self.piano_note_drag = None; }
-                                 } else if let Some((_, gesture @ LaneGesture::Stems { .. })) = &mut self.piano_lane_gesture
-                                     && matches!(gesture, LaneGesture::Stems { anchor, units_per_px, .. }
-                                         if *anchor == id && *units_per_px == 0.5) {
-                                     gesture.drag_stems(pos.y);
-                                     preview_velocity = gesture.velocity_preview().unwrap_or_default();
+                                 } else if self.piano_lanes.drags_note_stems(id) {
+                                    preview_velocity = self.piano_lanes.drag_note_stems(pos.y);
                                      if stopped {
                                          action = Some(PianoEdit::Velocities(preview_velocity.iter().map(|(&id, &value)| (id, value)).collect()));
-                                         self.piano_lane_gesture = None;
+                                         self.piano_lanes.cancel_gesture();
                                      }
                                  }
                              }
