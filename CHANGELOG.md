@@ -44,6 +44,10 @@
 - When several armed tracks record together, every one of them draws its take while it grows.
 - Recover Session says why a session can't be recovered and what you can still open.
 
+## 24 December 2026 · Quick drum step edits undo separately
+
+- Two rapid clicks on a drum step now apply in order, even when both arrive together. Each completed grid paint stroke is one Undo step, without ending a separate tempo or text edit.
+
 ## 24 December 2026 · Clearer audio latency status
 
 - Audio Settings labels the predicted output delay separately from callback, backend or saved buffer duration. A stalled stream marks its last readings. None of these numbers is a measured round trip; the existing recording correction is separate.
