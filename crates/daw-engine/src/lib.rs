@@ -41,6 +41,7 @@ pub mod realtime;
 pub mod sampler;
 pub mod sequencer;
 pub mod session;
+pub mod sfz_file;
 pub mod slicing;
 pub mod spatial;
 pub mod tempo;

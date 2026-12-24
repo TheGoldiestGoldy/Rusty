@@ -857,17 +857,9 @@ impl Studio {
 
     /// The frozen parameters of the gesture in progress, else the live ones.
     pub(super) fn current_gesture_snap(&self) -> EditGestureSnap<ArrangeGrid> {
-        self.clip_gesture_snap
+        self.arrange_drag
+            .clip_snap()
             .unwrap_or_else(|| self.arrange_gesture_snap(0.0, 0.0))
-    }
-
-    /// Cancel an in-progress clip move or trim without committing it.
-    pub(super) fn cancel_clip_gesture(&mut self) {
-        self.clip_drag_preview = None;
-        self.clip_drag_origin_x = None;
-        self.clip_resize_preview = None;
-        self.clip_resize_drag = None;
-        self.clip_gesture_snap = None;
     }
 
     pub(super) fn set_arrange_grid_mode(&mut self, mode: EditorGridMode) {

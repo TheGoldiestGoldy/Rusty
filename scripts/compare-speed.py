@@ -2,12 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Compare benchmark programs built from two versions on the same machine.
 
-    python3 scripts/compare-speed.py BASE_DIR HEAD_DIR
+    python3 scripts/compare-speed.py [--base-has-benchmarks] BASE_DIR HEAD_DIR
 
 Each program prints rows like `| scenario | 123 ms | ...`. The two versions
 run in turn and each scenario keeps its fastest time, because other work on a
 shared machine only ever adds time. A scenario fails when head takes more than
 RATIO times as long as base and also more than FLOOR_MS longer.
+
+The run also fails when nothing was compared although the base has benchmarks:
+BASE_DIR holds a program, or --base-has-benchmarks says the base has their
+sources, even if none of them built.
 """
 
 import re
@@ -51,9 +55,11 @@ def fastest(base, head):
     return best[base], best[head]
 
 
-def main(base_dir, head_dir):
+def main(base_dir, head_dir, base_has_benchmarks=False):
     programs = sorted(Path(head_dir).resolve().iterdir())
     failed = not programs
+    base_has_benchmarks |= any(Path(base_dir).iterdir())
+    compared = 0
     print("| Scenario | Base ms | Head ms | Head / base | Result |")
     print("| --- | --- | --- | --- | --- |")
     for head in programs:
@@ -71,6 +77,7 @@ def main(base_dir, head_dir):
             print(f"| {head.name} | - | - | - | NO TIMES |")
             failed = True
         else:
+            compared += 1
             for name, old in before.items():
                 label = f"{head.name}: {name}"
                 new = after.get(name)
@@ -84,11 +91,18 @@ def main(base_dir, head_dir):
                 print(f"| {label} | {old:.1f} | {new:.1f} | {ratio:.2f} | {'SLOWER' if slower else 'ok'} |")
             for name in sorted(set(after) - set(before)):
                 print(f"| {head.name}: {name} | - | {after[name]:.1f} | - | new |")
+    if base_has_benchmarks and not compared:
+        print("::error::Nothing was compared, although the base has benchmarks.")
+        failed = True
     print(f"\nFails above {RATIO} times the base and {FLOOR_MS:.0f} ms more. Fastest of {RUNS} runs each.")
     return int(failed)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    args = sys.argv[1:]
+    has_benchmarks = args[:1] == ["--base-has-benchmarks"]
+    if has_benchmarks:
+        del args[0]
+    if len(args) != 2:
         sys.exit(__doc__)
-    sys.exit(main(*sys.argv[1:]))
+    sys.exit(main(*args, has_benchmarks))
