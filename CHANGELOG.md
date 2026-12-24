@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 24 December 2026 · Drum step drags stay in view
+
+- Dragging across the drum grid no longer paints rows hidden by scrolling. Releasing outside the grid still finishes the stroke; horizontal edge and velocity gestures are unchanged.
+
+## 24 December 2026 · Plug-in parameter searches stay with their device
+
+- Each plug-in card keeps its own search, focus and scroll position when you reorder, close or reopen the card. Removing or replacing a plug-in discards its search. Searches are not saved to the project.
+
 ## 24 December 2026 · `--check-project` judges files as the app does
 
 - `--check-project` now opens a project the same way Rusty does. An older file is upgraded in memory, a damaged file is refused, and relative media paths resolve from the project's folder. It never writes the file.
@@ -29,6 +37,10 @@
 - If an interface disappears, a message above the status bar says which device it was, what stopped, how many seconds were kept on which tracks, and what to do next. When the device returns, nothing plays, records or monitors until you ask.
 - When several armed tracks record together, every one of them draws its take while it grows.
 - Recover Session says why a session can't be recovered and what you can still open.
+
+## 24 December 2026 · Clearer audio latency status
+
+- Audio Settings labels the predicted output delay separately from callback, backend or saved buffer duration. A stalled stream marks its last readings. None of these numbers is a measured round trip; the existing recording correction is separate.
 
 ## 24 December 2026 · Safer multi-core audio
 

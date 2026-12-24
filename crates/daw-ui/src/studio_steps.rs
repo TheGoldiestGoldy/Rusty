@@ -1476,7 +1476,9 @@ impl Studio {
                         _ => None,
                     };
                     let Some((pos, released)) = pos else { continue };
-                    if first < last {
+                    // Capture still receives movement and release outside the viewport.
+                    // Paint only rows under the visible part of the canvas.
+                    if first < last && (press_rect.top()..press_rect.bottom()).contains(&pos.y) {
                         let clamped = Pos2::new(
                             pos.x.clamp(rect.left() + first as f32 * cell_w + 0.1,
                                 rect.left() + last as f32 * cell_w - 0.1),
