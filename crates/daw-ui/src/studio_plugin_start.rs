@@ -26,6 +26,9 @@
 //! - A cancelled request never starts later.
 //! - Every request runs, is cancelled, or says why it did not start.
 //!
+//! Play, Record and the monitor also wait here for audio that is not decoded
+//! yet. See `studio_play_decode.rs`.
+//!
 //! One request waits at a time. Publication is not a request: its job is its
 //! own queue, so it only asks whether its workers are ready. It lets a waiting
 //! request go first, and never captures, because its job is valid only for the
@@ -218,6 +221,7 @@ pub(super) struct PluginStarts {
     /// counts once per wait, because some say so for automation too.
     announced: HashMap<InsertAt, bool>,
     pub(super) kept: KeptValues,
+    pub(super) decode: PlayDecode,
     running: Arc<(Mutex<usize>, Condvar)>,
     /// A live edit or monitor start gave way to `waiting`. It runs if that
     /// goes away before anything was compiled.
@@ -337,6 +341,7 @@ impl PluginStarts {
     }
 
     fn clear_slots(&mut self) {
+        self.decode = PlayDecode::default();
         self.announced.clear();
         for slot in self.slots.drain(..) {
             slot.cancel.store(true, Ordering::Release);
@@ -419,12 +424,16 @@ impl Studio {
     /// Call before a realtime compile. True: go on now. False: the missing
     /// plug-ins are starting, and `request` runs again when they have answered.
     pub(super) fn plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.in_place > 0
-            || self
-                .plugin_starts
-                .resumed
-                .take_if(|r| *r == request)
-                .is_some()
+        if self.plugin_starts.in_place > 0 {
+            return true;
+        }
+        // The sample rate may have moved since the request was found ready.
+        if self
+            .plugin_starts
+            .resumed
+            .take_if(|r| *r == request)
+            .is_some()
+            && self.request_media_ready(request)
         {
             return true;
         }
@@ -443,7 +452,8 @@ impl Studio {
                 self.capture_moved_plugin_states();
             }
         }
-        if self.requested_plugins_started(request) {
+        let media = self.request_media_ready(request);
+        if self.requested_plugins_started(request) && media {
             self.finish_waiting();
             return true;
         }
@@ -452,7 +462,7 @@ impl Studio {
             None => self.status.clone(),
         };
         if request != StartRequest::Monitor {
-            self.status = STARTING.into();
+            self.status = self.waiting_status().into();
         }
         self.plugin_starts.waiting = Some(Waiting {
             request,
@@ -469,6 +479,26 @@ impl Studio {
             StartRequest::Rebuild => (self.playback_view, true),
             StartRequest::SessionTake { .. } => (View::Session, false),
             StartRequest::Monitor | StartRequest::Record => (self.view, false),
+        }
+    }
+
+    /// A live edit's audio is prepared by publication, so it never waits here.
+    fn request_media_ready(&mut self, request: StartRequest) -> bool {
+        if request == StartRequest::Rebuild {
+            return true;
+        }
+        let (view, _) = self.request_scope(request);
+        let mut decode = std::mem::take(&mut self.plugin_starts.decode);
+        let ready = self.media_ready(view, &mut decode);
+        self.plugin_starts.decode = decode;
+        ready
+    }
+
+    fn waiting_status(&self) -> &'static str {
+        if self.plugin_starts.decode.working() {
+            LOADING
+        } else {
+            STARTING
         }
     }
 
@@ -593,7 +623,7 @@ impl Studio {
 
     fn finish_waiting(&mut self) {
         if let Some(waiting) = self.plugin_starts.waiting.take()
-            && self.status == STARTING
+            && (self.status == STARTING || self.status == LOADING)
         {
             self.status = waiting.previous_status;
         }
@@ -601,6 +631,12 @@ impl Studio {
 
     /// Forget every request and stop the workers started for it.
     pub(super) fn cancel_plugin_starts(&mut self, reason: &str) {
+        let audio_only = self.plugin_starts.decode.working() && self.plugin_starts.slots.is_empty();
+        let reason = if audio_only {
+            reason.replace("plug-ins started", "audio loaded")
+        } else {
+            reason.into()
+        };
         if self.cancel_waiting_take() {
             self.error = Some(format!("recording not started: {reason}."));
         }
@@ -629,6 +665,7 @@ impl Studio {
             self.capture_handed_over_values();
         }
         let Some(waiting) = &self.plugin_starts.waiting else {
+            self.plugin_starts.decode = PlayDecode::default();
             if self.plugin_starts.refresh_owed {
                 // Publication compiles the edit too, without a restart.
                 if self.publication_transaction_blocks_restart() {
@@ -651,12 +688,18 @@ impl Studio {
             self.cancel_plugin_starts("the project changed while plug-ins started");
             return;
         }
+        let media = self.request_media_ready(request);
         if !self.requested_plugins_started(request)
             || self.capture_announced_states() && !self.requested_plugins_started(request)
+            || !media
         {
+            if self.status == STARTING || self.status == LOADING {
+                self.status = self.waiting_status().into();
+            }
             return;
         }
         self.finish_waiting();
+        let failed = self.plugin_starts.decode.failed.clone();
         if request == StartRequest::Rebuild && self.publication_transaction_blocks_restart() {
             self.plugin_starts.refresh_owed = true;
             return;
@@ -681,7 +724,12 @@ impl Studio {
             StartRequest::SessionTake { track, scene } => self.toggle_session_take(track, scene),
         }
         self.plugin_starts.resumed = None;
+        if self.plugin_starts.pending().is_none() {
+            self.report_undecoded_media(&failed);
+        }
+        // A take that had to wait again has not failed.
         if request.is_take()
+            && self.plugin_starts.pending().is_none()
             && self.recorder.is_none()
             && self.midi_take.is_none()
             && self.session_performance.is_none()
@@ -693,16 +741,16 @@ impl Studio {
     /// The gate for Record. It runs before anything is armed, so a count-in
     /// or punch starts only once the plug-ins are ready.
     pub(super) fn record_plugins_ready(&mut self, request: StartRequest) -> bool {
-        if self.plugin_starts.in_place == 0 && self.plugin_starts.resumed != Some(request) {
-            if self.plugin_starts.pending() == Some(request) {
+        if self.plugin_starts.in_place == 0 {
+            if self.plugin_starts.resumed != Some(request)
+                && self.plugin_starts.pending() == Some(request)
+            {
                 // Pressing Record again while waiting calls it off.
                 self.cancel_waiting_take();
                 return false;
             }
-            if self.request_needs_plugins(request) {
-                // Start the workers at the rate the take will open at.
-                self.prepare_recording_rate();
-            }
+            // Load for the rate the take will open at.
+            self.prepare_recording_rate();
         }
         self.plugins_ready(request)
     }

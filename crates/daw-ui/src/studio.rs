@@ -332,6 +332,10 @@ use studio_plugin_start::{
     PluginStarts, StartRequest, capture_insert, capture_track, plugin_identity,
 };
 
+#[path = "studio_play_decode.rs"]
+mod studio_play_decode;
+use studio_play_decode::{LOADING, PlayDecode};
+
 #[path = "studio_live_plugins.rs"]
 mod studio_live_plugins;
 pub(crate) use studio_live_plugins::*;
@@ -2352,6 +2356,12 @@ impl Studio {
             return Ok(());
         }
         let prepared = Self::prepare_audio_file(&mut self.media_loader, path, self.sample_rate)?;
+        self.commit_decoded(path, prepared);
+        Ok(())
+    }
+
+    /// Cache a decoded file, sharing a disk asset another path already uses.
+    fn commit_decoded(&mut self, path: &Path, prepared: PreparedAudio) {
         let prepared = self
             .media
             .values()
@@ -2362,7 +2372,6 @@ impl Studio {
             .cloned()
             .unwrap_or(prepared);
         self.commit_prepared_media(path, prepared);
-        Ok(())
     }
 
     /// Prepare a freshly finalized take before adding its clip. Reopen the
@@ -2917,6 +2926,10 @@ impl Studio {
                 // A prepared publication graph must not discover and load new
                 // media synchronously on the UI thread. Missing paths stay
                 // referenced and silent until a later worker preparation.
+                continue;
+            }
+            // The background load already failed; do not repeat it here.
+            if stream_live && self.plugin_starts.decode.failed.contains_key(&path) {
                 continue;
             }
             // Skip missing media: its clip stays referenced and silent.
