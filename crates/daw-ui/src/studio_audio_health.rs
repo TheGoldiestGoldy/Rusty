@@ -597,6 +597,11 @@ impl Studio {
             _ => HashMap::new(),
         };
         self.media_other_rate = Some((old, current));
+        // The click may still be waiting for the double-click deadline.
+        if let Some(seek) = &mut self.pending_empty_lane_seek {
+            let map = &self.project.tempo_map;
+            seek.frame = RestartOrigin::new(seek.frame, old, map).resolve(map, rate);
+        }
         // A restart that is still waiting for admission or a worker carries
         // the only trustworthy position across this rate change. Convert it
         // exactly once and rebind it to the new clock.
@@ -608,6 +613,19 @@ impl Studio {
             let frame = origin.resolve(&map, rate);
             self.playhead_frame = frame;
             self.pending_restart_origin = Some(RestartOrigin::new(frame, rate, &map));
+        } else if self.playing
+            && self.playback_view == View::Arrangement
+            && self.publication_rebuild_job.as_ref().is_some_and(|job| {
+                matches!(job.purpose, PublicationRebuildPurpose::LiveRefresh)
+                    && job.tempo_map_is_playback
+                    && job.expected_playback_instance == Some(self.playback_instance)
+            })
+        {
+            // A live refresh does not own the transport. Convert the latest
+            // cursor at the clock boundary, even when it advanced without a seek.
+            let map = self.playback_tempo_map();
+            self.playhead_frame = RestartOrigin::new(self.playhead_frame, old, map)
+                .resolve(map, rate);
         }
     }
 

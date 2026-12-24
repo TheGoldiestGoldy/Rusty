@@ -910,6 +910,7 @@ mod session_recording_tests {
                 time_ns: 0,
                 node,
                 delivered,
+                retrigger_release: None,
                 delivery_id: 0,
             });
         }
@@ -941,6 +942,7 @@ mod session_recording_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         });
         for (port, frame) in [("excluded", 30_000), ("included", 36_000)] {
@@ -951,6 +953,7 @@ mod session_recording_tests {
                 time_ns: 0,
                 node: None,
                 delivered: true,
+                retrigger_release: None,
                 delivery_id: 0,
             });
         }

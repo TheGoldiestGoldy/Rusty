@@ -9,9 +9,9 @@
 //! same offset in this one: constant latency, no jitter from buffer
 //! boundaries or the UI.
 
-use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use rtrb::{Consumer, Producer};
@@ -22,8 +22,8 @@ use crate::live_plugin::LiveMidiMessage;
 /// Live MIDI events in flight between the MIDI thread and the callback.
 pub const LIVE_MIDI_CAPACITY: usize = 1024;
 /// Callback-side live admission failures reported back to capture/UI.
-pub const LIVE_REJECTION_CAPACITY: usize = 4096;
-const MAX_RECORDED_REJECTIONS: usize = 4096;
+pub const LIVE_REJECTION_CAPACITY: usize = 65_536;
+const MAX_RECORDED_REJECTIONS: usize = LIVE_REJECTION_CAPACITY;
 
 /// Callback times more than this many buffers off the smoothed clock reset
 /// it (an xrun, a stall or the first callback).
@@ -59,6 +59,18 @@ pub struct TimedLiveMidi {
     pub delivery_id: u64,
 }
 
+impl TimedLiveMidi {
+    /// Use the same recovery rule before and after live-ring admission.
+    pub fn release_node(&self) -> Option<u32> {
+        crate::engine::lost_release_node(crate::engine::EngineCommand::LiveInputMidi {
+            node: self.node,
+            channel: self.channel,
+            message: self.message,
+            generation: self.generation,
+        })
+    }
+}
+
 /// Callback-to-control notifications of live events rejected by the engine's
 /// pending store after ring admission succeeded. The callback only pushes a
 /// `u64` into the preallocated walkie-talkie ring; readers drain it under a
@@ -68,12 +80,69 @@ pub struct LiveDeliveryRejections {
     state: Mutex<RejectionState>,
     pending: Mutex<VecDeque<u64>>,
     overflowed: Arc<AtomicBool>,
+    submitted: AtomicU64,
+    settled: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
 struct RejectionState {
     order: VecDeque<u64>,
     set: HashSet<u64>,
+    capture: HashMap<u64, Weak<AtomicBool>>,
+    registrations_since_prune: usize,
+    rejection_serial: u64,
+}
+
+/// One retrospective entry's rejection status, retained independently of the
+/// recent-ID cache. Duplicate entries for a transaction share the same flag.
+pub(crate) struct CaptureDeliveryStatus {
+    registry: Arc<LiveDeliveryRejections>,
+    rejected: Arc<AtomicBool>,
+}
+
+/// A recording edit can be retired only after all messages submitted before
+/// its UI notice have left both the live ring and the callback pending store.
+/// A route can send multiple messages with the same (non-contiguous) ID.
+#[derive(Clone)]
+pub struct TakeDeliveryStatus {
+    registry: Arc<LiveDeliveryRejections>,
+    through: u64,
+    rejected: Arc<AtomicBool>,
+}
+
+impl TakeDeliveryStatus {
+    /// Control-thread query. Once the engine drops its producer it can
+    /// no longer decide queued deliveries, so waiting would be pointless.
+    pub fn in_flight(&self) -> bool {
+        self.registry.settled.load(Ordering::Acquire) < self.through
+            && !self.registry.overflowed()
+            && self.registry.consumer.lock().is_ok_and(|slot| {
+                slot.as_ref()
+                    .is_some_and(|consumer| !consumer.is_abandoned())
+            })
+    }
+
+    /// `Some(true)` is settled, `Some(false)` rejected. `None` means the
+    /// callback still owns a message or the notification ring overflowed.
+    pub fn outcome(&self) -> Option<bool> {
+        let settled = self.registry.settled.load(Ordering::Acquire) >= self.through;
+        // The callback publishes rejection IDs before advancing `settled`.
+        self.registry.drain();
+        if self.rejected.load(Ordering::Acquire) {
+            Some(false)
+        } else if self.registry.overflowed() {
+            None
+        } else {
+            settled.then_some(true)
+        }
+    }
+}
+
+impl CaptureDeliveryStatus {
+    pub(crate) fn is_rejected(&self) -> bool {
+        self.registry.drain();
+        self.registry.overflowed() || self.rejected.load(Ordering::Acquire)
+    }
 }
 
 impl LiveDeliveryRejections {
@@ -83,6 +152,8 @@ impl LiveDeliveryRejections {
             state: Mutex::new(RejectionState::default()),
             pending: Mutex::new(VecDeque::new()),
             overflowed: Arc::new(AtomicBool::new(false)),
+            submitted: AtomicU64::new(0),
+            settled: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -90,20 +161,53 @@ impl LiveDeliveryRejections {
         Arc::clone(&self.overflowed)
     }
 
+    pub(crate) fn settled_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.settled)
+    }
+
+    pub fn track_take(self: &Arc<Self>, delivery_id: u64) -> TakeDeliveryStatus {
+        let status = self.track_capture(delivery_id);
+        TakeDeliveryStatus {
+            registry: status.registry,
+            through: self.submitted.load(Ordering::Acquire),
+            rejected: status.rejected,
+        }
+    }
+
     fn drain(&self) {
-        let mut fresh = Vec::new();
-        if let Ok(mut slot) = self.consumer.lock()
-            && let Some(consumer) = slot.as_mut()
-        {
-            while let Ok(id) = consumer.pop() {
-                fresh.push(id);
-            }
-        }
-        if fresh.is_empty() {
+        // Keep the consumer locked until its batch is published, so another
+        // reader can't observe an empty ring before the IDs are visible.
+        let Ok(mut slot) = self.consumer.lock() else {
             return;
+        };
+        let Some(consumer) = slot.as_mut() else {
+            return;
+        };
+        let mut fresh = Vec::new();
+        while let Ok(id) = consumer.pop() {
+            fresh.push(id);
         }
+        if !fresh.is_empty() {
+            self.record(fresh);
+        }
+    }
+
+    /// Reject a transaction on the control side whose messages never reached
+    /// the ring, so capture and take edits already tagged with it are undone
+    /// exactly like after a callback rejection.
+    pub fn reject_unpublished(&self, delivery_id: u64) {
+        if delivery_id != 0 {
+            self.record(vec![delivery_id]);
+        }
+    }
+
+    fn record(&self, fresh: Vec<u64>) {
         if let Ok(mut state) = self.state.lock() {
+            state.rejection_serial = state.rejection_serial.wrapping_add(1);
             for id in &fresh {
+                if let Some(flag) = state.capture.get(id).and_then(Weak::upgrade) {
+                    flag.store(true, Ordering::Release);
+                }
                 if state.set.insert(*id) {
                     state.order.push_back(*id);
                     while state.order.len() > MAX_RECORDED_REJECTIONS {
@@ -115,7 +219,31 @@ impl LiveDeliveryRejections {
             }
         }
         if let Ok(mut pending) = self.pending.lock() {
-            pending.extend(fresh);
+            // These IDs wake the UI. A stalled poll must not grow a second
+            // unbounded queue. Pinned transaction flags above remain authoritative
+            // for every take edit, including IDs beyond the notification limit.
+            let room = LIVE_REJECTION_CAPACITY.saturating_sub(pending.len());
+            pending.extend(fresh.into_iter().take(room));
+        }
+    }
+
+    pub(crate) fn track_capture(self: &Arc<Self>, delivery_id: u64) -> CaptureDeliveryStatus {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let rejected = if let Some(flag) = state.capture.get(&delivery_id).and_then(Weak::upgrade) {
+            flag
+        } else {
+            state.registrations_since_prune += 1;
+            if state.registrations_since_prune == LIVE_MIDI_CAPACITY {
+                state.capture.retain(|_, flag| flag.strong_count() != 0);
+                state.registrations_since_prune = 0;
+            }
+            let flag = Arc::new(AtomicBool::new(state.set.contains(&delivery_id)));
+            state.capture.insert(delivery_id, Arc::downgrade(&flag));
+            flag
+        };
+        CaptureDeliveryStatus {
+            registry: Arc::clone(self),
+            rejected,
         }
     }
 
@@ -133,7 +261,18 @@ impl LiveDeliveryRejections {
             .is_ok_and(|state| state.set.contains(&delivery_id))
     }
 
-    /// Consume rejected delivery ids for active-take invalidation.
+    /// Non-consuming change marker for control-side delivery journals.
+    /// Even a different reader draining the callback ring advances it.
+    pub fn rejection_serial(&self) -> u64 {
+        self.drain();
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rejection_serial
+    }
+
+    /// Consume a bounded batch of rejected IDs. A nonempty batch prompts the
+    /// take to check all retained statuses, including any coalesced notices.
     pub fn take_newly_rejected(&self) -> Vec<u64> {
         self.drain();
         self.pending
@@ -152,9 +291,91 @@ impl LiveDeliveryRejections {
 /// use it from any non-audio thread (it takes a short lock).
 #[derive(Clone)]
 pub struct LiveMidiSender {
-    producer: Arc<Mutex<Producer<TimedLiveMidi>>>,
+    producer: Arc<Mutex<LiveProducer>>,
     telemetry: Arc<EngineTelemetry>,
     rejections: Arc<LiveDeliveryRejections>,
+}
+
+struct LiveProducer {
+    ring: Producer<TimedLiveMidi>,
+    /// Slots promised to unpublished [`LiveMidiGroup`]s. The callback only
+    /// frees slots, so a promise holds as long as other sends respect it.
+    reserved: usize,
+}
+
+impl LiveProducer {
+    fn unreserved(&self) -> usize {
+        self.ring.slots().saturating_sub(self.reserved)
+    }
+}
+
+/// Messages of one route transaction, staged until [`Self::publish`] makes
+/// all of them visible to the callback at once. Dropping it publishes nothing.
+///
+/// Every message must carry the same nonzero `delivery_id`: the callback
+/// recognizes a group by its run of equal IDs in the ring.
+pub struct LiveMidiGroup {
+    sender: LiveMidiSender,
+    reserved: usize,
+    events: Vec<TimedLiveMidi>,
+}
+
+impl LiveMidiGroup {
+    /// Stage one message. Beyond the reserved length this needs another free
+    /// slot; false means the group is incomplete and must not be published.
+    pub fn push(&mut self, event: TimedLiveMidi) -> bool {
+        if self.events.len() == self.reserved {
+            if !self.sender.reserve(1) {
+                return false;
+            }
+            self.reserved += 1;
+        }
+        self.events.push(event);
+        true
+    }
+
+    /// Destination nodes of the staged messages, with repeats.
+    pub fn nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.events.iter().map(|event| event.node)
+    }
+
+    /// Destinations the callback will silence if admission fails. Reuse
+    /// the engine's exact release policy, including synthetic releases.
+    pub fn release_nodes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.events.iter().filter_map(TimedLiveMidi::release_node)
+    }
+
+    /// Publish every staged message with one ring update, or none of them.
+    pub fn publish(mut self) -> bool {
+        let reserved = std::mem::take(&mut self.reserved);
+        let Ok(mut producer) = self.sender.producer.lock() else {
+            return false;
+        };
+        producer.reserved = producer.reserved.saturating_sub(reserved);
+        if self.events.is_empty() {
+            return true;
+        }
+        if producer.ring.push_entire_slice(&self.events).is_err() {
+            // Unreachable while every sender respects the reservation.
+            self.sender.count_overflow();
+            return false;
+        }
+        self.sender
+            .rejections
+            .submitted
+            .fetch_add(self.events.len() as u64, Ordering::Release);
+        true
+    }
+}
+
+impl Drop for LiveMidiGroup {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Ok(mut producer) = self.sender.producer.lock()
+        {
+            producer.reserved = producer.reserved.saturating_sub(self.reserved);
+        }
+    }
 }
 
 impl LiveMidiSender {
@@ -164,10 +385,52 @@ impl LiveMidiSender {
         rejections: Arc<LiveDeliveryRejections>,
     ) -> Self {
         Self {
-            producer: Arc::new(Mutex::new(producer)),
+            producer: Arc::new(Mutex::new(LiveProducer {
+                ring: producer,
+                reserved: 0,
+            })),
             telemetry,
             rejections,
         }
+    }
+
+    fn count_overflow(&self) {
+        self.telemetry
+            .queue_overflows
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn reserve(&self, len: usize) -> bool {
+        let reserved = self.producer.lock().is_ok_and(|mut producer| {
+            if producer.unreserved() < len {
+                return false;
+            }
+            producer.reserved += len;
+            true
+        });
+        if !reserved {
+            self.count_overflow();
+        }
+        reserved
+    }
+
+    /// Reserve room for one transaction of `len` messages before any of its
+    /// side effects happen. `None` when the queue cannot take all of them,
+    /// counted as one queue overflow.
+    pub fn reserve_group(&self, len: usize) -> Option<LiveMidiGroup> {
+        self.reserve(len).then(|| LiveMidiGroup {
+            sender: self.clone(),
+            reserved: len,
+            events: Vec::with_capacity(len),
+        })
+    }
+
+    /// Queue all of `events` (one transaction, see [`LiveMidiGroup`]) or none.
+    pub fn send_group(&self, events: &[TimedLiveMidi]) -> bool {
+        let Some(mut group) = self.reserve_group(events.len()) else {
+            return false;
+        };
+        events.iter().all(|&event| group.push(event)) && group.publish()
     }
 
     pub fn delivery_rejections(&self) -> Arc<LiveDeliveryRejections> {
@@ -175,16 +438,18 @@ impl LiveMidiSender {
     }
 
     /// Queue one event. False when the queue is full, which is counted as
-    /// a queue overflow (the status bar shows DROPPED).
+    /// a queue overflow (the status bar shows DROPPED). Messages sharing a
+    /// `delivery_id` must go through [`Self::send_group`] instead.
     pub fn send(&self, event: TimedLiveMidi) -> bool {
-        let sent = self
-            .producer
-            .lock()
-            .is_ok_and(|mut producer| producer.push(event).is_ok());
+        let sent = self.producer.lock().is_ok_and(|mut producer| {
+            if producer.unreserved() == 0 || producer.ring.push(event).is_err() {
+                return false;
+            }
+            self.rejections.submitted.fetch_add(1, Ordering::Release);
+            true
+        });
         if !sent {
-            self.telemetry
-                .queue_overflows
-                .fetch_add(1, Ordering::Relaxed);
+            self.count_overflow();
         }
         sent
     }
@@ -329,5 +594,132 @@ mod tests {
         let mut clock = LiveClock::new(48_000);
         clock.update(1_000_000_000, 48_000, 256);
         assert_eq!(clock.frame_at(0, 256), 48_000);
+    }
+
+    fn test_sender(capacity: usize) -> (LiveMidiSender, Consumer<TimedLiveMidi>) {
+        let (producer, consumer) = rtrb::RingBuffer::new(capacity);
+        let (_, rejections) = rtrb::RingBuffer::new(4);
+        let sender = LiveMidiSender::new(
+            producer,
+            Arc::new(EngineTelemetry::default()),
+            Arc::new(LiveDeliveryRejections::new(rejections)),
+        );
+        (sender, consumer)
+    }
+
+    fn message(delivery_id: u64, note: u8) -> TimedLiveMidi {
+        TimedLiveMidi {
+            time_ns: 0,
+            node: 2,
+            channel: 0,
+            message: LiveMidiMessage::NoteOn(note, 100),
+            generation: 0,
+            delivery_id,
+        }
+    }
+
+    #[test]
+    fn a_group_is_published_whole_or_not_at_all_at_the_ring_boundary() {
+        for occupied in [1, 2] {
+            let (sender, mut ring) = test_sender(4);
+            for _ in 0..occupied {
+                assert!(sender.send(message(0, 1)));
+            }
+            let group = [message(7, 60), message(7, 61), message(7, 62)];
+            let fits = occupied == 1;
+            assert_eq!(sender.send_group(&group), fits);
+            let submitted = sender.rejections.submitted.load(Ordering::Acquire);
+            assert_eq!(submitted, if fits { 4 } else { 2 });
+            assert_eq!(ring.slots(), submitted as usize);
+            assert_eq!(
+                sender.telemetry.queue_overflows.load(Ordering::Relaxed),
+                u64::from(!fits)
+            );
+            for _ in 0..occupied {
+                assert_eq!(ring.pop().unwrap().delivery_id, 0);
+            }
+            if fits {
+                for expected in group {
+                    assert_eq!(ring.pop().unwrap(), expected);
+                }
+            } else {
+                // The failed reservation left nothing behind.
+                assert!(sender.send_group(&[message(8, 1); 4]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_staged_group_is_invisible_and_keeps_its_slots_until_published_or_dropped() {
+        let (sender, ring) = test_sender(4);
+        let mut group = sender.reserve_group(3).unwrap();
+        assert!(group.push(message(7, 60)));
+        assert_eq!(ring.slots(), 0);
+        assert!(sender.send(message(0, 1)), "one slot is not reserved");
+        assert!(!sender.send(message(0, 1)), "reserved slots are taken");
+        assert!(group.push(message(7, 61)));
+        assert!(group.push(message(7, 62)));
+        assert!(
+            !group.push(message(7, 63)),
+            "no room beyond the reservation"
+        );
+        assert!(group.publish());
+        assert_eq!(ring.slots(), 4);
+        assert_eq!(sender.rejections.submitted.load(Ordering::Acquire), 4);
+
+        let (sender, ring) = test_sender(2);
+        let mut group = sender.reserve_group(2).unwrap();
+        assert!(group.push(message(7, 60)));
+        drop(group);
+        assert_eq!(ring.slots(), 0, "a dropped group publishes nothing");
+        assert!(sender.send(message(0, 1)) && sender.send(message(0, 2)));
+    }
+
+    #[test]
+    fn rejecting_an_unpublished_group_invalidates_its_tagged_edits() {
+        let (sender, _ring) = test_sender(2);
+        let registry = sender.delivery_rejections();
+        let status = registry.track_take(7);
+        registry.reject_unpublished(7);
+        registry.reject_unpublished(0);
+        assert_eq!(status.outcome(), Some(false));
+        assert_eq!(registry.take_newly_rejected(), vec![7]);
+        assert!(!registry.is_rejected(0));
+    }
+
+    #[test]
+    fn take_delivery_flag_outlives_bounded_notification_batch() {
+        let (mut tx, rx) = rtrb::RingBuffer::new(LIVE_REJECTION_CAPACITY);
+        let registry = Arc::new(LiveDeliveryRejections::new(rx));
+        let last = LIVE_REJECTION_CAPACITY as u64 + 1;
+        let status = registry.track_take(last);
+        for id in 1..last {
+            tx.push(id).unwrap();
+        }
+        assert!(registry.is_rejected(1));
+        tx.push(last).unwrap();
+        assert_eq!(status.outcome(), Some(false));
+        let batch = registry.take_newly_rejected();
+        assert_eq!(batch.len(), LIVE_REJECTION_CAPACITY);
+        assert!(!batch.contains(&last));
+        assert_eq!(status.outcome(), Some(false));
+        assert!(!registry.overflowed());
+    }
+
+    #[test]
+    fn rejection_cache_covers_history_lifetime_and_evicts_only_the_oldest() {
+        use rtrb::RingBuffer;
+        let (mut tx, rx) = RingBuffer::new(LIVE_REJECTION_CAPACITY);
+        let rejections = LiveDeliveryRejections::new(rx);
+        for id in 1..=LIVE_REJECTION_CAPACITY as u64 {
+            tx.push(id).unwrap();
+        }
+        assert!(rejections.is_rejected(1));
+        tx.push(u64::MAX).unwrap();
+        assert!(rejections.is_rejected(u64::MAX));
+        assert!(
+            !rejections.is_rejected(1),
+            "only the oldest rejection may leave the full history-lifetime cache"
+        );
     }
 }

@@ -602,6 +602,7 @@ mod midi_file_ui_tests {
             time_ns: 0,
             node: Some(node),
             delivered: true,
+            retrigger_release: None,
             delivery_id: 0,
         };
         for (tick, event) in [
