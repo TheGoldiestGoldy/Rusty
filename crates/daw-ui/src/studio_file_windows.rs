@@ -7,6 +7,8 @@ pub(super) type WindowAnswered = Box<dyn FnOnce(&mut Studio, Answer)>;
 
 pub(super) const FILE_WINDOW_OPEN: &str =
     "answer the open file window, or press esc here to cancel it";
+pub(super) const COPY_MEDIA_CHOICE: &str = "copy media into this project's media folder";
+pub(super) const KEEP_EXTERNAL_LINKS_CHOICE: &str = "keep external links";
 
 /// The one open file window and what to do with its answer.
 pub(super) struct OpenFileWindow {
@@ -77,6 +79,25 @@ impl Studio {
             Answer::Confirmed(output) => {
                 if let Some(path) = chosen_path(&output) {
                     chosen(self, path);
+                }
+            }
+            Answer::Cancelled => {}
+            Answer::Failed(error) => self.error = Some(error),
+        }
+    }
+
+    /// Only an explicit saved-media choice may start the save. Zenity uses
+    /// the same cancellation status for its Cancel button and window close.
+    pub(super) fn finish_copy_media_choice(&mut self, path: PathBuf, answer: Answer) {
+        match answer {
+            Answer::Confirmed(output) => {
+                let output = output.strip_suffix(b"\n").unwrap_or(&output);
+                if output == COPY_MEDIA_CHOICE.as_bytes() {
+                    self.save_project_to(path, Some(true));
+                } else if output == KEEP_EXTERNAL_LINKS_CHOICE.as_bytes() {
+                    self.save_project_to(path, Some(false));
+                } else {
+                    self.status = "save cancelled: no media choice selected".into();
                 }
             }
             Answer::Cancelled => {}
@@ -400,6 +421,66 @@ mod file_window_tests {
         answer(&mut studio);
         assert_eq!(studio.pending_after_save, None);
         assert_eq!(studio.error, None);
+    }
+
+    #[test]
+    fn copy_media_cancel_failure_and_unselected_answer_do_not_save() {
+        let root = std::env::temp_dir().join(format!("rusty-media-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (index, script) in ["exit 1", "exit 5", "exit 0", "sleep 30"].iter().enumerate() {
+            let path = root.join(format!("project-{index}.rusty"));
+            let mut studio = Studio::with_sample_rate(48_000);
+            studio.pending_after_save = Some(NewProjectTarget::Blank);
+            let target = path.clone();
+            studio.open_window_command(
+                Command::new("sh").args(["-c", *script]),
+                move |studio, answer| studio.finish_copy_media_choice(target, answer),
+            );
+            if *script == "sleep 30" {
+                let mut input = egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                };
+                studio.hold_input_for_file_window(&mut input);
+            }
+            answer(&mut studio);
+            assert!(studio.save_job.is_none());
+            assert!(studio.project_path.is_none());
+            assert!(studio.pending_after_save.is_none());
+            assert!(!path.exists());
+            if *script == "exit 5" {
+                assert!(studio.error.is_some());
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn both_explicit_media_choices_start_a_save() {
+        let root = std::env::temp_dir().join(format!("rusty-media-choice-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (index, choice) in [COPY_MEDIA_CHOICE, KEEP_EXTERNAL_LINKS_CHOICE]
+            .iter()
+            .enumerate()
+        {
+            let path = root.join(format!("project-{index}.rusty"));
+            let mut studio = Studio::with_sample_rate(48_000);
+            let output = format!("{choice}\n").into_bytes();
+            studio.finish_copy_media_choice(path.clone(), Answer::Confirmed(output));
+            studio.wait_for_save();
+            assert_eq!(studio.error, None);
+            assert_eq!(studio.project_path, Some(path.clone()));
+            assert!(path.exists());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
