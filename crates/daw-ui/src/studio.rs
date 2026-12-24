@@ -1298,7 +1298,7 @@ pub struct Studio {
     /// search by (track id, insert uid), whether an idle engine may start to
     /// load a card's parameters (the app does; headless tests do not), and
     /// the inserts already tried. Session state, never saved.
-    param_search: HashMap<(u64, u64), ParamSearch>,
+    param_search: HashMap<(u64, u64), studio_plugin_params::ParamSearch>,
     /// "AUTOMATED" key of the parameter cards: list only automated ones.
     param_automated_only: bool,
     plugin_autoload: bool,

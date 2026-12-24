@@ -6,7 +6,7 @@
 
 ## 1. What I implemented
 
-This is the existing #278 patch, not a second implementation. The module conversion in #284 moved the native test out of the parent file and changed visibility. The port retains the original device-keyed search state, stable egui IDs, focus/scroll restoration and pruning, with only those mechanical adjustments.
+This is the existing #278 patch, not a second implementation. The module conversion in #284 moved the native test out of the parent file and changed visibility. The port retains the original device-keyed search state, stable egui IDs, focus/scroll restoration and pruning, with only those mechanical adjustments. The production Studio field explicitly qualifies `studio_plugin_params::ParamSearch` because the former glob import is test-only.
 
 | Area | Exact files | Change | Status |
 | --- | --- | --- | --- |
@@ -26,7 +26,10 @@ The exact local build ran egui parameter-card frames and the real isolated test 
 | Module port | `rustfmt --edition 2024 --config skip_children=true --check` (pinned 1.97.0), `git diff --check`, `python3 scripts/check-source-layout.py` | Passed |
 | Worker and fixture | `cargo build --offline --locked -p daw-plugin-host -p rusty-test-clap` | Passed with private signed Debian SDK. A missing SDK libxcb link dependency was resolved without product changes. |
 | Focused | `cargo test --offline --locked -p daw-ui studio_plugin_params -- --nocapture` | 20 passed, 0 failed, 4 ignored, 1658 filtered. All eight search cases, native filter, real worker knob roundtrip, wheel gesture state, automation and 20 structural edits retaining the actual worker PID. No missing fixture warning. |
-| Whole workspace and strict Clippy | Exact hosted integrated CI on port | Pending |
+| Production compilation | `cargo check --offline --locked -p daw-ui --bin daw-ui` | Passed after correcting the non-test module path reported by Rust 51599981418; no behavior change. |
+| Repeat focused | `cargo test --offline --locked -p daw-ui studio_plugin_params -- --nocapture --test-threads=1` | 20 pass, 0 fail, 4 ignored; prior parallel rerun had one timing-sensitive shared bridge PCM assertion fail. No assertions or tolerances changed. |
+| Strict Clippy | `cargo clippy --offline --locked -p daw-ui --all-targets -- -D warnings` | Passed |
+| Whole workspace | Exact hosted integrated CI on corrected port | Pending |
 | Native app, real LSP/Surge, owner replay | Four explicitly ignored VST3/real plug-in cases, desktop owner | Not tested locally |
 
 ## 4. Known issues and limitations
