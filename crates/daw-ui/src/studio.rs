@@ -5634,7 +5634,7 @@ impl Studio {
     }
 
     /// Resolve portable frozen media and the earlier writer's project-prefixed paths.
-    fn resolve_relative_frozen_path(directory: &Path, saved: &Path) -> PathBuf {
+    pub(crate) fn resolve_relative_frozen_path(directory: &Path, saved: &Path) -> PathBuf {
         let current = directory.join(saved);
         if !matches!(current.try_exists(), Ok(false)) {
             return current;
@@ -5673,21 +5673,9 @@ impl Studio {
         let read_only = loaded.read_only;
         let warnings = loaded.warnings;
         let mut project = loaded.project;
-        if project.tracks.iter().any(|track| track.frozen.is_some()) {
-            let project_file = std::path::absolute(path)
-                .map_err(|error| format!("resolve project path: {error}"))?;
-            let directory = project_file.parent().expect("project path has a file name");
-            for frozen in project
-                .tracks
-                .iter_mut()
-                .filter_map(|track| track.frozen.as_mut())
-            {
-                if frozen.path.is_relative() {
-                    frozen.path = Self::resolve_relative_frozen_path(directory, &frozen.path);
-                }
-            }
-        }
-        crate::project_media::resolve_project_references(&mut project, path)?;
+        let project_file =
+            std::path::absolute(path).map_err(|error| format!("resolve project path: {error}"))?;
+        crate::project_media::resolve_opened_paths(&mut project, &project_file)?;
         project
             .prepare_session()
             .map_err(|error| match project.captured_clip_problem() {
