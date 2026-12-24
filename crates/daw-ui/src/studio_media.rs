@@ -222,7 +222,7 @@ fn wait_test_prep_gate(
 }
 
 #[cfg(test)]
-fn wait_test_media_prep_gate(path: &Path) {
+pub(super) fn wait_test_media_prep_gate(path: &Path) {
     wait_test_prep_gate(&TEST_MEDIA_PREP_GATE, path, &TEST_MEDIA_PREP_WAITING);
 }
 
@@ -289,6 +289,16 @@ pub(super) struct LiveMediaSnapshot {
     pub(super) loop_start: Option<u64>,
     pub(super) tempo_map: daw_core::TempoMap,
     other_rate_assets: Vec<Arc<AudioAsset>>,
+}
+
+impl LiveMediaSnapshot {
+    /// Leave out files already known not to decode.
+    fn skip(&mut self, failed: &HashMap<PathBuf, String>) {
+        self.unresolved_clips
+            .retain(|path, _| !failed.contains_key(path));
+        self.unresolved_frozen
+            .retain(|(path, _)| !failed.contains_key(path));
+    }
 }
 
 pub(super) struct PreparedLiveMediaWork {
@@ -1380,7 +1390,8 @@ impl Studio {
             "audio cleanup is still running; wait and retry playback.".to_string()
         })?;
         let tempo_map = self.project.tempo_map.clone();
-        let snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
+        let mut snapshot = self.live_media_snapshot(session, &tempo_map, self.playhead_frame)?;
+        snapshot.skip(&self.plugin_starts.decode.failed);
         let work = Self::prepare_live_media_work(snapshot)?;
         Ok(self.apply_prepared_live_media(work, ownership))
     }

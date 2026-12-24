@@ -7847,6 +7847,11 @@ fn shared_input_loss_mid_phrase_recovers_exact_dry_lanes_and_waits_for_explicit_
             color: None,
         });
     }
+    // As after opening a project: its audio is loaded. Otherwise the monitor
+    // and the take would wait for the load.
+    for (source, _) in &prior_media {
+        studio.decode_cached(source).unwrap();
+    }
     studio.history = ProjectHistory::new(&studio.project);
     studio.playhead_frame = cursor;
     let project_before = studio.project.clone();
