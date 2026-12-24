@@ -337,6 +337,9 @@ impl Studio {
         self.capture_refresh = None;
         self.input_probes.clear();
         self.auto_inputs.clear();
+        self.pending_audio_add = None;
+        self.input_monitors.0.clear();
+        self.audio_health.loss = None;
         self.session_input_channels.clear();
         self.hardware_outputs = HardwareOutputRouting::default();
         self.settings.confirmed_input_calibrations.clear();
@@ -346,7 +349,7 @@ impl Studio {
             self.error = Some(format!("could not save the audio driver: {error}"));
         }
         self.drop_all_drivers();
-        self.output_warm_attempted = self.playing || self.any_audio_armed() || !self.midi_connections.is_empty();
+        self.output_warm_attempted = self.playing || self.any_audio_input_wanted() || !self.midi_connections.is_empty();
         self.restart_stream();
     }
 

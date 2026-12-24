@@ -1335,6 +1335,8 @@ mod device_rack_studio_tests {
         });
         studio.project.tracks.extend([track, listener]);
         studio.session_active.insert(1, 20);
+        studio.toggle_input_monitor(4); // Arming alone would keep the tap silent.
+        assert!(studio.input_monitored(4), "{:?}", studio.error);
         let mut make_engine = |target| {
             let graph = studio
                 .compiled_export_routing(PluginGraphMode::Disabled, false, Some(target))

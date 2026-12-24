@@ -1,5 +1,13 @@
 # Rusty changelog
 
+## 24 December 2026 · Predictable inputs and a MON switch
+
+- A new empty audio track takes the first free input of your interface: IN 1, then IN 2. When every input is in use, Rusty asks which one to share and names the tracks using it. Cancel adds no track.
+- Arming a track no longer plays its live input. The new **MON** key beside the input meter does that. It is off on new, copied and opened tracks, works during a take without changing the recording, and turns itself off when the input changes or its device disappears.
+- If an interface disappears, a message above the status bar says which device it was, what stopped, how many seconds were kept on which tracks, and what to do next. When the device returns, nothing plays, records or monitors until you ask.
+- When several armed tracks record together, every one of them draws its take while it grows.
+- Recover Session says why a session can't be recovered and what you can still open.
+
 ## 24 December 2026 · Safer multi-core audio
 
 - An internal failure in one instrument or effect no longer freezes audio or crashes Rusty when several CPU cores render. Audio goes silent and **restart audio** is offered. An export in progress stops with an error instead of running forever.

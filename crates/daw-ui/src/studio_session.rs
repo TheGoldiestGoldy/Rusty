@@ -964,6 +964,7 @@ impl Studio {
         let mut append_midi = None;
         let mut append_audio = None;
         let mut arm_track = None;
+        let mut monitor_track = None;
         let mut record_slot = None;
         let mut track_action = None;
         let input_devices = self.input_devices_snapshot();
@@ -1030,10 +1031,10 @@ impl Studio {
         // screens beyond usable control sizes. Overflow remains scrollable.
         let track_w = ((ui.available_width() - scene_w - 6.0) / count).clamp(192.0, 410.0);
         let input_meter = self.visible_input_meter();
-        let take = self.recording_track_display();
+        let takes = self.recording_track_displays();
         let has_audio_tracks = self.project.tracks.iter().any(|track| track.kind == TrackKind::Audio);
         let header_h = 88.0 + if has_audio_tracks { 20.0 } else { 0.0 }
-            + if take.is_some() { 22.0 } else { 0.0 };
+            + if !takes.is_empty() { 22.0 } else { 0.0 };
         let row_h = 65.0;
         let scene_ids = &self.project.session.as_ref().unwrap().scenes;
         let tempo_map = &self.project.tempo_map;
@@ -1143,7 +1144,7 @@ impl Studio {
                         Rect::from_min_size(header.min + Vec2::new(track_w - 33.0, 25.0), Vec2::new(24.0, 22.0)),
                         |ui: &mut egui::Ui| eg_key(ui, ("session-arm", track_id), Vec2::new(24.0, 22.0),
                             "●", track.armed, if track.armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }),
-                    ).help("arm", "enable slot recording on this track.").clicked() {
+                    ).help("arm", "arm this track so its slots can record. mon is the switch for hearing its input.").clicked() {
                         arm_track = Some(track.id);
                     }
                     if ui.put(Rect::from_min_size(
@@ -1178,9 +1179,17 @@ impl Studio {
                                 }
                                 ui.allocate_response(Vec2::ZERO, Sense::hover())
                             });
-                        let active_take = take.as_ref().filter(|take| take.track_id == track.id);
+                        let active_take = takes.iter().find(|take| take.track_id == track.id);
                         let meter_rect = Rect::from_min_size(header.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(header.width() - 24.0, 17.0));
+                            Vec2::new(header.width() - 64.0, 17.0));
+                        let monitor_rect = Rect::from_min_size(
+                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(36.0, 17.0));
+                        let on = self.input_monitors.live(track);
+                        if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
+                            input_monitor_key(ui, "session-monitor", track, on, monitor_rect.size())
+                        }).inner {
+                            monitor_track = Some(track_id);
+                        }
                         paint_input_meter(ui, meter_rect, track.id, input_meter.as_ref(),
                             active_take.map(|take| take.elapsed.as_str()));
                         if let Some(take) = active_take {
@@ -1479,6 +1488,7 @@ impl Studio {
         }
         if let Some(action) = track_action { self.apply_track_action(action); }
         if let Some(track) = arm_track { self.toggle_arm(track); }
+        if let Some(track) = monitor_track { self.toggle_input_monitor(track); }
         if let Some((track, scene)) = record_slot { self.toggle_session_take(track, scene); }
         if let Some((id, choice)) = input_pick { self.apply_track_input(id, choice); }
         if let Some(action) = clip_action { self.apply_clip_action(action); }

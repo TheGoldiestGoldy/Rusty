@@ -69,7 +69,7 @@ impl Studio {
                 Some((
                     from,
                     AutomationParam::Send { to },
-                    Self::send_route_gain(&self.project, track, return_id, from),
+                    Self::send_route_gain(&self.project, &self.input_monitors, track, return_id, from),
                 ))
             }
             AutomationTarget::MasterVolume => Some((

@@ -228,7 +228,7 @@ impl Studio {
             }
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
-            TrackAction::AddAudio => self.add_audio_track(),
+            TrackAction::AddAudio => self.request_audio_track(None),
             TrackAction::ImportAudioToTrack(id) => {
                 if let Some(path) = Self::pick_path(false, true) {
                     self.session_append_audio(id, path);
@@ -245,8 +245,7 @@ impl Studio {
             }
             TrackAction::AddAudioToGroup(group) => {
                 if self.project.tracks.iter().any(|t| t.id == group && t.kind == TrackKind::Group) {
-                    self.add_audio_track();
-                    if let Some(id) = self.selected_track { self.assign_group(id, Some(group)); }
+                    self.request_audio_track(Some(group));
                 }
             }
             TrackAction::NewGroup(member) => {
@@ -322,6 +321,8 @@ impl Studio {
     }
 
     fn draw_delete_window(&mut self, ctx: &egui::Context) {
+        // Drawn here so every track prompt shares one call per frame.
+        self.draw_audio_input_prompt(ctx);
         let Some(id) = self.track_delete else { return };
         let Some(track) = self.project.tracks.iter().find(|t| t.id == id) else {
             self.track_delete = None;
@@ -475,6 +476,7 @@ impl Studio {
         let mut gesture_changes: Vec<(u64, AutomationTarget, f32)> = Vec::new();
         let mut solo_click = None;
         let mut arm_click = None;
+        let mut monitor_click = None;
         let mut select = None;
         let meters = self.track_meters.clone();
         let rms_meters = self.track_rms_meters.clone();
@@ -615,10 +617,16 @@ impl Studio {
                                         if let Some(&channels) = self.session_input_channels.get(&track.id) {
                                             view.channels = channels;
                                         }
-                                        if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
-                                            &view, input_devices.as_ref(), &tap_sources, input_editable) {
-                                            input_pick = Some((id, choice));
-                                        }
+                                        ui.horizontal(|ui| {
+                                            if let Some(choice) = input_dropdown(ui, ("mixer-input", id),
+                                                &view, input_devices.as_ref(), &tap_sources, input_editable) {
+                                                input_pick = Some((id, choice));
+                                            }
+                                            let on = self.input_monitors.live(track);
+                                            if input_monitor_key(ui, "mixer-monitor", track, on, Vec2::new(36.0, 20.0)) {
+                                                monitor_click = Some(id);
+                                            }
+                                        });
                                         let (meter_rect, _) = ui.allocate_exact_size(Vec2::new(109.0, 20.0), Sense::hover());
                                         let elapsed = recording.as_ref().filter(|(track, _)| *track == id)
                                             .map(|(_, elapsed)| elapsed.as_str());
@@ -875,9 +883,10 @@ impl Studio {
         if clip_reset.is_some() || master_clip_reset {
             self.reset_clip_meters();
         }
+        if let Some(id) = monitor_click { self.toggle_input_monitor(id); }
         if let Some(id) = arm_click {
             if self.recorder.is_some() || self.midi_take.is_some() {
-                self.status = "stop the current take before changing the armed track".into();
+                self.status = "stop to change input".into();
             } else {
                 self.toggle_arm(id);
                 let armed = self.project.tracks.iter().find(|t| t.id == id)

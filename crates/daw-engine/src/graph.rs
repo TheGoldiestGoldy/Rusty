@@ -4060,11 +4060,16 @@ impl GraphBuilder {
     /// Route the channel signal before inserts. For a MIDI channel with a
     /// plug-in instrument this is the instrument's audio output.
     pub fn route_pre_fx(&mut self, from: u32, to: u32) -> &mut Self {
+        self.route_pre_fx_gain(from, to, 1.0)
+    }
+
+    /// [`Self::route_pre_fx`] with a starting gain that `SetRouteGain` moves.
+    pub fn route_pre_fx_gain(&mut self, from: u32, to: u32, gain: f32) -> &mut Self {
         self.routes.push((
             Route {
                 from,
                 to,
-                gain: 1.0,
+                gain,
                 pre_fader: false,
             },
             RouteTap::PreFx,

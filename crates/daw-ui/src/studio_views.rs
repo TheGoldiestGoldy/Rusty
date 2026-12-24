@@ -518,9 +518,12 @@ fn paint_input_meter(
     let state = meter.map_or("select track to meter", |meter| meter.label);
     let color = meter.map_or(STUDIO_DIM, |meter| meter.color);
     let meter_width = rect.width() * 0.44;
-    let stacked = rect.width() < 148.0;
+    let stacked = rect.width() < 170.0;
     let bar = if stacked {
-        Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - 6.0), Vec2::new(rect.width(), 6.0))
+        {
+            let bar_height = (rect.height() - 13.0).clamp(4.0, 6.0);
+            Rect::from_min_size(Pos2::new(rect.left(), rect.bottom() - bar_height), Vec2::new(rect.width(), bar_height))
+        }
     } else {
         Rect::from_center_size(Pos2::new(rect.right() - meter_width * 0.5, rect.center().y),
             Vec2::new(meter_width, 7.0))
@@ -703,25 +706,31 @@ impl Studio {
             .collect()
     }
 
-    fn recording_track_display(&self) -> Option<RecordingTrackDisplay> {
-        let take = self.recorder.as_ref()?;
-        let (frames_per_bin, mut peaks) = take.preview.snapshot();
+    /// One growing take per recording track: the first armed track, then the
+    /// other lanes of a multi-track take. They share a start and a length.
+    fn recording_track_displays(&self) -> Vec<RecordingTrackDisplay> {
+        let Some(take) = self.recorder.as_ref() else { return Vec::new() };
         // A loop take shows only the pass being written over the loop.
-        let mut frames = take.progress_frames;
-        if let Some(passes) = &take.passes {
-            let done = frames / passes.length * passes.length;
-            frames -= done;
-            let skip = (done / frames_per_bin.max(1)) as usize;
-            peaks.drain(..skip.min(peaks.len()));
-        }
-        Some(RecordingTrackDisplay {
-            track_id: take.track_id,
-            start_frame: take.start_frame,
-            frames,
-            elapsed: recording_elapsed(take.progress_frames, self.sample_rate),
-            frames_per_bin,
-            peaks,
-        })
+        let (done, frames) = take.passes.as_ref().map_or((0, take.progress_frames), |passes| {
+            let done = take.progress_frames / passes.length * passes.length;
+            (done, take.progress_frames - done)
+        });
+        std::iter::once((take.track_id, Arc::clone(&take.preview)))
+            .chain(take.preview.secondary_previews())
+            .map(|(track_id, preview)| {
+                let (frames_per_bin, mut peaks) = preview.snapshot();
+                let skip = (done / frames_per_bin.max(1)) as usize;
+                peaks.drain(..skip.min(peaks.len()));
+                RecordingTrackDisplay {
+                    track_id,
+                    start_frame: take.start_frame,
+                    frames,
+                    elapsed: recording_elapsed(take.progress_frames, self.sample_rate),
+                    frames_per_bin,
+                    peaks,
+                }
+            })
+            .collect()
     }
 
     /// Apply the metronome on/off and volume to the running engine.
@@ -1745,8 +1754,8 @@ impl Studio {
             .map_or(120.0, |t| t.bpm());
         let seconds_per_beat = 60.0 / tempo;
         let input_meters = self.visible_input_meters();
-        let take = self.recording_track_display();
-        let recording_end = take.as_ref().map_or(0.0, |take| {
+        let takes = self.recording_track_displays();
+        let recording_end = takes.first().map_or(0.0, |take| {
             take.start_frame.saturating_add(take.frames) as f64 / f64::from(self.sample_rate)
         });
         let end_seconds = self.max_project_seconds().max(recording_end).max(32.0);
@@ -1942,6 +1951,7 @@ impl Studio {
         let tap_sources = input_tap_sources(&self.project);
         let input_editable = self.recorder.is_none();
         let mut arm_toggle: Option<u64> = None;
+        let mut monitor_toggle: Option<u64> = None;
         let mut grid_choice: Option<GridChoice> = None;
         let mut library_drop: Option<(Option<u64>, LibraryItem)> = None;
         let mut row_spans: Vec<(u64, f32, f32)> = Vec::new();
@@ -2467,8 +2477,8 @@ impl Studio {
                             Vec2::splat(22.0), "●", armed,
                             if armed { EgKeyStyle::Record } else { EgKeyStyle::Toggle }))
                             .help("ARM", match (armed, track.kind) {
-                                (true, TrackKind::Audio) => "armed: you hear this input, and rec records it. click to disarm.",
-                                (false, TrackKind::Audio) => "arm to hear this track's input through its channel and record it with rec.",
+                                (true, TrackKind::Audio) => "armed: rec records this input. click to disarm. mon is the switch for hearing it.",
+                                (false, TrackKind::Audio) => "arm this track so rec records its input. mon is the switch for hearing it.",
                                 (true, _) => "armed: rec records into this track. click to disarm.",
                                 (false, _) => "arm this track so rec records into it.",
                             }).clicked() {
@@ -2572,10 +2582,18 @@ impl Studio {
                             }
                         });
                     }
-                    let active_take = take.as_ref().filter(|take| take.track_id == track.id);
+                    let active_take = takes.iter().find(|take| take.track_id == track.id);
                     if track.kind == TrackKind::Audio {
                         let meter_rect = Rect::from_min_size(row_rect.min + Vec2::new(12.0, 77.0),
-                            Vec2::new(TRACK_HEADER_W - 26.0, 17.0));
+                            Vec2::new(TRACK_HEADER_W - 66.0, 17.0));
+                        let monitor_rect = Rect::from_min_size(
+                            Pos2::new(meter_rect.right() + 4.0, meter_rect.top()), Vec2::new(36.0, 17.0));
+                        let on = self.input_monitors.live(track);
+                        if ui.scope_builder(egui::UiBuilder::new().max_rect(monitor_rect), |ui| {
+                            input_monitor_key(ui, "arrange-monitor", track, on, monitor_rect.size())
+                        }).inner {
+                            monitor_toggle = Some(track.id);
+                        }
                         paint_input_meter(
                             ui,
                             meter_rect,
@@ -3949,7 +3967,7 @@ impl Studio {
             self.arrange_gesture = None; // released outside, or Escape
         }
         if arm_toggle.is_some() && (self.recorder.is_some() || self.midi_take.is_some()) {
-            self.status = "stop the current take before changing the armed track".into();
+            self.status = "stop to change input".into();
         } else if let Some(track) = arm_toggle {
             self.toggle_arm(track);
             let armed = self.project.tracks.iter().find(|t| t.id == track)
@@ -3959,6 +3977,9 @@ impl Studio {
         }
         if let Some((track, choice)) = input_pick {
             self.apply_track_input(track, choice);
+        }
+        if let Some(track) = monitor_toggle {
+            self.toggle_input_monitor(track);
         }
         if let Some((id, additive)) = solo_click {
             if self.session_performance.is_some() && !self.live_pad_routes.is_empty() {
