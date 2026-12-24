@@ -89,6 +89,378 @@ fn mouse_wheel_turns_a_knob_without_scrolling_the_panel() {
     );
 }
 
+/// Wheel events carry their own modifiers, independently of the final frame state.
+fn modified_wheel_controls_frame(
+    ctx: &egui::Context,
+    values: &mut [f32; 2],
+    pointer: Pos2,
+    wheels: &[(f32, egui::Modifiers)],
+    modifiers: egui::Modifiers,
+) -> ([Rect; 2], Vec2, f32) {
+    modified_wheel_controls_frame_with_remaining(ctx, values, pointer, wheels, modifiers, None)
+}
+
+fn modified_wheel_controls_frame_with_remaining(
+    ctx: &egui::Context,
+    values: &mut [f32; 2],
+    pointer: Pos2,
+    wheels: &[(f32, egui::Modifiers)],
+    modifiers: egui::Modifiers,
+    remaining_before: Option<Vec2>,
+) -> ([Rect; 2], Vec2, f32) {
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+        modifiers,
+        ..Default::default()
+    };
+    input.events.push(egui::Event::PointerMoved(pointer));
+    for &(notches, modifiers) in wheels {
+        input.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, notches),
+            modifiers,
+        });
+    }
+    let mut rects = [Rect::NOTHING; 2];
+    let mut remaining = Vec2::ZERO;
+    let mut zoom = 1.0;
+    let _ = ctx.run(input, |ctx| {
+        if let Some(raw) = remaining_before {
+            // An earlier wheel consumer may change the remaining input while
+            // leaving the original event list intact.
+            ctx.input_mut(|input| {
+                input.raw_scroll_delta = raw;
+                input.smooth_scroll_delta = Vec2::ZERO;
+            });
+        }
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                rects[0] = eg_knob(ui, &mut values[0], 36.0, false).rect;
+                rects[1] = eg_fader(
+                    ui,
+                    &mut values[1],
+                    1.5,
+                    1.0,
+                    Vec2::new(34.0, 160.0),
+                    true,
+                    EG_EMBER,
+                )
+                .rect;
+            });
+        });
+        (remaining, zoom) = ctx.input(|i| (i.raw_scroll_delta, i.zoom_delta()));
+    });
+    (rects, remaining, zoom)
+}
+
+#[test]
+fn ctrl_or_command_wheel_over_a_control_belongs_to_zoom_not_parameter_editing() {
+    let mut violations = Vec::new();
+    for modifiers in [egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+        for control in 0..2 {
+            let ctx = eg_test_context();
+            let mut values = [0.5, 0.6];
+            let (rects, _, _) = modified_wheel_controls_frame(
+                &ctx,
+                &mut values,
+                Pos2::new(390.0, 290.0),
+                &[],
+                egui::Modifiers::NONE,
+            );
+            let pointer = rects[control].center();
+            modified_wheel_controls_frame(&ctx, &mut values, pointer, &[], modifiers);
+            let before = values;
+            let (_, remaining, zoom) = modified_wheel_controls_frame(
+                &ctx,
+                &mut values,
+                pointer,
+                &[(3.0, modifiers)],
+                modifiers,
+            );
+            assert_ne!(zoom, 1.0, "egui recognizes {modifiers:?} wheel as zoom");
+            if values != before || remaining == Vec2::ZERO {
+                violations.push(format!(
+                    "control {control}, {modifiers:?}: {before:?} -> {values:?}, remaining {remaining:?}, zoom {zoom}"
+                ));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("; "));
+}
+
+#[test]
+fn ordinary_and_fine_wheel_stay_local_and_clamp_at_control_bounds() {
+    let ctx = eg_test_context();
+    let mut values = [0.5, 0.6];
+    let (rects, _, _) = modified_wheel_controls_frame(
+        &ctx,
+        &mut values,
+        Pos2::new(390.0, 290.0),
+        &[],
+        egui::Modifiers::NONE,
+    );
+    for (control, max) in [(0, 1.0), (1, 1.5)] {
+        let pointer = rects[control].center();
+        modified_wheel_controls_frame(&ctx, &mut values, pointer, &[], egui::Modifiers::NONE);
+        let before = values;
+        let (_, remaining, _) = modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(2.0, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(remaining, Vec2::ZERO);
+        assert!((values[control] - before[control] - 2.0 * EG_KNOB_WHEEL_STEP * max).abs() < 1e-4);
+        assert_eq!(values[1 - control], before[1 - control]);
+        let after = values;
+        modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(-2.0, egui::Modifiers::SHIFT)],
+            egui::Modifiers::SHIFT,
+        );
+        assert!((values[control] - after[control] + 2.0 * EG_KNOB_WHEEL_FINE * max).abs() < 1e-4);
+        assert_eq!(values[1 - control], after[1 - control]);
+        modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(100.0, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(values[control], max);
+        modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(-100.0, egui::Modifiers::NONE)],
+            egui::Modifiers::NONE,
+        );
+        assert_eq!(values[control], 0.0);
+    }
+}
+
+#[test]
+fn mixed_zoom_and_fine_wheel_uses_each_events_modifiers() {
+    for (control, max) in [(0, 1.0), (1, 1.5)] {
+        let ctx = eg_test_context();
+        let mut values = [0.5, 0.6];
+        let (rects, _, _) = modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            Pos2::new(390.0, 290.0),
+            &[],
+            egui::Modifiers::NONE,
+        );
+        let pointer = rects[control].center();
+        modified_wheel_controls_frame(&ctx, &mut values, pointer, &[], egui::Modifiers::NONE);
+        let before = values;
+        let (_, remaining, zoom) = modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(3.0, egui::Modifiers::CTRL)],
+            egui::Modifiers::NONE,
+        );
+        assert_ne!(zoom, 1.0);
+        assert_eq!(values, before, "event Ctrl still owns zoom after release");
+        assert_ne!(remaining, Vec2::ZERO);
+        // Equal and opposite raw wheel deltas can cancel; one is fine editing,
+        // the other zoom. Preserve both, even if the frame ends with Ctrl.
+        let (_, remaining, zoom) = modified_wheel_controls_frame(
+            &ctx,
+            &mut values,
+            pointer,
+            &[(3.0, egui::Modifiers::SHIFT), (-3.0, egui::Modifiers::CTRL)],
+            egui::Modifiers::CTRL,
+        );
+        assert_ne!(zoom, 1.0);
+        assert!(
+            (values[control] - before[control] - 3.0 * EG_KNOB_WHEEL_FINE * max).abs() < 1e-4,
+            "fine event must not be mixed with zoom: {:?} -> {:?}",
+            before,
+            values,
+        );
+        assert_eq!(values[1 - control], before[1 - control]);
+        assert_ne!(remaining, Vec2::ZERO, "zoom raw delta is retained");
+    }
+}
+
+#[test]
+fn a_later_control_does_not_resurrect_consumed_wheel_events() {
+    let mut violations = Vec::new();
+    let plain = [(3.0, egui::Modifiers::NONE)];
+    let zoom = [(3.0, egui::Modifiers::CTRL)];
+    let mixed = [(3.0, egui::Modifiers::SHIFT), (-3.0, egui::Modifiers::CTRL)];
+    for (control, max) in [(0, 1.0), (1, 1.5)] {
+        for (case, events, remaining, expected, has_zoom) in [
+            (
+                "ordinary consumed",
+                plain.as_slice(),
+                Vec2::ZERO,
+                0.0,
+                false,
+            ),
+            (
+                "ordinary partial",
+                plain.as_slice(),
+                Vec2::new(0.0, 40.0),
+                EG_KNOB_WHEEL_STEP * max,
+                false,
+            ),
+            ("zoom consumed", zoom.as_slice(), Vec2::ZERO, 0.0, true),
+            ("mixed consumed", mixed.as_slice(), Vec2::ZERO, 0.0, true),
+        ] {
+            let ctx = eg_test_context();
+            let mut values = [0.5, 0.6];
+            let (rects, _, _) = modified_wheel_controls_frame(
+                &ctx,
+                &mut values,
+                Pos2::new(390.0, 290.0),
+                &[],
+                egui::Modifiers::NONE,
+            );
+            let pointer = rects[control].center();
+            modified_wheel_controls_frame(&ctx, &mut values, pointer, &[], egui::Modifiers::NONE);
+            let before = values;
+            let (_, after_raw, zoom_factor) = modified_wheel_controls_frame_with_remaining(
+                &ctx,
+                &mut values,
+                pointer,
+                events,
+                egui::Modifiers::NONE,
+                Some(remaining),
+            );
+            if has_zoom {
+                assert_ne!(zoom_factor, 1.0);
+            }
+            if (values[control] - before[control] - expected).abs() > 1e-4
+                || values[1 - control] != before[1 - control]
+                || after_raw != Vec2::ZERO
+            {
+                violations.push(format!("{case}, control {control}: {before:?} -> {values:?} (expected delta {expected}), remaining {after_raw:?}"));
+            }
+        }
+    }
+    assert!(violations.is_empty(), "{}", violations.join("; "));
+}
+
+#[test]
+fn mixer_wheel_changes_only_the_hovered_track_id_or_master() {
+    let ctx = eg_test_context();
+    let mut studio = Studio::with_sample_rate(48_000);
+    let mut a = Track::new(41, "wheel A", TrackKind::Audio);
+    let mut b = Track::new(73, "wheel B", TrackKind::Audio);
+    a.volume = 0.3;
+    b.volume = 0.6;
+    studio.project.tracks = vec![a, b];
+    studio.project.master.volume = 0.9;
+    studio.mixer_sections_open = false;
+    let frame = |studio: &mut Studio,
+                 pointer: Pos2,
+                 wheel: Option<(egui::MouseWheelUnit, f32, egui::Modifiers)>| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+            ..Default::default()
+        };
+        input.events.push(egui::Event::PointerMoved(pointer));
+        if let Some((unit, delta, modifiers)) = wheel {
+            input.modifiers = modifiers;
+            input.events.push(egui::Event::MouseWheel {
+                unit,
+                delta: Vec2::new(0.0, delta),
+                modifiers,
+            });
+        }
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| studio.mixer_editor(ui));
+        });
+        let mut slots: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                if let egui::Shape::Rect(shape) = &clipped.shape
+                    && shape.fill == EG_VOID
+                    && (shape.rect.width() - 4.0).abs() < 0.1
+                    && shape.rect.height() > 60.0
+                    && clipped.clip_rect.contains(shape.rect.center())
+                {
+                    Some(shape.rect.center())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        slots.sort_by(|a, b| a.x.total_cmp(&b.x));
+        assert_eq!(slots.len(), 3, "two track faders and master: {slots:?}");
+        slots
+    };
+    let level = |studio: &Studio, id| {
+        studio
+            .project
+            .tracks
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .volume
+    };
+    let values = |studio: &Studio| {
+        [
+            level(studio, 41),
+            level(studio, 73),
+            studio.project.master.volume,
+        ]
+    };
+    let off = Pos2::new(1200.0, 750.0);
+    frame(&mut studio, off, None);
+    let slots = frame(&mut studio, off, None);
+    frame(&mut studio, slots[0], None);
+    frame(
+        &mut studio,
+        slots[0],
+        Some((egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::NONE)),
+    );
+    let before = values(&studio);
+    assert!((before[0] - 0.33).abs() < 1e-4);
+    assert_eq!([before[1], before[2]], [0.6, 0.9]);
+    frame(
+        &mut studio,
+        slots[0],
+        Some((egui::MouseWheelUnit::Line, 3.0, egui::Modifiers::CTRL)),
+    );
+    assert_eq!(
+        values(&studio),
+        before,
+        "zoom must not turn a channel level"
+    );
+    // Reorder real track identities; one point-unit notch changes the newly
+    // hovered owner, not the previously occupying strip or the master.
+    studio.project.tracks.swap(0, 1);
+    frame(&mut studio, off, None);
+    let slots = frame(&mut studio, off, None);
+    frame(&mut studio, slots[0], None);
+    frame(
+        &mut studio,
+        slots[0],
+        Some((egui::MouseWheelUnit::Point, -40.0, egui::Modifiers::NONE)),
+    );
+    let after = values(&studio);
+    assert_eq!(after[0], before[0]);
+    assert!((after[1] - 0.57).abs() < 1e-4);
+    assert_eq!(after[2], before[2]);
+    frame(&mut studio, slots[2], None);
+    frame(
+        &mut studio,
+        slots[2],
+        Some((egui::MouseWheelUnit::Line, 1.0, egui::Modifiers::SHIFT)),
+    );
+    let final_values = values(&studio);
+    assert_eq!(&final_values[..2], &after[..2]);
+    assert!((final_values[2] - 0.9075).abs() < 1e-4);
+}
+
 #[test]
 fn knob_and_lit_key_glow_stay_inside_their_boxes() {
     let ctx = eg_test_context();
