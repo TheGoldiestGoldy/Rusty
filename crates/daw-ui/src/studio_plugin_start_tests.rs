@@ -235,11 +235,11 @@ fn stopping_or_changing_project_while_a_take_waits_explains_cancellation() {
                 studio.poll_plugin_starts(&ctx);
             }
         }
-        assert_eq!(
-            studio.error.as_deref(),
-            Some("recording not started: playback was stopped while plug-ins started."),
-            "{change}"
-        );
+        let expected = match change {
+            "stop" => "recording not started: playback was stopped while plug-ins started.",
+            _ => "recording not started: the project changed while plug-ins started.",
+        };
+        assert_eq!(studio.error.as_deref(), Some(expected), "{change}");
         assert!(studio.plugin_starts.pending().is_none(), "{change}");
         assert_no_child_left(&folder, 1);
     }

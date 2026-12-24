@@ -4962,7 +4962,7 @@ impl Studio {
     }
 
     fn pause_playback(&mut self) {
-        self.cancel_plugin_starts();
+        self.cancel_plugin_starts("playback was paused while plug-ins started");
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -5010,7 +5010,11 @@ impl Studio {
     /// the outgoing monitor graph could create a media transport that the
     /// replacement then retires without ownership.
     fn stop_playback_inner(&mut self, restart_monitor: bool) {
-        self.cancel_plugin_starts();
+        self.cancel_plugin_starts(if restart_monitor {
+            "playback was stopped while plug-ins started"
+        } else {
+            "the project changed while plug-ins started"
+        });
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;

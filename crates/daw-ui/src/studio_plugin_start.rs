@@ -600,10 +600,9 @@ impl Studio {
     }
 
     /// Forget every request and stop the workers started for it.
-    pub(super) fn cancel_plugin_starts(&mut self) {
+    pub(super) fn cancel_plugin_starts(&mut self, reason: &str) {
         if self.cancel_waiting_take() {
-            self.error =
-                Some("recording not started: playback was stopped while plug-ins started.".into());
+            self.error = Some(format!("recording not started: {reason}."));
         }
         self.finish_waiting();
         self.plugin_starts.refresh_owed = false;
@@ -649,7 +648,7 @@ impl Studio {
         let (request, project) = (waiting.request, waiting.project);
         ctx.request_repaint_after(Duration::from_millis(16));
         if project != self.project_generation {
-            self.cancel_plugin_starts();
+            self.cancel_plugin_starts("the project changed while plug-ins started");
             return;
         }
         if !self.requested_plugins_started(request)
