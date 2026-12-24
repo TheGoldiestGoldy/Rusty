@@ -6658,6 +6658,13 @@ include!("studio_sends.rs");
 include!("studio_mastering.rs");
 include!("studio_take_lanes.rs");
 
+/// The full name of a test, for tests that run themselves in a child process.
+#[cfg(test)]
+fn own_test(module: &str, name: &str) -> String {
+    let (_crate, module) = module.split_once("::").expect("a test is inside a module");
+    format!("{module}::{name}")
+}
+
 #[cfg(test)]
 mod sample_rate_selection_tests {
     use super::Studio;

@@ -769,7 +769,7 @@ mod plugin_manager_tests {
         fs::write(real_home.join(".vst3").join("Room.vst3"), b"fixture").unwrap();
         std::os::unix::fs::symlink(&real_home, root.join("home")).unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture", "studio::plugin_manager_tests::disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it"])
+            .args(["--exact", "--nocapture", &own_test(module_path!(), "disposable_profile_defaults_hide_the_exact_identity_and_show_restores_it")])
             .env(CHILD, &root)
             .env("HOME", root.join("home"))
             .env("XDG_CONFIG_HOME", root.join("xdg-config"))

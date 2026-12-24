@@ -366,7 +366,7 @@ mod session_golden_tests {
         const CHILD: &str = "RUSTY_TEST_WARP_CAP_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "studio::session_golden_tests::offline_export_reports_a_warp_voice_it_cannot_create", "--nocapture"])
+                .args(["--exact", &own_test(module_path!(), "offline_export_reports_a_warp_voice_it_cannot_create"), "--nocapture"])
                 .env(CHILD, "1").output().unwrap();
             assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
                 "{}", String::from_utf8_lossy(&child.stderr));

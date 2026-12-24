@@ -1856,7 +1856,7 @@ mod ember_grid_tests {
         for entry in std::fs::read_dir(&dir).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.starts_with("studio") || !name.ends_with(".rs") {
+            if !name.starts_with("studio") || !name.ends_with(".rs") || name.ends_with("_tests.rs") {
                 continue;
             }
             let source = std::fs::read_to_string(&path).unwrap();

@@ -465,7 +465,7 @@ mod media_budget_tests {
             );
         }
         let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--nocapture", "--exact", "studio::media_budget_tests::sixty_minute_reference_reopens_and_matches_environment_fallback"])
+            .args(["--ignored", "--nocapture", "--exact", &own_test(module_path!(), "sixty_minute_reference_reopens_and_matches_environment_fallback")])
             .env(CHILD, &fixture.0)
             .env(
                 "RUSTY_070_FIRST_FRAME",
