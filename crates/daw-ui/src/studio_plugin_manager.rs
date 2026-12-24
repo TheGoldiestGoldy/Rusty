@@ -649,7 +649,7 @@ mod plugin_manager_tests {
         fs::create_dir_all(&root).unwrap();
         let bundle = root.join("Payload.clap");
         fs::write(&bundle, b"fixture").unwrap();
-        let mut project = Project::new("shared song");
+        let mut project = Project::new("shared song", Tempo::from_bpm(120.0).unwrap());
         let mut track = Track::new(1, "Audio", TrackKind::Audio);
         track.live_inserts.push(super::plugin_param_tests::fixture_insert(bundle.clone()));
         project.tracks.push(track);
