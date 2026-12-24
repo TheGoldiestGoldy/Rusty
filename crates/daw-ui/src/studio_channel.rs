@@ -556,7 +556,9 @@ impl Studio {
                     .is_none_or(|insert| {
                         !insert.enabled
                             || self.plugin_manager.blocked_reason(&insert.bundle).is_some()
-                            || self.live_plugin_errors.contains_key(&(track_id, index))
+                            || self
+                                .live_plugin_errors
+                                .contains_key(&(track_id, insert.uid))
                     });
                 if native_active {
                     self.channel_instrument_card(ui, track_id, has_instrument);
@@ -730,9 +732,10 @@ impl Studio {
             .and_then(Track::live_instrument_index)
             == Some(index);
         let editing = self.plugin_graph_editable();
-        let failed = self.live_plugin_runtimes.values().any(|runtime| {
-            runtime.track == track_id && runtime.slot == index && runtime.failure.get().is_some()
-        });
+        let failed = self
+            .live_plugin_runtimes
+            .values()
+            .any(|runtime| runtime.serves(track_id, &saved) && runtime.failure.get().is_some());
         let can_run = self.plugin_manager.blocked_reason(&saved.bundle).is_none();
         let key_slot = plugin_key_slot(
             self.project
@@ -832,7 +835,7 @@ impl Studio {
                             .color(EG_ASH),
                     );
                 }
-                self.live_insert_status(ui, track_id, index, &saved, midi);
+                self.live_insert_status(ui, track_id, &saved, midi);
                 if failed
                     && can_run
                     && ui

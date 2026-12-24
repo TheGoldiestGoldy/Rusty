@@ -1508,6 +1508,13 @@ impl Studio {
                 if self.history.revision() == job.revision {
                     self.dirty = false;
                 }
+                if self.has_unsaved_plugin_values() {
+                    self.dirty = true;
+                    self.status = format!(
+                        "saved {} · not saved yet: plug-in values you just set. play, then save again.",
+                        job.path.display()
+                    );
+                }
                 // The instance folder is kept: the open project may still
                 // point at its copies until it is reopened from the saved file.
                 self.write_own_lock();

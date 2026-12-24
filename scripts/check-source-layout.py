@@ -63,7 +63,6 @@ UNSAFE_UNDOCUMENTED = {
     "crates/daw-plugin-host/tests/fixtures/rusty-test-clap/src/lib.rs": 33,
     "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs": 14,
     "crates/daw-ui/src/studio_factory_tests.rs": 1,
-    "crates/daw-ui/src/studio_live_plugins.rs": 4,
 }
 UNSAFE_BLOCK = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
 SAFETY = re.compile(r"//.*\bSAFETY\b")

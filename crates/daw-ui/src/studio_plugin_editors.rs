@@ -272,11 +272,7 @@ impl Studio {
 
     /// Whether an enabled insert's worker started and then stopped.
     fn plugin_worker_crashed(&self, track_id: u64, index: usize) -> bool {
-        let Some(key) = self.live_clap_controls.get(&(track_id, index)) else {
-            return false;
-        };
-        self.live_plugin_runtimes
-            .get(key)
+        self.running_flat_insert(track_id, index)
             .is_some_and(|runtime| runtime.bridge.is_finished())
     }
 

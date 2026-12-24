@@ -651,6 +651,16 @@ struct ManualParamsWriter {
     slot: usize,
 }
 
+/// Parameters set here that the plug-in may not have yet. UI side only.
+#[derive(Default)]
+struct UnsentParams {
+    /// The latest value found the ring full, because no audio ran or a burst
+    /// was too long. `resend_params` sends it.
+    dropped: std::collections::BTreeSet<u32>,
+    /// Put into the ring since it was last seen empty.
+    queued: std::collections::BTreeSet<u32>,
+}
+
 #[derive(Clone)]
 pub struct LivePluginControl {
     state_request: Arc<AtomicBool>,
@@ -667,6 +677,7 @@ pub struct LivePluginControl {
     /// Producer end of the insert's lock-free UI → audio parameter ring.
     /// Only UI threads lock it; the audio callback owns the consumer.
     param_sender: Arc<Mutex<Producer<LiveParamChange>>>,
+    unsent_params: Arc<Mutex<UnsentParams>>,
     editor_baseline_pending: Arc<AtomicU64>,
     automation_generation: Arc<AtomicU32>,
     session_automation_used: Arc<AtomicBool>,
@@ -776,26 +787,76 @@ impl LivePluginControl {
 
     /// Set a parameter from the UI (normalized 0..=1). The value travels the
     /// insert's lock-free ring to the audio thread, which stamps it into the
-    /// next plug-in block. Returns false when the ring is full.
+    /// next plug-in block. When the ring is full the value is remembered for
+    /// `resend_params`. Returns false for a value that is not a number.
     pub fn set_param(&self, id: u32, value: f64) -> bool {
         let value = if value.is_finite() {
             value.clamp(0.0, 1.0)
         } else {
             return false;
         };
-        let sent = self.param_sender.lock().is_ok_and(|mut ring| {
-            ring.push(LiveParamChange {
-                id,
-                value,
-                origin: ParamChangeOrigin::Host,
-            })
-            .is_ok()
-        });
-        if sent {
-            self.update_params(|table| table.set_local(id, value));
-            self.update_manual_params(|values| values.insert(id, value) != Some(value));
+        let (Ok(mut ring), Ok(mut unsent)) = (self.param_sender.lock(), self.unsent_params.lock())
+        else {
+            return false;
+        };
+        let change = LiveParamChange {
+            id,
+            value,
+            origin: ParamChangeOrigin::Host,
+        };
+        if ring.slots() == PARAM_QUEUE {
+            unsent.queued.clear();
         }
-        sent
+        if ring.push(change).is_ok() {
+            unsent.dropped.remove(&id);
+            unsent.queued.insert(id);
+        } else {
+            unsent.dropped.insert(id);
+        }
+        drop((ring, unsent));
+        self.update_params(|table| table.set_local(id, value));
+        self.update_manual_params(|values| values.insert(id, value) != Some(value));
+        true
+    }
+
+    /// Send the values that found the ring full (UI thread).
+    pub fn resend_params(&self) {
+        let ids = match self.unsent_params.lock() {
+            Ok(mut unsent) if !unsent.dropped.is_empty() => std::mem::take(&mut unsent.dropped),
+            _ => return,
+        };
+        for (id, value) in self.manual_parameter_values().unwrap_or_default() {
+            if ids.contains(&id) {
+                self.set_param(id, value);
+            }
+        }
+    }
+
+    /// Whether the audio thread has taken every value set so far.
+    pub fn params_delivered(&self) -> bool {
+        self.param_queue_empty()
+            && self
+                .unsent_params
+                .lock()
+                .is_ok_and(|unsent| unsent.dropped.is_empty())
+    }
+
+    fn param_queue_empty(&self) -> bool {
+        self.param_sender
+            .lock()
+            .is_ok_and(|ring| ring.slots() == PARAM_QUEUE)
+    }
+
+    /// Parameters set here whose value the audio thread may not have taken.
+    pub fn untaken_params(&self) -> std::collections::BTreeSet<u32> {
+        let empty = self.param_queue_empty();
+        let Ok(mut unsent) = self.unsent_params.lock() else {
+            return Default::default();
+        };
+        if empty {
+            unsent.queued.clear();
+        }
+        unsent.dropped.union(&unsent.queued).copied().collect()
     }
 
     /// Run `read` on the current parameter table (UI thread).
@@ -888,7 +949,16 @@ impl LivePluginControl {
     fn observe_editor_param(&self, id: u32, value: f64, origin: ParamChangeOrigin) {
         if value.is_finite()
             && let Ok(mut ring) = self.param_sender.lock()
+            && let Ok(mut unsent) = self.unsent_params.lock()
         {
+            if ring.slots() == PARAM_QUEUE {
+                unsent.queued.clear();
+            }
+            if origin == ParamChangeOrigin::Editor {
+                // The plug-in has this newer value already.
+                unsent.queued.remove(&id);
+                unsent.dropped.remove(&id);
+            }
             let _ = ring.push(LiveParamChange {
                 id,
                 value: value.clamp(0.0, 1.0),
@@ -1973,6 +2043,7 @@ pub fn live_plugin_pair() -> (LivePluginEffect, LivePluginWorker) {
         manual_params_snapshots: Arc::new(ManualParamSnapshots::new()),
         automation_ids: Arc::new(std::array::from_fn(|_| AtomicU64::new(0))),
         param_sender: Arc::new(Mutex::new(param_tx)),
+        unsent_params: Arc::default(),
         editor_baseline_pending: Arc::new(AtomicU64::new(0)),
         automation_generation: Arc::new(AtomicU32::new(0)),
         session_automation_used: Arc::default(),
