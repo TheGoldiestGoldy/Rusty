@@ -12,7 +12,7 @@ The existing #281 scoped repair handles clipped rows. This addresses its explici
 | --- | --- | --- | --- |
 | STEP stroke | `crates/daw-ui/src/studio_steps.rs` | Choose operation from live cell at each accepted press; remember shared pre-stroke snapshot and selection; preserve existing stroke finish/restart path. | Focused tests passed |
 | Undo boundary | `crates/daw-ui/src/studio_history.rs` | Project only the changed clip's MIDI notes onto the pending snapshot; record each completed paint without committing unrelated TAP/text/control history. If the same notes are already owned by another pending change, leave ordinary coalescing intact. | Focused tests passed |
-| Regressions | `crates/daw-ui/src/studio_step_sequencer_tests.rs` | Same-frame double click empty/occupied, distinct cells, exact Undo/Redo, real TAP and modeled active text edit. | Passed |
+| Regressions | `crates/daw-ui/src/studio_step_sequencer_tests.rs` | Same-frame double click empty/occupied, distinct cells, exact Undo/Redo, real TAP and modeled active text edit; conservatively coalesce two clicks with a preexisting same-clip velocity edit. | Passed |
 | Docs | `CHANGELOG.md` | Explain rapid click order and per-stroke undo. | Updated |
 
 ## 2. Current state and real screenshots
@@ -30,12 +30,13 @@ The actual STEP editor frame was run with egui pointer-event batches in a privat
 | Formatting, source layout, license | Pinned rustfmt, `python3 scripts/check-source-layout.py`, `python3 scripts/check-license-compliance.py`, `git diff --check` | Passed |
 | Strict Clippy | `cargo clippy --offline --locked -p daw-ui --all-targets -- -D warnings` | Passed |
 | Current-base repeat | Same STEP, batched, replacement, production, strict Clippy and format/layout/license checks on `6c1ceb94c1026953e23365e1a88c7a6cca6d122e` | 32/0, 10/0, 1/0, production/Clippy/layout/format/license passed; all three scoped source blobs unchanged since #281. |
+| Review coverage | Same-clip pending velocity edit plus two real grid click events, preserve all notes, no history commit while held, one coalesced undo/redo of exact whole project | 33 STEP passed, 0 failed; 11 batched passed, 0 failed on current-base repeat. |
 | Full hosted | Exact new follow-up PR | Pending |
 | Native app / owner | Owner machine, physical STEP gesture/playback | Not tested |
 
 ## 4. Known issues and limitations
 
-Full private Queue 13 brief is unavailable. This is only the documented remaining double-click batching scope. The keyboard case models an already pending text edit in history, not an actual simultaneous text-focus click in the installed app. Shared restart/recording and global wheel behavior are unchanged. No general history refactor, no owner test or installation.
+Full private Queue 13 brief is unavailable. This is only the documented remaining double-click batching scope. The keyboard case models an already pending text edit in history, not an actual simultaneous text-focus click in the installed app. If another pending gesture already owns the same clip notes, STEP strokes intentionally coalesce with that edit instead of recording separate boundaries; the added regression proves the complete note state survives and undo/redo restores exact projects. Shared restart/recording and global wheel behavior are unchanged. No general history refactor, no owner test or installation.
 
 ## 5. What remains: next priorities
 

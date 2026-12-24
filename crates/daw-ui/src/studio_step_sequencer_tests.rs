@@ -1925,3 +1925,57 @@ fn batched_step_clicks_keep_tap_gesture_open() {
 fn batched_step_clicks_keep_text_gesture_open() {
     check_batched_step_clicks_keep_independent_gesture_open(false);
 }
+
+#[test]
+fn batched_step_clicks_coalesce_with_pending_same_clip_note_edit() {
+    let (mut studio, ctx, _, clip) = drum_studio();
+    let none = egui::Modifiers::NONE;
+    let pitch = DrumBank::A.note(0).unwrap();
+    let step = StepDivision::Sixteenth.ticks();
+    assert!(studio.step_edit(clip, pitch, 0, step, StepOp::Set(60)));
+    let original = studio.project.clone();
+    studio.history = ProjectHistory::new(&original);
+    frame(&ctx, &mut studio, vec![], none);
+    // A previous gesture already owns this clip's notes. Model its
+    // uncommitted velocity edit, then deliver two complete grid clicks.
+    assert!(studio.step_set_velocity(clip, pitch, 0, step, 96));
+    let selection = EditorSelection::default();
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let prior = notes(&studio, clip);
+    assert_eq!(prior.len(), 1);
+    assert_eq!(prior[0].velocity, 96);
+    let geometry = studio.step_ui.geometry;
+    two_step_clicks_in_one_frame(
+        &ctx,
+        &mut studio,
+        geometry.cell_center(0, 1),
+        geometry.cell_center(0, 2),
+    );
+    studio
+        .history
+        .observe(&mut studio.project, selection.clone(), true);
+    let final_notes = notes(&studio, clip);
+    assert_eq!(final_notes.len(), 3);
+    assert!(
+        final_notes.contains(&prior[0]),
+        "pending note edit survives"
+    );
+    for tick in [step, 2 * step] {
+        assert!(
+            final_notes
+                .iter()
+                .any(|note| { note.start.ticks() == tick && note.velocity == STEP_VELOCITY })
+        );
+    }
+    assert!(studio.history.pending.is_some());
+    assert_eq!(studio.history.undo_len(), 0, "same notes remain pending");
+    let final_project = studio.project.clone();
+    observe(&mut studio);
+    assert_eq!(studio.history.undo_len(), 1, "conservative coalescing");
+    studio.history.undo(&mut studio.project, selection.clone());
+    assert_eq!(studio.project, original);
+    studio.history.redo(&mut studio.project, selection);
+    assert_eq!(studio.project, final_project);
+}
