@@ -310,6 +310,10 @@ impl LaneClipSource {
     }
 }
 
+/// How far before a warped clip's start its voice is restarted (0.5 s at
+/// 48 kHz): well above the priming time measured for 16 voices.
+const WARP_CUE_FRAMES: u64 = 24_000;
+
 /// Clips sorted by start, with a running maximum of their ends so the render
 /// thread skips finished clips in amortised constant time. Overlapping clips
 /// are summed, as separate clip nodes were.
@@ -325,6 +329,8 @@ pub struct ClipLane {
     last_position: u64,
     /// Each voice refreshes its read-ahead budget once per render block.
     block: u64,
+    /// Block in which upcoming warped clips were last cued.
+    cued_block: u64,
     /// Arrangement loop to smooth at its wrap, if one is active.
     seam: Option<LoopSeam>,
 }
@@ -428,6 +434,7 @@ impl ClipLane {
             cursor: 0,
             last_position: 0,
             block: 0,
+            cued_block: u64::MAX,
             seam: None,
         }
     }
@@ -526,6 +533,22 @@ impl ClipLane {
         out
     }
 
+    /// Restarts warped clips that begin soon, so a clip that was played before a
+    /// rewind has audio ready at its first frame. Realtime safe: atomics only.
+    fn cue_upcoming_warps(&mut self, position: u64) {
+        for clip in &mut self.clips[self.cursor..] {
+            let start = clip.placement().start_frame;
+            if start > position.saturating_add(WARP_CUE_FRAMES) {
+                break;
+            }
+            if start > position
+                && let LaneClipSource::Warped(voice) = clip
+            {
+                voice.cue_start();
+            }
+        }
+    }
+
     fn sample_tracked(&mut self, position: u64, wrapped: bool) -> StereoFrame {
         if position < self.last_position {
             self.cursor = 0; // Seek or loop back: rescan once.
@@ -533,6 +556,10 @@ impl ClipLane {
         self.last_position = position;
         while self.cursor < self.clips.len() && self.max_end[self.cursor] <= position {
             self.cursor += 1;
+        }
+        if self.cued_block != self.block {
+            self.cued_block = self.block;
+            self.cue_upcoming_warps(position);
         }
         let mut out = StereoFrame::ZERO;
         for index in self.cursor..self.clips.len() {

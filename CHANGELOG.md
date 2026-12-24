@@ -1,5 +1,9 @@
 # Rusty changelog
 
+## 24 December 2026 · Stretched clips keep their first beat after a rewind
+
+- Rewinding to before a time-stretched clip that has already played no longer risks a short silence at the clip's start. Rusty now gets the clip ready as the playhead approaches. Jumping straight into a stretched clip, or to just before it, can still give a short gap.
+
 ## 24 December 2026 · Held SoundFont notes survive edits
 
 - Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A SoundFont still starts fresh if its controllers, pedal or pitch wheel sit away from their starting values, or if its preset or tone was changed during playback without a rebuild. This also applies to SoundFonts in racks, which before kept playing regardless.
