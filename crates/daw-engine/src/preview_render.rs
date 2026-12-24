@@ -1596,32 +1596,68 @@ mod tests {
 
     #[test]
     fn preview_accepts_twenty_byte_pcm_format_chunk() {
-        let path =
-            std::env::temp_dir().join(format!("rusty-preview-pcm-{}.wav", std::process::id()));
-        let mut wav = Vec::new();
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&44_u32.to_le_bytes());
-        wav.extend_from_slice(b"WAVEfmt ");
-        wav.extend_from_slice(&20_u32.to_le_bytes());
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
-        wav.extend_from_slice(&48_000_u32.to_le_bytes());
-        wav.extend_from_slice(&96_000_u32.to_le_bytes());
-        wav.extend_from_slice(&2_u16.to_le_bytes());
-        wav.extend_from_slice(&16_u16.to_le_bytes());
-        wav.extend_from_slice(&[0; 4]);
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&4_u32.to_le_bytes());
-        wav.extend_from_slice(&[0, 64, 0, 192]);
-        std::fs::write(&path, wav).unwrap();
-        let source = decode_preview_source(&path, 48_000).unwrap();
-        std::fs::remove_file(path).unwrap();
-        let Source::Samples { frames, .. } = source else {
-            panic!("expected samples")
-        };
-        assert_eq!(frames.len(), 2);
-        assert!(frames[0].left > 0.4 && frames[1].left < -0.4);
-        assert_eq!(frames[0].left, frames[0].right);
+        // Keep the original two mono PCM samples and the same-rate control;
+        // only the source and byte rates vary across ordinary test cases.
+        for (rate, expected_frames) in [(44_100_u32, 3), (48_000, 2), (96_000, 1)] {
+            let path = std::env::temp_dir().join(format!(
+                "rusty-preview-pcm-{}-{rate}.wav",
+                std::process::id()
+            ));
+            let mut wav = Vec::new();
+            wav.extend_from_slice(b"RIFF");
+            wav.extend_from_slice(&44_u32.to_le_bytes());
+            wav.extend_from_slice(b"WAVEfmt ");
+            wav.extend_from_slice(&20_u32.to_le_bytes());
+            wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+            wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+            wav.extend_from_slice(&rate.to_le_bytes());
+            wav.extend_from_slice(&(rate * 2).to_le_bytes());
+            wav.extend_from_slice(&2_u16.to_le_bytes());
+            wav.extend_from_slice(&16_u16.to_le_bytes());
+            wav.extend_from_slice(&[0; 4]);
+            wav.extend_from_slice(b"data");
+            wav.extend_from_slice(&4_u32.to_le_bytes());
+            wav.extend_from_slice(&[0, 64, 0, 192]);
+            std::fs::write(&path, wav).unwrap();
+            let ordinary = crate::decode_to_source(&path, 48_000, 0);
+            let source = decode_preview_source(&path, 48_000);
+            std::fs::remove_file(path).unwrap();
+
+            assert!(
+                ordinary.is_err(),
+                "{rate} Hz must exercise the compatibility fallback"
+            );
+            let Source::Samples {
+                frames,
+                start_frame,
+            } = source.unwrap()
+            else {
+                panic!("expected samples at {rate} Hz")
+            };
+            assert_eq!(start_frame, 0);
+            assert_eq!(frames.len(), expected_frames, "{rate} Hz frame count");
+            assert!(
+                frames.iter().all(|frame| {
+                    frame.left.is_finite() && frame.right.is_finite() && frame.left == frame.right
+                }),
+                "{rate} Hz finite mono-to-stereo conversion"
+            );
+            let peak = frames
+                .iter()
+                .map(|frame| frame.left.abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                (0.01..=0.75).contains(&peak),
+                "{rate} Hz non-silent, bounded peak {peak}"
+            );
+            if rate == 48_000 {
+                assert!(frames[0].left > 0.4 && frames[1].left < -0.4);
+            }
+            eprintln!(
+                "preview compatibility {rate} -> 48000 Hz: {} frames, peak {peak}",
+                frames.len()
+            );
+        }
     }
 
     #[test]
