@@ -2404,7 +2404,7 @@ impl Studio {
             .collect();
         self.arrangement_overview(ui, end_tick);
         let effective_grid = self.effective_arrange_grid();
-        let live_clap_controls = &self.live_clap_controls;
+        let live_plugin_controls = &self.live_plugin_controls;
         let live_plugin_runtimes = &self.live_plugin_runtimes;
         let ruler_before = (self.project.arrangement_loop, self.project.punch_range);
         let ruler_snap = self.ruler_gesture.map_or_else(
@@ -2986,8 +2986,8 @@ impl Studio {
                     if !recording {
                         ui.scope_builder(egui::UiBuilder::new().id_salt(("automation-picker", track.id)).max_rect(picker), |ui| {
                             if let Some(target) = automation_track_picker(ui, track, &automation_returns, |index| {
-                                let key = live_clap_controls.get(&(track.id, index))?;
-                                let runtime = live_plugin_runtimes.get(key)?;
+                                let runtime = running_insert(live_plugin_runtimes, live_plugin_controls,
+                                    track.id, track.live_inserts.get(index)?)?;
                                 (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
                             }) {
                                 automation_target = Some((track.id, target));

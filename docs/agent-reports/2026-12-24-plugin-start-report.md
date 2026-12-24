@@ -32,6 +32,35 @@ A recheck of `63912ca` found three more. All were real and are fixed:
 | A publication job that appeared while a live edit waited stopped the sound and reloaded every plug-in | Publication compiles the edit; the edit runs on its own only if no publication did |
 | Each missing plug-in's saved state was copied and hashed on every frame | It is compared in place and copied only when a worker starts |
 
+A third review, of `8f10bd2`, found two more. Both were real. Looking for the same kind of fault found four others:
+
+| Finding | Fix |
+| --- | --- |
+| Save during a wait wrote a replaced or removed plug-in's class and state into the insert that took its place | A worker is found by track and insert uid, never by index, and only if it runs that bundle and class |
+| A knob turned on a duplicated channel could reach the other channel, because both keep the same uid | Values set by hand, announced states and captures are kept by track and uid |
+| Removing one of two copies of a plug-in left the other one playing the removed one's settings, because its worker was adopted by index | The adoption key also holds the insert's uid and role |
+| Save during a waiting take brought back a plug-in value that had just been undone | During a wait, a worker no longer overwrites a saved state that undo or a preset replaced |
+| Duplicating or copying a channel during a wait lost a value set by hand | The copy is made without touching the project, the waiting start, or the mark that a value moved |
+| A failed plug-in's error could show on the insert that took its place | Errors are kept by track and uid |
+
+`running_insert` in `studio_live_plugins.rs` is now the only way from the project to a running worker. One map by track and uid replaces the two older maps. Every caller, for an insert replaced, removed or reordered, a track deleted or duplicated, undo, and another project opened (which clears the map):
+
+| Reader or writer | Before | Now |
+| --- | --- | --- |
+| `capture_running_plugin_states` (Save, export, freeze, edits), `capture_plugin_param_state` | Wrong after a chain edit or undo | `running_insert`, and the replaced-state rule |
+| Duplicate and copy channel | Disturbed a waiting start | `track_with_running_states` |
+| `plugin_control`: parameter card, plug-in window, presets, MIDI map, automation names, clip envelopes | Wrong after a chain edit | `running_insert` |
+| `rack_plugin_control`: rack knobs | By uid; did not check bundle and class | `running_insert` |
+| `poll_native_plugin_edits` | Wrong after a chain edit | Goes through the project's inserts |
+| Wheel burst on a card | Kept an index for 180 ms | Keeps the uid |
+| Values set by hand (`reconcile`), `announced`, `state_captured` | By uid alone | By track and uid |
+| Automation picker (`studio_views.rs`), crashed label and RELOAD | Wrong after a chain edit | `running_insert` |
+| Worker status and failure on a card | By track and index | `LivePluginRuntime::serves` |
+| Compile: `register_live_insert`, rack build, adoption | Adoption by index, bundle and class | Uid added |
+| `verify_live_adoptions` | Error kept by index | By uid |
+| `capture_moved_plugin_states`, `report_plugin_worker_failures`, plug-in manager, closing windows on open | By the worker's own track or bundle | Right; unchanged |
+| Offline export | Own workers from the same compile | Right; unchanged |
+
 Also fixed: a live edit used to replace a waiting Session take. Now it gives way, and still runs if the take is called off.
 
 Two callers still start plug-ins on the interface thread on purpose: an external MIDI clock start (the clock cannot be kept waiting) and offline export (not changed). Saving automated plug-in state also still starts its offline worker in place.
@@ -53,7 +82,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Applied |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1658 passed, 0 failed (22 of them for this module) |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1664 passed, 0 failed (28 of them for this module) |
 | Clippy | `cargo clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed |
 | Release | only the probe test build | App release not built |
 | Source layout, licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -62,12 +91,17 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Regression | new tests run with the gate switched off | 6 of 7 failed (play waited 1.0 s and 5.1 s); the blocked-plug-in test passes either way |
 | Review findings | the new tests on the code of `940a792` plus merged `main` | 7 of the first 8 failed. The scene test was corrected, then failed with that fault put back. The panic test was written with the fix and was not seen failing |
 | Recheck findings | the new tests on the code of `63912ca` | The knob, window and preset tests for a recording, the window test for Play, and the publication test failed. The preset test for Play was added with the fix |
+| Third review | the 6 new tests on the code of `8f10bd2` | All 6 failed for the expected reason: replace, remove, reorder and undo in the saved file or project; two copies of a channel; duplicate during a wait. The error-label and wheel-burst fixes have no test of their own |
+| Test load | this module's tests run side by side | 9 of 28 failed on the starved computer and passed alone. Without a sound card, a silent stream runs flat out at realtime priority. The tests now take turns; then 28 passed together |
 
 The code was written before the tests; the tests were then shown to fail with the gate switched off.
 
 ## 4. Known issues and limitations
 
 - The older tests show "playback follows" by the compile running with the started worker. The new ones play through a silent ALSA output. Nobody listened.
+- Undoing a plug-in value during Arrangement playback still keeps the running worker with the newer value, as on `main`, and a Save after that stores it. Read in the code, not tested. The new rule covers only the time of a wait.
+- While a plug-in's replacement starts, the new insert's card has no parameters and the old plug-in is still heard.
+- The preset name on a plug-in card is still kept by index, as before, so it can show on the wrong plug-in after a chain edit.
 - A value set by hand while a request waits is kept. A value moved only by automation in that time can be lost when the worker is replaced.
 - "My state changed" counts once per plug-in and wait, because some plug-ins say it for automation too. A second preset loaded in the plug-in's window while that plug-in starts again is lost. A plug-in that says it for automation can start once more.
 - A window change that the plug-in reports neither as a touched parameter nor as a changed state is not noticed.
@@ -96,4 +130,4 @@ The code was written before the tests; the tests were then shown to fail with th
 
 ## 7. Next-agent handoff
 
-The storage guard showed 67.60 of 70 GB after the last build. Check it before the next build.
+The storage guard showed 69.74 of 70 GB after the last build. Check it before the next build.

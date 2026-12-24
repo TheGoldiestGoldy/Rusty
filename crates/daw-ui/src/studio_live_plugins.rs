@@ -305,6 +305,13 @@ pub(super) struct LivePluginRuntime {
     pub(super) bridge: std::thread::JoinHandle<()>,
     pub(super) missed_blocks: Arc<std::sync::atomic::AtomicU64>,
     pub(super) class_id: String,
+    /// The insert this worker was started for, and the class it asked for: the
+    /// worker may answer with a more exact `class_id`. See `serves`.
+    pub(super) uid: u64,
+    asked_class: String,
+    /// The saved state in the project that this worker continues from. It
+    /// differs from the insert's when undo or a preset replaced that state.
+    pub(super) continues: std::cell::RefCell<Option<daw_core::plugin_state::PluginStateBlob>>,
     /// Control side of this bridge: state capture, parameter table, latency.
     pub(super) control: LivePluginControl,
     /// Stable running-worker identity (`live_adoption_key`). A graph edit
@@ -328,23 +335,55 @@ pub(super) struct LivePluginRuntime {
     pub(super) instrument: bool,
 }
 
+impl LivePluginRuntime {
+    /// Whether this worker runs `insert` of `track`. The project can change
+    /// while the graph still plays the previous one.
+    pub(super) fn serves(&self, track: u64, insert: &ClapLiveInsert) -> bool {
+        self.track == track
+            && self.uid == insert.uid
+            && self.bundle == insert.bundle
+            && (insert.class_id == self.class_id || insert.class_id == self.asked_class)
+    }
+}
+
+/// The worker that answers for an insert: its state, values and card. This is
+/// the only way from the project to a running worker. `controls` is by track
+/// and insert uid, because an index means another insert after an edit.
+pub(super) fn running_insert<'a>(
+    runtimes: &'a HashMap<u64, LivePluginRuntime>,
+    controls: &HashMap<(u64, u64), u64>,
+    track: u64,
+    insert: &ClapLiveInsert,
+) -> Option<&'a LivePluginRuntime> {
+    runtimes
+        .get(controls.get(&(track, insert.uid))?)
+        .filter(|runtime| runtime.serves(track, insert))
+}
+
 /// A stable identity for a running live worker: everything that must stay
 /// the same for an edit to adopt the worker instead of respawning it —
 /// the insert's [`ClapLiveInsert::runtime_key`] (track, chain place, bundle,
-/// class), the node it renders in (a Session track's monitor and lane are
+/// class) and uid, its role, the node it renders in (a Session track's monitor and lane are
 /// separate instances) and the sample rate the child was opened at.
 pub(crate) fn live_adoption_key(
     insert: &ClapLiveInsert,
     track: u64,
     index: usize,
     node_id: u32,
+    instrument: bool,
     rate: u32,
 ) -> u64 {
     let base = insert.runtime_key(track, index);
-    // Second FNV-1a round folds the node id and rate in without clashing
+    // Second FNV-1a round folds the rest in without clashing
     // with `runtime_key` values themselves.
     let mut hash = 0x6c69_7665_5f6b_6579_u64; // "live_key"
-    for value in [base, u64::from(node_id), u64::from(rate)] {
+    for value in [
+        base,
+        insert.uid,
+        u64::from(node_id),
+        u64::from(instrument),
+        u64::from(rate),
+    ] {
         for byte in value.to_le_bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
@@ -1194,6 +1233,9 @@ pub(super) fn prepare_live_plugin_with_transport(
     effect.set_bridge_delay_blocks(bridge_delay_blocks);
     let runtime = LivePluginRuntime {
         class_id,
+        uid: insert.uid,
+        asked_class: insert.class_id.clone(),
+        continues: std::cell::RefCell::new(insert.state.clone()),
         bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),

@@ -158,6 +158,7 @@ impl RackPluginBuild<'_> {
             && !runtime.bridge.is_finished()
         {
             self.planned.push(key);
+            runtime.continues.replace(insert.state.clone());
             let effect = live_adoption_placeholder(
                 runtime.rack_worker,
                 insert.uid,
@@ -176,6 +177,7 @@ impl RackPluginBuild<'_> {
         });
         let (mut effect, _, mut runtime) = started?;
         runtime.identity = identity;
+        runtime.continues.replace(insert.state.clone());
         // The lookup key identifies the saved placement. A different worker
         // must never inherit an old graph's voice state at that placement.
         static WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

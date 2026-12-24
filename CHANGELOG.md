@@ -4,6 +4,7 @@
 
 - Pressing play or record, or changing a plug-in during playback, no longer freezes the window while plug-ins start. The status line says “starting plug-ins…” and playback or the count-in begins when they are ready. Press Stop to call it off.
 - Several plug-ins start side by side, so ones that fail no longer add their waits together.
+- Removing one of two copies of the same plug-in during playback no longer gives the other copy the removed one's settings.
 
 ## 24 December 2026 · `--check-project` judges files as the app does
 

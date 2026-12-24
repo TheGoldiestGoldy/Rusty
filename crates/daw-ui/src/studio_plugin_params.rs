@@ -36,6 +36,7 @@ pub(super) enum ParamGesture {
 pub(super) struct WheelParamGesture {
     pub(super) track_id: u64,
     pub(super) index: usize,
+    uid: u64,
     pub(super) param_id: u32,
     /// Egui input time (seconds) after which the burst is idle and commits.
     pub(super) deadline: f64,
@@ -46,66 +47,91 @@ fn wheel_param_gesture_id() -> egui::Id {
 }
 
 impl Studio {
+    /// The worker that runs this insert of the track's own chain.
+    pub(super) fn running_flat_insert(
+        &self,
+        track: u64,
+        index: usize,
+    ) -> Option<&LivePluginRuntime> {
+        let model = self.project.tracks.iter().find(|model| model.id == track)?;
+        self.running_insert(track, model.live_inserts.get(index)?)
+    }
+
+    pub(super) fn running_insert(
+        &self,
+        track: u64,
+        insert: &ClapLiveInsert,
+    ) -> Option<&LivePluginRuntime> {
+        running_insert(
+            &self.live_plugin_runtimes,
+            &self.live_plugin_controls,
+            track,
+            insert,
+        )
+    }
+
     /// The control handle of a running insert whose worker is alive.
     pub(super) fn plugin_control(&self, track: u64, index: usize) -> Option<LivePluginControl> {
-        let key = self.live_clap_controls.get(&(track, index))?;
-        let runtime = self.live_plugin_runtimes.get(key)?;
+        let runtime = self.running_flat_insert(track, index)?;
         (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
     }
 
     pub(super) fn rack_plugin_control(&self, track: u64, uid: u64) -> Option<LivePluginControl> {
-        let key = self.live_rack_plugin_controls.get(&(track, uid))?;
-        let runtime = self.live_plugin_runtimes.get(key)?;
-        (!runtime.bridge.is_finished()).then(|| runtime.control.clone())
+        let mut control = None;
+        let model = self.project.tracks.iter().find(|model| model.id == track)?;
+        for rack in &model.racks {
+            rack.visit_plugins(&mut |insert, _instrument| {
+                if insert.uid == uid
+                    && let Some(runtime) = self.running_insert(track, insert)
+                    && !runtime.bridge.is_finished()
+                {
+                    control = Some(runtime.control.clone());
+                }
+            });
+        }
+        control
     }
 
-    /// Poll the mapped worker for each insert. Session lane workers may be
+    /// Poll the worker of each insert. Session lane workers may be
     /// separate instances and must not overwrite the monitor insert's state.
     pub(super) fn poll_native_plugin_edits(&mut self) {
         let mut touches = Vec::new();
-        for (&(track, index), key) in &self.live_clap_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
-                continue;
+        for track in &self.project.tracks {
+            let running = |insert: &ClapLiveInsert| {
+                running_insert(
+                    &self.live_plugin_runtimes,
+                    &self.live_plugin_controls,
+                    track.id,
+                    insert,
+                )
             };
-            if runtime.control.take_dirty_notice() {
-                self.dirty = true;
-                if let Some(insert) = self
-                    .project
-                    .tracks
-                    .iter()
-                    .find(|model| model.id == track)
-                    .and_then(|model| model.live_inserts.get(index))
-                {
-                    self.plugin_starts.state_announced(insert.uid);
+            for (index, insert) in track.live_inserts.iter().enumerate() {
+                let Some(runtime) = running(insert) else {
+                    continue;
+                };
+                if runtime.control.take_dirty_notice() {
+                    self.dirty = true;
+                    self.plugin_starts.state_announced((track.id, insert.uid));
+                }
+                if let Some((sequence, id)) = runtime.control.take_touched_notice() {
+                    touches.push((sequence, track.id, index, id));
                 }
             }
-            if let Some((sequence, id)) = runtime.control.take_touched_notice() {
-                touches.push((sequence, track, index, id));
-            }
-        }
-        for (&(track, uid), key) in &self.live_rack_plugin_controls {
-            let Some(runtime) = self.live_plugin_runtimes.get(key) else {
-                continue;
-            };
-            if !runtime.control.take_dirty_notice() {
-                continue;
-            }
-            self.dirty = true;
-            self.plugin_starts.state_announced(uid);
-            if let Some(track_model) = self.project.tracks.iter().find(|model| model.id == track) {
-                for rack in &track_model.racks {
-                    let mut contains = false;
-                    rack.visit_plugins(&mut |insert, _instrument| contains |= insert.uid == uid);
-                    if contains {
-                        self.presets.current.remove(
-                            &PresetTarget::Rack {
-                                track,
-                                uid: rack.uid,
-                            }
-                            .key(),
-                        );
+            for rack in &track.racks {
+                rack.visit_plugins(&mut |insert, _instrument| {
+                    if !running(insert).is_some_and(|runtime| runtime.control.take_dirty_notice()) {
+                        return;
                     }
-                }
+                    self.dirty = true;
+                    self.plugin_starts.state_announced((track.id, insert.uid));
+                    self.presets.current.remove(
+                        &PresetTarget::Rack {
+                            track: track.id,
+                            uid: rack.uid,
+                        }
+                        .key(),
+                    );
+                });
             }
         }
         for (sequence, track, index, id) in touches {
@@ -307,29 +333,42 @@ impl Studio {
             return;
         }
         ctx.data_mut(|data| data.remove::<WheelParamGesture>(id));
-        if self
-            .plugin_control(pending.track_id, pending.index)
-            .is_none()
-        {
+        // The chain may have changed since the last notch.
+        let Some(index) = self.insert_index(pending.track_id, pending.uid) else {
+            return;
+        };
+        if self.plugin_control(pending.track_id, index).is_none() {
             return;
         }
         self.record_plugin_touch(
             pending.track_id,
-            pending.index,
+            index,
             LivePluginControl::next_touch_sequence(),
             pending.param_id,
         );
         // The idle window is far longer than an audio block, so the last
         // wheel value has reached the worker; capture without another block.
-        self.capture_plugin_param_state(pending.track_id, pending.index);
+        self.capture_plugin_param_state(pending.track_id, index);
         self.dirty = true;
     }
 
+    fn insert_index(&self, track_id: u64, uid: u64) -> Option<usize> {
+        let track = self.project.tracks.iter().find(|t| t.id == track_id)?;
+        track.live_inserts.iter().position(|i| i.uid == uid)
+    }
+
     fn arm_wheel_gesture(&self, ctx: &egui::Context, track_id: u64, index: usize, param_id: u32) {
+        let Some(uid) = self
+            .running_flat_insert(track_id, index)
+            .map(|runtime| runtime.uid)
+        else {
+            return;
+        };
         let now = ctx.input(|input| input.time);
         let pending = WheelParamGesture {
             track_id,
             index,
+            uid,
             param_id,
             deadline: now + PLUGIN_WHEEL_IDLE.as_secs_f64(),
         };
@@ -419,15 +458,6 @@ impl Studio {
     /// Capture this insert's native state even while the transport is stopped
     /// and its driver is parked: the worker's control exchange stays alive.
     fn capture_plugin_param_state(&mut self, track_id: u64, index: usize) {
-        let Some(key) = self.live_clap_controls.get(&(track_id, index)).copied() else {
-            return;
-        };
-        let Some(runtime) = self.live_plugin_runtimes.get(&key) else {
-            return;
-        };
-        if runtime.bridge.is_finished() {
-            return;
-        }
         let rate = self.sample_rate;
         let name = self
             .project
@@ -444,7 +474,15 @@ impl Studio {
         else {
             return;
         };
-        if !insert.enabled {
+        let Some(runtime) = running_insert(
+            &self.live_plugin_runtimes,
+            &self.live_plugin_controls,
+            track_id,
+            insert,
+        ) else {
+            return;
+        };
+        if !insert.enabled || runtime.bridge.is_finished() {
             return;
         }
         if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime)
@@ -485,14 +523,7 @@ impl Studio {
         insert_uid: u64,
         param_id: u32,
     ) -> Option<daw_engine::plugin_params::PluginParam> {
-        let index = self
-            .project
-            .tracks
-            .iter()
-            .find(|track| track.id == track_id)?
-            .live_inserts
-            .iter()
-            .position(|insert| insert.uid == insert_uid)?;
+        let index = self.insert_index(track_id, insert_uid)?;
         self.plugin_control(track_id, index)?
             .with_params(|table| table.get(param_id).cloned())?
     }

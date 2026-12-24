@@ -17,6 +17,11 @@
 //!   values.
 //! - When the plug-in says its state changed, as after a preset loaded in its
 //!   window, that state is captured and the worker starts again, once per wait.
+//! - The project may change while the graph still plays the previous one.
+//!   `running_insert` alone decides which worker speaks for an insert, by track,
+//!   uid, bundle and class. An insert without its own worker gets none.
+//! - A saved state that undo or a preset replaced during a wait is not
+//!   overwritten by the worker that still plays the old one.
 //! - A cancelled request never starts later.
 //! - Every request runs, is cancelled, or says why it did not start.
 //!
@@ -70,7 +75,12 @@ struct Waiting {
     previous_status: String,
 }
 
+/// Track and insert uid. A uid is unique only within its track: a duplicated
+/// channel keeps the uids of its plug-ins.
+type InsertAt = (u64, u64);
+
 struct Job<'a> {
+    track: u64,
     identity: u64,
     insert: &'a ClapLiveInsert,
     instrument: bool,
@@ -78,7 +88,7 @@ struct Job<'a> {
 }
 
 struct Slot {
-    uid: u64,
+    at: InsertAt,
     identity: u64,
     state: Option<PluginStateBlob>,
     /// What the running plug-in had when this start began, and what somebody
@@ -142,10 +152,39 @@ pub(super) fn capture_insert(
     rate: u32,
     runtime: &LivePluginRuntime,
 ) -> Result<(), String> {
+    if starts.replaced_state(insert, runtime) {
+        return Ok(());
+    }
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime)?;
-    starts.state_captured(insert.uid, &before, &insert.state);
+    runtime.continues.replace(insert.state.clone());
+    starts.state_captured((runtime.track, insert.uid), &before, &insert.state);
     Ok(())
+}
+
+/// Run `capture` for every enabled insert of `track` that has a worker of its
+/// own. Returns what could not be captured.
+pub(super) fn capture_track(
+    track: &mut Track,
+    runtimes: &HashMap<u64, LivePluginRuntime>,
+    controls: &HashMap<InsertAt, u64>,
+    mut capture: impl FnMut(&mut ClapLiveInsert, &LivePluginRuntime) -> Result<(), String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let (id, name) = (track.id, &track.name);
+    let mut each = |insert: &mut ClapLiveInsert| {
+        if insert.enabled
+            && let Some(runtime) = running_insert(runtimes, controls, id, insert)
+            && let Err(error) = capture(insert, runtime)
+        {
+            warnings.push(format!("{name}: kept previous plug-in state ({error})"));
+        }
+    };
+    track.live_inserts.iter_mut().for_each(&mut each);
+    for rack in &mut track.racks {
+        rack.visit_plugins_mut(&mut |insert, _instrument| each(insert));
+    }
+    warnings
 }
 
 /// Plug-ins started ahead of a compile. Dropping a result nobody took stops
@@ -156,7 +195,7 @@ pub(super) struct PluginStarts {
     slots: Vec<Slot>,
     /// Inserts whose plug-in said its state changed; true until captured. This
     /// counts once per wait, because some say so for automation too.
-    announced: HashMap<u64, bool>,
+    announced: HashMap<InsertAt, bool>,
     running: Arc<(Mutex<usize>, Condvar)>,
     /// A live edit or monitor start gave way to `waiting`. It runs if that
     /// goes away before anything was compiled.
@@ -223,27 +262,33 @@ impl PluginStarts {
         started
     }
 
+    /// During a wait: the insert's saved state is no longer the one this worker
+    /// continues from. The worker started for it speaks for it soon.
+    fn replaced_state(&self, insert: &ClapLiveInsert, runtime: &LivePluginRuntime) -> bool {
+        self.waiting.is_some() && *runtime.continues.borrow() != insert.state
+    }
+
     fn state_captured(
         &mut self,
-        uid: u64,
+        at: InsertAt,
         before: &Option<PluginStateBlob>,
         after: &Option<PluginStateBlob>,
     ) {
-        if self.announced.get(&uid) == Some(&true) {
-            self.announced.insert(uid, false);
+        if self.announced.get(&at) == Some(&true) {
+            self.announced.insert(at, false);
             return;
         }
         for slot in &mut self.slots {
-            if slot.uid == uid && slot.state == *before {
+            if slot.at == at && slot.state == *before {
                 slot.state.clone_from(after);
             }
         }
     }
 
     /// The plug-in said that its state changed.
-    pub(super) fn state_announced(&mut self, uid: u64) {
-        if self.slots.iter().any(|slot| slot.uid == uid) {
-            self.announced.entry(uid).or_insert(true);
+    pub(super) fn state_announced(&mut self, at: InsertAt) {
+        if self.slots.iter().any(|slot| slot.at == at) {
+            self.announced.entry(at).or_insert(true);
         }
     }
 
@@ -268,13 +313,13 @@ impl PluginStarts {
 
     /// Keep matching starts, begin the missing ones and stop the rest.
     /// True when every wanted plug-in has answered.
-    fn reconcile(&mut self, jobs: Vec<Job<'_>>, by_hand: impl Fn(u64) -> ByHand) -> bool {
+    fn reconcile(&mut self, jobs: Vec<Job<'_>>, by_hand: impl Fn(&Job<'_>) -> ByHand) -> bool {
         let mut old = std::mem::take(&mut self.slots);
         for job in jobs {
             let same = old
                 .iter()
                 .position(|slot| slot.identity == job.identity && slot.state == job.insert.state);
-            let now = by_hand(job.insert.uid);
+            let now = by_hand(&job);
             let mut slot = match same {
                 Some(at) => old.remove(at),
                 None => self.spawn(job, now.clone()),
@@ -317,7 +362,7 @@ impl PluginStarts {
             .err()
             .map(|error| Err(format!("could not start the plug-in: {error}").into()));
         Slot {
-            uid: job.insert.uid,
+            at: (job.track, job.insert.uid),
             identity: job.identity,
             state: job.insert.state.clone(),
             by_hand,
@@ -411,31 +456,42 @@ impl Studio {
         // The jobs borrow the project: nothing is copied for a worker that
         // is already starting.
         let mut starts = std::mem::take(&mut self.plugin_starts);
-        let ready = starts.reconcile(self.plugin_start_jobs(view, adopt), |uid| {
-            self.mapped_plugins()
-                .find(|&(_, running, _)| running == uid)
-                .and_then(|(.., runtime)| runtime.control.manual_parameter_values().ok())
+        let ready = starts.reconcile(self.plugin_start_jobs(view, adopt), |job| {
+            self.running_insert(job.track, job.insert)
+                .and_then(|runtime| runtime.control.manual_parameter_values().ok())
                 .unwrap_or_default()
         });
         self.plugin_starts = starts;
         ready
     }
 
-    /// Track, insert and worker of every running plug-in the project maps.
-    fn mapped_plugins(&self) -> impl Iterator<Item = (u64, u64, &LivePluginRuntime)> {
-        let flat = self
-            .live_clap_controls
-            .iter()
-            .filter_map(|(&(track, index), key)| {
-                let model = self.project.tracks.iter().find(|model| model.id == track)?;
-                Some((track, model.live_inserts.get(index)?.uid, key))
-            });
-        let racked = self
-            .live_rack_plugin_controls
-            .iter()
-            .map(|(&(track, uid), key)| (track, uid, key));
-        flat.chain(racked)
-            .filter_map(|(track, uid, key)| Some((track, uid, self.live_plugin_runtimes.get(key)?)))
+    /// A copy of the track with the running plug-ins' latest state. The project
+    /// keeps its own, so what was moved still counts as moved.
+    pub(super) fn track_with_running_states(&mut self, id: u64) -> Option<Track> {
+        let mut copy = self.project.tracks.iter().find(|t| t.id == id)?.clone();
+        if self.driver.is_none() {
+            return Some(copy);
+        }
+        let warnings = capture_track(
+            &mut copy,
+            &self.live_plugin_runtimes,
+            &self.live_plugin_controls,
+            |insert, runtime| {
+                if self.plugin_starts.replaced_state(insert, runtime) {
+                    return Ok(());
+                }
+                let moved = runtime.control.with_params(|table| table.dirty);
+                let captured = capture_running_insert(insert, self.sample_rate, runtime);
+                if moved == Some(true) {
+                    runtime.control.update_params(|table| table.dirty = true);
+                }
+                captured
+            },
+        );
+        if !warnings.is_empty() {
+            self.error = Some(warnings.join("; "));
+        }
+        Some(copy)
     }
 
     /// Capture plug-ins that said their state changed while their replacement
@@ -447,9 +503,10 @@ impl Studio {
             return false;
         }
         let mut tracks: Vec<u64> = self
-            .mapped_plugins()
-            .filter(|(_, uid, _)| self.plugin_starts.announced.get(uid) == Some(&true))
-            .map(|(track, ..)| track)
+            .plugin_starts
+            .announced
+            .iter()
+            .filter_map(|(&(track, _), &announced)| announced.then_some(track))
             .collect();
         tracks.sort_unstable();
         tracks.dedup();
@@ -683,6 +740,7 @@ impl Studio {
                 match running.get_mut(&identity) {
                     Some(left) if *left > 0 => *left -= 1,
                     _ => jobs.push(Job {
+                        track,
                         identity,
                         insert,
                         instrument,

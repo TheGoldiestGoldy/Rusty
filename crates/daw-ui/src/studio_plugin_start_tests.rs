@@ -3,8 +3,21 @@
 use super::*;
 use std::path::Path;
 
-/// Point this thread's plug-in starts at the fake worker.
+thread_local! {
+    /// This test's turn, kept until its thread ends.
+    static TURN: std::cell::RefCell<Option<std::sync::MutexGuard<'static, ()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Point this thread's plug-in starts at the fake worker. These tests take
+/// turns: without a sound card a silent stream runs as fast as it can at
+/// realtime priority, and several at once starve each other's workers.
 fn use_fake_worker() {
+    static TURNS: Mutex<()> = Mutex::new(());
+    TURN.with(|turn| {
+        turn.borrow_mut()
+            .get_or_insert_with(|| TURNS.lock().unwrap_or_else(|error| error.into_inner()));
+    });
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/test_data/fake_plugin_worker.sh");
     TEST_HOST.with(|host| *host.borrow_mut() = Some(script));
 }
@@ -876,6 +889,264 @@ fn a_live_edit_leaves_the_sound_alone_when_a_publication_follows_it() {
         assert_eq!(studio.playback_instance, playback, "the sound stopped");
         assert_eq!(folder.pids().len(), 2, "plug-ins were loaded again");
         assert!(studio.playing && studio.deferred_publication_refresh.is_none());
+    });
+    assert!(ran);
+}
+
+/// Level (0 to 1) in an insert's saved state.
+fn saved_level(insert: &ClapLiveInsert) -> Option<f64> {
+    let state = insert.state.as_ref()?.decode(FORMAT_CLAP).unwrap();
+    Some((f64::from_le_bytes(state[..8].try_into().unwrap()) + 1.0) / 2.0)
+}
+
+fn assert_level(found: Option<f64>, expected: f64, what: &str) {
+    assert!(
+        found.is_some_and(|found| (found - expected).abs() < 0.01),
+        "{what}: {found:?} instead of {expected}"
+    );
+}
+
+/// Save as the Save command does and read the file back.
+fn saved_file(studio: &mut Studio, folder: &Folder) -> Project {
+    let path = folder.0.join("saved.rusty");
+    studio.save_project_to(path.clone(), Some(false));
+    assert!(studio.save_job.is_some(), "{:?}", studio.error);
+    let ctx = egui::Context::default();
+    wait_until("the project was never saved", || {
+        studio.poll_save(&ctx);
+        studio.save_job.is_none()
+    });
+    daw_core::load_project_bytes(&fs::read(path).unwrap())
+        .unwrap()
+        .project
+}
+
+/// Set Level in a running plug-in, as its own window does.
+fn move_level(studio: &Studio, track: u64, index: usize, level: f64) {
+    let control = studio.plugin_control(track, index).expect("a live plug-in");
+    control.set_param(7, level);
+    studio.wait_for_param_echo(&control);
+    wait_until("the plug-in never took the value", || {
+        (worker_level(&control) - level).abs() < 0.01
+    });
+}
+
+/// The Arrangement playing two copies of one plug-in on track 1: 42 at 0.9
+/// and 43 at 0.2. Track 2 is an armed MIDI track.
+fn playing_pair(folder: &Folder, clap: &Path) -> Studio {
+    let bundle = held(folder, clap, "pair");
+    folder.release();
+    let mut inserts = vec![insert(bundle.clone()), insert(bundle)];
+    inserts[0].uid = 42;
+    inserts[1].uid = 43;
+    let mut studio = studio_with(inserts);
+    studio.backend = Backend::Alsa;
+    studio.computer_keyboard = true;
+    let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+    keys.armed = true;
+    studio.project.tracks.push(keys);
+    studio.next_id = 100;
+    studio.project.session = Some(daw_core::session::Session {
+        scenes: vec![30],
+        ..Default::default()
+    });
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    move_level(&studio, 1, 0, 0.9);
+    move_level(&studio, 1, 1, 0.2);
+    studio.capture_live_plugin_states(None);
+    studio
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChainEdit {
+    Replace,
+    Remove,
+    Reorder,
+}
+
+#[test]
+fn saving_after_replacing_a_plugin_keeps_the_old_one_out_of_the_new_one() {
+    save_while_a_chain_edit_waits(ChainEdit::Replace);
+}
+
+#[test]
+fn saving_after_removing_a_plugin_keeps_its_state_out_of_the_next_one() {
+    save_while_a_chain_edit_waits(ChainEdit::Remove);
+}
+
+#[test]
+fn saving_after_reordering_plugins_keeps_each_state_with_its_plugin() {
+    save_while_a_chain_edit_waits(ChainEdit::Reorder);
+}
+
+fn save_while_a_chain_edit_waits(edit: ChainEdit) {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_pair(&folder, &clap);
+        fs::write(folder.hold(), "").unwrap();
+        let inserts = &mut studio.project.tracks[0].live_inserts;
+        match edit {
+            ChainEdit::Replace => {
+                let mut other = insert(held(&folder, &clap, "other"));
+                other.uid = 77;
+                other.class_id = "org.rusty.test.other".into();
+                inserts[0] = other;
+            }
+            ChainEdit::Remove => studio.project.tracks[0].remove_live_insert(0),
+            ChainEdit::Reorder => inserts.swap(0, 1),
+        }
+        studio.restart_for_edit();
+        assert!(studio.plugin_starts.pending() == Some(StartRequest::Rebuild));
+
+        let file = saved_file(&mut studio, &folder);
+        for project in [&file, &studio.project] {
+            let inserts = &project.tracks[0].live_inserts;
+            match edit {
+                ChainEdit::Replace => {
+                    assert_eq!(inserts[0].class_id, "org.rusty.test.other");
+                    assert!(inserts[0].state.is_none(), "another plug-in's state");
+                    assert_level(saved_level(&inserts[1]), 0.2, "the second");
+                }
+                ChainEdit::Remove => {
+                    assert_level(saved_level(&inserts[0]), 0.2, "the one that stayed");
+                }
+                ChainEdit::Reorder => {
+                    assert_level(saved_level(&inserts[0]), 0.2, "now first");
+                    assert_level(saved_level(&inserts[1]), 0.9, "now second");
+                }
+            }
+        }
+        assert!(studio.error.is_none(), "{:?}", studio.error);
+        if edit == ChainEdit::Replace {
+            // Nothing runs for it yet, so no card or window may reach the old
+            // worker through it.
+            assert!(studio.plugin_control(1, 0).is_none());
+            folder.release();
+            return;
+        }
+        // The edit is compiled with a worker that has the right values.
+        folder.release();
+        let compiles = studio.graph_compiles;
+        frames_until(&mut studio, "the edit was never heard", |studio| {
+            studio.graph_compiles > compiles
+        });
+        let control = studio.plugin_control(1, 0).expect("a live plug-in");
+        assert_level(Some(worker_level(&control)), 0.2, "the worker now first");
+    });
+    assert!(ran);
+}
+
+#[test]
+fn knobs_on_a_duplicated_channel_stay_on_their_own_channel_while_a_recording_waits() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut plugin = insert(held(&folder, &clap, "copied"));
+        folder.release();
+        plugin.uid = 42;
+        let mut studio = studio_with(vec![plugin]);
+        studio.backend = Backend::Alsa;
+        studio.computer_keyboard = true;
+        studio.next_id = 100;
+        studio.duplicate_channel(1);
+        let copy = studio.selected_track.unwrap();
+        assert_eq!(studio.project.tracks[1].id, copy);
+        assert_eq!(studio.project.tracks[1].live_inserts[0].uid, 42);
+        let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+        keys.armed = true;
+        studio.project.tracks.push(keys);
+        studio.start_monitor_driver();
+        wait_for_plugin_starts(&mut studio);
+        assert_eq!(studio.live_plugin_runtimes.len(), 2);
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_recording();
+        assert!(studio.transport_waits_for_plugins());
+        wait_until("the workers never started", || folder.pids().len() == 4);
+        move_level(&studio, 1, 0, 0.1);
+        move_level(&studio, copy, 0, 0.9);
+        folder.release();
+        frames_until(&mut studio, "the recording never started", |studio| {
+            studio.midi_take.is_some()
+        });
+        for (track, level) in [(1, 0.1), (copy, 0.9)] {
+            let control = studio.plugin_control(track, 0).unwrap();
+            wait_until("a knob reached the wrong channel", || {
+                (worker_level(&control) - level).abs() < 0.01
+            });
+        }
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+#[test]
+fn duplicating_a_channel_while_a_recording_waits_keeps_a_value_set_by_hand() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let ctx = egui::Context::default();
+        let mut studio = playing_pair(&folder, &clap);
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        assert!(studio.transport_waits_for_plugins());
+        move_level(&studio, 1, 0, 0.6);
+        studio.duplicate_channel(1);
+        let copy = studio.selected_track.unwrap();
+        studio.poll_plugin_starts(&ctx);
+        folder.release();
+        frames_until(&mut studio, "the take never started", |studio| {
+            studio.midi_take.is_some()
+        });
+        for track in [1, copy] {
+            let control = studio.plugin_control(track, 0).unwrap();
+            wait_until("the value set by hand was lost", || {
+                (worker_level(&control) - 0.6).abs() < 0.01
+            });
+        }
+        studio.cancel_session_take();
+    });
+    assert!(ran);
+}
+
+#[test]
+fn saving_after_an_undo_while_a_take_waits_keeps_the_undo() {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = playing_pair(&folder, &clap);
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        move_level(&studio, 1, 0, 0.6);
+        studio.capture_live_plugin_states(Some(1));
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        assert!(studio.transport_waits_for_plugins());
+        studio.history_step(false);
+        assert_level(
+            saved_level(&studio.project.tracks[0].live_inserts[0]),
+            0.9,
+            "after undo",
+        );
+        let file = saved_file(&mut studio, &folder);
+        for project in [&file, &studio.project] {
+            let level = saved_level(&project.tracks[0].live_inserts[0]);
+            assert_level(level, 0.9, "after saving");
+        }
+        folder.release();
+        frames_until(&mut studio, "the take never started", |studio| {
+            studio.midi_take.is_some()
+        });
+        let control = studio.plugin_control(1, 0).unwrap();
+        assert_level(Some(worker_level(&control)), 0.9, "in the take");
+        studio.cancel_session_take();
     });
     assert!(ran);
 }
