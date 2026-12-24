@@ -667,6 +667,8 @@ fn flanger_parallel_compensation_transition(
     enabling: bool,
     varying: bool,
     prior_swap: bool,
+    sibling_routes: usize,
+    pre: usize,
 ) {
     use daw_engine::{
         AudioGraph, EngineCommand, GraphBuilder, NodeSpec, Source, create_engine,
@@ -674,7 +676,6 @@ fn flanger_parallel_compensation_transition(
     };
     use std::sync::Arc;
     const BLOCK: usize = 128;
-    const PRE: usize = 24 * BLOCK;
     const TOTAL: usize = 48 * BLOCK;
     let source: Arc<[StereoFrame]> = (0..TOTAL + 1024)
         .map(|i| {
@@ -708,7 +709,11 @@ fn flanger_parallel_compensation_transition(
                 },
             ))
             .add_node(NodeSpec::master(9));
-        builder.route(1, 9, 1.0).route(2, 9, 1.0);
+        builder.route(1, 9, 1.0);
+        let total_gain = (sibling_routes * (sibling_routes + 1) / 2) as f32;
+        for occurrence in 1..=sibling_routes {
+            builder.route(2, 9, occurrence as f32 / total_gain);
+        }
         let graph = builder.build().unwrap();
         let expected = if through_zero {
             flanger_reference_frames(rate)
@@ -749,10 +754,10 @@ fn flanger_parallel_compensation_transition(
     for offset in (0..TOTAL).step_by(BLOCK) {
         // An unrelated no-latency change must not discard the sibling's
         // retained history before the structural toggle.
-        if prior_swap && offset == PRE - 4 * BLOCK {
+        if prior_swap && offset == pre - 4 * BLOCK {
             assert!(control.replace_graph_live(graph(!enabling), 1).is_ok());
         }
-        if offset == PRE {
+        if offset == pre {
             control.collect_retired();
             assert!(control.replace_graph_live(graph(enabling), 2).is_ok());
         }
@@ -765,55 +770,90 @@ fn flanger_parallel_compensation_transition(
     let mut largest_settled_error = 0.0_f32;
     let mut first_bad = None;
     let mut silent_after_fade = 0;
-    for frame in PRE..TOTAL {
-        let weight = ((frame - PRE) as f32 / fade as f32).min(1.0);
+    for frame in pre..TOTAL {
+        let weight = ((frame - pre) as f32 / fade as f32).min(1.0);
         let mut frame_bad = false;
         for channel in 0..2 {
             let index = 2 * frame + channel;
             let expected =
                 old_reference[index] + (new_reference[index] - old_reference[index]) * weight;
-            assert!(expected > 0.1, "positive isolated sibling reference");
+            if frame >= flanger_reference_frames(rate) {
+                assert!(expected > 0.1, "positive isolated sibling reference");
+            }
             let error = (actual[index] - expected).abs();
             frame_bad |= error > 1e-6;
-            if frame < PRE + fade {
+            if frame < pre + fade {
                 largest_fade_error = largest_fade_error.max(error);
             } else {
                 largest_settled_error = largest_settled_error.max(error);
             }
         }
         if frame_bad && first_bad.is_none() {
-            first_bad = Some(frame - PRE);
+            first_bad = Some(frame - pre);
         }
-        if frame >= PRE + fade && actual[2 * frame] == 0.0 && actual[2 * frame + 1] == 0.0 {
+        if frame >= pre + fade && actual[2 * frame] == 0.0 && actual[2 * frame + 1] == 0.0 {
             silent_after_fade += 1;
         }
     }
     assert!(
         largest_fade_error < 1e-6 && largest_settled_error < 1e-6,
-        "{rate} Hz enabling={enabling}, varying={varying}, prior_swap={prior_swap}: first bad frame {first_bad:?}, fade error {largest_fade_error}, settled error {largest_settled_error}, silent after fade {silent_after_fade} frames"
+        "{rate} Hz enabling={enabling}, varying={varying}, prior_swap={prior_swap}, sibling_routes={sibling_routes}, pre={pre}: first bad frame {first_bad:?}, fade error {largest_fade_error}, settled error {largest_settled_error}, silent after fade {silent_after_fade} frames"
     );
 }
 
 #[test]
 fn flanger_parallel_sibling_enabling_at_96_khz_keeps_constant_pcm() {
-    flanger_parallel_compensation_transition(96_000, true, false, false);
+    flanger_parallel_compensation_transition(96_000, true, false, false, 1, 3072);
 }
 
 #[test]
 fn flanger_parallel_sibling_enabling_at_48_khz_keeps_constant_pcm() {
-    flanger_parallel_compensation_transition(48_000, true, false, false);
+    flanger_parallel_compensation_transition(48_000, true, false, false, 1, 3072);
 }
 
 #[test]
 fn flanger_parallel_sibling_disabling_preserves_varying_pcm_at_both_rates() {
     for rate in [48_000, 96_000] {
-        flanger_parallel_compensation_transition(rate, false, true, false);
+        flanger_parallel_compensation_transition(rate, false, true, false, 1, 3072);
     }
 }
 
 #[test]
 fn flanger_parallel_sibling_enabling_preserves_varying_pcm_after_prior_swap() {
     for rate in [48_000, 96_000] {
-        flanger_parallel_compensation_transition(rate, true, true, true);
+        flanger_parallel_compensation_transition(rate, true, true, true, 1, 3072);
+    }
+}
+
+#[test]
+fn flanger_parallel_duplicate_sibling_routes_keep_independent_history() {
+    flanger_parallel_compensation_transition(96_000, true, true, false, 2, 3072);
+}
+
+#[test]
+fn flanger_parallel_duplicate_routes_warm_cold_and_reverse() {
+    for rate in [48_000, 96_000] {
+        for enabling in [false, true] {
+            for sibling_routes in [1, 2] {
+                for pre in [128, 3072] {
+                    flanger_parallel_compensation_transition(
+                        rate,
+                        enabling,
+                        true,
+                        false,
+                        sibling_routes,
+                        pre,
+                    );
+                }
+                flanger_parallel_compensation_transition(
+                    rate,
+                    enabling,
+                    true,
+                    true,
+                    sibling_routes,
+                    3072,
+                );
+            }
+        }
     }
 }

@@ -3532,12 +3532,30 @@ impl AudioGraph {
                 self.inherited[index] = true;
                 taken += 1;
             }
-            for &edge in &self.incoming[index] {
-                let source_id = self.nodes[self.edges[edge].source].id;
-                if let Some(&old_edge) = old.incoming[from].iter().find(|&&e| {
-                    old.nodes[old.edges[e].source].id == source_id
-                        && old.edges[e].tap == self.edges[edge].tap
-                }) {
+            for (route, &edge) in self.incoming[index].iter().enumerate() {
+                let source = self.edges[edge].source;
+                let source_id = self.nodes[source].id;
+                let tap = self.edges[edge].tap;
+                // Duplicate ordinary routes are legal. Each may carry a
+                // different gain before its delay, and native ring adoption
+                // consumes ownership. Match each occurrence only once in the
+                // stable per-source route order; an added occurrence has no
+                // previous history of its own. Leave ordinary routes unchanged.
+                let occurrence = if self.edges[edge].delay.native_history != 0 {
+                    self.incoming[index][..route]
+                        .iter()
+                        .filter(|&&e| self.edges[e].source == source && self.edges[e].tap == tap)
+                        .count()
+                } else {
+                    0
+                };
+                if let Some(&old_edge) = old.incoming[from]
+                    .iter()
+                    .filter(|&&e| {
+                        old.nodes[old.edges[e].source].id == source_id && old.edges[e].tap == tap
+                    })
+                    .nth(occurrence)
+                {
                     adopt_delay(&mut self.edges[edge].delay, &mut old.edges[old_edge].delay);
                 }
             }

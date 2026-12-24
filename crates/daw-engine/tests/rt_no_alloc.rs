@@ -5896,7 +5896,7 @@ fn native_flanger_parallel_compensation_swap_retains_pcm_without_allocating_or_f
     use daw_core::{BuiltinEffect, BuiltinEffectKind};
     use daw_engine::effects::EffectRack;
     use std::sync::Arc;
-    for rate in [48_000, 96_000] {
+    for (rate, copies) in [(48_000, 1), (96_000, 1), (48_000, 2), (96_000, 2)] {
         let frames: Arc<[StereoFrame]> = vec![
             StereoFrame {
                 left: 0.25,
@@ -5921,7 +5921,10 @@ fn native_flanger_parallel_compensation_swap_retains_pcm_without_allocating_or_f
                     },
                 ))
                 .add_node(NodeSpec::master(9));
-            builder.route(1, 9, 1.0).route(2, 9, 1.0);
+            builder.route(1, 9, 1.0);
+            for _ in 0..copies {
+                builder.route(2, 9, 1.0 / copies as f32);
+            }
             builder.build().unwrap()
         };
         let (mut control, mut engine) = create_engine(graph(false));
