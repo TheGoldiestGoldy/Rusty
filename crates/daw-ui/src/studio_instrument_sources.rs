@@ -174,26 +174,12 @@ impl InstrumentSources<'_> {
                     .hash(&mut hasher);
             }
         } else {
-            device.bank.hash(&mut hasher);
-            device.preset.hash(&mut hasher);
-            self.soundfonts
-                .get(&device.bank)
-                .map_or(0, |bank| Arc::as_ptr(bank) as usize)
-                .hash(&mut hasher);
             let tone = self
                 .instrument_tones
                 .get(&track.id)
                 .copied()
                 .unwrap_or_default();
-            [
-                tone.volume,
-                tone.pan,
-                tone.modulation,
-                tone.sustain,
-                tone.reverb,
-                tone.chorus,
-            ]
-            .hash(&mut hasher);
+            hash_soundfont_source(device, self.soundfonts, tone, &mut hasher);
         }
         nonzero_midi_state_key(hasher.finish())
     }
@@ -415,6 +401,7 @@ impl InstrumentSources<'_> {
         ) {
             Ok(synth) => {
                 let (instrument, handle) = SoundFontInstrument::with_synth(synth, preset.channel);
+                let instrument = instrument.built_with(tone);
                 if enable_live {
                     self.soundfont_handles.insert(node_id, handle);
                 }

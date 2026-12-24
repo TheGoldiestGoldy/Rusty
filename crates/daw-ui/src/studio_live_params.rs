@@ -74,13 +74,14 @@ pub(super) fn effect_rack(
 /// Structural identity of a MIDI track node's instrument for
 /// state-preserving live swaps (`NodeSpec::state_key`): which device, which
 /// samples (by buffer identity, so a finished load changes it) and the bend
-/// range sent at build. Knob values are left out: they reach the running
-/// voices through the device's parameter handle. SoundFont presets never
-/// carry over, because their lock-free preset handle belongs to the newly
-/// built instrument.
+/// range sent at build. Native knob values are left out: they reach the
+/// running voices through the device's parameter handle. A SoundFont's bank,
+/// preset and tone are all part of the key.
 pub(super) fn midi_source_state_key(
     track: &Track,
     samples: &mut NativeSampleCache,
+    soundfonts: &HashMap<String, SoundFontBank>,
+    tones: &HashMap<u64, SoundFontTone>,
     enable_live: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -100,9 +101,36 @@ pub(super) fn midi_source_state_key(
         Some(instrument) if instrument.native_device().is_some() => {
             hash_native_source(instrument, samples, enable_live, &mut hasher);
         }
-        Some(_) => return daw_engine::graph::STATE_KEY_NEVER,
+        Some(instrument) => {
+            let tone = tones.get(&track.id).copied().unwrap_or_default();
+            hash_soundfont_source(instrument, soundfonts, tone, &mut hasher);
+        }
     }
     nonzero_midi_state_key(hasher.finish())
+}
+
+pub(super) fn hash_soundfont_source(
+    instrument: &BuiltinInstrument,
+    soundfonts: &HashMap<String, SoundFontBank>,
+    tone: SoundFontTone,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    instrument.bank.hash(hasher);
+    instrument.preset.hash(hasher);
+    soundfonts
+        .get(&instrument.bank)
+        .map_or(0, |bank| Arc::as_ptr(bank) as usize)
+        .hash(hasher);
+    [
+        tone.volume,
+        tone.pan,
+        tone.modulation,
+        tone.sustain,
+        tone.reverb,
+        tone.chorus,
+    ]
+    .hash(hasher);
 }
 
 pub(super) fn hash_native_source(

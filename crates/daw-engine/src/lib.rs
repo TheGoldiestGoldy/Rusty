@@ -35,6 +35,7 @@ pub mod parallel;
 pub mod params;
 pub mod plugin_editor;
 pub mod plugin_params;
+pub mod plugin_sandbox;
 pub mod preview_render;
 pub mod realtime;
 pub mod sampler;
