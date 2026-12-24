@@ -1,6 +1,6 @@
 # Rustie Agent Report: 2026-12-24 / Audio decodes before Play, off the interface thread
 
-> **Status:** Implemented, not yet independently reviewed.
+> **Status:** Implemented. Findings from the review of fccd5bf are fixed; the new head is not yet rechecked.
 > **Workspace:** `Rusty-wt/play-decode`
 > **Agent and date:** Claude Code writer, 2026-12-24
 
@@ -13,7 +13,7 @@ Play, Record, Session takes and the monitor start now load audio that is not in 
 | Background load | `crates/daw-ui/src/studio_play_decode.rs` | New worker and cache filling | Working |
 | Waiting | `studio_plugin_start.rs` | The plug-in wait also waits for audio | Working |
 | Compile | `studio.rs`, `studio_media.rs` | A file that just failed is not decoded again on the interface thread | Working |
-| Tests | `studio_play_decode_tests.rs`, `studio_recorder_tests.rs` | 9 new tests. One old recorder test now loads its two clips first, as an opened project has them; its assertions are unchanged | Working |
+| Tests | `studio_play_decode_tests.rs`, `studio_recorder_tests.rs` | 11 new tests. One old recorder test now loads its two clips first, as an opened project has them; its assertions are unchanged | Working |
 
 ## 2. Current state and real screenshots
 
@@ -31,13 +31,15 @@ The temporary measurement test is not committed.
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Done |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` | 1727 passed, 0 failed |
-| New tests without the change | load check forced to "ready" | 8 of 9 failed; the budget test passes both ways |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` | 1729 passed, 0 failed, after merging main |
+| New tests without the change | load check forced to "ready" | 8 of the first 9 failed; the budget test passes both ways. The 2 tests added after review failed before their fixes |
 | Clippy | `cargo clippy --locked -p daw-ui --all-targets -- -D warnings` | Passed |
 | Layout | `python3 scripts/check-source-layout.py` | Passed |
 | Release | full workspace gates | Not run (supervisor) |
 | App launch/UI | | Not tested |
 | Audio output | | Not tested |
+
+After review: a frozen track's clips are no longer loaded; a take that waits again because the rate moved no longer says it did not start; the load worker sends its loader with the last file, so a frame cannot miss it (no separate test).
 
 ## 4. Known issues and limitations
 

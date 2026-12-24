@@ -79,7 +79,10 @@ fn spawn_decode(
                 wait_test_media_prep_gate(&path);
                 let result = Studio::prepare_audio_file(&mut loader, &path, rate);
                 let last = work.peek().is_none();
-                let done = last.then(|| Box::new(std::mem::replace(&mut loader, loader.worker_clone())));
+                let done = last.then(|| {
+                    let empty = loader.worker_clone();
+                    Box::new(std::mem::replace(&mut loader, empty))
+                });
                 let decoded = Decoded {
                     path,
                     result,
