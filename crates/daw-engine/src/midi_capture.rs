@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use crate::live_midi::LiveDeliveryRejections;
+use crate::live_midi::{CaptureDeliveryStatus, LiveDeliveryRejections};
 use crate::live_plugin::LiveMidiMessage;
 
 const WINDOW_NS: u64 = 60_000_000_000;
@@ -71,18 +71,16 @@ pub struct CaptureTarget {
 /// Authoritative destination pairs carried by one capture transaction.
 pub type CaptureTargets = Arc<[CaptureTarget]>;
 
+type CaptureEntry = (CapturedMidi, CaptureTargets, Option<CaptureDeliveryStatus>);
+
 /// One copy of each event even when several tracks are armed. All reads and
 /// writes happen off the audio callback, independently of its live MIDI queue.
 #[derive(Default)]
 pub struct MidiCaptureHistory {
-    events: VecDeque<(CapturedMidi, CaptureTargets)>,
-    rejections: Option<Arc<LiveDeliveryRejections>>,
+    events: VecDeque<CaptureEntry>,
 }
 
 impl MidiCaptureHistory {
-    pub fn set_rejections(&mut self, rejections: Option<Arc<LiveDeliveryRejections>>) {
-        self.rejections = rejections;
-    }
     pub fn push(&mut self, event: CapturedMidi, targets: Arc<[u32]>) {
         let effective = event.effective_channel;
         let routed: CaptureTargets = targets
@@ -97,14 +95,20 @@ impl MidiCaptureHistory {
         self.push_routed(event, routed);
     }
 
-    /// Store an event together with the authoritative `(destination node,
-    /// effective channel)` pairs that received it.
-    pub fn push_routed(&mut self, event: CapturedMidi, targets: CaptureTargets) {
+    /// Store an event with the rejection authority active when it was
+    /// delivered. The authority is retained with the entry so replacing the
+    /// engine cannot make an old rejected transaction appear accepted.
+    pub fn push_routed_with_rejections(
+        &mut self,
+        event: CapturedMidi,
+        targets: CaptureTargets,
+        rejections: Option<Arc<LiveDeliveryRejections>>,
+    ) {
         let oldest = event.time_ns.saturating_sub(WINDOW_NS);
         while self
             .events
             .front()
-            .is_some_and(|(event, _)| event.time_ns < oldest)
+            .is_some_and(|(event, _, _)| event.time_ns < oldest)
         {
             self.events.pop_front();
         }
@@ -114,7 +118,16 @@ impl MidiCaptureHistory {
         if self.events.len() == MAX_EVENTS {
             self.events.pop_front();
         }
-        self.events.push_back((event, targets));
+        let status = rejections
+            .filter(|_| event.delivery_id != 0)
+            .map(|registry| registry.track_capture(event.delivery_id));
+        self.events.push_back((event, targets, status));
+    }
+
+    /// Store an event together with the authoritative `(destination node,
+    /// effective channel)` pairs that received it.
+    pub fn push_routed(&mut self, event: CapturedMidi, targets: CaptureTargets) {
+        self.push_routed_with_rejections(event, targets, None);
     }
 
     pub fn for_node(&self, node: u32, now_ns: u64) -> Vec<CapturedMidi> {
@@ -135,20 +148,37 @@ impl MidiCaptureHistory {
         let mut notes: Vec<OutstandingNote> = Vec::new();
         let mut sustains: Vec<OutstandingSustain> = Vec::new();
         let mut out = Vec::new();
-        for (event, targets) in &self.events {
+        for (event, targets, rejections) in &self.events {
             if !(oldest..=now_ns).contains(&event.time_ns) {
-                continue;
-            }
-            if event.delivery_id != 0
-                && self
-                    .rejections
-                    .as_ref()
-                    .is_some_and(|rejections| rejections.is_rejected(event.delivery_id))
-            {
                 continue;
             }
             let target = targets.iter().find(|target| target.node == node).copied();
             let targeted = target.is_some_and(|target| target.delivered);
+            let recovered;
+            let event = if rejections
+                .as_ref()
+                .is_some_and(CaptureDeliveryStatus::is_rejected)
+            {
+                if !event.is_release() || event.restore {
+                    continue;
+                }
+                if targeted {
+                    // The callback silenced this node. Preserve that boundary
+                    // at the original position, including all held channels.
+                    recovered = CapturedMidi {
+                        message: LiveMidiMessage::Panic,
+                        delivery_id: 0,
+                        ..event.clone()
+                    };
+                    &recovered
+                } else {
+                    // A capture-only copy still owes its original release,
+                    // but must not silence an unrelated destination.
+                    event
+                }
+            } else {
+                event
+            };
             let copy_target = target.is_some();
             let targeted_effective = target.and_then(|target| target.effective);
             let port = &event.port;
@@ -382,6 +412,110 @@ mod routed_capture_tests {
                 })
                 .collect::<Vec<_>>(),
         )
+    }
+
+    #[test]
+    fn rejected_release_retains_node_silence_at_the_original_time() {
+        for (start, end) in [
+            (
+                LiveMidiMessage::NoteOn(60, 100),
+                LiveMidiMessage::NoteOff(60),
+            ),
+            (LiveMidiMessage::Sustain(127), LiveMidiMessage::Sustain(0)),
+        ] {
+            let (mut tx, rx) = rtrb::RingBuffer::<u64>::new(4);
+            let authority = Arc::new(LiveDeliveryRejections::new(rx));
+            let mut history = MidiCaptureHistory::default();
+            let destination = targets(&[(1, Some(1))]);
+            history.push_routed(captured(10, start, 1), Arc::clone(&destination));
+            let mut release = captured(20, end, 2);
+            release.delivery_id = 5;
+            history.push_routed_with_rejections(release, destination, Some(authority));
+            tx.push(5).unwrap();
+            let events = history.for_node(1, 100);
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].message, LiveMidiMessage::Panic);
+            assert_eq!(events[1].time_ns, 20);
+            assert_eq!(events[1].delivery_id, 0);
+            assert!(history.for_node(2, 100).is_empty());
+        }
+    }
+
+    #[test]
+    fn rejection_authority_stays_with_its_historical_entry() {
+        let (mut first_tx, first_rx) = rtrb::RingBuffer::<u64>::new(4);
+        let first = Arc::new(LiveDeliveryRejections::new(first_rx));
+        first_tx.push(5).unwrap();
+        let (mut second_tx, second_rx) = rtrb::RingBuffer::<u64>::new(4);
+        let second = Arc::new(LiveDeliveryRejections::new(second_rx));
+        second_tx.push(99).unwrap();
+        let mut history = MidiCaptureHistory::default();
+        let destination = targets(&[(1, Some(1))]);
+        let mut rejected = captured(10, LiveMidiMessage::NoteOn(60, 100), 1);
+        rejected.delivery_id = 5;
+        history.push_routed_with_rejections(rejected, Arc::clone(&destination), Some(first));
+        let mut accepted = captured(20, LiveMidiMessage::NoteOn(61, 100), 2);
+        accepted.delivery_id = 6;
+        history.push_routed_with_rejections(accepted, destination, Some(second));
+        let events = history.for_node(1, 100);
+        assert_eq!(
+            events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![2],
+            "a replaced engine registry must not revive an old rejected event: {events:?}"
+        );
+    }
+
+    #[test]
+    fn rejection_authority_survives_history_churn_until_entry_expires() {
+        use crate::live_midi::LIVE_REJECTION_CAPACITY;
+
+        let (mut tx, rx) = rtrb::RingBuffer::<u64>::new(64);
+        let authority = Arc::new(LiveDeliveryRejections::new(rx));
+        let mut history = MidiCaptureHistory::default();
+        let destination = targets(&[(1, Some(1))]);
+        for id in 1..=2 {
+            let mut event = captured(id, LiveMidiMessage::NoteOn(59 + id as u8, 100), id);
+            event.delivery_id = id;
+            history.push_routed_with_rejections(
+                event,
+                Arc::clone(&destination),
+                Some(Arc::clone(&authority)),
+            );
+        }
+        tx.push(1).unwrap();
+        assert_eq!(history.for_node(1, 2)[0].delivery_id, 2);
+
+        // Other routes can reject deliveries without appending to this
+        // history. Drain in batches so producer overflow isn't the cause.
+        for id in 3..(LIVE_REJECTION_CAPACITY as u64 + 67) {
+            tx.push(id).unwrap();
+            if id % 64 == 0 {
+                authority.take_newly_rejected();
+            }
+        }
+        authority.take_newly_rejected();
+        assert!(!authority.overflowed());
+        assert!(
+            !authority.is_rejected(1),
+            "the recent-ID cache must have turned over"
+        );
+        let retained = history.for_node(1, WINDOW_NS + 1);
+        assert_eq!(
+            retained
+                .iter()
+                .map(|event| event.delivery_id)
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        assert!(history.for_node(1, WINDOW_NS + 3).is_empty());
+        history.push_routed(
+            captured(WINDOW_NS + 3, LiveMidiMessage::NoteOn(62, 100), 3),
+            destination,
+        );
+        assert_eq!(history.events.len(), 1);
     }
 
     #[test]
