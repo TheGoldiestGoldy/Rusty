@@ -897,7 +897,7 @@ impl Studio {
         eg_group_row(ui, "buffer", None);
         ui.add_space(4.0);
         let mut frames = self.buffer_frames;
-        let (buffer, restart) = ui
+        let (buffer, restart, picked) = ui
             .horizontal(|ui| {
                 let buffer = self.audio_buffer_picker(ui, "settings_buffer_frames", &mut frames);
                 let restart = eg_key(
@@ -915,12 +915,14 @@ impl Studio {
                 if restart.clicked() {
                     self.restart_audio();
                 }
-                (buffer.rect, restart.rect)
+                (buffer.rect, restart.rect, buffer.changed())
             })
             .inner;
         self.settings_anchor(ui, "buffer size", buffer);
         self.settings_anchor(ui, "restart audio", restart);
-        self.set_buffer_frames(frames);
+        if picked {
+            self.set_buffer_frames(frames);
+        }
         ui.add_space(8.0);
         eg_group_row(ui, "status", None);
         ui.add_space(4.0);
