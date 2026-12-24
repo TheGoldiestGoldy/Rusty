@@ -5,7 +5,8 @@
 Fails when
 - Rust source is pasted in with `include!` instead of declared as a module,
 - a file grows past its limit, or
-- interface code starts a program and waits for it on the interface thread.
+- interface code starts a program and waits for it on the interface thread,
+- an `unsafe` block or impl has no `SAFETY` comment in the few lines above it.
 
 Files that were already too long have their own limit below. Never raise one:
 move code into a new module, and lower or delete the entry when it shrinks.
@@ -53,6 +54,21 @@ MAY_WAIT = {
     "crates/daw-ui/src/studio_plugin_discovery.rs": 1,
     "crates/daw-ui/src/studio_plugin_render.rs": 1,
 }
+# An `unsafe` block or impl needs a `// SAFETY:` comment on its line or within
+# this many lines above it. Each file with undocumented ones has an exact count
+# here. Document one and lower its count; never raise a count.
+SAFETY_WINDOW = 5
+UNSAFE_UNDOCUMENTED = {
+    "crates/daw-engine/tests/pipewire_duplex.rs": 4,
+    "crates/daw-plugin-host/src/clap_stream.rs": 2,
+    "crates/daw-plugin-host/tests/fixtures/rusty-test-clap/src/lib.rs": 33,
+    "crates/daw-plugin-host/tests/fixtures/rusty-test-vst3/src/lib.rs": 14,
+    "crates/daw-stretch/src/lib.rs": 1,
+    "crates/daw-ui/src/studio_factory_tests.rs": 1,
+    "crates/daw-ui/src/studio_live_plugins.rs": 4,
+}
+UNSAFE_BLOCK = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
+SAFETY = re.compile(r"\bSAFETY\b")
 PASTED = re.compile(r"\binclude!\s*[(\[{]")
 GENERATED = re.compile(r"include!\s*\(\s*concat!\s*\(\s*env!\(\"OUT_DIR\"\)")
 WAITS = re.compile(r"\.(?:output|status|wait_with_output)\(\)|\bcommand_output_within\(")
@@ -62,6 +78,19 @@ TESTS = re.compile(r"^#\[cfg\(test\)\]\s*\n(?:#\[[^\n]*\]\s*\n)*(?:pub\S* )?mod 
 
 def is_test(name):
     return "/tests/" in name or name.endswith(("_tests.rs", "/tests.rs"))
+
+
+def undocumented_unsafe(text):
+    """Line numbers of unsafe blocks or impls with no SAFETY comment nearby."""
+    raw = text.split("\n")
+    code = mask(text)
+    lines = []
+    for found in UNSAFE_BLOCK.finditer(code):
+        line = code.count("\n", 0, found.start())
+        near = raw[max(0, line - SAFETY_WINDOW) : line + 1]
+        if not any(SAFETY.search(row) for row in near):
+            lines.append(line + 1)
+    return lines
 
 
 def problems(root):
@@ -83,6 +112,22 @@ def problems(root):
             found.append(f"{name}: `include!` pastes source. Declare it with `mod` instead.")
         if interface and len(WAITS.findall(TESTS.sub("", code))) > MAY_WAIT.get(name, 0):
             found.append(f"{name}: waits for another program. Use a thread, or `FileWindow` for a file dialog.")
+    unsafe_counts = {}
+    for path in sorted(root.glob("crates/**/*.rs")):
+        name = path.relative_to(root).as_posix()
+        lines = undocumented_unsafe(path.read_text())
+        if lines or name in UNSAFE_UNDOCUMENTED:
+            unsafe_counts[name] = lines
+    for name in sorted(set(unsafe_counts) | set(UNSAFE_UNDOCUMENTED)):
+        lines = unsafe_counts.get(name, [])
+        allowed = UNSAFE_UNDOCUMENTED.get(name, 0)
+        where = ", ".join(str(number) for number in lines) or "none"
+        if not (root / name).is_file():
+            found.append(f"{name}: is gone. Delete its count from UNSAFE_UNDOCUMENTED in scripts/check-source-layout.py.")
+        elif len(lines) > allowed:
+            found.append(f"{name}: unsafe block or impl without a SAFETY comment at line {where}. Add a `// SAFETY:` comment that says why it is sound.")
+        elif len(lines) < allowed:
+            found.append(f"{name}: {len(lines)} undocumented unsafe blocks or impls, the allowance is {allowed}. Lower its count in scripts/check-source-layout.py.")
     for name in LONG_FILES:
         if not (root / name).is_file():
             found.append(f"{name}: is gone. Delete its limit from scripts/check-source-layout.py.")
