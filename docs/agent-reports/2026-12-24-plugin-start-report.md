@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-12-24 / background plug-in startup
 
 > **Status:** Implemented. Tested with the test plug-in and a fake worker; not tried in the running app.
-> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `7907700` merged
+> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `6c1ceb9` merged
 > **Agent and date:** Claude, 24 December 2026
 
 ## 1. What I implemented
@@ -61,6 +61,15 @@ A third review, of `8f10bd2`, found two more. Both were real. Looking for the sa
 | `capture_moved_plugin_states`, `report_plugin_worker_failures`, plug-in manager, closing windows on open | By the worker's own track or bundle | Right; unchanged |
 | Offline export | Own workers from the same compile | Right; unchanged |
 
+A fourth review, of `dae0af3`, found one data-loss fault: a value set by hand while no audio ran reached the next worker but never the project. Fixed in `studio_plugin_hand_set.rs`:
+
+- Each running worker keeps the list of values set by hand that no saved state holds yet. A capture clears the list only when a stream runs and the audio thread has taken every value. Undo does not clear it; loading a preset on the card does.
+- The next worker for the insert gets those values. This also holds after Stop, Play again, a cancelled wait, or a failed start. Once it has them, its state is captured into the project, which is marked as changed.
+- Save during the wait does not wait. While a value is unsaved, the project stays marked as changed and the status line says so.
+- A drag longer than the 256-place queue keeps its end: `set_param` remembers what did not fit, and it is sent once a stream runs.
+- This also covers the same loss on `main` when playback is simply stopped.
+- The master has no plug-ins. Channel, group and rack plug-ins use the same path.
+
 Also fixed: a live edit used to replace a waiting Session take. Now it gives way, and still runs if the take is called off.
 
 Two callers still start plug-ins on the interface thread on purpose: an external MIDI clock start (the clock cannot be kept waiting) and offline export (not changed). Saving automated plug-in state also still starts its offline worker in place.
@@ -82,7 +91,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Applied |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1664 passed, 0 failed (28 of them for this module) |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1687 passed, 0 failed (39 of them for this module) |
 | Clippy | `cargo clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed |
 | Release | only the probe test build | App release not built |
 | Source layout, licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -92,6 +101,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Review findings | the new tests on the code of `940a792` plus merged `main` | 7 of the first 8 failed. The scene test was corrected, then failed with that fault put back. The panic test was written with the fix and was not seen failing |
 | Recheck findings | the new tests on the code of `63912ca` | The knob, window and preset tests for a recording, the window test for Play, and the publication test failed. The preset test for Play was added with the fix |
 | Third review | the 6 new tests on the code of `8f10bd2` | All 6 failed for the expected reason: replace, remove, reorder and undo in the saved file or project; two copies of a channel; duplicate during a wait. The error-label and wheel-burst fixes have no test of their own |
+| Fourth review | the 11 new tests on the code of `dae0af3` plus `main` at `6c1ceb9` | All 11 failed: Stop and Play again (channel, group, rack), Save during the wait (channel, rack), undo then a knob in a waiting take (2), Stop during the wait, a failed start, a knob while stopped, a long drag. The two rack tests first failed in their set-up; with that corrected, they failed for the expected reason |
 | Test load | this module's tests run side by side | 9 of 28 failed on the starved computer and passed alone. Without a sound card, a silent stream runs flat out at realtime priority. The tests now take turns; then 28 passed together |
 
 The code was written before the tests; the tests were then shown to fail with the gate switched off.
@@ -106,6 +116,10 @@ The code was written before the tests; the tests were then shown to fail with th
 - "My state changed" counts once per plug-in and wait, because some plug-ins say it for automation too. A second preset loaded in the plug-in's window while that plug-in starts again is lost. A plug-in that says it for automation can start once more.
 - A window change that the plug-in reports neither as a touched parameter nor as a changed state is not noticed.
 - While publication prepares a full restart, a preset loaded in a plug-in's window is not captured, as before.
+- A value still unsaved is in neither an autosave nor an export, and a channel copied or duplicated then gets the older value; the original keeps its own.
+- With a plug-in that never starts again, the project stays marked as changed after every Save, because the value is not in the file.
+- In a session with automation, the capture after a start also starts the offline worker in place, as letting go of a knob does.
+- The queue change is in `daw-engine` (interface side only). It is tested through `daw-ui`; the `daw-engine` tests were not run.
 - A knob moved less than one audio block before Record is pressed may miss that capture. Not seen, not tested.
 - A clock Start still holds the window until the plug-ins answer. A recording that waited then is not started, and a message says so.
 - If the sample rate changes while Play waits, the compile starts the plug-ins itself, as before.
@@ -130,4 +144,4 @@ The code was written before the tests; the tests were then shown to fail with th
 
 ## 7. Next-agent handoff
 
-The storage guard showed 69.74 of 70 GB after the last build. Check it before the next build.
+The storage guard showed 48.76 of 70 GB after the last build. Check it before the next build.

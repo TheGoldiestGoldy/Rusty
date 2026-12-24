@@ -757,7 +757,9 @@ impl Studio {
                     .track_mut(track)
                     .and_then(|candidate| candidate.live_inserts.get_mut(index))
                     .ok_or("the plug-in is no longer in this track")?;
+                let uid = insert.uid;
                 let params = daw_core::apply_plugin_preset(insert, preset)?;
+                self.forget_unsaved_plugin_values(track, uid);
                 if let Some(control) = self.plugin_control(track, index) {
                     for (id, value) in params {
                         let _ = control.set_param(id, value);

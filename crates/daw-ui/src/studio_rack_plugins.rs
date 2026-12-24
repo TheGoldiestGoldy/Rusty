@@ -178,6 +178,9 @@ impl RackPluginBuild<'_> {
         let (mut effect, _, mut runtime) = started?;
         runtime.identity = identity;
         runtime.continues.replace(insert.state.clone());
+        if !offline {
+            runtime.hand_over(self.warm.kept.values(track, insert));
+        }
         // The lookup key identifies the saved placement. A different worker
         // must never inherit an old graph's voice state at that placement.
         static WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

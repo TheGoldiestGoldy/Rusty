@@ -1150,3 +1150,276 @@ fn saving_after_an_undo_while_a_take_waits_keeps_the_undo() {
     });
     assert!(ran);
 }
+
+/// Where the plug-in of a hand-set test sits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Place {
+    Channel,
+    Group,
+    Rack,
+}
+
+/// Level in the project's own copy of plug-in 42.
+fn project_level(project: &Project) -> Option<f64> {
+    let track = &project.tracks[0];
+    let mut level = track.live_inserts.first().and_then(saved_level);
+    for rack in &track.racks {
+        rack.visit_plugins(&mut |insert, _| level = saved_level(insert));
+    }
+    level
+}
+
+/// Drag the knob of plug-in 42 through `levels` and let go, as its card does.
+fn turn_knob(studio: &mut Studio, place: Place, levels: &[f64]) {
+    if place == Place::Rack {
+        for (at, &level) in levels.iter().enumerate() {
+            studio
+                .apply_rack_edit(
+                    1,
+                    10,
+                    RackEdit::PluginValue {
+                        uid: 42,
+                        param: 7,
+                        value: Some(level),
+                        commit: at + 1 == levels.len(),
+                    },
+                )
+                .unwrap();
+        }
+        return;
+    }
+    let ctx = egui::Context::default();
+    let control = studio.plugin_control(1, 0).expect("a card with knobs");
+    for &level in levels {
+        studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::Move(7, level));
+    }
+    studio.apply_param_gesture(&ctx, 1, 0, &control, ParamGesture::End(7));
+}
+
+/// Stopped after playing once: the card shows knobs, no audio runs, and the
+/// saved project holds Level 0.2. The next start is held.
+fn stopped_with_knobs(folder: &Folder, clap: &Path, place: Place) -> Studio {
+    let mut plugin = insert(held(folder, clap, "knobs"));
+    folder.release();
+    plugin.uid = 42;
+    let mut studio = studio_with(Vec::new());
+    studio.backend = Backend::Alsa;
+    match place {
+        Place::Channel => studio.project.tracks[0].live_inserts.push(plugin),
+        Place::Group => {
+            studio.project.tracks[0].kind = TrackKind::Group;
+            studio.project.tracks[0].live_inserts.push(plugin);
+        }
+        Place::Rack => rack_with(&mut studio.project.tracks[0], plugin),
+    }
+    press_play(&mut studio);
+    wait_for_plugin_starts(&mut studio);
+    assert!(studio.playing, "{:?}", studio.error);
+    let runtime = studio.live_plugin_runtimes.values().next().unwrap();
+    let control = runtime.control.clone();
+    control.set_param(7, 0.2);
+    wait_until("the first value", || {
+        (worker_level(&control) - 0.2).abs() < 0.01
+    });
+    studio.capture_live_plugin_states(None);
+    assert_level(project_level(&saved_file(&mut studio, folder)), 0.2, "file");
+    assert!(!studio.dirty);
+    studio.stop_playback();
+    assert!(studio.driver.is_none() && studio.parked_driver.is_some());
+    fs::write(folder.hold(), "").unwrap();
+    studio
+}
+
+/// Play until the project holds `level`, then save: the file has it and only
+/// then is the project saved.
+fn plays_and_saves(studio: &mut Studio, folder: &Folder, level: f64) {
+    if !studio.playing && studio.plugin_starts.pending().is_none() {
+        press_play(studio);
+    }
+    folder.release();
+    frames_until(studio, "the value never reached the project", |studio| {
+        studio.playing
+            && project_level(&studio.project).is_some_and(|found| (found - level).abs() < 0.01)
+    });
+    assert!(studio.dirty, "a value the file lacks");
+    let control = &studio.live_plugin_runtimes.values().next().unwrap().control;
+    assert_level(Some(worker_level(control)), level, "the worker");
+    let file = saved_file(studio, folder);
+    assert_level(project_level(&file), level, "the file");
+    assert!(!studio.dirty, "{}", studio.status);
+}
+
+fn with_stopped(place: Place, test: impl Fn(&mut Studio, &Folder)) {
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let mut studio = stopped_with_knobs(&folder, &clap, place);
+        test(&mut studio, &folder);
+        studio.stop_playback();
+    });
+    assert!(ran);
+}
+
+fn a_knob_turned_while_play_waits_survives_stop_and_play(place: Place) {
+    with_stopped(place, |studio, folder| {
+        press_play(studio);
+        assert!(studio.transport_waits_for_plugins());
+        turn_knob(studio, place, &[0.5, 0.9]);
+        folder.release();
+        wait_for_plugin_starts(studio);
+        assert!(studio.playing, "{:?}", studio.error);
+        // Stop before another frame could store anything.
+        studio.stop_playback();
+        assert!(studio.dirty);
+        fs::write(folder.hold(), "").unwrap();
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn a_channel_knob_turned_while_play_waits_survives_stop_and_play() {
+    a_knob_turned_while_play_waits_survives_stop_and_play(Place::Channel);
+}
+
+#[test]
+fn a_group_knob_turned_while_play_waits_survives_stop_and_play() {
+    a_knob_turned_while_play_waits_survives_stop_and_play(Place::Group);
+}
+
+#[test]
+fn a_rack_knob_turned_while_play_waits_survives_stop_and_play() {
+    a_knob_turned_while_play_waits_survives_stop_and_play(Place::Rack);
+}
+
+fn saving_while_play_waits_keeps_a_turned_knob_unsaved(place: Place) {
+    with_stopped(place, |studio, folder| {
+        press_play(studio);
+        turn_knob(studio, place, &[0.9]);
+        let file = saved_file(studio, folder);
+        // The file cannot have the value yet, so Rusty must not call it saved.
+        assert_level(project_level(&file), 0.2, "the file");
+        assert!(studio.dirty, "a value was called saved");
+        assert!(studio.status.contains("not saved"), "{}", studio.status);
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn saving_while_play_waits_keeps_a_turned_channel_knob_unsaved() {
+    saving_while_play_waits_keeps_a_turned_knob_unsaved(Place::Channel);
+}
+
+#[test]
+fn saving_while_play_waits_keeps_a_turned_rack_knob_unsaved() {
+    saving_while_play_waits_keeps_a_turned_knob_unsaved(Place::Rack);
+}
+
+#[test]
+fn stopping_the_wait_keeps_a_turned_knob() {
+    for place in [Place::Channel, Place::Rack] {
+        with_stopped(place, |studio, folder| {
+            press_play(studio);
+            turn_knob(studio, place, &[0.9]);
+            studio.stop_playback();
+            assert!(studio.plugin_starts.pending().is_none());
+            let _ = saved_file(studio, folder);
+            assert!(studio.dirty, "a value was called saved");
+            plays_and_saves(studio, folder, 0.9);
+        });
+    }
+}
+
+#[test]
+fn a_failed_start_keeps_a_turned_knob() {
+    with_stopped(Place::Channel, |studio, folder| {
+        press_play(studio);
+        wait_until("the worker never started", || folder.pids().len() == 2);
+        turn_knob(studio, Place::Channel, &[0.9]);
+        // The waiting worker dies; the plug-in works again later.
+        // SAFETY: signals the test's own child process.
+        unsafe { libc::kill(folder.pids()[1] as i32, libc::SIGKILL) };
+        wait_for_plugin_starts(studio);
+        assert_eq!(studio.live_plugin_errors.len(), 1);
+        assert!(studio.live_plugin_runtimes.is_empty());
+        let _ = saved_file(studio, folder);
+        assert!(studio.dirty, "a value was called saved");
+        studio.stop_playback();
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn a_knob_turned_while_stopped_is_kept() {
+    with_stopped(Place::Channel, |studio, folder| {
+        turn_knob(studio, Place::Channel, &[0.9]);
+        let _ = saved_file(studio, folder);
+        assert!(studio.dirty, "a value was called saved");
+        plays_and_saves(studio, folder, 0.9);
+    });
+}
+
+#[test]
+fn a_long_drag_while_play_waits_keeps_its_end() {
+    for place in [Place::Channel, Place::Rack] {
+        with_stopped(place, |studio, folder| {
+            press_play(studio);
+            let drag: Vec<f64> = (0..=700).map(|at| 0.2 + f64::from(at) / 1_000.0).collect();
+            turn_knob(studio, place, &drag);
+            plays_and_saves(studio, folder, 0.9);
+        });
+    }
+}
+
+/// Undo in a waiting take, then turn the knob through `turns`.
+fn a_knob_turned_after_an_undo_in_a_waiting_take(turns: &[f64]) {
+    let level = *turns.last().unwrap();
+    let ran = super::super::plugin_param_tests::with_fixture(|clap| {
+        use_fake_worker();
+        let folder = Folder::new();
+        let ctx = egui::Context::default();
+        let mut studio = playing_pair(&folder, &clap);
+        let selection = studio.editor_selection();
+        studio
+            .history
+            .observe(&mut studio.project, selection.clone(), false);
+        turn_knob(&mut studio, Place::Channel, &[0.6]);
+        assert_level(project_level(&studio.project), 0.6, "before undo");
+        studio
+            .history
+            .observe(&mut studio.project, selection, false);
+        fs::write(folder.hold(), "").unwrap();
+        studio.toggle_session_take(2, 30);
+        assert!(studio.transport_waits_for_plugins());
+        studio.history_step(false);
+        studio.poll_plugin_starts(&ctx);
+        for &turn in turns {
+            turn_knob(&mut studio, Place::Channel, &[turn]);
+            studio.poll_plugin_starts(&ctx);
+        }
+        let file = saved_file(&mut studio, &folder);
+        assert_level(project_level(&file), 0.9, "the undone state");
+        assert!(studio.dirty, "a value was called saved");
+        assert!(studio.status.contains("not saved"), "{}", studio.status);
+        folder.release();
+        frames_until(&mut studio, "the value never reached the project", |s| {
+            s.midi_take.is_some()
+                && project_level(&s.project).is_some_and(|found| (found - level).abs() < 0.01)
+        });
+        let other = &studio.project.tracks[0].live_inserts[1];
+        assert_level(saved_level(other), 0.2, "the other plug-in");
+        studio.cancel_session_take();
+        let file = saved_file(&mut studio, &folder);
+        assert_level(project_level(&file), level, "the file");
+    });
+    assert!(ran);
+}
+
+#[test]
+fn a_knob_turned_after_an_undo_in_a_waiting_take_is_kept() {
+    a_knob_turned_after_an_undo_in_a_waiting_take(&[0.3]);
+}
+
+#[test]
+fn a_knob_turned_back_to_the_undone_value_in_a_waiting_take_is_kept() {
+    a_knob_turned_after_an_undo_in_a_waiting_take(&[0.3, 0.6]);
+}

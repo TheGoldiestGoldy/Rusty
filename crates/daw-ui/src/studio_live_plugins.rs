@@ -312,6 +312,8 @@ pub(super) struct LivePluginRuntime {
     /// The saved state in the project that this worker continues from. It
     /// differs from the insert's when undo or a preset replaced that state.
     pub(super) continues: std::cell::RefCell<Option<daw_core::plugin_state::PluginStateBlob>>,
+    /// Values set by hand that the project's state may lack.
+    pub(super) hand_set: std::cell::RefCell<HandSet>,
     /// Control side of this bridge: state capture, parameter table, latency.
     pub(super) control: LivePluginControl,
     /// Stable running-worker identity (`live_adoption_key`). A graph edit
@@ -1236,6 +1238,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         uid: insert.uid,
         asked_class: insert.class_id.clone(),
         continues: std::cell::RefCell::new(insert.state.clone()),
+        hand_set: std::cell::RefCell::new(HandSet::new(&control)),
         bridge_delay_blocks,
         bridge,
         missed_blocks: effect.missed_counter(),

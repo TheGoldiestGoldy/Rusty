@@ -507,6 +507,7 @@ impl SearchCards {
                 uid: insert.uid,
                 asked_class: insert.class_id,
                 continues: Default::default(),
+                hand_set: std::cell::RefCell::new(HandSet::new(&control)),
                 control,
                 adoption_key: self.next_key,
                 identity: 0,

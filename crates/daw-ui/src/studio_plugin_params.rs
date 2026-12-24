@@ -560,6 +560,7 @@ impl Studio {
     /// and its driver is parked: the worker's control exchange stays alive.
     fn capture_plugin_param_state(&mut self, track_id: u64, index: usize) {
         let rate = self.sample_rate;
+        let callback = self.running_callback();
         let name = self
             .project
             .tracks
@@ -586,7 +587,7 @@ impl Studio {
         if !insert.enabled || runtime.bridge.is_finished() {
             return;
         }
-        if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime)
+        if let Err(error) = capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
             && let Some(name) = name
         {
             self.error = Some(format!("{name}: kept previous plug-in state ({error})"));

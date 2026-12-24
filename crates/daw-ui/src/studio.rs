@@ -322,6 +322,10 @@ use studio_plugin_manager::*;
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;
 
+#[path = "studio_plugin_hand_set.rs"]
+mod studio_plugin_hand_set;
+use studio_plugin_hand_set::*;
+
 #[path = "studio_plugin_start.rs"]
 mod studio_plugin_start;
 use studio_plugin_start::{
@@ -2959,6 +2963,9 @@ impl Studio {
         if enable_plugins {
             self.live_plugin_errors.clear();
             if plugin_mode == PluginGraphMode::Realtime {
+                self.plugin_starts
+                    .kept
+                    .keep(&self.live_plugin_runtimes, &self.live_plugin_controls);
                 previous_runtimes = std::mem::take(&mut self.live_plugin_runtimes);
                 self.live_plugin_runtimes = HashMap::new();
             } else {
@@ -5353,6 +5360,9 @@ impl Studio {
         if lost.is_empty() {
             return;
         }
+        self.plugin_starts
+            .kept
+            .keep(&self.live_plugin_runtimes, &self.live_plugin_controls);
         for &(key, track, insert, rack_uid) in &lost {
             self.live_plugin_runtimes.remove(&key);
             if let Some(uid) = rack_uid {
@@ -5426,12 +5436,12 @@ impl Studio {
     {
         let key = live_adoption_key(insert, track, index, node_id, instrument, rate);
         let identity = plugin_identity(insert, track, Some(index), instrument, rate);
-        let warm = (warm, identity);
+        let warm = (warm, track, identity);
         Self::prepare_live_insert_with_key(warm, previous, insert, key, instrument, rate, adopt)
     }
 
     fn prepare_live_insert_with_key(
-        (warm, identity): (&mut PluginStarts, u64),
+        (warm, track, identity): (&mut PluginStarts, u64, u64),
         previous: &mut HashMap<u64, LivePluginRuntime>,
         insert: &ClapLiveInsert,
         key: u64,
@@ -5463,6 +5473,7 @@ impl Studio {
         let (mut effect, control, mut runtime) = started?;
         runtime.identity = identity;
         runtime.continues.replace(insert.state.clone());
+        runtime.hand_over(warm.kept.values(track, insert));
         effect.set_runtime_key(key);
         runtime.adoption_key = key;
         Ok((effect, control, runtime))
@@ -5477,6 +5488,7 @@ impl Studio {
     fn capture_running_plugin_states(&mut self, track_filter: Option<u64>) {
         let mut warnings = Vec::new();
         let rate = self.sample_rate;
+        let callback = self.running_callback();
         for track in &mut self.project.tracks {
             if track_filter.is_some_and(|id| id != track.id) {
                 continue;
@@ -5485,7 +5497,9 @@ impl Studio {
                 track,
                 &self.live_plugin_runtimes,
                 &self.live_plugin_controls,
-                |insert, runtime| capture_insert(&mut self.plugin_starts, insert, rate, runtime),
+                |insert, runtime| {
+                    capture_insert(&mut self.plugin_starts, insert, rate, runtime, callback)
+                },
             ));
         }
         if !warnings.is_empty() {
@@ -5909,6 +5923,7 @@ impl Studio {
         self.live_plugin_errors.clear();
         self.live_plugin_runtimes.clear();
         self.live_plugin_controls.clear();
+        self.plugin_starts.kept.clear();
         self.pending_live_adoptions.clear();
         self.planned_live_adoptions.clear();
         self.media = media;

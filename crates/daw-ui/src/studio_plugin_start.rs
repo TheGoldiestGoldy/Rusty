@@ -12,9 +12,9 @@
 //! - A request captures the state of running plug-ins when it is made.
 //! - A worker is never started again because automation moved a running
 //!   plug-in after that.
-//! - A value set by hand meanwhile, with a knob or in the plug-in's window,
-//!   goes to the started worker before it plays. Automation never writes those
-//!   values.
+//! - A value set by hand that no saved state holds yet goes to the started
+//!   worker before it plays, and into the project once it does. See
+//!   `studio_plugin_hand_set.rs`.
 //! - When the plug-in says its state changed, as after a preset loaded in its
 //!   window, that state is captured and the worker starts again, once per wait.
 //! - The project may change while the graph still plays the previous one.
@@ -91,9 +91,7 @@ struct Slot {
     at: InsertAt,
     identity: u64,
     state: Option<PluginStateBlob>,
-    /// What the running plug-in had when this start began, and what somebody
-    /// has changed since.
-    by_hand: ByHand,
+    /// Values set by hand that the state this worker starts from may lack.
     changed: ByHand,
     cancel: Arc<AtomicBool>,
     receiver: Option<Receiver<Started>>,
@@ -101,6 +99,15 @@ struct Slot {
 }
 
 impl Slot {
+    fn set_by_hand(&mut self, values: &[(u32, f64)]) {
+        for &(id, value) in values {
+            match self.changed.iter_mut().find(|changed| changed.0 == id) {
+                Some(changed) => changed.1 = value,
+                None => self.changed.push((id, value)),
+            }
+        }
+    }
+
     fn poll(&mut self) -> bool {
         if let Some(receiver) = &self.receiver {
             match receiver.try_recv() {
@@ -141,24 +148,29 @@ impl Drop for Permit {
     }
 }
 
-/// Values set by hand, here or in the plug-in's window, by parameter.
-type ByHand = Vec<(u32, f64)>;
-
 /// Capture a running insert into the project. Workers already started for it
-/// stay good, unless the plug-in had said that its state changed.
+/// stay good, unless the plug-in had said that its state changed. `callback`
+/// is `Studio::running_callback`.
 pub(super) fn capture_insert(
     starts: &mut PluginStarts,
     insert: &mut ClapLiveInsert,
     rate: u32,
     runtime: &LivePluginRuntime,
+    callback: Option<Duration>,
 ) -> Result<(), String> {
+    let unsaved = runtime.unsaved_values();
     if starts.replaced_state(insert, runtime) {
         return Ok(());
     }
+    let taken = !unsaved.is_empty() && runtime.has_taken_values(callback);
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime)?;
     runtime.continues.replace(insert.state.clone());
-    starts.state_captured((runtime.track, insert.uid), &before, &insert.state);
+    let at = (runtime.track, insert.uid);
+    starts.state_captured(at, &before, &insert.state, &unsaved);
+    if taken {
+        runtime.values_saved();
+    }
     Ok(())
 }
 
@@ -196,6 +208,7 @@ pub(super) struct PluginStarts {
     /// Inserts whose plug-in said its state changed; true until captured. This
     /// counts once per wait, because some say so for automation too.
     announced: HashMap<InsertAt, bool>,
+    pub(super) kept: KeptValues,
     running: Arc<(Mutex<usize>, Condvar)>,
     /// A live edit or monitor start gave way to `waiting`. It runs if that
     /// goes away before anything was compiled.
@@ -254,10 +267,8 @@ impl PluginStarts {
             .position(|slot| slot.identity == identity && slot.state == insert.state)?;
         let slot = self.slots.remove(at);
         let started = slot.started.or_else(|| slot.receiver?.recv().ok());
-        if let Some(Ok((_, control, _))) = &started {
-            for &(id, value) in &slot.changed {
-                control.set_param(id, value);
-            }
+        if let Some(Ok((_, _, runtime))) = &started {
+            runtime.hand_over(&slot.changed);
         }
         started
     }
@@ -273,6 +284,7 @@ impl PluginStarts {
         at: InsertAt,
         before: &Option<PluginStateBlob>,
         after: &Option<PluginStateBlob>,
+        unsaved: &[(u32, f64)],
     ) {
         if self.announced.get(&at) == Some(&true) {
             self.announced.insert(at, false);
@@ -281,6 +293,8 @@ impl PluginStarts {
         for slot in &mut self.slots {
             if slot.at == at && slot.state == *before {
                 slot.state.clone_from(after);
+                // Its worker started from the state before.
+                slot.set_by_hand(unsaved);
             }
         }
     }
@@ -313,21 +327,18 @@ impl PluginStarts {
 
     /// Keep matching starts, begin the missing ones and stop the rest.
     /// True when every wanted plug-in has answered.
-    fn reconcile(&mut self, jobs: Vec<Job<'_>>, by_hand: impl Fn(&Job<'_>) -> ByHand) -> bool {
+    fn reconcile(&mut self, jobs: Vec<Job<'_>>, unsaved: impl Fn(&Job<'_>) -> ByHand) -> bool {
         let mut old = std::mem::take(&mut self.slots);
         for job in jobs {
             let same = old
                 .iter()
                 .position(|slot| slot.identity == job.identity && slot.state == job.insert.state);
-            let now = by_hand(&job);
+            let unsaved = unsaved(&job);
             let mut slot = match same {
                 Some(at) => old.remove(at),
-                None => self.spawn(job, now.clone()),
+                None => self.spawn(job),
             };
-            slot.changed = now
-                .into_iter()
-                .filter(|value| !slot.by_hand.contains(value))
-                .collect();
+            slot.set_by_hand(&unsaved);
             self.slots.push(slot);
         }
         for slot in old {
@@ -336,7 +347,7 @@ impl PluginStarts {
         self.slots.iter_mut().all(Slot::poll)
     }
 
-    fn spawn(&self, job: Job<'_>, by_hand: ByHand) -> Slot {
+    fn spawn(&self, job: Job<'_>) -> Slot {
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::clone(&cancel);
@@ -365,7 +376,6 @@ impl PluginStarts {
             at: (job.track, job.insert.uid),
             identity: job.identity,
             state: job.insert.state.clone(),
-            by_hand,
             changed: ByHand::new(),
             cancel,
             receiver: started.is_none().then_some(receiver),
@@ -456,12 +466,17 @@ impl Studio {
         // The jobs borrow the project: nothing is copied for a worker that
         // is already starting.
         let mut starts = std::mem::take(&mut self.plugin_starts);
+        // `unsaved_plugin_values` reads these.
+        std::mem::swap(&mut starts.kept, &mut self.plugin_starts.kept);
+        let any_unsaved = std::cell::Cell::new(false);
         let ready = starts.reconcile(self.plugin_start_jobs(view, adopt), |job| {
-            self.running_insert(job.track, job.insert)
-                .and_then(|runtime| runtime.control.manual_parameter_values().ok())
-                .unwrap_or_default()
+            let values = self.unsaved_plugin_values(job.track, job.insert);
+            any_unsaved.set(any_unsaved.get() || !values.is_empty());
+            values
         });
+        std::mem::swap(&mut starts.kept, &mut self.plugin_starts.kept);
         self.plugin_starts = starts;
+        self.dirty |= any_unsaved.get();
         ready
     }
 
@@ -585,6 +600,9 @@ impl Studio {
 
     /// Once per frame: run the waiting request when all have answered.
     pub(super) fn poll_plugin_starts(&mut self, ctx: &egui::Context) {
+        if self.plugin_starts.waiting.is_none() {
+            self.capture_handed_over_values();
+        }
         let Some(waiting) = &self.plugin_starts.waiting else {
             if self.plugin_starts.refresh_owed {
                 // Publication compiles the edit too, without a restart.
