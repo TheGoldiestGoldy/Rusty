@@ -5890,3 +5890,60 @@ fn midi_fx_poly_pressure_mapping_never_allocates() {
         event.channel == 1 && event.message == Some(LiveMidiMessage::PolyPressure(72, 70))
     }));
 }
+
+#[test]
+fn native_flanger_parallel_compensation_swap_retains_pcm_without_allocating_or_freeing() {
+    use daw_core::{BuiltinEffect, BuiltinEffectKind};
+    use daw_engine::effects::EffectRack;
+    use std::sync::Arc;
+    for rate in [48_000, 96_000] {
+        let frames: Arc<[StereoFrame]> = vec![
+            StereoFrame {
+                left: 0.25,
+                right: 0.125
+            };
+            8192
+        ]
+        .into();
+        let graph = |through_zero| {
+            let mut builder = GraphBuilder::new(rate);
+            let mut affected = NodeSpec::audio(1, Source::Silence);
+            let mut flanger = BuiltinEffect::new(BuiltinEffectKind::Flanger);
+            flanger.beat.flanger.through_zero = through_zero;
+            affected.effects = EffectRack::prepare(&[flanger], rate);
+            builder
+                .add_node(affected)
+                .add_node(NodeSpec::audio(
+                    2,
+                    Source::Samples {
+                        frames: frames.clone(),
+                        start_frame: 0,
+                    },
+                ))
+                .add_node(NodeSpec::master(9));
+            builder.route(1, 9, 1.0).route(2, 9, 1.0);
+            builder.build().unwrap()
+        };
+        let (mut control, mut engine) = create_engine(graph(false));
+        control.immediate(EngineCommand::Play).unwrap();
+        let mut output = [0.0; 128 * 2];
+        assert_no_alloc(|| {
+            for _ in 0..16 {
+                engine.process_interleaved(&mut output, 2);
+            }
+        });
+        for (revision, through_zero) in [(1, false), (2, true), (3, false)] {
+            let candidate = graph(through_zero);
+            assert!(control.replace_graph_live(candidate, revision).is_ok());
+            assert_no_alloc(|| {
+                for _ in 0..8 {
+                    engine.process_interleaved(&mut output, 2);
+                    for frame in output.chunks_exact(2) {
+                        assert_eq!(frame, [0.25, 0.125]);
+                    }
+                }
+            });
+            control.collect_retired();
+        }
+    }
+}

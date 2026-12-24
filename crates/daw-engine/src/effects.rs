@@ -288,6 +288,16 @@ impl EffectRack {
         self.units.iter().map(|unit| unit.unit.latency()).sum()
     }
 
+    /// Upper bound on the latency variation when existing native Flangers
+    /// switch normal/through-zero mode in a live graph replacement.
+    pub(crate) fn flanger_transition_frames(&self, sample_rate: u32) -> usize {
+        self.units
+            .iter()
+            .filter(|unit| matches!(&unit.unit, EffectUnit::Flanger(_)))
+            .count()
+            .saturating_mul(crate::beat_effects::flanger_reference_frames(sample_rate))
+    }
+
     /// Connect an already-created, isolated CLAP realtime bridge after the
     /// built-in effects. This never loads a plug-in on the audio callback.
     pub fn add_live(&mut self, effect: LivePluginEffect) {

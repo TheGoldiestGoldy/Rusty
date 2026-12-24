@@ -1545,6 +1545,9 @@ struct DelayLine {
     cursor: usize,
     valid_frames: usize,
     delay: usize,
+    /// PCM retention for an existing native Flanger's structural swap.
+    // Separate from the live worker's per-frame tap plan.
+    native_history: usize,
     taps: Option<Box<[u32; MAX_BLOCK]>>,
 }
 
@@ -1555,6 +1558,7 @@ impl DelayLine {
             cursor: 0,
             valid_frames: 0,
             delay: samples,
+            native_history: 0,
             taps: None,
         }
     }
@@ -1562,6 +1566,16 @@ impl DelayLine {
     fn reserve_history(&mut self, capacity: usize) {
         self.buffer = vec![StereoFrame::ZERO; capacity.max(self.delay)].into();
         self.taps = Some(Box::new([self.delay as u32; MAX_BLOCK]));
+    }
+
+    /// Reserve only PCM (no dynamic delay taps) on the control thread. A
+    /// nominally zero-delay sibling must still record its recent samples.
+    fn reserve_native_history(&mut self, extra: usize) {
+        let capacity = self.delay.saturating_add(extra).min(MAX_DELAY_SAMPLES);
+        self.native_history = capacity;
+        if self.buffer.len() < capacity {
+            self.buffer = vec![StereoFrame::ZERO; capacity].into();
+        }
     }
 
     fn plan(&mut self, at: usize, delay: Option<usize>, exceeded: &mut bool) {
@@ -1619,7 +1633,8 @@ impl DelayLine {
         if len == 0 {
             return;
         }
-        let kept = other.valid_frames.min(self.delay.max(other.delay)).min(len);
+        let needed = self.delay.max(other.delay).max(self.native_history);
+        let kept = other.valid_frames.min(needed).min(len);
         if kept != 0 {
             let start = (other.cursor + from_len - kept) % from_len;
             let first = kept.min(from_len - start);
@@ -4593,6 +4608,51 @@ impl GraphBuilder {
                 })
                 .collect();
         }
+        // A native Flanger changes declared latency only on graph replacement,
+        // not via the dynamic worker tap planner. Retain the PCM of competing
+        // audio routes before such a swap, bounded by the Flanger variation
+        // reachable along each path (not a maximum buffer on every edge).
+        let native_growth: Vec<_> = self
+            .nodes
+            .iter()
+            .map(|node| node.effects.flanger_transition_frames(self.sample_rate))
+            .collect();
+        if native_growth.iter().any(|&growth| growth != 0) {
+            let mut native_input = vec![0_usize; count];
+            let mut native_output = vec![0_usize; count];
+            for &index in &order {
+                let route_growth = |edge: &Edge| match edge.tap {
+                    RouteTap::DrumPad(_) => 0,
+                    RouteTap::PreFx => native_input[edge.source],
+                    _ => native_output[edge.source],
+                };
+                let audio_growth = incoming[index]
+                    .iter()
+                    .map(|&id| route_growth(&edges[id]))
+                    .max()
+                    .unwrap_or(0);
+                let key_growth = key_incoming[index]
+                    .iter()
+                    .map(|&(from, _)| native_output[from])
+                    .max()
+                    .unwrap_or(0);
+                if incoming[index].len() > 1 && audio_growth != 0 {
+                    for &id in &incoming[index] {
+                        let own = route_growth(&edges[id]);
+                        let rival = incoming[index]
+                            .iter()
+                            .filter(|&&other| other != id)
+                            .map(|&other| route_growth(&edges[other]))
+                            .max()
+                            .unwrap_or(0);
+                        let extra = own.saturating_add(rival);
+                        edges[id].delay.reserve_native_history(extra);
+                    }
+                }
+                native_input[index] = audio_growth.max(key_growth);
+                native_output[index] = native_input[index].saturating_add(native_growth[index]);
+            }
+        }
         let mut session_curve_nodes = Vec::new();
         let mut session_curve_capacity = 0;
         for (index, node) in self.nodes.iter().enumerate() {
@@ -5556,6 +5616,51 @@ mod tests {
         let g = b.build().unwrap();
         assert_eq!(g.delay_for_route(1, 99), Some(0));
         assert_eq!(g.delay_for_route(2, 99), Some(64));
+    }
+
+    #[test]
+    fn flanger_swap_history_is_bounded_to_competing_audio_routes() {
+        use daw_core::{BuiltinEffect, BuiltinEffectKind};
+        let make = |with_flanger| {
+            let mut builder = GraphBuilder::new(96_000);
+            let mut affected = NodeSpec::audio(1, Source::Silence);
+            if with_flanger {
+                affected.effects =
+                    EffectRack::prepare(&[BuiltinEffect::new(BuiltinEffectKind::Flanger)], 96_000);
+            }
+            builder
+                .add_node(affected)
+                .add_node(NodeSpec::audio(2, Source::Silence))
+                .add_node(NodeSpec::audio(3, Source::Silence))
+                .add_node(NodeSpec::returns(4))
+                .add_node(NodeSpec::master(9));
+            builder
+                .route(1, 9, 1.0)
+                .route(2, 9, 1.0)
+                .route(3, 4, 1.0)
+                .route(4, 9, 1.0);
+            builder.build().unwrap()
+        };
+        for with_flanger in [false, true] {
+            let graph = make(with_flanger);
+            let expected = if with_flanger {
+                crate::beat_effects::flanger_reference_frames(96_000)
+            } else {
+                0
+            };
+            for edge in &graph.edges {
+                let from = graph.nodes[edge.source].id;
+                let to = graph.nodes[edge.destination].id;
+                assert_eq!(edge.delay.delay_samples(), 0);
+                assert!(
+                    edge.delay.taps.is_none(),
+                    "native-only graph has no dynamic tap planner"
+                );
+                let retained = if to == 9 { expected } else { 0 };
+                assert_eq!(edge.delay.buffer.len(), retained, "{from}→{to}");
+                assert_eq!(edge.delay.native_history, retained, "{from}→{to}");
+            }
+        }
     }
 
     #[test]
