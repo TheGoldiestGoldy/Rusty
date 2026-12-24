@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 18:04  /  LISBON",
-  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open. Q03: latency readout merged; safe buffer apply/rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: opening-BPM wheel merged; cross-control matrix and desktop acceptance open.",
+  "asof": "24 DEC 2026 19:54  /  LISBON",
+  "note": "Q08: owner accepted all five installed application tests on 767eef5c396f; scoped mixed export complete. Q02: MON discovery repaired; final physical retest and recovery clarity open. Q17: merged bounded SFZ compatibility repair; final catalogue sweep, installation and listening open. Q12: per-device search merged; real mixed plug-in desktop replay open. Q03: latency readout merged; safe buffer apply/rollback and physical calibration open. Q13: clipped-row drag and click batching merged; installed gestures/playback acceptance open. Q14: opening-BPM wheel merged; cross-control matrix and desktop acceptance open. Q15: checked 96 kHz compensation repair; merge, high-end timing and installed acceptance open.",
   "groups": [
     [
       "First session",
@@ -326,8 +326,21 @@
           "id": "15",
           "desc": "Check 96 kHz compensation transitions",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              28,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 19:54 UTC: #305 checked and ready on 31ab20f, Rust checks/DevSkim/Speed and coverage green and independent review approved. Reproduced #222 deferred 96 kHz sibling-route dropout (229 wholly silent postfade frames); bounded native PCM history and ownership transfer now pass six exact numerical regressions at 48/96 kHz, both mode directions, duplicate unequal-gain routes, warm/cold and prior swaps. Native/mixed allocation and release RT guards passed; hosted workspace 3121 passed, zero failed, 57 ignored. High-end 128-track steady 3.936 ms vs 2.756 ms reserve-disabled exceeds 1.333 ms/128-frame budget; memory and timing caveat retained. Merge, complete queued rejection/retry and hardware/installed continuity/listening remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/305",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701109",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701256",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51652701105",
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/222"
+          ]
         },
         {
           "id": "16",
@@ -1578,6 +1591,11 @@
       "24 DEC 18:04 · BPM WHEEL",
       "#8ca9ce",
       "2026-12-24T18:04:07+00:00"
+    ],
+    [
+      "24 DEC 19:54 · COMPENSATION",
+      "#91abc8",
+      "2026-12-24T19:54:14+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1605,16 +1623,15 @@
     "#6fa3be",
     "#91a3bf",
     "#82a2c6",
+    "#83a9bf",
+    "#9aaecf",
+    "#84a4c7",
     "#ff6a32",
-    "#ffab68",
-    "#d94f17",
-    "#ff8739"
+    "#ffab68"
   ],
   "ember_session_indexes": [
-    24,
-    25,
-    26,
-    27
+    27,
+    28
   ],
-  "rendered_at": "2026-12-24T18:05:10.750847+00:00"
+  "rendered_at": "2026-12-24T19:55:36.321809+00:00"
 }
