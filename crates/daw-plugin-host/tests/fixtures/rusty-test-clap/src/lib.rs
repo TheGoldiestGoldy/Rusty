@@ -1119,7 +1119,57 @@ static FACTORY: clap_plugin_factory = clap_plugin_factory {
     create_plugin: Some(factory_create),
 };
 
+/// Try what the lines of `RUSTY_TEST_CLAP_PROBE` name ("read /path") and write
+/// "read /path: ok" or the error to `RUSTY_TEST_CLAP_PROBE_REPORT`. This runs
+/// as the bundle loads, the earliest that plug-in code can act.
+fn probe() {
+    use std::{fs, io::Write, net, os::unix::fs::PermissionsExt, os::unix::net::UnixStream};
+    let (Ok(probes), Some(report)) = (
+        std::env::var("RUSTY_TEST_CLAP_PROBE"),
+        std::env::var_os("RUSTY_TEST_CLAP_PROBE_REPORT"),
+    ) else {
+        return;
+    };
+    let mut lines = String::new();
+    for line in probes.lines() {
+        let (what, target) = line.split_once(' ').unwrap();
+        let done = match what {
+            "read" => fs::read(target).map(drop),
+            "write" => fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(target)
+                .and_then(|mut file| file.write_all(b"plug-in")),
+            "remove" => fs::remove_file(target),
+            "folder" => fs::create_dir(target),
+            "list" => fs::read_dir(target).map(drop),
+            "chmod" => fs::set_permissions(target, fs::Permissions::from_mode(0o640)),
+            "tcp" => net::TcpStream::connect(target).map(drop),
+            "listen" => net::TcpListener::bind(target).map(drop),
+            "udp" => net::UdpSocket::bind("127.0.0.1:0")
+                .and_then(|socket| socket.send_to(b"plug-in", target))
+                .map(drop),
+            "unix" => UnixStream::connect(target).map(drop),
+            "child" => std::process::Command::new("cat")
+                .arg(target)
+                .output()
+                .and_then(|done| match done.status.success() {
+                    true => Ok(()),
+                    false => Err(std::io::ErrorKind::PermissionDenied.into()),
+                }),
+            _ => panic!("unknown probe {what}"),
+        };
+        let result = match done {
+            Ok(()) => "ok".to_owned(),
+            Err(error) => format!("{:?}", error.kind()),
+        };
+        lines += &format!("{line}: {result}\n");
+    }
+    fs::write(report, lines).unwrap();
+}
+
 unsafe extern "C" fn entry_init(_: *const c_char) -> bool {
+    probe();
     true
 }
 unsafe extern "C" fn entry_deinit() {}
