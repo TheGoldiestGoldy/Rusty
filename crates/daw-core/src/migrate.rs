@@ -475,9 +475,11 @@ pub fn versioned_json(value: Value, pretty: bool) -> Result<Vec<u8>, String> {
 /// A value that is not a number is written as `null`, which most fields
 /// cannot read. Find that out while the last good file is still on disk.
 pub(crate) fn check_readable(bytes: &[u8]) -> Result<(), String> {
+    let refuse = |error| format!("Not saved, because the file could not be opened again: {error}");
+    refuse_huge_numbers(bytes).map_err(refuse)?;
     serde_json::from_slice::<Project>(bytes)
         .map(drop)
-        .map_err(|error| format!("Not saved, because the file could not be opened again: {error}"))
+        .map_err(|error| refuse(error.to_string()))
 }
 
 /// Stamp a serialized project object with the current schema version.
@@ -510,6 +512,53 @@ mod tests {
         assert_eq!(loaded.project, project());
         assert_eq!(loaded.file_version, CURRENT_SCHEMA_VERSION);
         assert!(loaded.read_only.is_none());
+    }
+
+    #[test]
+    fn save_and_open_share_the_number_range_check() {
+        use crate::model::{AudioClip, Clip, ClipKind, WarpMode, WarpSettings};
+        use crate::time::MusicalTime;
+
+        let mut project = project();
+        let mut audio = AudioClip::new("source.wav".into());
+        audio.warp = Some(WarpSettings {
+            mode: WarpMode::Tonal,
+            follow_tempo: false,
+            source_bpm: None,
+            stretch_ratio: Some(1.5),
+            pitch_semitones: 0.0,
+            fine_cents: 0.0,
+            formant_preserve: false,
+            map: None,
+            engine_rev: 1,
+        });
+        project.tracks[0].clips.push(Clip {
+            id: 1,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(960),
+            kind: ClipKind::Audio(audio),
+            scale_override: None,
+            groove: None,
+            color: None,
+            envelopes: Vec::new(),
+            session_capture: None,
+            take_id: None,
+        });
+        for pretty in [false, true] {
+            let good = project_to_json(&project, pretty).unwrap();
+            assert!(load_project_bytes(&good).is_ok());
+
+            let mut value: Value = serde_json::from_slice(&good).unwrap();
+            value["tracks"][0]["clips"][0]["kind"]["Audio"]["warp"]["stretch_ratio"] =
+                Value::from(1e39_f64);
+            let bad = serde_json::to_vec(&value).unwrap();
+            assert!(serde_json::from_slice::<Project>(&bad).is_ok());
+            let read_error = load_project_bytes(&bad).unwrap_err();
+            assert!(read_error.contains("out of range"));
+            let error = versioned_json(value, pretty).unwrap_err();
+            assert!(error.contains("Not saved"));
+            assert!(error.contains("out of range"));
+        }
     }
 
     #[test]
