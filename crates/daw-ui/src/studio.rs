@@ -318,6 +318,9 @@ use studio_plugin_discovery::*;
 #[path = "studio_plugin_manager.rs"]
 mod studio_plugin_manager;
 use studio_plugin_manager::*;
+#[path = "studio_plugin_limits.rs"]
+mod studio_plugin_limits;
+use studio_plugin_limits::*;
 
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;
@@ -3387,8 +3390,13 @@ impl Studio {
                             fader.gain = spec.gain;
                             fader.pan = spec.pan;
                             fader.session_fader_audible = spec.session_fader_audible;
-                            spec.state_key =
-                                midi_source_state_key(track, sources.native_samples, enable_live);
+                            spec.state_key = midi_source_state_key(
+                                track,
+                                sources.native_samples,
+                                sources.soundfonts,
+                                sources.instrument_tones,
+                                enable_live,
+                            );
                             builder.add_node(spec);
                             let rack_plugins = std::cell::RefCell::new(RackPluginBuild {
                                 mode: plugin_mode,
@@ -3707,7 +3715,13 @@ impl Studio {
                         spec.state_key = if uses_live_instrument {
                             daw_engine::graph::STATE_KEY_NEVER
                         } else {
-                            midi_source_state_key(track, &mut self.native_samples, enable_live)
+                            midi_source_state_key(
+                                track,
+                                &mut self.native_samples,
+                                &self.soundfonts,
+                                &self.instrument_tones,
+                                enable_live,
+                            )
                         };
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
@@ -5485,7 +5499,14 @@ impl Studio {
             ));
         }
         let started = warm.take(identity, insert).unwrap_or_else(|| {
-            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)
+            prepare_live_plugin_with_transport(
+                insert,
+                rate,
+                instrument,
+                false,
+                false,
+                plugin_limits_on(),
+            )
         });
         let (mut effect, control, mut runtime) = started?;
         runtime.identity = identity;

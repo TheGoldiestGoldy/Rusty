@@ -413,10 +413,10 @@ fn blocklist_persists_but_reset_preserves_manual_disable_and_last_crash() {
     let disabled = root.join("Disabled.vst3");
     let mut manager = PluginManager::default();
     manager.disabled.insert(disabled.clone());
-    assert!(!manager.record_crash(&crashed, "worker exited", false));
-    assert!(!manager.record_crash(&crashed, "worker exited", false));
+    assert!(!manager.record_crash(&crashed, "worker exited", false, false));
+    assert!(!manager.record_crash(&crashed, "worker exited", false, false));
     assert!(manager.blocked_reason(&crashed).is_none());
-    assert!(manager.record_crash(&crashed, "worker exited again", false));
+    assert!(manager.record_crash(&crashed, "worker exited again", false, false));
     assert!(
         manager
             .blocked_reason(&crashed)

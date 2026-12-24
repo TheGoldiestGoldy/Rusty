@@ -18,7 +18,13 @@ fn same_kind_replacement_has_its_own_state_key_and_live_handle() {
     ));
     studio.selected_track = Some(1);
     let state_key = |studio: &mut Studio| {
-        midi_source_state_key(&studio.project.tracks[0], &mut studio.native_samples, true)
+        midi_source_state_key(
+            &studio.project.tracks[0],
+            &mut studio.native_samples,
+            &studio.soundfonts,
+            &studio.instrument_tones,
+            true,
+        )
     };
     let _old_graph = studio.compiled_graph_with_live(true).unwrap();
     let old_key = studio.instrument_key(1).unwrap();
@@ -308,4 +314,319 @@ fn offline_multisampler_does_not_share_the_live_handle() {
     let before = std::sync::Arc::strong_count(&handle);
     let _offline = studio.compiled_graph_with_live(false).unwrap();
     assert_eq!(std::sync::Arc::strong_count(&handle), before);
+}
+
+const BANK: &str = "qa-two-programs.sf2";
+
+fn soundfont_studio() -> Studio {
+    let mut studio = Studio::with_sample_rate(48_000);
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../daw-engine/tests/fixtures")
+        .join(BANK);
+    let parsed = daw_engine::instruments::load_sound_font(&fixture).unwrap();
+    studio.soundfonts.insert(BANK.into(), parsed);
+    studio.project = Project::new("Held SoundFont voice", Tempo::default());
+    let mut track = Track::new(1, "Keys", TrackKind::Midi);
+    track.instrument = Some(BuiltinInstrument::new(BANK, "Acoustic Grand Piano"));
+    studio.project.tracks.push(track);
+    studio
+}
+
+struct Playing {
+    control: daw_engine::Controller,
+    engine: daw_engine::RenderEngine,
+    node: u32,
+}
+
+impl Playing {
+    fn holding_a_note(studio: &mut Studio) -> Self {
+        let graph = studio.compiled_graph_with_live(true).unwrap();
+        let node = Studio::track_midi_node(1).unwrap();
+        let (control, engine) = daw_engine::create_engine(graph);
+        let mut playing = Self {
+            control,
+            engine,
+            node,
+        };
+        playing.send(EngineCommand::SetMonitoring(true));
+        playing.send(EngineCommand::NoteOn {
+            node,
+            note: 60,
+            velocity: 127,
+        });
+        assert!(peak(&playing.render()) > 0.001);
+        playing
+    }
+
+    fn send(&mut self, command: EngineCommand) {
+        self.control.immediate(command).unwrap();
+    }
+
+    fn swap(&mut self, studio: &mut Studio) {
+        let next = studio.compiled_graph_with_live(true).unwrap();
+        assert!(self.control.replace_graph_live(next, 1).is_ok());
+    }
+
+    /// 100 ms of output.
+    fn render(&mut self) -> Vec<f32> {
+        let mut out = vec![0.0; 9_600];
+        self.engine.process_interleaved(&mut out, 2);
+        out
+    }
+}
+
+/// Peak of the second half, after the live swap's crossfade has ended.
+fn peak(out: &[f32]) -> f32 {
+    out[out.len() / 2..]
+        .iter()
+        .fold(0.0, |peak, sample| peak.max(sample.abs()))
+}
+
+#[test]
+fn a_held_soundfont_track_note_survives_an_unrelated_edit_and_still_stops() {
+    let mut studio = soundfont_studio();
+    let mut playing = Playing::holding_a_note(&mut studio);
+    studio.project.tracks[0].name = "Renamed".into();
+    playing.swap(&mut studio);
+    assert!(peak(&playing.render()) > 0.001, "the held note was cut");
+    // The release reaches the voice that was carried over.
+    playing.send(EngineCommand::NoteOff {
+        node: playing.node,
+        note: 60,
+    });
+    for _ in 0..30 {
+        playing.render();
+    }
+    assert!(peak(&playing.render()) < 0.001, "the note is stuck");
+}
+
+#[test]
+fn a_changed_or_removed_soundfont_does_not_keep_sounding() {
+    for preset in [Some("Bright Acoustic Piano"), None] {
+        let mut studio = soundfont_studio();
+        let mut playing = Playing::holding_a_note(&mut studio);
+        studio.project.tracks[0].instrument =
+            preset.map(|preset| BuiltinInstrument::new(BANK, preset));
+        playing.swap(&mut studio);
+        playing.render();
+        assert!(peak(&playing.render()) < 0.001, "{preset:?}");
+    }
+}
+
+#[test]
+fn a_preset_change_after_a_live_edit_reaches_the_running_soundfont() {
+    let mut studio = soundfont_studio();
+    let mut playing = Playing::holding_a_note(&mut studio);
+    studio.project.tracks[0].name = "Renamed".into();
+    playing.swap(&mut studio);
+    assert!(peak(&playing.render()) > 0.001);
+    // The preset knob talks to the handle made by the latest build. A new
+    // synth has no held note, so the track falls silent if it gets there.
+    let preset = studio.project.tracks[0]
+        .instrument
+        .as_ref()
+        .unwrap()
+        .resolve();
+    let synth =
+        daw_engine::instruments::build_synth(&studio.soundfonts[BANK], 48_000, preset.channel, 1)
+            .unwrap();
+    studio
+        .soundfont_handles
+        .get_mut(&playing.node)
+        .unwrap()
+        .replace(synth, preset.channel)
+        .unwrap();
+    playing.render();
+    assert!(
+        peak(&playing.render()) < 0.001,
+        "the old synth kept playing"
+    );
+}
+
+#[test]
+fn a_soundfont_with_a_moved_controller_starts_fresh() {
+    let mut studio = soundfont_studio();
+    let mut playing = Playing::holding_a_note(&mut studio);
+    // A pedal whose release the edit deletes must not stay down.
+    playing.send(EngineCommand::LiveMidi {
+        node: playing.node,
+        channel: 0,
+        message: daw_engine::live_plugin::LiveMidiMessage::ControlChange(64, 127),
+    });
+    playing.render();
+    studio.project.tracks[0].name = "Renamed".into();
+    playing.swap(&mut studio);
+    playing.render();
+    assert!(peak(&playing.render()) < 0.001);
+}
+
+#[test]
+fn a_sequenced_soundfont_note_holds_through_an_edit_until_it_is_deleted() {
+    let mut studio = soundfont_studio();
+    studio.view = View::Arrangement;
+    studio.project.tracks[0].clips.push(Clip {
+        id: 20,
+        start: MusicalTime::ZERO,
+        duration: MusicalTime::from_ticks(PPQ * 16),
+        kind: ClipKind::Midi(daw_core::MidiClip::new(vec![daw_core::MidiNote {
+            expression: None,
+            step: Default::default(),
+            pitch: 60,
+            start: MusicalTime::ZERO,
+            duration: MusicalTime::from_ticks(PPQ * 16),
+            velocity: 127,
+            muted: false,
+        }])),
+        scale_override: None,
+        envelopes: Vec::new(),
+        session_capture: None,
+        take_id: None,
+        groove: None,
+        color: None,
+    });
+    let graph = |studio: &mut Studio| {
+        let mut graph = studio.compiled_graph_with_live(true).unwrap();
+        let schedule = studio.compiled_arrangement_schedule();
+        graph.set_sequencer(studio.arrangement_sequencer(&schedule));
+        graph
+    };
+    let (control, engine) = daw_engine::create_engine(graph(&mut studio));
+    let mut playing = Playing {
+        control,
+        engine,
+        node: Studio::track_midi_node(1).unwrap(),
+    };
+    playing.send(EngineCommand::Play);
+    assert!(peak(&playing.render()) > 0.001);
+
+    studio.project.tracks[0].name = "Renamed".into();
+    let next = graph(&mut studio);
+    assert!(playing.control.replace_graph_live(next, 1).is_ok());
+    assert!(peak(&playing.render()) > 0.001, "the held note was cut");
+
+    studio.project.tracks[0].clips.clear();
+    let next = graph(&mut studio);
+    assert!(playing.control.replace_graph_live(next, 2).is_ok());
+    for _ in 0..30 {
+        playing.render();
+    }
+    assert!(peak(&playing.render()) < 0.001, "the deleted note is stuck");
+}
+
+/// The same instrument as `soundfont_studio`, inside an instrument rack.
+fn soundfont_rack_studio() -> Studio {
+    use daw_core::device_rack::{DeviceRack, RackChain, RackInstrument, RackKind};
+    let mut studio = soundfont_studio();
+    let track = &mut studio.project.tracks[0];
+    let device = track.instrument.take().unwrap();
+    let mut chain = RackChain::new(3);
+    chain.instrument = Some(RackInstrument::Native(Box::new(device)));
+    track.racks.push(DeviceRack {
+        uid: 2,
+        kind: RackKind::Instrument,
+        selector: 0,
+        chains: vec![chain],
+        macros: Default::default(),
+    });
+    track.device_chain = Some(daw_core::TrackDeviceChain {
+        instrument_rack: Some(2),
+        ..Default::default()
+    });
+    studio
+}
+
+#[test]
+fn a_held_soundfont_note_survives_an_edit_after_play_and_after_a_seek() {
+    for (name, rack) in [("rack", true), ("flat", false)] {
+        for seek_while_playing in [false, true] {
+            let mut studio = if rack {
+                soundfont_rack_studio()
+            } else {
+                soundfont_studio()
+            };
+            let mut playing = Playing::holding_a_note(&mut studio);
+            // Play sends a seek and then starts, as the transport bar does.
+            playing.control.seek_arrangement(0, 1).unwrap();
+            playing.send(EngineCommand::Play);
+            playing.render();
+            if seek_while_playing {
+                playing.control.seek_arrangement(48_000, 2).unwrap();
+                playing.render();
+            }
+            playing.send(EngineCommand::NoteOn {
+                node: playing.node,
+                note: 60,
+                velocity: 127,
+            });
+            assert!(peak(&playing.render()) > 0.001);
+            studio.project.tracks[0].name = "Renamed".into();
+            let next = studio.compiled_graph_with_live(true).unwrap();
+            assert!(playing.control.replace_graph_live(next, 3).is_ok());
+            assert!(
+                peak(&playing.render()) > 0.001,
+                "{name}, seek while playing: {seek_while_playing}"
+            );
+        }
+    }
+}
+
+/// Loudness of a new note after an edit.
+fn new_note_level(playing: &mut Playing) -> f32 {
+    playing.send(EngineCommand::NoteOn {
+        node: playing.node,
+        note: 60,
+        velocity: 127,
+    });
+    playing.render();
+    let out = playing.render();
+    out.iter().map(|sample| sample.abs()).sum::<f32>() / out.len() as f32
+}
+
+#[test]
+fn undoing_a_preset_change_does_not_keep_the_replaced_soundfont() {
+    let mut studio = soundfont_studio();
+    let mut reference = Playing::holding_a_note(&mut studio);
+    reference.send(EngineCommand::NoteOff {
+        node: reference.node,
+        note: 60,
+    });
+    for _ in 0..30 {
+        reference.render();
+    }
+    let expected = new_note_level(&mut reference);
+
+    for drained in [false, true] {
+        let mut studio = soundfont_studio();
+        let mut playing = Playing::holding_a_note(&mut studio);
+        let preset = studio.project.tracks[0]
+            .instrument
+            .as_ref()
+            .unwrap()
+            .resolve();
+        let synth = daw_engine::instruments::build_synth(
+            &studio.soundfonts[BANK],
+            48_000,
+            preset.channel,
+            1,
+        )
+        .unwrap();
+        // The preset knob swaps the synth without a rebuild.
+        studio
+            .soundfont_handles
+            .get_mut(&playing.node)
+            .unwrap()
+            .replace(synth, preset.channel)
+            .unwrap();
+        if drained {
+            playing.render();
+        }
+        // Undo: the project names the first preset again, so the key matches.
+        playing.swap(&mut studio);
+        playing.render();
+        let level = new_note_level(&mut playing);
+        assert!(
+            (level - expected).abs() < expected * 0.05,
+            "drained: {drained}, {level} is not {expected}"
+        );
+    }
 }
