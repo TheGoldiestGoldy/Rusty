@@ -727,7 +727,9 @@ impl Studio {
         if self.plugin_starts.pending().is_none() {
             self.report_undecoded_media(&failed);
         }
+        // A take that had to wait again has not failed.
         if request.is_take()
+            && self.plugin_starts.pending().is_none()
             && self.recorder.is_none()
             && self.midi_take.is_none()
             && self.session_performance.is_none()

@@ -21,9 +21,11 @@ use super::*;
 
 pub(super) const LOADING: &str = "loading audio…";
 
-enum Decoded {
-    File(PathBuf, Result<PreparedAudio, String>),
-    Done(Box<MediaLoader>),
+struct Decoded {
+    path: PathBuf,
+    result: Result<PreparedAudio, String>,
+    /// Comes with the last file, so no frame can use every file and miss it.
+    loader: Option<Box<MediaLoader>>,
 }
 
 struct DecodeJob {
@@ -68,18 +70,25 @@ fn spawn_decode(
         .name("rusty-play-decode".into())
         .spawn(move || {
             let mut loader = loader;
-            for path in work {
+            let mut work = work.into_iter().peekable();
+            while let Some(path) = work.next() {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 #[cfg(test)]
                 wait_test_media_prep_gate(&path);
-                let decoded = Studio::prepare_audio_file(&mut loader, &path, rate);
-                if sender.send(Decoded::File(path, decoded)).is_err() {
+                let result = Studio::prepare_audio_file(&mut loader, &path, rate);
+                let last = work.peek().is_none();
+                let done = last.then(|| Box::new(std::mem::replace(&mut loader, loader.worker_clone())));
+                let decoded = Decoded {
+                    path,
+                    result,
+                    loader: done,
+                };
+                if sender.send(decoded).is_err() {
                     return;
                 }
             }
-            let _ = sender.send(Decoded::Done(Box::new(loader)));
         })
         .ok()?;
     Some(DecodeJob {
@@ -102,7 +111,9 @@ impl Studio {
         let mut paths = Vec::new();
         for track in &self.project.tracks {
             if !session && let Some(frozen) = &track.frozen {
+                // Its render plays instead of its clips.
                 paths.push(self.frozen_media_path(frozen));
+                continue;
             }
             for clip in track.playback_clips(session) {
                 if let ClipKind::Audio(audio) = &clip.kind {
@@ -133,13 +144,21 @@ impl Studio {
         }
         loop {
             match job.receiver.try_recv() {
-                Ok(Decoded::File(path, Ok(prepared))) => self.commit_decoded(&path, prepared),
-                Ok(Decoded::File(path, Err(reason))) => {
-                    decode.failed.insert(path, reason);
-                }
-                Ok(Decoded::Done(loader)) => {
-                    self.media_loader.merge_worker(*loader);
-                    return;
+                Ok(Decoded {
+                    path,
+                    result,
+                    loader,
+                }) => {
+                    match result {
+                        Ok(prepared) => self.commit_decoded(&path, prepared),
+                        Err(reason) => {
+                            decode.failed.insert(path, reason);
+                        }
+                    }
+                    if let Some(loader) = loader {
+                        self.media_loader.merge_worker(*loader);
+                        return;
+                    }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {

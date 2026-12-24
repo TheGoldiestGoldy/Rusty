@@ -316,3 +316,51 @@ fn monitoring_after_stop_does_not_decode_on_the_interface_thread() {
     assert!(studio.driver.is_some(), "{:?}", studio.error);
     assert!(!studio.playing);
 }
+
+#[test]
+fn a_frozen_tracks_clips_are_not_loaded() {
+    let folder = Folder::new();
+    let render = folder.wav("render.wav", 4_800);
+    let source = folder.wav("source.wav", 4_800);
+    let broken = folder.0.join("broken.wav");
+    fs::write(&broken, b"not audio at all").unwrap();
+    for source in [source, broken] {
+        let mut studio = studio_with(&folder, &[&source]);
+        studio.project.tracks[0].frozen = Some(daw_core::FrozenRender {
+            path: render.clone(),
+            frames: 4_800,
+        });
+        studio.decode_cached(&render).unwrap();
+        studio.start_playback();
+        assert!(studio.plugin_starts.pending().is_none(), "waited");
+        assert!(studio.playing, "{:?}", studio.error);
+        assert_eq!(studio.error, None);
+        assert!(!studio.media.contains_key(&source));
+    }
+}
+
+#[test]
+fn a_rate_that_moved_before_record_resumes_does_not_report_a_failed_take() {
+    let folder = Folder::new();
+    let source = folder.wav("one.wav", 4_800);
+    let gate = PrepGateGuard::media(&source, 1);
+    let mut studio = studio_with(&folder, &[&source]);
+    studio.settings.preferred_sample_rate = Some(48_000);
+    studio.computer_keyboard = true;
+    let mut keys = Track::new(2, "Keys", TrackKind::Midi);
+    keys.armed = true;
+    studio.project.tracks.push(keys);
+    studio.toggle_recording();
+    assert!(studio.plugin_starts.pending() == Some(StartRequest::Record));
+    // Seen only when the waiting request runs, as with a new server rate.
+    studio.settings.preferred_sample_rate = Some(44_100);
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while studio.plugin_starts.pending().is_some() {
+        assert!(Instant::now() < deadline, "the audio never loaded");
+        frame(&mut studio);
+        assert_ne!(studio.status, "recording not started");
+    }
+    assert_eq!(studio.sample_rate, 44_100);
+    assert!(studio.midi_take.is_some(), "{:?}", studio.error);
+}
