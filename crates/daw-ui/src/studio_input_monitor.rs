@@ -20,7 +20,7 @@ pub(super) struct MonitoredInput {
 
 /// Tracks whose live input the user asked to hear.
 #[derive(Debug, Default)]
-pub(super) struct InputMonitors(pub(super) HashMap<u64, MonitoredInput>);
+pub(super) struct InputMonitors(pub(super) HashMap<u64, MonitoredInput>, bool);
 
 impl InputMonitors {
     /// Whether this track's live input may reach any output, send or tap.
@@ -186,6 +186,31 @@ impl Studio {
         }
     }
 
+    /// Detach the old ring before a different idle capture can write into it.
+    /// A graph that is still fading out retains its old Arc and cannot hear
+    /// frames from the replacement. The next graph uses the fresh ring.
+    pub(super) fn isolate_idle_monitor_ring(&mut self, track_id: u64) {
+        if self.track_monitors.remove(&track_id).is_some() {
+            self.input_monitors.1 = true;
+        }
+    }
+
+    /// Rebuild the graph with MON off and the replacement ring. Do not disturb
+    /// a running take or Session performance; keep the refresh pending.
+    pub(super) fn refresh_monitor_input_graph(&mut self) {
+        if !self.input_monitors.1
+            || self.recorder.is_some()
+            || self.midi_take.is_some()
+            || self.session_performance.is_some()
+        {
+            return;
+        }
+        self.input_monitors.1 = false;
+        if self.driver.is_some() {
+            self.restart_for_edit();
+        }
+    }
+
     /// Drop every MON whose input changed, vanished or failed. A running take
     /// keeps going; its own faults are reported by the recorder.
     pub(super) fn retire_failed_input_monitors(&mut self) {
@@ -195,6 +220,7 @@ impl Studio {
         let mut dropped = Vec::new();
         let mut reasons = Vec::new();
         let mut resolved = Vec::new();
+        let mut changed_sources = Vec::new();
         for (&id, input) in &self.input_monitors.0 {
             let Some(track) = self
                 .project
@@ -221,13 +247,17 @@ impl Studio {
                 .and_then(|probe| probe.input.as_ref().err());
             let reason = if matches!(self.capture_devices, Some((_, Ok(_)))) {
                 match self.track_capture_settings(Some(id)) {
-                    Err(_) => Some(format!("{label} is not connected")),
+                    Err(_) => {
+                        changed_sources.push(id);
+                        Some(format!("{label} is not connected"))
+                    }
                     Ok((source, _))
                         if input
                             .device
                             .as_ref()
                             .is_some_and(|device| *device != source.id) =>
                     {
+                        changed_sources.push(id);
                         Some(format!("the automatic input is now {}", source.label))
                     }
                     Ok((source, _)) => {
@@ -262,6 +292,12 @@ impl Studio {
         }
         for id in dropped {
             self.input_monitors.0.remove(&id);
+        }
+        let recording_tracks = self.recording_lane_track_ids();
+        for id in changed_sources {
+            if !recording_tracks.contains(&id) {
+                self.isolate_idle_monitor_ring(id);
+            }
         }
         self.push_input_monitors();
         if !reasons.is_empty() {
