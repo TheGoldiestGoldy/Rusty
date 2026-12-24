@@ -1,7 +1,7 @@
 {
   "plan_id": "rusty-launch-queue",
-  "asof": "24 DEC 2026 00:10  /  LISBON",
-  "note": "Q10: MIDI delivery rejection and restart integrity merged; paired install, physical clock/MPE/controller and listening acceptance remain open.",
+  "asof": "24 DEC 2026 00:49  /  LISBON",
+  "note": "Q08: distinct offline worker identity candidate reviewed and CI green; mixed-format integration, installed acceptance and listening remain open.",
   "groups": [
     [
       "First session",
@@ -130,8 +130,19 @@
           "id": "08",
           "desc": "Reproduce mixed CLAP and LV2 export",
           "base": 0,
-          "segments": [],
-          "unscored": true
+          "segments": [
+            [
+              15,
+              25
+            ]
+          ],
+          "unscored": false,
+          "evidence": "24 Dec 00:49 UTC: #271 ready for review at c6097be after hosted Rust checks and DevSkim succeeded. A default-CI regression checks two separate offline worker processes for the same CLAP class and streams audio; the fix assigns distinct identities by track, slot, node, class and rate. Agent reports both mixed CLAP/LV2 orders, bounce and cold-reopen diagnostics passed, plus a real three-worker regression; the latter is ignored in default CI and these private runs are not independently verified. Merge, complete H11 Cue wet-state/onset/length/tolerance evidence, paired installation and owner listening remain open.",
+          "sources": [
+            "https://github.com/TheGoldiestGoldy/Rusty/pull/271",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51472278170",
+            "https://github.com/TheGoldiestGoldy/Rusty/actions/runs/51472278080"
+          ]
         }
       ]
     ],
@@ -1409,6 +1420,11 @@
       "24 DEC 00:10 · MIDI",
       "#8da5a2",
       "2026-12-24T00:10:55+00:00"
+    ],
+    [
+      "24 DEC 00:49 · EXPORT",
+      "#7391ba",
+      "2026-12-24T00:49:38+00:00"
     ]
   ],
   "session_display_colors": [
@@ -1426,11 +1442,13 @@
     "#9e81cb",
     "#8798d1",
     "#ff6a32",
-    "#ffab68"
+    "#ffab68",
+    "#d94f17"
   ],
   "ember_session_indexes": [
     13,
-    14
+    14,
+    15
   ],
-  "rendered_at": "2026-12-24T00:12:40.437554+00:00"
+  "rendered_at": "2026-12-24T00:50:51.239424+00:00"
 }
