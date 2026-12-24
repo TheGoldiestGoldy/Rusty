@@ -3299,6 +3299,10 @@ impl AudioGraph {
                     && previous.kind == node.kind
                     && previous.session.is_some() == node.session.is_some()
                     && matching_midi_fx(node, previous)
+                    && match &previous.source {
+                        Source::SoundFont { instrument } => instrument.carries_over(),
+                        _ => true,
+                    }
             })
     }
 
@@ -3446,6 +3450,13 @@ impl AudioGraph {
                 }
                 if let Source::SoundFont { instrument } = &mut self.nodes[index].source {
                     instrument.clear_native_automation();
+                    // The interface holds the handle of the synth just built.
+                    if let Source::SoundFont { instrument: fresh } = &mut old.nodes[from].source
+                        && let (Some(running), Some(fresh)) =
+                            (instrument.as_soundfont(), fresh.as_soundfont())
+                    {
+                        running.take_control_from(fresh);
+                    }
                 }
                 if let (Some(lane), Some(old_lane)) =
                     (&mut self.nodes[index].session, &mut old.nodes[from].session)

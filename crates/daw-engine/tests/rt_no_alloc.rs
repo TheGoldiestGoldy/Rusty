@@ -2239,6 +2239,53 @@ fn soundfont_swaps_and_plays_a_new_note_without_realtime_heap_activity() {
 }
 
 #[test]
+fn a_soundfont_carried_across_a_live_swap_is_allocation_free() {
+    use daw_engine::{SoundFontHandle, SoundFontInstrument, build_synth};
+    use std::sync::Arc;
+
+    let bytes = include_bytes!("fixtures/qa-two-programs.sf2");
+    let bank = Arc::new(rustysynth::SoundFont::new(&mut bytes.as_slice()).unwrap());
+    let graph = || -> (daw_engine::AudioGraph, SoundFontHandle) {
+        let (instrument, handle) = SoundFontInstrument::new(bank.clone(), 48_000, 0, 0).unwrap();
+        let mut node = NodeSpec::midi(1);
+        node.source = Source::SoundFont {
+            instrument: Box::new(instrument),
+        };
+        node.state_key = 7;
+        let mut builder = GraphBuilder::new(48_000);
+        builder.add_node(node).add_node(NodeSpec::master(2));
+        builder.route(1, 2, 1.0);
+        (builder.build().unwrap(), handle)
+    };
+    let (first, mut old_handle) = graph();
+    let (mut controller, mut engine) = create_engine(first);
+    controller.immediate(EngineCommand::Play).unwrap();
+    controller
+        .immediate(EngineCommand::NoteOn {
+            node: 1,
+            note: 69,
+            velocity: 110,
+        })
+        .unwrap();
+    let mut output = [0.0_f32; 1024];
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    // A preset still queued on the old handle is taken before it is left.
+    old_handle
+        .replace(build_synth(&bank, 48_000, 0, 0).unwrap(), 0)
+        .unwrap();
+    let (next, mut handle) = graph();
+    assert!(controller.replace_graph_live(next, 1).is_ok());
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    handle
+        .replace(build_synth(&bank, 48_000, 0, 1).unwrap(), 0)
+        .unwrap();
+    assert_no_alloc(|| engine.process_interleaved(&mut output, 2));
+    controller.collect_retired();
+    old_handle.reclaim_retired();
+    handle.reclaim_retired();
+}
+
+#[test]
 fn sf16_multitimbral_render_and_channel_midi_are_allocation_free() {
     use daw_engine::{Sf16Instrument, Sf16Settings, live_plugin::LiveMidiMessage};
     use std::sync::Arc;

@@ -1,5 +1,10 @@
 # Rusty changelog
 
+## 24 December 2026 · Held SoundFont notes survive edits
+
+- Editing the project during Arrangement playback no longer cuts held notes or release tails on SoundFont instrument tracks whose instrument you did not change. A track whose controllers, pedal or pitch wheel have moved since playback started still starts fresh.
+- A SoundFont preset change made after such an edit now reaches SoundFont instruments in racks. Before, it could be ignored until playback restarted.
+
 ## 24 December 2026 · Audio loads in the background
 
 - Pressing play or record no longer freezes the window while audio files are still being loaded, as after a change of sample rate. The status line says “loading audio…” and playback or the count-in begins when they are ready. Press Stop to call it off. A file that cannot be read stays silent, and Rusty names it.

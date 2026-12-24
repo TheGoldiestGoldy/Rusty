@@ -3387,8 +3387,13 @@ impl Studio {
                             fader.gain = spec.gain;
                             fader.pan = spec.pan;
                             fader.session_fader_audible = spec.session_fader_audible;
-                            spec.state_key =
-                                midi_source_state_key(track, sources.native_samples, enable_live);
+                            spec.state_key = midi_source_state_key(
+                                track,
+                                sources.native_samples,
+                                sources.soundfonts,
+                                sources.instrument_tones,
+                                enable_live,
+                            );
                             builder.add_node(spec);
                             let rack_plugins = std::cell::RefCell::new(RackPluginBuild {
                                 mode: plugin_mode,
@@ -3707,7 +3712,13 @@ impl Studio {
                         spec.state_key = if uses_live_instrument {
                             daw_engine::graph::STATE_KEY_NEVER
                         } else {
-                            midi_source_state_key(track, &mut self.native_samples, enable_live)
+                            midi_source_state_key(
+                                track,
+                                &mut self.native_samples,
+                                &self.soundfonts,
+                                &self.instrument_tones,
+                                enable_live,
+                            )
                         };
                         builder.add_node(spec);
                         key_nodes.entry(track.id).or_default().push(id);
