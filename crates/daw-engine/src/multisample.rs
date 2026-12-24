@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use daw_core::sfz::{LoopMode, SfzRegion, Trigger, parse_sfz};
+use daw_core::sfz::{LoopMode, SfzRegion, Trigger};
 use symphonia::core::{
     audio::SampleBuffer, codecs::DecoderOptions, errors::Error as SymphoniaError,
     formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
@@ -481,10 +481,7 @@ pub fn load_multisample(
     progress: &LoadProgress,
 ) -> Result<MultiSampleSet, String> {
     let dir = sfz_path.parent().unwrap_or(Path::new("."));
-    let text = std::fs::read_to_string(sfz_path)
-        .map_err(|error| format!("{}: {error}", sfz_path.display()))?;
-    let mut include = |name: &str| std::fs::read_to_string(dir.join(name)).ok();
-    let mut parsed = parse_sfz(&text, &mut include).map_err(|e| e.to_string())?;
+    let mut parsed = crate::sfz_file::parse_sfz_file(sfz_path)?;
     // A Rusty track is one MIDI channel, so regions that only answer other
     // channels (per-string layers of a guitar, say) can never play. Leave them
     // out rather than decode audio nobody hears, and say so.
