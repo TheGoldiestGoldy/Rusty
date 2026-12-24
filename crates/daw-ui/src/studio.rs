@@ -318,6 +318,10 @@ use studio_plugin_manager::*;
 #[path = "studio_plugin_render.rs"]
 mod studio_plugin_render;
 
+#[path = "studio_plugin_start.rs"]
+mod studio_plugin_start;
+use studio_plugin_start::{PluginStarts, StartRequest, plugin_identity};
+
 #[path = "studio_live_plugins.rs"]
 mod studio_live_plugins;
 pub(crate) use studio_live_plugins::*;
@@ -947,6 +951,8 @@ pub struct Studio {
     /// Adoption keys planned by the compile in flight; committed to
     /// `pending_live_adoptions` only when the live swap is accepted.
     planned_live_adoptions: Vec<u64>,
+    /// Plug-in workers started ahead of a compile.
+    plugin_starts: PluginStarts,
     hover_help: HoverHelp,
     oled: OledState,
     top_bar_left_end: f32,
@@ -2008,6 +2014,7 @@ impl Studio {
             live_rack_plugin_controls: HashMap::new(),
             pending_live_adoptions: Vec::new(),
             planned_live_adoptions: Vec::new(),
+            plugin_starts: PluginStarts::default(),
             hover_help: HoverHelp::default(),
             oled: OledState::default(),
             top_bar_left_end: 0.0,
@@ -2803,9 +2810,13 @@ impl Studio {
         plugin_mode: PluginGraphMode,
         allow_adoption: bool,
     ) -> Result<daw_engine::AudioGraph, String> {
-        self.with_playback_tempo_map(|studio| {
+        let compiled = self.with_playback_tempo_map(|studio| {
             studio.compiled_export_routing(plugin_mode, allow_adoption, None)
-        })
+        });
+        if plugin_mode == PluginGraphMode::Realtime {
+            self.plugin_starts.drop_unused();
+        }
+        compiled
     }
 
     fn compiled_export_routing(
@@ -3057,6 +3068,7 @@ impl Studio {
                         adopt,
                         primary: true,
                         keys: &mut rack_key_routes,
+                        warm: &mut self.plugin_starts,
                         planned: &mut self.planned_live_adoptions,
                         previous: &mut previous_runtimes,
                         runtimes: &mut self.live_plugin_runtimes,
@@ -3096,6 +3108,7 @@ impl Studio {
                         )
                     } else {
                         Self::prepare_live_insert(
+                            &mut self.plugin_starts,
                             &mut previous_runtimes,
                             insert,
                             group.id,
@@ -3358,6 +3371,7 @@ impl Studio {
                                 adopt,
                                 primary,
                                 keys: &mut rack_key_routes,
+                                warm: &mut self.plugin_starts,
                                 planned: &mut self.planned_live_adoptions,
                                 previous: &mut previous_runtimes,
                                 runtimes: &mut self.live_plugin_runtimes,
@@ -3488,6 +3502,7 @@ impl Studio {
                                 )
                             } else {
                                 Self::prepare_live_insert(
+                                    &mut self.plugin_starts,
                                     &mut previous_runtimes,
                                     insert,
                                     track.id,
@@ -3553,6 +3568,7 @@ impl Studio {
                                     )
                                 } else {
                                     Self::prepare_live_insert(
+                                        &mut self.plugin_starts,
                                         &mut previous_runtimes,
                                         insert,
                                         track.id,
@@ -3728,6 +3744,7 @@ impl Studio {
                                 )
                             } else {
                                 Self::prepare_live_insert(
+                                    &mut self.plugin_starts,
                                     &mut previous_runtimes,
                                     insert,
                                     track.id,
@@ -3794,6 +3811,7 @@ impl Studio {
                                     adopt,
                                     primary: true,
                                     keys: &mut rack_key_routes,
+                                    warm: &mut self.plugin_starts,
                                     planned: &mut self.planned_live_adoptions,
                                     previous: &mut previous_runtimes,
                                     runtimes: &mut self.live_plugin_runtimes,
@@ -4776,6 +4794,19 @@ impl Studio {
                 }
             }
         }
+        // Recordings and publication have waited for their plug-ins already.
+        if publication_opening_rate.is_none()
+            && recording.is_none()
+            && capture.is_none()
+            && !record_performance
+            && !self.plugins_ready(StartRequest::Play {
+                view: self.view,
+                select_first_scene,
+            })
+        {
+            self.playing = false;
+            return;
+        }
         let compiled = self.compiled_graph();
         let Some(mut graph) = self.apply_error(compiled) else {
             self.playing = false;
@@ -4922,6 +4953,7 @@ impl Studio {
     }
 
     fn pause_playback(&mut self) {
+        self.cancel_plugin_starts();
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -4969,6 +5001,7 @@ impl Studio {
     /// the outgoing monitor graph could create a media transport that the
     /// replacement then retires without ownership.
     fn stop_playback_inner(&mut self, restart_monitor: bool) {
+        self.cancel_plugin_starts();
         self.pending_empty_lane_seek = None;
         self.pending_driver_handover = None;
         self.pending_restart_origin = None;
@@ -5378,6 +5411,7 @@ impl Studio {
     /// running effect into the new graph. Control thread only.
     #[allow(clippy::too_many_arguments)]
     fn prepare_live_insert(
+        warm: &mut PluginStarts,
         previous: &mut HashMap<u64, LivePluginRuntime>,
         insert: &ClapLiveInsert,
         track: u64,
@@ -5389,10 +5423,13 @@ impl Studio {
     ) -> Result<(LivePluginEffect, LivePluginControl, LivePluginRuntime), PluginActivationFailure>
     {
         let key = live_adoption_key(insert, track, index, node_id, rate);
-        Self::prepare_live_insert_with_key(previous, insert, key, instrument, rate, adopt)
+        let identity = plugin_identity(insert, track, Some(index), instrument, rate);
+        let warm = (warm, identity);
+        Self::prepare_live_insert_with_key(warm, previous, insert, key, instrument, rate, adopt)
     }
 
     fn prepare_live_insert_with_key(
+        (warm, identity): (&mut PluginStarts, u64),
         previous: &mut HashMap<u64, LivePluginRuntime>,
         insert: &ClapLiveInsert,
         key: u64,
@@ -5417,8 +5454,11 @@ impl Studio {
                 runtime,
             ));
         }
-        let (mut effect, control, mut runtime) =
-            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)?;
+        let started = warm.take(identity, insert).unwrap_or_else(|| {
+            prepare_live_plugin_with_transport(insert, rate, instrument, false, false)
+        });
+        let (mut effect, control, mut runtime) = started?;
+        runtime.identity = identity;
         effect.set_runtime_key(key);
         runtime.adoption_key = key;
         Ok((effect, control, runtime))
@@ -6673,6 +6713,7 @@ impl Studio {
             self.poll_recording_input();
         }
         self.poll_publication_live_rebuild();
+        self.poll_plugin_starts(ctx);
         self.flush_pending_edits(ctx.input(|i| i.pointer.any_down()));
         if self.soundfont_rebuild_pending
             && self.recorder.is_none()

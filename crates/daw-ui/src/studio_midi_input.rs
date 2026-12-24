@@ -4138,7 +4138,10 @@ impl Studio {
                         self.seek_to_frame(0);
                     }
                     if !self.playing {
+                        // An external clock cannot be kept waiting.
+                        self.plugin_starts.direct += 1;
                         self.start_playback();
+                        self.plugin_starts.direct -= 1;
                     }
                     self.clock_transport_running = self.playing;
                 }

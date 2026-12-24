@@ -8648,6 +8648,24 @@ impl Studio {
     }
 
     pub(super) fn toggle_recording(&mut self) {
+        let starts_transport = !self.playing
+            && self.recorder.is_none()
+            && self.midi_take.is_none()
+            && self.session_performance.is_none()
+            && self.settings.calibration_job.is_none()
+            && self.pending_queued_resume.is_none()
+            && !self.recorder_is_finalizing()
+            && !self.waiting_for_record_start();
+        if starts_transport && !self.record_plugins_ready(StartRequest::Record) {
+            return;
+        }
+        self.plugin_starts.direct += 1;
+        self.toggle_recording_now();
+        self.plugin_starts.direct -= 1;
+        self.plugin_starts.drop_unused();
+    }
+
+    fn toggle_recording_now(&mut self) {
         if self.settings.calibration_job.is_some() {
             self.error = Some("finish the latency measurement before recording".into());
             return;

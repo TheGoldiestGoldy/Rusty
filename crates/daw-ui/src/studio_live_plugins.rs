@@ -311,6 +311,8 @@ pub(super) struct LivePluginRuntime {
     /// whose insert keeps this key adopts the running worker and bridge
     /// instead of respawning them.
     pub(super) adoption_key: u64,
+    /// `plugin_identity` of the insert this worker was started for.
+    pub(super) identity: u64,
     pub(super) bridge_delay_blocks: usize,
     /// Child process id, for diagnostics, the soak harness and crash tests.
     pub(super) pid: Arc<std::sync::atomic::AtomicU32>,
@@ -661,7 +663,7 @@ pub(super) fn prepare_live_plugin_with_transport(
     if (is_clap || is_lv2) && insert.class_id.trim().is_empty() {
         return Err(String::from("select a plug-in class before enabling live processing").into());
     }
-    let host = crate::plugin_worker_path()?;
+    let host = studio_plugin_start::plugin_host_path()?;
     if !host.is_file() {
         return Err(format!("live plug-in helper missing: {}", host.display()).into());
     }
@@ -781,12 +783,15 @@ pub(super) fn prepare_live_plugin_with_transport(
             // O_NONBLOCK prevents the final read from blocking after a partial
             // plugin response, even if the plugin stops mid-frame.
             let flags = unsafe { libc::fcntl(output.as_raw_fd(), libc::F_GETFL) };
+            // SAFETY: reads the flags of our owned child stdin descriptor.
             let input_flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
             if flags < 0
                 || input_flags < 0
+                // SAFETY: changes only the flags of the owned stdout descriptor.
                 || unsafe {
                     libc::fcntl(output.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK)
                 } < 0
+                // SAFETY: changes only the flags of the owned stdin descriptor.
                 || unsafe {
                     libc::fcntl(input.as_raw_fd(), libc::F_SETFL, input_flags | libc::O_NONBLOCK)
                 } < 0
@@ -1194,6 +1199,7 @@ pub(super) fn prepare_live_plugin_with_transport(
         missed_blocks: effect.missed_counter(),
         control: control.clone(),
         adoption_key: 0,
+        identity: 0,
         pid: child_pid,
         bundle: insert.bundle.clone(),
         failure,
@@ -1428,8 +1434,10 @@ mod live_worker_pipe_safety_tests {
             .spawn()
             .expect("spawn unread pipe");
         let mut input = child.stdin.take().unwrap();
+        // SAFETY: reads the flags of the pipe this test owns.
         let flags = unsafe { libc::fcntl(input.as_raw_fd(), libc::F_GETFL) };
         assert!(flags >= 0);
+        // SAFETY: changes only the flags of the same owned pipe.
         assert!(
             unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0
         );
