@@ -2,10 +2,8 @@
 use super::SettingsSection;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-const HOVER_HELP: &[(&str, &str)] =
-    include!(concat!(env!("OUT_DIR"), "/hover_help_index.rs"));
-const REGION_HELP: &[(&str, &str)] =
-    include!(concat!(env!("OUT_DIR"), "/region_help_index.rs"));
+const HOVER_HELP: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/hover_help_index.rs"));
+const REGION_HELP: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/region_help_index.rs"));
 const MANUAL: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/manual_index.rs"));
 pub(super) const MANUAL_URL: &str = "https://thegoldiestgoldy.github.io/Rusty/manual/";
 
@@ -27,33 +25,137 @@ pub(super) struct Entry {
 pub(super) const CONTROLS: &[(SettingsSection, &str, &str)] = {
     use SettingsSection::*;
     &[
-        (Audio, "driver", "choose alsa, pulseaudio or pipewire-jack for audio output."),
-        (Audio, "output", "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases, virtual devices and duplicate names. headphone endpoints appear only when the driver exposes them separately."),
-        (Audio, "sample rate", "choose auto or a fixed rate: 44100, 48000, 88200 or 96000 Hz. jack sets its own rate."),
-        (Audio, "buffer size", "choose the audio buffer in frames. smaller buffers lower latency but may cause dropouts (xruns)."),
-        (Audio, "restart audio", "close and reopen the audio device. your project is unchanged."),
-        (Audio, "media budget", "choose the limit for resident audio and prepared heads. long clips use automatic streaming; short clips stay in ram."),
-        (Audio, "audio ram", "read the amount of shared resident audio and streaming heads."),
-        (Audio, "stream status", "check the live backend, sample rate, buffer, output delay and dropouts (xruns)."),
-        (Audio, "measure latency", "measure a recording loopback or set a manual input offset for the selected route."),
-        (Devices, "audio input", "choose the recording input saved on the selected audio track."),
-        (Devices, "channels", "choose the physical channels recorded on the selected audio track."),
-        (Devices, "midi input", "choose or disconnect the midi keyboard used for live input."),
+        (
+            Audio,
+            "driver",
+            "choose alsa, pulseaudio or pipewire-jack for audio output.",
+        ),
+        (
+            Audio,
+            "output",
+            "auto follows the system default. the short list names recognizable hardware; all outputs keeps every exact pcm identity, including aliases, virtual devices and duplicate names. headphone endpoints appear only when the driver exposes them separately.",
+        ),
+        (
+            Audio,
+            "sample rate",
+            "choose auto or a fixed rate: 44100, 48000, 88200 or 96000 Hz. jack sets its own rate.",
+        ),
+        (
+            Audio,
+            "buffer size",
+            "choose the audio buffer in frames. smaller buffers lower latency but may cause dropouts (xruns).",
+        ),
+        (
+            Audio,
+            "restart audio",
+            "close and reopen the audio device. your project is unchanged.",
+        ),
+        (
+            Audio,
+            "media budget",
+            "choose the limit for resident audio and prepared heads. long clips use automatic streaming; short clips stay in ram.",
+        ),
+        (
+            Audio,
+            "audio ram",
+            "read the amount of shared resident audio and streaming heads.",
+        ),
+        (
+            Audio,
+            "stream status",
+            "check the live backend, sample rate, buffer, output delay and dropouts (xruns).",
+        ),
+        (
+            Audio,
+            "measure latency",
+            "measure a recording loopback or set a manual input offset for the selected route.",
+        ),
+        (
+            Devices,
+            "audio input",
+            "choose the recording input saved on the selected audio track.",
+        ),
+        (
+            Devices,
+            "channels",
+            "choose the physical channels recorded on the selected audio track.",
+        ),
+        (
+            Devices,
+            "midi input",
+            "choose or disconnect the midi keyboard used for live input.",
+        ),
         (Devices, "all notes off", "release every held midi note."),
-        (Devices, "open device window", "open the instrument editors, including soundfont and LNF-1."),
-        (Midi, "computer keyboard", "play the selected midi track from the computer keys: white a s d f g h j k, black w e t y u. z/x octave, c/v velocity. k turns it on, and plays the top c while it is on."),
-        (Midi, "octave", "shift the computer keyboard one octave with z and x, or the buttons on the midi page."),
-        (Midi, "velocity", "set the strength of new computer-key notes with c and v, or the control on the midi page."),
-        (Midi, "key layout", "reassign which computer key plays each note for a non-us layout, or reset it."),
-        (Midi, "midi learn", "arm a target, move a hardware control on a remote-enabled port, then unlearn or change it in the mapping list."),
-        (Plugins, "scan now", "rescan configured folders for clap, vst3, vst2 and lv2 plug-ins."),
-        (Plugins, "add folder", "add your own folder to the plug-in scan."),
-        (Plugins, "scan report", "check the number of plug-ins found, by format."),
-        (Plugins, "folders searched", "see the built-in and user plug-in folders and how many plug-ins they contain."),
-        (Plugins, "remove folder", "remove a user folder from the scan without deleting anything on disk."),
-        (Arrangement, "library menu location", "pin the library to the left or right edge."),
-        (General, "hover help", "choose the top readout, floating tooltips, or both."),
-        (General, "autosave keep", "keep 3, 5, 10 or 20 recent autosaves per project. file > recover lists them."),
+        (
+            Devices,
+            "open device window",
+            "open the instrument editors, including soundfont and LNF-1.",
+        ),
+        (
+            Midi,
+            "computer keyboard",
+            "play the selected midi track from the computer keys: white a s d f g h j k, black w e t y u. z/x octave, c/v velocity. k turns it on, and plays the top c while it is on.",
+        ),
+        (
+            Midi,
+            "octave",
+            "shift the computer keyboard one octave with z and x, or the buttons on the midi page.",
+        ),
+        (
+            Midi,
+            "velocity",
+            "set the strength of new computer-key notes with c and v, or the control on the midi page.",
+        ),
+        (
+            Midi,
+            "key layout",
+            "reassign which computer key plays each note for a non-us layout, or reset it.",
+        ),
+        (
+            Midi,
+            "midi learn",
+            "arm a target, move a hardware control on a remote-enabled port, then unlearn or change it in the mapping list.",
+        ),
+        (
+            Plugins,
+            "scan now",
+            "rescan configured folders for clap, vst3, vst2 and lv2 plug-ins.",
+        ),
+        (
+            Plugins,
+            "add folder",
+            "add your own folder to the plug-in scan.",
+        ),
+        (
+            Plugins,
+            "scan report",
+            "check the number of plug-ins found, by format.",
+        ),
+        (
+            Plugins,
+            "folders searched",
+            "see the built-in and user plug-in folders and how many plug-ins they contain.",
+        ),
+        (
+            Plugins,
+            "remove folder",
+            "remove a user folder from the scan without deleting anything on disk.",
+        ),
+        (
+            Arrangement,
+            "library menu location",
+            "pin the library to the left or right edge.",
+        ),
+        (
+            General,
+            "hover help",
+            "choose the top readout, floating tooltips, or both.",
+        ),
+        (
+            General,
+            "autosave keep",
+            "keep 3, 5, 10 or 20 recent autosaves per project. file > recover lists them.",
+        ),
     ]
 };
 
@@ -61,39 +163,108 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("F1 / ctrl+/", "open and focus settings search."),
     ("ctrl+, / F3", "toggle settings / open its devices page."),
     ("ctrl+s / ctrl+o", "save / open a project."),
-    ("ctrl+shift+r", "capture recent hardware midi into an arrangement clip."),
+    (
+        "ctrl+shift+r",
+        "capture recent hardware midi into an arrangement clip.",
+    ),
     ("ctrl+f", "focus the library search."),
     ("space / home", "play or stop / return to the start."),
-    ("tab / shift+tab", "switch arrangement and session / cycle the lower editor."),
+    (
+        "tab / shift+tab",
+        "switch arrangement and session / cycle the lower editor.",
+    ),
     ("ctrl+z / ctrl+shift+z / ctrl+y", "undo / redo an edit."),
-    ("ctrl+c / ctrl+v / ctrl+x / ctrl+d", "copy / paste / cut / duplicate selected clips."),
-    ("S / Delete / Backspace", "split the selected arrangement clip at the playhead / delete the selected clip or note."),
-    ("Q / L / R", "toggle snap / toggle arrangement loop / reverse selected audio clips."),
-    ("left / right", "nudge selected clips on the grid (shift: a bar), or seek with no clip selected (shift: a beat)."),
+    (
+        "ctrl+c / ctrl+v / ctrl+x / ctrl+d",
+        "copy / paste / cut / duplicate selected clips.",
+    ),
+    (
+        "S / Delete / Backspace",
+        "split the selected arrangement clip at the playhead / delete the selected clip or note.",
+    ),
+    (
+        "Q / L / R",
+        "toggle snap / toggle arrangement loop / reverse selected audio clips.",
+    ),
+    (
+        "left / right",
+        "nudge selected clips on the grid (shift: a bar), or seek with no clip selected (shift: a beat).",
+    ),
     ("up / down", "move selected clips between tracks."),
-    ("ctrl+up / ctrl+down", "repitch selected audio clips by a semitone (shift: an octave)."),
-    ("ctrl++ / ctrl+- / ctrl+0", "zoom in / out / reset in the editor under the pointer."),
-    ("piano roll q / d", "open quantize for the selection or active clip / duplicate selected notes after their span."),
-    ("piano roll alt+arrows / shift+alt+arrows", "move selected notes by one grid step / one midi tick."),
-    ("piano roll ctrl+arrows", "move selected notes by an octave. up or right raises pitch."),
-    ("piano roll 1–9", "set the selected notes to 10–90% of maximum midi velocity."),
-    ("piano roll ctrl+a / delete", "select all visible editable notes / delete selected notes."),
-    ("[ / ]", "change the octave of the instrument rack's typing keyboard."),
-    ("k / z x / c v", "computer midi keyboard: turn it on (k) / octave / velocity while it is on."),
-    ("escape", "close the startup page or cancel an open editor dialog."),
+    (
+        "ctrl+up / ctrl+down",
+        "repitch selected audio clips by a semitone (shift: an octave).",
+    ),
+    (
+        "ctrl++ / ctrl+- / ctrl+0",
+        "zoom in / out / reset in the editor under the pointer.",
+    ),
+    (
+        "piano roll q / d",
+        "open quantize for the selection or active clip / duplicate selected notes after their span.",
+    ),
+    (
+        "piano roll alt+arrows / shift+alt+arrows",
+        "move selected notes by one grid step / one midi tick.",
+    ),
+    (
+        "piano roll ctrl+arrows",
+        "move selected notes by an octave. up or right raises pitch.",
+    ),
+    (
+        "piano roll 1–9",
+        "set the selected notes to 10–90% of maximum midi velocity.",
+    ),
+    (
+        "piano roll ctrl+a / delete",
+        "select all visible editable notes / delete selected notes.",
+    ),
+    (
+        "[ / ]",
+        "change the octave of the instrument rack's typing keyboard.",
+    ),
+    (
+        "k / z x / c v",
+        "computer midi keyboard: turn it on (k) / octave / velocity while it is on.",
+    ),
+    (
+        "escape",
+        "close the startup page or cancel an open editor dialog.",
+    ),
 ];
 
 // Explanations for live text with no build-time string: keep project paths,
 // current values, error strings and names of installed plug-ins out of the index.
 const LIVE_HELP: &[(&str, &str)] = &[
     ("mute", "silence this track. its clips stay in place."),
-    ("solo", "hear only soloed tracks. several tracks can be soloed."),
-    ("output peak", "shows the current left and right master output peaks."),
-    ("source file", "the path to the audio clip's original media file."),
-    ("copy channel", "copy a track's clips, devices and mixer settings to the channel clipboard."),
-    ("plug-in error", "the error message explains why the plug-in could not be activated."),
-    ("plug-in class", "one instrument or effect exposed by a plug-in bundle."),
-    ("live plug-in", "a plug-in instance on the current sound path."),
+    (
+        "solo",
+        "hear only soloed tracks. several tracks can be soloed.",
+    ),
+    (
+        "output peak",
+        "shows the current left and right master output peaks.",
+    ),
+    (
+        "source file",
+        "the path to the audio clip's original media file.",
+    ),
+    (
+        "copy channel",
+        "copy a track's clips, devices and mixer settings to the channel clipboard.",
+    ),
+    (
+        "plug-in error",
+        "the error message explains why the plug-in could not be activated.",
+    ),
+    (
+        "plug-in class",
+        "one instrument or effect exposed by a plug-in bundle.",
+    ),
+    (
+        "live plug-in",
+        "a plug-in instance on the current sound path.",
+    ),
 ];
 
 pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
@@ -108,35 +279,70 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
         destination: Destination::Setting(section, Some(title)),
     });
     let manuals = MANUAL.iter().map(|&(title, body)| Entry {
-        title, body, destination: Destination::Manual,
+        title,
+        body,
+        destination: Destination::Manual,
     });
     let shortcuts = SHORTCUTS.iter().map(|&(title, body)| Entry {
-        title, body, destination: Destination::Shortcut,
+        title,
+        body,
+        destination: Destination::Shortcut,
     });
     let mut seen = std::collections::BTreeSet::new();
-    let signature = super::TIME_SIGNATURE_HELP.into_iter()
+    let signature = super::TIME_SIGNATURE_HELP
+        .into_iter()
         .flat_map(|(title, bodies)| bodies.into_iter().map(move |body| (title, body)));
-    let hover = HOVER_HELP.iter().chain(REGION_HELP).copied().chain(signature)
-        .filter(|pair| seen.insert(*pair)).map(|(title, body)| Entry {
-        title, body, destination: Destination::Explanation,
-    });
-    let drivers = super::AUDIO_DRIVER_CHOICES.into_iter().map(|(_, title, body)| Entry {
-        title, body, destination: Destination::Setting(SettingsSection::Audio, Some(title)),
-    });
-    let library_sides = super::LIBRARY_SIDE_CHOICES.into_iter().map(|(_, title, body)| Entry {
-        title, body, destination: Destination::Setting(SettingsSection::Arrangement, Some("library menu location")),
-    });
-    let hover_modes = super::HOVER_MODE_CHOICES.into_iter().map(|(_, title, body)| Entry {
-        title, body, destination: Destination::Setting(SettingsSection::General, Some("hover help")),
-    });
+    let hover = HOVER_HELP
+        .iter()
+        .chain(REGION_HELP)
+        .copied()
+        .chain(signature)
+        .filter(|pair| seen.insert(*pair))
+        .map(|(title, body)| Entry {
+            title,
+            body,
+            destination: Destination::Explanation,
+        });
+    let drivers = super::AUDIO_DRIVER_CHOICES
+        .into_iter()
+        .map(|(_, title, body)| Entry {
+            title,
+            body,
+            destination: Destination::Setting(SettingsSection::Audio, Some(title)),
+        });
+    let library_sides = super::LIBRARY_SIDE_CHOICES
+        .into_iter()
+        .map(|(_, title, body)| Entry {
+            title,
+            body,
+            destination: Destination::Setting(
+                SettingsSection::Arrangement,
+                Some("library menu location"),
+            ),
+        });
+    let hover_modes = super::HOVER_MODE_CHOICES
+        .into_iter()
+        .map(|(_, title, body)| Entry {
+            title,
+            body,
+            destination: Destination::Setting(SettingsSection::General, Some("hover help")),
+        });
     let eq3 = super::EQ3_BANDS.into_iter().map(|title| Entry {
-        title, body: super::EQ3_BAND_HELP, destination: Destination::Explanation,
+        title,
+        body: super::EQ3_BAND_HELP,
+        destination: Destination::Explanation,
     });
-    let categories = super::BROWSER_SECTIONS.into_iter().map(|(_, _, body)| Entry {
-        title: "CATEGORY", body, destination: Destination::Explanation,
-    });
+    let categories = super::BROWSER_SECTIONS
+        .into_iter()
+        .map(|(_, _, body)| Entry {
+            title: "CATEGORY",
+            body,
+            destination: Destination::Explanation,
+        });
     let pad_grids = super::PAD_SWING_GRIDS.into_iter().map(|(_, body)| Entry {
-        title: "PAD SWING GRID", body, destination: Destination::Explanation,
+        title: "PAD SWING GRID",
+        body,
+        destination: Destination::Explanation,
     });
     let effects = super::BUILTIN_EFFECTS.into_iter().map(|kind| Entry {
         title: kind.label(),
@@ -153,10 +359,28 @@ pub(super) static SEARCH: LazyLock<SearchIndex> = LazyLock::new(|| {
         body: "LNF-1 parameter. shift: fine. double-click resets.",
         destination: Destination::Explanation,
     });
-    let live = LIVE_HELP.iter().map(|&(title, body)| Entry { title, body, destination: Destination::Explanation });
-    SearchIndex::new(controls.chain(drivers).chain(library_sides).chain(hover_modes)
-        .chain(pages).chain(shortcuts).chain(hover).chain(eq3).chain(categories).chain(pad_grids).chain(effects)
-        .chain(presets).chain(lnf).chain(live).chain(manuals))
+    let live = LIVE_HELP.iter().map(|&(title, body)| Entry {
+        title,
+        body,
+        destination: Destination::Explanation,
+    });
+    SearchIndex::new(
+        controls
+            .chain(drivers)
+            .chain(library_sides)
+            .chain(hover_modes)
+            .chain(pages)
+            .chain(shortcuts)
+            .chain(hover)
+            .chain(eq3)
+            .chain(categories)
+            .chain(pad_grids)
+            .chain(effects)
+            .chain(presets)
+            .chain(lnf)
+            .chain(live)
+            .chain(manuals),
+    )
 });
 
 pub(super) struct SearchIndex {
@@ -166,7 +390,8 @@ pub(super) struct SearchIndex {
 }
 
 fn words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty())
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
 }
 
 fn one_edit(a: &str, b: &str) -> bool {
@@ -204,7 +429,11 @@ impl SearchIndex {
                 }
             }
         }
-        Self { entries, titles, words: word_index }
+        Self {
+            entries,
+            titles,
+            words: word_index,
+        }
     }
 
     pub fn find(&self, query: &str) -> Vec<usize> {
@@ -224,7 +453,10 @@ impl SearchIndex {
                     0
                 } else if word.starts_with(term) {
                     1
-                } else if term.len() >= 3 && word.len().abs_diff(term.len()) <= 4 && one_edit(word, term) {
+                } else if term.len() >= 3
+                    && word.len().abs_diff(term.len()) <= 4
+                    && one_edit(word, term)
+                {
                     2
                 } else {
                     continue;
@@ -239,7 +471,9 @@ impl SearchIndex {
             }
         }
         let mut results: Vec<_> = (0..count)
-            .filter(|&i| (hits[i] == terms.len() && !terms.is_empty()) || self.titles[i].contains(&query))
+            .filter(|&i| {
+                (hits[i] == terms.len() && !terms.is_empty()) || self.titles[i].contains(&query)
+            })
             .collect();
         results.sort_by_key(|&i| {
             let title = &self.titles[i];
@@ -262,11 +496,19 @@ mod tests {
 
     #[test]
     fn generated_hover_explanations_have_titles_and_bodies() {
-        assert!(HOVER_HELP.iter().chain(REGION_HELP)
-            .all(|(title, body)| !title.trim().is_empty() && !body.trim().is_empty()));
-        assert!(SEARCH.entries.iter()
-            .filter(|entry| entry.destination == Destination::Explanation)
-            .all(|entry| !entry.title.is_empty() && !entry.body.is_empty()));
+        assert!(
+            HOVER_HELP
+                .iter()
+                .chain(REGION_HELP)
+                .all(|(title, body)| !title.trim().is_empty() && !body.trim().is_empty())
+        );
+        assert!(
+            SEARCH
+                .entries
+                .iter()
+                .filter(|entry| entry.destination == Destination::Explanation)
+                .all(|entry| !entry.title.is_empty() && !entry.body.is_empty())
+        );
     }
 
     #[test]
@@ -275,8 +517,12 @@ mod tests {
             ("PLAY", "play from the playhead. key: space."),
             ("PAUSE", "pause here. key: space."),
         ] {
-            let explanations: Vec<_> = SEARCH.entries.iter().filter(|entry| entry.title == title)
-                .map(|entry| entry.body).collect();
+            let explanations: Vec<_> = SEARCH
+                .entries
+                .iter()
+                .filter(|entry| entry.title == title)
+                .map(|entry| entry.body)
+                .collect();
             assert_eq!(explanations, [body]);
         }
     }
@@ -288,7 +534,10 @@ mod tests {
             entry.title == "BEAT VALUE" && entry.body == "Longer beat: 1/8 to 1/4."
         }));
         let driver = SEARCH.entries[SEARCH.find("alsa")[0]];
-        assert_eq!(driver.destination, Destination::Setting(SettingsSection::Audio, Some("ALSA")));
+        assert_eq!(
+            driver.destination,
+            Destination::Setting(SettingsSection::Audio, Some("ALSA"))
+        );
         assert!(driver.body.contains("card must be free"));
     }
 
@@ -296,47 +545,80 @@ mod tests {
     fn settings_search_indexes_each_loop_bound_eq3_band() {
         let results = SEARCH.find("0 dB is flat");
         for title in ["LOW", "MID", "HIGH"] {
-            assert!(results.iter().any(|&i| {
-                let entry = SEARCH.entries[i];
-                entry.title == title && entry.body == "0 dB is flat. double-click resets."
-            }), "missing EQ3 help for {title}");
+            assert!(
+                results.iter().any(|&i| {
+                    let entry = SEARCH.entries[i];
+                    entry.title == title && entry.body == "0 dB is flat. double-click resets."
+                }),
+                "missing EQ3 help for {title}"
+            );
         }
     }
 
     #[test]
     fn settings_search_indexes_loop_bound_setting_help_with_its_destination() {
         for (query, title, section, target) in [
-            ("beside the track names", "LEFT", SettingsSection::Arrangement, "library menu location"),
+            (
+                "beside the track names",
+                "LEFT",
+                SettingsSection::Arrangement,
+                "library menu location",
+            ),
             ("short rest", "BOTH", SettingsSection::General, "hover help"),
         ] {
-            assert!(SEARCH.find(query).iter().any(|&i| {
-                let entry = SEARCH.entries[i];
-                entry.title == title && entry.destination == Destination::Setting(section, Some(target))
-            }), "missing authored help for {title}");
+            assert!(
+                SEARCH.find(query).iter().any(|&i| {
+                    let entry = SEARCH.entries[i];
+                    entry.title == title
+                        && entry.destination == Destination::Setting(section, Some(target))
+                }),
+                "missing authored help for {title}"
+            );
         }
     }
 
     #[test]
     fn settings_search_indexes_concrete_loop_bound_help_instead_of_placeholders() {
         for (query, title, expected) in [
-            ("factory sound library", "CATEGORY", "show the factory sound library in the list below."),
-            ("1/16 grid", "PAD SWING GRID", "swing this pad on the 1/16 grid: every second 1/16 note is delayed."),
-            ("1/8 grid", "PAD SWING GRID", "swing this pad on the 1/8 grid: every second 1/8 note is delayed."),
+            (
+                "factory sound library",
+                "CATEGORY",
+                "show the factory sound library in the list below.",
+            ),
+            (
+                "1/16 grid",
+                "PAD SWING GRID",
+                "swing this pad on the 1/16 grid: every second 1/16 note is delayed.",
+            ),
+            (
+                "1/8 grid",
+                "PAD SWING GRID",
+                "swing this pad on the 1/8 grid: every second 1/8 note is delayed.",
+            ),
         ] {
-            assert!(SEARCH.find(query).iter().any(|&i| {
-                let entry = SEARCH.entries[i];
-                entry.title == title && entry.body == expected
-            }), "missing concrete help for {query}");
+            assert!(
+                SEARCH.find(query).iter().any(|&i| {
+                    let entry = SEARCH.entries[i];
+                    entry.title == title && entry.body == expected
+                }),
+                "missing concrete help for {query}"
+            );
         }
     }
 
     #[test]
     fn streaming_is_described_without_the_removed_switch() {
-        assert!(!SEARCH.entries.iter().any(|entry| entry.title == "disk streaming"));
+        assert!(
+            !SEARCH
+                .entries
+                .iter()
+                .any(|entry| entry.title == "disk streaming")
+        );
         assert!(SEARCH.find("streaming").iter().any(|&i| {
             let entry = SEARCH.entries[i];
             entry.title == "media budget"
-                && entry.destination == Destination::Setting(SettingsSection::Audio, Some("media budget"))
+                && entry.destination
+                    == Destination::Setting(SettingsSection::Audio, Some("media budget"))
         }));
     }
 
@@ -358,13 +640,34 @@ mod tests {
     fn settings_search_ranks_titles_and_matches_a_one_edit_typo() {
         let first = SEARCH.entries[SEARCH.find("buffer size")[0]];
         assert_eq!(first.title, "buffer size");
-        assert_eq!(first.destination, Destination::Setting(SettingsSection::Audio, Some("buffer size")));
-        assert!(SEARCH.find("sidechain").iter().any(|&i| SEARCH.entries[i].title == "SIDECHAIN KEY"
-            && SEARCH.entries[i].body.contains("COMP")));
-        assert!(SEARCH.find("swng").iter().any(|&i| SEARCH.entries[i].title.contains("SWING")));
-        assert!(SEARCH.find("graph swaps").iter().any(|&i| SEARCH.entries[i].destination == Destination::Manual
-            && !SEARCH.entries[i].body.is_empty()));
-        assert_eq!(SEARCH.entries[SEARCH.find("F1 / ctrl+/")[0]].destination, Destination::Shortcut);
+        assert_eq!(
+            first.destination,
+            Destination::Setting(SettingsSection::Audio, Some("buffer size"))
+        );
+        assert!(
+            SEARCH
+                .find("sidechain")
+                .iter()
+                .any(|&i| SEARCH.entries[i].title == "SIDECHAIN KEY"
+                    && SEARCH.entries[i].body.contains("COMP"))
+        );
+        assert!(
+            SEARCH
+                .find("swng")
+                .iter()
+                .any(|&i| SEARCH.entries[i].title.contains("SWING"))
+        );
+        assert!(
+            SEARCH
+                .find("graph swaps")
+                .iter()
+                .any(|&i| SEARCH.entries[i].destination == Destination::Manual
+                    && !SEARCH.entries[i].body.is_empty())
+        );
+        assert_eq!(
+            SEARCH.entries[SEARCH.find("F1 / ctrl+/")[0]].destination,
+            Destination::Shortcut
+        );
         assert!(one_edit("swng", "swing"));
         assert!(one_edit("swang", "swing"));
         assert!(one_edit("swings", "swing"));
@@ -376,7 +679,16 @@ mod tests {
     #[ignore = "timing measurement; run explicitly in release mode"]
     fn search_latency_for_two_thousand_entries() {
         let index = SearchIndex::new(SEARCH.entries.iter().copied().cycle().take(2_000));
-        let queries = ["b", "bu", "buf", "buffer", "swng", "sidechain", "audio buffer", "playback sample rate"];
+        let queries = [
+            "b",
+            "bu",
+            "buf",
+            "buffer",
+            "swng",
+            "sidechain",
+            "audio buffer",
+            "playback sample rate",
+        ];
         let mut measurements = Vec::new();
         for _ in 0..100 {
             for query in queries {
@@ -387,7 +699,10 @@ mod tests {
         }
         measurements.sort_unstable();
         let p95 = measurements[measurements.len() * 95 / 100];
-        eprintln!("2,000 rows (repeated shipped entries), 800 warm lookups: p95={p95:?}, sample max={:?}", measurements.last().unwrap());
+        eprintln!(
+            "2,000 rows (repeated shipped entries), 800 warm lookups: p95={p95:?}, sample max={:?}",
+            measurements.last().unwrap()
+        );
         assert!(p95 < std::time::Duration::from_millis(5));
     }
 }

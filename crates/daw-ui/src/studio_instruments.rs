@@ -5,6 +5,8 @@
 // background thread; the resulting synthesizer is handed to the audio thread
 // through the lock-free `rtrb` ring inside `SoundFontInstrument`.
 
+use super::*;
+
 fn discover_soundfont_files(root: &Path, out: &mut Vec<PathBuf>) {
     let mut pending = vec![(root.to_owned(), 0_usize)];
     let mut directories = 0_usize;
@@ -13,12 +15,15 @@ fn discover_soundfont_files(root: &Path, out: &mut Vec<PathBuf>) {
         if directories > 96 || out.len() >= 256 {
             break;
         }
-        let Ok(entries) = std::fs::read_dir(&folder) else { continue };
+        let Ok(entries) = std::fs::read_dir(&folder) else {
+            continue;
+        };
         for entry in entries.flatten().take(400) {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "sf2") {
                 out.push(path);
-            } else if depth < 3 && entry.file_type().is_ok_and(|kind| kind.is_dir())
+            } else if depth < 3
+                && entry.file_type().is_ok_and(|kind| kind.is_dir())
                 && !entry.file_name().to_string_lossy().starts_with('.')
             {
                 pending.push((path, depth + 1));
@@ -35,8 +40,14 @@ impl Studio {
     }
 
     fn soundfont_search_roots() -> Vec<PathBuf> {
-        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-        let mut roots = vec![PathBuf::from("assets/soundfonts"), home.join("Music"), home.join("Downloads")];
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let mut roots = vec![
+            PathBuf::from("assets/soundfonts"),
+            home.join("Music"),
+            home.join("Downloads"),
+        ];
         if let Ok(exe) = std::env::current_exe()
             && let Some(dir) = exe.parent()
         {
@@ -45,7 +56,7 @@ impl Studio {
         roots
     }
 
-    fn discover_soundfonts(&mut self) {
+    pub(super) fn discover_soundfonts(&mut self) {
         if self.soundfont_ready {
             return;
         }
@@ -55,7 +66,7 @@ impl Studio {
 
     /// Walk the SoundFont search roots. Pure file-system work, so the loading
     /// window runs it on a worker thread.
-    fn find_soundfont_banks() -> Vec<PathBuf> {
+    pub(super) fn find_soundfont_banks() -> Vec<PathBuf> {
         let mut banks = Vec::new();
         for root in Self::soundfont_search_roots() {
             discover_soundfont_files(&root, &mut banks);
@@ -65,7 +76,7 @@ impl Studio {
         banks
     }
 
-    fn install_soundfont_banks(&mut self, banks: Vec<PathBuf>) {
+    pub(super) fn install_soundfont_banks(&mut self, banks: Vec<PathBuf>) {
         self.soundfont_ready = true;
         self.soundfont_banks.extend(banks);
         self.soundfont_banks.sort();
@@ -73,21 +84,22 @@ impl Studio {
         if self.soundfont_banks.is_empty() {
             self.soundfont_error = Some(
                 "No .sf2 SoundFont found. Drop an open-license bank into assets/soundfonts/ \
-                 (see its README), then restart or press Rescan.".into(),
+                 (see its README), then restart or press Rescan."
+                    .into(),
             );
         } else {
             self.soundfont_error = None;
         }
     }
 
-    fn soundfont_path(&self, bank: &str) -> Option<PathBuf> {
+    pub(super) fn soundfont_path(&self, bank: &str) -> Option<PathBuf> {
         self.soundfont_banks
             .iter()
             .find(|path| Self::soundfont_bank_name(path) == bank)
             .cloned()
     }
 
-    fn default_bank_name(&self) -> Option<String> {
+    pub(super) fn default_bank_name(&self) -> Option<String> {
         self.soundfont_banks
             .first()
             .map(|path| Self::soundfont_bank_name(path))
@@ -95,11 +107,13 @@ impl Studio {
 
     /// Parse a `.sf2` on a background thread. The finished bank is stored in
     /// `self.soundfonts` by `poll_soundfont_loads`, never read on the audio path.
-    fn ensure_soundfont_loaded(&mut self, bank: &str) {
+    pub(super) fn ensure_soundfont_loaded(&mut self, bank: &str) {
         if self.soundfonts.contains_key(bank) || self.soundfont_loads.contains_key(bank) {
             return;
         }
-        let Some(path) = self.soundfont_path(bank) else { return };
+        let Some(path) = self.soundfont_path(bank) else {
+            return;
+        };
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(load_sound_font(&path));
@@ -107,7 +121,7 @@ impl Studio {
         self.soundfont_loads.insert(bank.to_string(), receiver);
     }
 
-    fn poll_soundfont_loads(&mut self) {
+    pub(super) fn poll_soundfont_loads(&mut self) {
         let mut finished = Vec::new();
         let mut loaded_any = false;
         for (bank, receiver) in &self.soundfont_loads {
@@ -138,7 +152,7 @@ impl Studio {
         }
     }
 
-    fn project_soundfont_banks(&self) -> std::collections::BTreeSet<String> {
+    pub(super) fn project_soundfont_banks(&self) -> std::collections::BTreeSet<String> {
         let mut banks = std::collections::BTreeSet::new();
         let mut collect = |device: &BuiltinInstrument| {
             if device.native_device().is_none() {
@@ -154,7 +168,7 @@ impl Studio {
         banks
     }
 
-    fn load_project_soundfonts(&mut self) {
+    pub(super) fn load_project_soundfonts(&mut self) {
         for bank in self.project_soundfont_banks() {
             if self.soundfonts.contains_key(&bank) || self.soundfont_path(&bank).is_some() {
                 self.ensure_soundfont_loaded(&bank);
@@ -172,7 +186,10 @@ impl Studio {
     }
 
     fn instrument_tone(&self, track_id: u64) -> SoundFontTone {
-        self.instrument_tones.get(&track_id).copied().unwrap_or_default()
+        self.instrument_tones
+            .get(&track_id)
+            .copied()
+            .unwrap_or_default()
     }
 
     fn midi_node_ids_for_track(&self, track: &Track) -> Vec<u32> {
@@ -199,7 +216,9 @@ impl Studio {
             return;
         }
         {
-            let Some(track) = self.project.track_mut(track_id) else { return };
+            let Some(track) = self.project.track_mut(track_id) else {
+                return;
+            };
             track.instrument = Some(BuiltinInstrument::new(bank, preset.name));
         }
         self.dirty = true;
@@ -257,7 +276,7 @@ impl Studio {
 
     /// Start the audio callback in stopped-transport monitoring mode so the
     /// on-screen/computer keyboard and hardware MIDI can audition instruments.
-    fn start_monitor_driver(&mut self) {
+    pub(super) fn start_monitor_driver(&mut self) {
         if self.settings.calibration_job.is_some() {
             return;
         }
@@ -283,7 +302,9 @@ impl Studio {
             }
         }
         let compiled = self.compiled_graph();
-        let Some(graph) = self.apply_error(compiled) else { return };
+        let Some(graph) = self.apply_error(compiled) else {
+            return;
+        };
         let config = self.driver_config();
         let acquired = self.acquire_driver(graph, &config);
         let Some(mut driver) = self.apply_error(acquired) else {
@@ -309,18 +330,22 @@ impl Studio {
         self.sync_live_midi();
     }
 
-    fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {
+    pub(super) fn start_audition_note(&mut self, note: u8) -> Option<(u32, u8)> {
         self.start_audition_note_velocity(note, 100)
     }
 
-    fn start_audition_note_velocity(&mut self, note: u8, velocity: u8) -> Option<(u32, u8)> {
+    pub(super) fn start_audition_note_velocity(
+        &mut self,
+        note: u8,
+        velocity: u8,
+    ) -> Option<(u32, u8)> {
         let node = self.midi_selected_node()?;
         self.start_monitor_driver();
         self.midi_send(node, 0, LiveMidiMessage::NoteOn(note, velocity))
             .then_some((node, note))
     }
 
-    fn stop_audition_note(&mut self, (node, note): (u32, u8)) {
+    pub(super) fn stop_audition_note(&mut self, (node, note): (u32, u8)) {
         self.midi_send(node, 0, LiveMidiMessage::NoteOff(note));
     }
 
@@ -353,7 +378,7 @@ impl Studio {
         }
     }
 
-    fn instrument_device_editor(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn instrument_device_editor(&mut self, ui: &mut egui::Ui) {
         let Some(track_id) = self.selected_track.filter(|id| {
             self.project
                 .tracks
@@ -369,22 +394,39 @@ impl Studio {
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .and_then(|track| track.instrument.as_ref().map(|instrument| instrument.bank.clone()))
+            .and_then(|track| {
+                track
+                    .instrument
+                    .as_ref()
+                    .map(|instrument| instrument.bank.clone())
+            })
             .or_else(|| self.default_bank_name());
         let current_preset = self
             .project
             .tracks
             .iter()
             .find(|track| track.id == track_id)
-            .and_then(|track| track.instrument.as_ref().map(|instrument| instrument.preset.clone()))
+            .and_then(|track| {
+                track
+                    .instrument
+                    .as_ref()
+                    .map(|instrument| instrument.preset.clone())
+            })
             .unwrap_or_else(|| DEFAULT_PRESET.name.to_string());
 
         let mut bank_change: Option<String> = None;
         let mut preset_change: Option<InstrumentPreset> = None;
 
-        ui.label(egui::RichText::new("SOUNDFONT BANK").size(10.0).color(STUDIO_DIM));
+        ui.label(
+            egui::RichText::new("SOUNDFONT BANK")
+                .size(10.0)
+                .color(STUDIO_DIM),
+        );
         if self.soundfont_banks.is_empty() {
-            ui.colored_label(SUNSET, "no .sf2 banks found. drop one into assets/soundfonts/ and press rescan.");
+            ui.colored_label(
+                SUNSET,
+                "no .sf2 banks found. drop one into assets/soundfonts/ and press rescan.",
+            );
             if ui.button("rescan").clicked() {
                 self.rescan_soundfonts();
             }
@@ -393,10 +435,14 @@ impl Studio {
             egui::ComboBox::from_id_salt("rustie_sf_bank")
                 .width(330.0)
                 .selected_text(selected.as_str())
-                .show_ui(ui, |ui| { eg_menu_body(ui);
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
                     for bank in &self.soundfont_banks {
                         let name = Self::soundfont_bank_name(bank);
-                        if ui.selectable_label(current_bank.as_deref() == Some(&name), &name).clicked() {
+                        if ui
+                            .selectable_label(current_bank.as_deref() == Some(&name), &name)
+                            .clicked()
+                        {
                             bank_change = Some(name);
                         }
                     }
@@ -417,10 +463,13 @@ impl Studio {
         egui::ComboBox::from_id_salt("rustie_sf_preset")
             .width(330.0)
             .selected_text(selected_label.as_str())
-            .show_ui(ui, |ui| { eg_menu_body(ui);
+            .show_ui(ui, |ui| {
+                eg_menu_body(ui);
                 for category in InstrumentCategory::ALL {
                     ui.label(
-                        egui::RichText::new(category.label()).size(9.5).color(STUDIO_DIM),
+                        egui::RichText::new(category.label())
+                            .size(9.5)
+                            .color(STUDIO_DIM),
                     );
                     for preset in PRESETS.iter().filter(|preset| preset.category == category) {
                         if ui
@@ -456,11 +505,56 @@ impl Studio {
         // One row of Rusty knobs, cc order: wheel, drag or double-click to reset.
         let defaults = SoundFontTone::default();
         ui.horizontal(|ui| {
-            changed |= eg_param_knob_u8(ui, "tone-volume", &mut tone.volume, 0..=127, defaults.volume, "volume", "").changed();
-            changed |= eg_param_knob_u8(ui, "tone-pan", &mut tone.pan, 0..=127, defaults.pan, "pan", "").changed();
-            changed |= eg_param_knob_u8(ui, "tone-mod", &mut tone.modulation, 0..=127, defaults.modulation, "mod", "").changed();
-            changed |= eg_param_knob_u8(ui, "tone-reverb", &mut tone.reverb, 0..=127, defaults.reverb, "reverb", "").changed();
-            changed |= eg_param_knob_u8(ui, "tone-chorus", &mut tone.chorus, 0..=127, defaults.chorus, "chorus", "").changed();
+            changed |= eg_param_knob_u8(
+                ui,
+                "tone-volume",
+                &mut tone.volume,
+                0..=127,
+                defaults.volume,
+                "volume",
+                "",
+            )
+            .changed();
+            changed |= eg_param_knob_u8(
+                ui,
+                "tone-pan",
+                &mut tone.pan,
+                0..=127,
+                defaults.pan,
+                "pan",
+                "",
+            )
+            .changed();
+            changed |= eg_param_knob_u8(
+                ui,
+                "tone-mod",
+                &mut tone.modulation,
+                0..=127,
+                defaults.modulation,
+                "mod",
+                "",
+            )
+            .changed();
+            changed |= eg_param_knob_u8(
+                ui,
+                "tone-reverb",
+                &mut tone.reverb,
+                0..=127,
+                defaults.reverb,
+                "reverb",
+                "",
+            )
+            .changed();
+            changed |= eg_param_knob_u8(
+                ui,
+                "tone-chorus",
+                &mut tone.chorus,
+                0..=127,
+                defaults.chorus,
+                "chorus",
+                "",
+            )
+            .changed();
         });
         let mut sustain = tone.sustain >= 64;
         changed |= ui.checkbox(&mut sustain, "sustain (hold pedal)").changed();
@@ -479,7 +573,11 @@ impl Studio {
     }
 
     fn draw_mini_keyboard(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("MINI KEYBOARD").size(10.0).color(STUDIO_DIM));
+        ui.label(
+            egui::RichText::new("MINI KEYBOARD")
+                .size(10.0)
+                .color(STUDIO_DIM),
+        );
         ui.horizontal(|ui| {
             if ui.small_button("octave -").help("OCTAVE DOWN", "move the computer keyboard down one octave.").clicked() {
                 self.keyboard_octave = (self.keyboard_octave - 1).clamp(-2, 3);
@@ -494,13 +592,22 @@ impl Studio {
         let base: i32 = 60 + i32::from(self.keyboard_octave) * 12;
         let white: [u8; 14] = [0, 2, 4, 5, 7, 9, 11, 12, 14, 16, 17, 19, 21, 23];
         let black: [(u8, u8); 10] = [
-            (1, 0), (3, 1), (6, 3), (8, 4), (10, 5),
-            (13, 7), (15, 8), (18, 10), (20, 11), (22, 12),
+            (1, 0),
+            (3, 1),
+            (6, 3),
+            (8, 4),
+            (10, 5),
+            (13, 7),
+            (15, 8),
+            (18, 10),
+            (20, 11),
+            (22, 12),
         ];
         let width = ui.available_width().min(760.0);
         let key_h = 120.0;
         let white_w = width / white.len() as f32;
-        let (area, _) = ui.allocate_exact_size(egui::Vec2::new(width, key_h + 10.0), egui::Sense::hover());
+        let (area, _) =
+            ui.allocate_exact_size(egui::Vec2::new(width, key_h + 10.0), egui::Sense::hover());
         let painter = ui.painter_at(area);
 
         let mut white_rects = Vec::with_capacity(white.len());
@@ -512,14 +619,32 @@ impl Studio {
         }
         for (index, rect) in white_rects.iter().enumerate() {
             let note = (base + white[index] as i32) as u8;
-            let active = self.keyboard_mouse_note.is_some_and(|(_, held)| held == note);
-            painter.rect_filled(*rect, 3.0, if active { ACCENT_TINT } else { Color32::from_gray(230) });
-            painter.rect_stroke(*rect, 3.0, egui::Stroke::new(1.0_f32, STUDIO_BORDER), egui::StrokeKind::Inside);
+            let active = self
+                .keyboard_mouse_note
+                .is_some_and(|(_, held)| held == note);
+            painter.rect_filled(
+                *rect,
+                3.0,
+                if active {
+                    ACCENT_TINT
+                } else {
+                    Color32::from_gray(230)
+                },
+            );
+            painter.rect_stroke(
+                *rect,
+                3.0,
+                egui::Stroke::new(1.0_f32, STUDIO_BORDER),
+                egui::StrokeKind::Inside,
+            );
             if white[index].is_multiple_of(12) {
                 painter.text(
                     rect.center_bottom() - egui::Vec2::new(0.0, 18.0),
                     egui::Align2::CENTER_CENTER,
-                    format!("C{}", 4 + i32::from(self.keyboard_octave) + i32::from(white[index]) / 12),
+                    format!(
+                        "C{}",
+                        4 + i32::from(self.keyboard_octave) + i32::from(white[index]) / 12
+                    ),
                     egui::FontId::proportional(10.0),
                     STUDIO_DIM,
                 );
@@ -537,23 +662,38 @@ impl Studio {
         }
         for (index, rect) in black_rects.iter().enumerate() {
             let note = (base + black[index].0 as i32) as u8;
-            let active = self.keyboard_mouse_note.is_some_and(|(_, held)| held == note);
+            let active = self
+                .keyboard_mouse_note
+                .is_some_and(|(_, held)| held == note);
             painter.rect_filled(*rect, 2.0, if active { ACCENT_BRIGHT } else { EG_CARBON });
-            painter.rect_stroke(*rect, 2.0, egui::Stroke::new(1.0_f32, Color32::BLACK), egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                *rect,
+                2.0,
+                egui::Stroke::new(1.0_f32, Color32::BLACK),
+                egui::StrokeKind::Inside,
+            );
         }
 
         // Hit-test black keys last so they sit on top of the white keys.
         let mut mouse_note: Option<u8> = None;
         for (index, rect) in white_rects.iter().enumerate() {
             let note = (base + white[index] as i32) as u8;
-            let response = ui.interact(*rect, ui.id().with(("sf_white", index)), egui::Sense::click_and_drag());
+            let response = ui.interact(
+                *rect,
+                ui.id().with(("sf_white", index)),
+                egui::Sense::click_and_drag(),
+            );
             if response.is_pointer_button_down_on() {
                 mouse_note = Some(note);
             }
         }
         for (index, rect) in black_rects.iter().enumerate() {
             let note = (base + black[index].0 as i32) as u8;
-            let response = ui.interact(*rect, ui.id().with(("sf_black", index)), egui::Sense::click_and_drag());
+            let response = ui.interact(
+                *rect,
+                ui.id().with(("sf_black", index)),
+                egui::Sense::click_and_drag(),
+            );
             if response.is_pointer_button_down_on() {
                 mouse_note = Some(note);
             }
@@ -567,16 +707,20 @@ impl Studio {
         }
     }
 
-    fn computer_keyboard(&mut self, ctx: &egui::Context) {
+    pub(super) fn computer_keyboard(&mut self, ctx: &egui::Context) {
         let rack_visible = self.show_devices
             && matches!(self.device_tab, DeviceTab::Instrument | DeviceTab::Native);
         // The MIDI-input computer keyboard (a-k row) is the single performance
         // path while it is enabled; the rack's own typing map stands down so
         // one key never starts two notes.
-        let active = rack_visible && !self.computer_keyboard && !ctx.wants_keyboard_input() && ctx.input(|input| {
-            input.focused && !input.modifiers.any()
-        });
-        let released = self.keyboard_held.keys().copied()
+        let active = rack_visible
+            && !self.computer_keyboard
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|input| input.focused && !input.modifiers.any());
+        let released = self
+            .keyboard_held
+            .keys()
+            .copied()
             .filter(|key| !active || !ctx.input(|input| input.key_down(*key)))
             .collect::<Vec<_>>();
         for key in released {
@@ -623,11 +767,14 @@ impl Studio {
                 continue;
             };
             let note = (base + i32::from(semitone)) as u8;
-            let pressed = ctx.input(|input| input.events.iter().any(|event| {
+            let pressed = ctx.input(|input| {
+                input.events.iter().any(|event| {
                 matches!(event, egui::Event::Key { key: pressed, pressed: true, repeat: false, .. }
                     if *pressed == key)
-            }));
-            if pressed && !self.keyboard_held.contains_key(&key)
+            })
+            });
+            if pressed
+                && !self.keyboard_held.contains_key(&key)
                 && let Some(held) = self.start_audition_note(note)
             {
                 self.keyboard_held.insert(key, held);
@@ -635,7 +782,7 @@ impl Studio {
         }
     }
 
-    fn rescan_soundfonts(&mut self) {
+    pub(super) fn rescan_soundfonts(&mut self) {
         self.boot_soundfont_catalog = None;
         self.soundfont_ready = false;
         self.soundfont_banks.clear();
@@ -643,7 +790,7 @@ impl Studio {
         self.load_project_soundfonts();
     }
 
-    fn assign_preset_to_selected_or_new(&mut self, preset: InstrumentPreset) {
+    pub(super) fn assign_preset_to_selected_or_new(&mut self, preset: InstrumentPreset) {
         let Some(bank) = self.default_bank_name() else {
             self.error = Some("install a soundfont bank before assigning a preset.".into());
             return;
@@ -657,7 +804,9 @@ impl Studio {
             Some(id) => id,
             None => {
                 self.add_midi_track();
-                let Some(id) = self.selected_track else { return };
+                let Some(id) = self.selected_track else {
+                    return;
+                };
                 id
             }
         };
@@ -680,7 +829,7 @@ impl Studio {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn instrument_rack_browser(
+    pub(super) fn instrument_rack_browser(
         &self,
         ui: &mut egui::Ui,
         query: &str,
@@ -692,9 +841,16 @@ impl Studio {
     ) {
         if self.soundfont_banks.is_empty() {
             // Not an error: SoundFonts are optional. A quiet object, one line.
-            if eg_empty_state(ui, EgGlyph::Crate, "no soundfont banks. add .sf2 files to assets/soundfonts.", Some("rescan"))
-                .is_some_and(|key| key.help("RESCAN", "look again for soundfont banks.").clicked())
-            {
+            if eg_empty_state(
+                ui,
+                EgGlyph::Crate,
+                "no soundfont banks. add .sf2 files to assets/soundfonts.",
+                Some("rescan"),
+            )
+            .is_some_and(|key| {
+                key.help("RESCAN", "look again for soundfont banks.")
+                    .clicked()
+            }) {
                 *rescan = true;
             }
             return;
@@ -707,7 +863,11 @@ impl Studio {
                 .filter(|preset| preset.category == category)
                 .filter(|preset| {
                     let id = format!("soundfont:{}:{}", category.label(), preset.name);
-                    self.library_matches(&id, &format!("{} {}", preset.name, category.label()), &query)
+                    self.library_matches(
+                        &id,
+                        &format!("{} {}", preset.name, category.label()),
+                        &query,
+                    )
                 })
                 .collect();
             if presets.is_empty() {
@@ -715,7 +875,13 @@ impl Studio {
             }
             let fold = egui::Id::new(("sf_category", category as usize));
             let category_name = category.label().to_lowercase();
-            if eg_disclosure_row(ui, fold, &category_name, presets.len(), (!query.is_empty() || self.library.filter.marks_only()).then_some(true)) {
+            if eg_disclosure_row(
+                ui,
+                fold,
+                &category_name,
+                presets.len(),
+                (!query.is_empty() || self.library.filter.marks_only()).then_some(true),
+            ) {
                 for preset in presets {
                     let label = if preset.is_drum() {
                         format!("{}  drum kit", preset.name)
@@ -738,7 +904,10 @@ impl Studio {
                     ));
                     button.dnd_set_drag_payload(LibraryItem::Instrument(preset));
                     paint_row_marks(ui, &button, &self.library.marks, &preset_id);
-                    button.context_menu(|ui| { eg_menu_body(ui); mark_menu(ui, &self.library.marks, &preset_id, true, mark); });
+                    button.context_menu(|ui| {
+                        eg_menu_body(ui);
+                        mark_menu(ui, &self.library.marks, &preset_id, true, mark);
+                    });
                     if selected == Some(preset_id.as_str()) && self.library.scroll_to_selected {
                         button.scroll_to_me(Some(egui::Align::Center));
                     }
@@ -771,7 +940,9 @@ pub(crate) fn probe_soundfont(path: &Path, sample_rate: u32) -> Result<f32, Stri
     }
     synth.note_off(0, 60);
     if !peak.is_finite() || peak <= 0.001 {
-        return Err(format!("rendered peak {peak} too low; is the bank a valid gm soundfont?"));
+        return Err(format!(
+            "rendered peak {peak} too low; is the bank a valid gm soundfont?"
+        ));
     }
     Ok(peak)
 }
@@ -822,10 +993,18 @@ mod instrument_rack_tests {
             .join("../daw-engine/tests/fixtures/qa-two-programs.sf2");
         let bank = Studio::soundfont_bank_name(&fixture);
         studio.soundfont_banks.push(fixture.clone());
-        studio.soundfonts.insert(bank.clone(), load_sound_font(&fixture).unwrap());
+        studio
+            .soundfonts
+            .insert(bank.clone(), load_sound_font(&fixture).unwrap());
         assert!(studio.track_instrument(&studio.project.tracks[0]).is_none());
         studio.assign_instrument(1, &bank, PRESETS[1]);
-        assert_eq!(studio.track_instrument(&studio.project.tracks[0]).unwrap().1, PRESETS[1]);
+        assert_eq!(
+            studio
+                .track_instrument(&studio.project.tracks[0])
+                .unwrap()
+                .1,
+            PRESETS[1]
+        );
     }
 
     #[test]

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-include!("studio_effect_faces.rs");
+
+use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeviceTab {
+pub(super) enum DeviceTab {
     Instrument,
     Lnf1,
     /// Rusty built-in instruments (studio_native_devices.rs).
@@ -10,7 +11,7 @@ enum DeviceTab {
     Hardware,
 }
 
-const BUILTIN_EFFECTS: [BuiltinEffectKind; 24] = [
+pub(super) const BUILTIN_EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Eq3,
     BuiltinEffectKind::Eq8,
     BuiltinEffectKind::Compressor,
@@ -19,7 +20,6 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Glue,
     BuiltinEffectKind::Multiband,
     BuiltinEffectKind::DeEss,
-
     BuiltinEffectKind::VocalReverb,
     BuiltinEffectKind::GuitarReverb,
     BuiltinEffectKind::Delay,
@@ -38,11 +38,11 @@ const BUILTIN_EFFECTS: [BuiltinEffectKind; 24] = [
     BuiltinEffectKind::Tuner,
 ];
 
-const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
-const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
-const EQ3_BAND_HELP: &str = "0 dB is flat. double-click resets.";
+pub(super) const MIDI_FX_DEVICES: [MidiEffectKind; 7] = MidiEffectKind::ALL;
+pub(super) const EQ3_BANDS: [&str; 3] = ["LOW", "MID", "HIGH"];
+pub(super) const EQ3_BAND_HELP: &str = "0 dB is flat. double-click resets.";
 
-fn effect_description(kind: BuiltinEffectKind) -> &'static str {
+pub(super) fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     match kind {
         BuiltinEffectKind::Gate => "open on a hit or a separate key signal.",
         BuiltinEffectKind::Transient => "shape the attack and sustain of a hit.",
@@ -53,22 +53,18 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
         BuiltinEffectKind::Eq8 => "eight bell filters at fixed frequencies with draggable gains.",
         BuiltinEffectKind::VocalReverb => "room for vocals with mix, decay and damping.",
         BuiltinEffectKind::GuitarReverb => "room for guitar with mix, decay and damping.",
-        BuiltinEffectKind::Compressor => {
-            "evens out levels. can be keyed from another track."
-        }
-        BuiltinEffectKind::Delay => {
-            "tempo-synced echo with feedback filters and ping-pong."
-        }
+        BuiltinEffectKind::Compressor => "evens out levels. can be keyed from another track.",
+        BuiltinEffectKind::Delay => "tempo-synced echo with feedback filters and ping-pong.",
         BuiltinEffectKind::Filter => {
             "resonant low, high, band or notch filter with a song-synced lfo."
         }
         BuiltinEffectKind::Saturator => "warmth and grit: soft, hard or tape curve.",
-        BuiltinEffectKind::Limiter => "limits sample peaks at this insert. check the exported file for true peaks.",
+        BuiltinEffectKind::Limiter => {
+            "limits sample peaks at this insert. check the exported file for true peaks."
+        }
         BuiltinEffectKind::Bitcrusher => "lo-fi: fewer bits and a lower sample rate.",
         BuiltinEffectKind::Chorus => "stereo chorus with two to four modulated delay voices.",
-        BuiltinEffectKind::Flanger => {
-            "swept short delay with feedback and a through-zero option."
-        }
+        BuiltinEffectKind::Flanger => "swept short delay with feedback and a through-zero option.",
         BuiltinEffectKind::Phaser => "two to twelve swept all-pass stages with feedback.",
         BuiltinEffectKind::AutoPan => "moves the level or the balance in time with the song.",
         BuiltinEffectKind::Utility => "gain, balance, width, mono, phase, swap and a dc filter.",
@@ -79,20 +75,41 @@ fn effect_description(kind: BuiltinEffectKind) -> &'static str {
     }
 }
 
-fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
+pub(super) fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
     use MidiEffectKind::*;
     let index = value.round().max(0.0) as usize;
     let choice = match (kind, param) {
         (Arp, 0) | (NoteLength, 1) => daw_core::params::MIDI_FX_DIVISION_NAMES.get(index).copied(),
-        (Arp, 1) => ["up", "down", "up-down", "down-up", "converge", "diverge",
-            "played", "random", "chord"].get(index).copied(),
+        (Arp, 1) => [
+            "up", "down", "up-down", "down-up", "converge", "diverge", "played", "random", "chord",
+        ]
+        .get(index)
+        .copied(),
         (Arp, 9) => ["played", "fixed", "decay"].get(index).copied(),
         (Arp, 10) | (NoteLength, 4) => ["Free", "Sync"].get(index).copied(),
         (Arp, 12) => ["off", "note", "beat"].get(index).copied(),
-        (Scale, 0) => ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"].get(index).copied(),
-        (Scale, 1) => ["Chromatic", "Major", "Natural minor", "Harmonic minor", "Melodic minor",
-            "Dorian", "Phrygian", "Lydian", "Mixolydian", "Locrian", "Major pentatonic",
-            "Minor pentatonic", "Blues"].get(index).copied(),
+        (Scale, 0) => [
+            "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+        ]
+        .get(index)
+        .copied(),
+        (Scale, 1) => [
+            "Chromatic",
+            "Major",
+            "Natural minor",
+            "Harmonic minor",
+            "Melodic minor",
+            "Dorian",
+            "Phrygian",
+            "Lydian",
+            "Mixolydian",
+            "Locrian",
+            "Major pentatonic",
+            "Minor pentatonic",
+            "Blues",
+        ]
+        .get(index)
+        .copied(),
         (Scale, 2) => ["skip", "fold"].get(index).copied(),
         (Random, 3) => ["random", "alternate"].get(index).copied(),
         _ => None,
@@ -115,7 +132,7 @@ fn midi_fx_display(kind: MidiEffectKind, param: u16, value: f32) -> String {
 }
 
 impl Studio {
-    fn can_add_effect(&self) -> bool {
+    pub(super) fn can_add_effect(&self) -> bool {
         self.insert_lock_reason().is_none()
             && self
                 .chain_owner()
@@ -125,22 +142,36 @@ impl Studio {
 
     /// Add a built-in effect to the selected channel: a track, a return, or
     /// the master when the MASTER strip is selected.
-    fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
+    pub(super) fn add_builtin_effect(&mut self, kind: BuiltinEffectKind) {
         self.add_builtin_effect_at(kind, DeviceInsertPosition::Auto);
     }
 
-    fn add_builtin_effect_at(&mut self, kind: BuiltinEffectKind, position: DeviceInsertPosition) {
+    pub(super) fn add_builtin_effect_at(
+        &mut self,
+        kind: BuiltinEffectKind,
+        position: DeviceInsertPosition,
+    ) {
         if let Some(reason) = self.insert_lock_reason() {
             self.status = reason.into();
             return;
         }
-        if self.can_add_effect() && let Some(id) = self.chain_owner() {
+        if self.can_add_effect()
+            && let Some(id) = self.chain_owner()
+        {
             let before = position.before();
-            let mut order = self.project.tracks.iter().find(|track| track.id == id)
-                .filter(|track| position != DeviceInsertPosition::Auto || track.device_chain.is_some())
+            let mut order = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .filter(|track| {
+                    position != DeviceInsertPosition::Auto || track.device_chain.is_some()
+                })
                 .map(Track::resolved_device_chain);
             if let Some(before) = before
-                && !order.as_ref().is_some_and(|order| order.effects.contains(&before))
+                && !order
+                    .as_ref()
+                    .is_some_and(|order| order.effects.contains(&before))
             {
                 self.status = "the target card is no longer in this chain".into();
                 return;
@@ -168,12 +199,13 @@ impl Studio {
     fn can_add_midi_effect(&self) -> bool {
         self.recorder.is_none()
             && self.midi_take.is_none()
-            && self.selected_track.and_then(|id| {
-                self.project.tracks.iter().find(|track| track.id == id)
-            }).is_some_and(|track| track.kind == TrackKind::Midi && track.midi_effects.len() < 7)
+            && self
+                .selected_track
+                .and_then(|id| self.project.tracks.iter().find(|track| track.id == id))
+                .is_some_and(|track| track.kind == TrackKind::Midi && track.midi_effects.len() < 7)
     }
 
-    fn add_midi_effect(&mut self, kind: MidiEffectKind) {
+    pub(super) fn add_midi_effect(&mut self, kind: MidiEffectKind) {
         if self.selected_track.is_none() {
             self.add_midi_track();
         }
@@ -194,7 +226,7 @@ impl Studio {
         }
     }
 
-    fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn device_editor_compact(&mut self, ui: &mut egui::Ui) {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
         ui.horizontal(|ui| {
             eg_tab(ui, &mut self.device_tab, DeviceTab::Instrument, "instrument")
@@ -213,7 +245,8 @@ impl Studio {
             self.device_track_selector(ui);
         }
         if matches!(self.device_tab, DeviceTab::Native | DeviceTab::Lnf1)
-            && let Some(track) = self.selected_track {
+            && let Some(track) = self.selected_track
+        {
             self.native_instrument_automation_menu(ui, track);
         }
         egui::ScrollArea::vertical()
@@ -227,7 +260,7 @@ impl Studio {
             });
     }
 
-    fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_hardware_controls(&mut self, ui: &mut egui::Ui) {
         self.audio_output_controls(ui);
         ui.add_space(8.0);
         self.draw_hardware_inputs(ui, false);
@@ -235,7 +268,7 @@ impl Studio {
 
     /// Recording input of the armed or selected Audio track and the MIDI
     /// input device. Also shown in Settings > DEVICES.
-    fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
+    pub(super) fn draw_hardware_inputs(&mut self, ui: &mut egui::Ui, in_settings: bool) {
         let recording_active = self.recorder.is_some();
         eg_group_row(ui, "audio recording", None);
 
@@ -251,19 +284,29 @@ impl Studio {
         // selected) Audio track; there is no separate "record to" setting.
         let active_recording_track = self.recorder.as_ref().map(|recording| recording.track_id);
         let target_track = active_recording_track
-            .or_else(|| record_target_track(&self.project.tracks, self.selected_track)
-                .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id)))
-            .or_else(|| self.selected_track
-                .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id)));
+            .or_else(|| {
+                record_target_track(&self.project.tracks, self.selected_track)
+                    .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id))
+            })
+            .or_else(|| {
+                self.selected_track
+                    .filter(|id| audio_tracks.iter().any(|(track_id, _)| track_id == id))
+            });
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
-            ui.label(target_track
-                .and_then(|id| audio_tracks.iter().find(|(track_id, _)| *track_id == id))
-                .map_or("select an audio track", |(_, name)| name.as_str()));
+            ui.label(
+                target_track
+                    .and_then(|id| audio_tracks.iter().find(|(track_id, _)| *track_id == id))
+                    .map_or("select an audio track", |(_, name)| name.as_str()),
+            );
         });
 
         if let Some(track_id) = target_track
-            && self.project.tracks.iter().any(|track| track.id == track_id && track.input_tap.is_some())
+            && self
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == track_id && track.input_tap.is_some())
         {
             self.track_input_dropdown(ui, track_id);
             return;
@@ -309,7 +352,8 @@ impl Studio {
                 egui::ComboBox::from_id_salt("mic_input_choice")
                     .width(330.0)
                     .selected_text(&selected_label)
-                    .show_ui(ui, |ui| { eg_menu_body(ui);
+                    .show_ui(ui, |ui| {
+                        eg_menu_body(ui);
                         if ui
                             .selectable_label(
                                 input_id.is_none() && input_label.is_none(),
@@ -323,7 +367,8 @@ impl Studio {
                             route_changed = true;
                         }
                         for source in devices {
-                            let is_selected = input_id.as_deref() == Some(source.saved_id().as_ref());
+                            let is_selected =
+                                input_id.as_deref() == Some(source.saved_id().as_ref());
                             let label = if devices
                                 .iter()
                                 .filter(|other| other.label == source.label)
@@ -366,7 +411,8 @@ impl Studio {
                     egui::ComboBox::from_id_salt("mic_input_channels")
                         .width(153.0)
                         .selected_text(channels.for_source(physical_channels).menu_label())
-                        .show_ui(ui, |ui| { eg_menu_body(ui);
+                        .show_ui(ui, |ui| {
+                            eg_menu_body(ui);
                             for &choice in &choices {
                                 if ui
                                     .selectable_label(
@@ -382,7 +428,10 @@ impl Studio {
                             }
                         })
                         .response
-                        .help("CHANNELS", "physical channels recorded on this audio track.");
+                        .help(
+                            "CHANNELS",
+                            "physical channels recorded on this audio track.",
+                        );
                 },
             );
         });
@@ -410,9 +459,15 @@ impl Studio {
             );
         }
         if let Some(track_id) = target_track {
-            let active = self.recorder.as_ref().filter(|take| take.track_id == track_id)
+            let active = self
+                .recorder
+                .as_ref()
+                .filter(|take| take.track_id == track_id)
                 .and_then(|take| take.input_stream.as_ref());
-            let meter = self.input_probes.get(&track_id).and_then(|probe| probe.input.as_ref().ok())
+            let meter = self
+                .input_probes
+                .get(&track_id)
+                .and_then(|probe| probe.input.as_ref().ok())
                 .filter(|input| input.clock.last_buffer_ns.load(Ordering::Acquire) != u64::MAX)
                 .map(|input| &input.stream);
             if let Some(stream) = active.or(meter) {
@@ -422,7 +477,9 @@ impl Studio {
                     Some(ports) => Some(ports),
                     None => selected_source.map(|selected| selected.id.id()),
                 };
-                if let Some(name) = name { ui.label(format!("actual input · {name}")); }
+                if let Some(name) = name {
+                    ui.label(format!("actual input · {name}"));
+                }
             }
         }
 
@@ -444,10 +501,14 @@ impl Studio {
         } else if !recording_active && unsupported_channels {
             ui.colored_label(RECORDING_RED, "choose a channel available on this input.");
         } else if target_track.is_none() {
-            ui.weak("select an audio track to choose its input. arm it in its header, then press rec.");
+            ui.weak(
+                "select an audio track to choose its input. arm it in its header, then press rec.",
+            );
         }
 
-        if changed && let Some(id) = target_track { self.clear_input_monitor(id); }
+        if changed && let Some(id) = target_track {
+            self.clear_input_monitor(id);
+        }
         ui.weak("arm a track to record its input. press mon to hear it through the channel.");
         if let Some(recording) = self.recorder.as_ref() {
             ui.colored_label(
@@ -480,7 +541,7 @@ impl Studio {
         self.midi_device_editor(ui, in_settings);
     }
 
-    fn device_track_selector(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn device_track_selector(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(egui::RichText::new("TRACK").size(10.0).color(STUDIO_DIM));
             let master = self.master_selected();
@@ -495,7 +556,8 @@ impl Studio {
             egui::ComboBox::from_id_salt("slate_fx_track")
                 .width(235.0)
                 .selected_text(title)
-                .show_ui(ui, |ui| { eg_menu_body(ui);
+                .show_ui(ui, |ui| {
+                    eg_menu_body(ui);
                     if ui.selectable_label(master, "Master").clicked() {
                         selected = Some(RecipeTarget::Master);
                     }
@@ -507,7 +569,10 @@ impl Studio {
                     }
                 })
                 .response
-                .help("TRACK", "choose Master or the track whose effects you are editing.");
+                .help(
+                    "TRACK",
+                    "choose Master or the track whose effects you are editing.",
+                );
             match selected {
                 Some(RecipeTarget::Master) => self.select_master(),
                 Some(RecipeTarget::Track(id)) => {
@@ -519,8 +584,13 @@ impl Studio {
             }
             if self.master_selected() && !self.project.master.effects.is_empty() {
                 for (devices, label) in [(false, "audition"), (true, "devices")] {
-                    if ui.small_button(label)
-                        .help("MASTER", "jump to the master controls or the editable inserts.").clicked()
+                    if ui
+                        .small_button(label)
+                        .help(
+                            "MASTER",
+                            "jump to the master controls or the editable inserts.",
+                        )
+                        .clicked()
                     {
                         self.mastering.jump_to_devices = Some(devices);
                     }
@@ -529,7 +599,7 @@ impl Studio {
         });
     }
 
-    fn draw_effect_chain(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn draw_effect_chain(&mut self, ui: &mut egui::Ui) {
         let Some(id) = self.chain_owner() else {
             ui.weak("select a track to add audio effects.");
             return;
@@ -538,21 +608,43 @@ impl Studio {
         self.draw_effect_cards(ui, id, &indices, false);
     }
 
-    fn draw_effect_cards(&mut self, ui: &mut egui::Ui, id: u64, indices: &[usize], in_channel: bool) {
-        let Some(effects) = self.effect_chain(id) else { return };
+    pub(super) fn draw_effect_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: u64,
+        indices: &[usize],
+        in_channel: bool,
+    ) {
+        let Some(effects) = self.effect_chain(id) else {
+            return;
+        };
         let structure_before = effect_chain_structure(effects);
         let master = id == MASTER_CHANNEL_KEY;
         // Channel invokes this for one card at a time. Only keyed faces need
         // routing choices, and only for the slots that this call draws.
-        let key_choices: HashMap<_, _> = indices.iter().copied().filter(|&index| {
-            !master && effects.get(index).is_some_and(|effect| matches!(effect.kind,
-                BuiltinEffectKind::Compressor | BuiltinEffectKind::Gate
-                | BuiltinEffectKind::Transient | BuiltinEffectKind::Glue
-                | BuiltinEffectKind::Multiband | BuiltinEffectKind::DeEss))
-        }).map(|index| (index, sidechain_choices(&self.project, id, index))).collect();
-        let effect_uids: Vec<_> = indices.iter().filter_map(|&index| {
-            effects.get(index).map(|effect| (index, effect.uid))
-        }).collect();
+        let key_choices: HashMap<_, _> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                !master
+                    && effects.get(index).is_some_and(|effect| {
+                        matches!(
+                            effect.kind,
+                            BuiltinEffectKind::Compressor
+                                | BuiltinEffectKind::Gate
+                                | BuiltinEffectKind::Transient
+                                | BuiltinEffectKind::Glue
+                                | BuiltinEffectKind::Multiband
+                                | BuiltinEffectKind::DeEss
+                        )
+                    })
+            })
+            .map(|index| (index, sidechain_choices(&self.project, id, index)))
+            .collect();
+        let effect_uids: Vec<_> = indices
+            .iter()
+            .filter_map(|&index| effects.get(index).map(|effect| (index, effect.uid)))
+            .collect();
         let mut changed = false;
         let mut operation: Option<(usize, Option<usize>)> = None;
         let mut master_move = None;
@@ -564,7 +656,8 @@ impl Studio {
         let mut preset_action = None;
         let mut impulse_load = None;
         let mut impulse_error = None;
-        let can_load_wav = self.project_path.is_some() && self.read_only.is_none()
+        let can_load_wav = self.project_path.is_some()
+            && self.read_only.is_none()
             && self.spatial_ui.load.is_none();
         let analyzing = self.driver.is_some();
         let analysis_node = self.preferred_analysis_node(id);
@@ -572,19 +665,20 @@ impl Studio {
         let sample_rate = self.sample_rate;
         let gain_reduction = self.track_gain_reduction_db(id);
         let key_level = self.track_key_level(id);
-        let channel = in_channel.then(|| self.project.tracks.iter().find(|track| track.id == id)).flatten();
+        let channel = in_channel
+            .then(|| self.project.tracks.iter().find(|track| track.id == id))
+            .flatten();
         let signal_order = channel.map(|track| track.resolved_device_chain().effects);
-        let group_order = signal_order.as_ref().filter(|_| channel.is_some_and(track_accepts_native_rack_groups));
+        let group_order = signal_order
+            .as_ref()
+            .filter(|_| channel.is_some_and(track_accepts_native_rack_groups));
         let lock = self.insert_lock_reason();
         let editing = lock.is_none();
         // Preset strip state per card, read before the chain is borrowed.
         self.ensure_presets_loaded();
         let mut preset_infos: HashMap<usize, PresetStripInfo> = HashMap::new();
         for (index, uid) in effect_uids {
-            if let Some(info) = self.preset_info(
-                PresetTarget::Effect { track: id, uid },
-                editing,
-            ) {
+            if let Some(info) = self.preset_info(PresetTarget::Effect { track: id, uid }, editing) {
                 preset_infos.insert(index, info);
             }
         }
@@ -593,23 +687,30 @@ impl Studio {
         }
         if let Some(chain) = self.effect_chain_mut(id) {
             let mut draw_cards = |ui: &mut egui::Ui| {
-            for (column, &index) in indices.iter().enumerate() {
-                let Some(effect) = chain.get_mut(index) else { continue };
-                let card_uid = effect.uid;
-                if master {
-                    let before = Some(TrackEffectRef::Builtin(card_uid));
-                    let gap = channel_gap(ui, FX_CARD_HEIGHT, false);
-                    if editing && let Some(TrackEffectRef::Builtin(uid)) = channel_move_target(ui, gap, id, before) {
-                        master_move = Some((uid, Some(card_uid)));
+                for (column, &index) in indices.iter().enumerate() {
+                    let Some(effect) = chain.get_mut(index) else {
+                        continue;
+                    };
+                    let card_uid = effect.uid;
+                    if master {
+                        let before = Some(TrackEffectRef::Builtin(card_uid));
+                        let gap = channel_gap(ui, FX_CARD_HEIGHT, false);
+                        if editing
+                            && let Some(TrackEffectRef::Builtin(uid)) =
+                                channel_move_target(ui, gap, id, before)
+                        {
+                            master_move = Some((uid, Some(card_uid)));
+                        }
+                    } else if column > 0 {
+                        ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
                     }
-                } else if column > 0 {
-                    ui.label(egui::RichText::new("→").font(eg_mono(14.0)).color(EG_ASH));
-                }
-                let card_kind = effect.kind;
-                let values_before = effect.param_values();
-                let origin = effect.mastering_recipe.map(|recipe| recipe.def())
-                    .filter(|def| def.modules.iter().any(|module| module.kind == card_kind));
-                ui.scope_builder(egui::UiBuilder::new()
+                    let card_kind = effect.kind;
+                    let values_before = effect.param_values();
+                    let origin = effect
+                        .mastering_recipe
+                        .map(|recipe| recipe.def())
+                        .filter(|def| def.modules.iter().any(|module| module.kind == card_kind));
+                    ui.scope_builder(egui::UiBuilder::new()
                     .id_salt(("insert", id, card_uid))
                     .layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
                 ui.set_width(FX_CARD_WIDTH);
@@ -921,34 +1022,52 @@ impl Studio {
                     });
                 });
                 });
-                // Report the knobs this card moved to the automation gesture
-                // recorder, in the lane's normalized (0..=1) domain. Every
-                // changed effect parameter also belongs to the active gesture
-                // transaction until the pointer is released, including after a
-                // drag returns to the starting value.
-                let values_after = effect.param_values();
-                for (bank, (before, after)) in values_before.iter().zip(&values_after).enumerate() {
-                    if before == after { continue; }
-                    let Some(info) = daw_core::params::effect_param_info(card_kind, bank as u16) else {
-                        continue;
-                    };
-                    let target = if master {
-                        AutomationTarget::MasterDevice { device_uid: card_uid, param: info.index }
-                    } else {
-                        AutomationTarget::DeviceParam { device_uid: card_uid, param: info.index }
-                    };
-                    touched_controls.push((id, target));
-                    if daw_engine::effects::supports_native_effect_automation(card_kind, bank as u16) {
-                        gesture_reports.push((card_uid, info.index, info.normalize(*after)));
+                    // Report the knobs this card moved to the automation gesture
+                    // recorder, in the lane's normalized (0..=1) domain. Every
+                    // changed effect parameter also belongs to the active gesture
+                    // transaction until the pointer is released, including after a
+                    // drag returns to the starting value.
+                    let values_after = effect.param_values();
+                    for (bank, (before, after)) in
+                        values_before.iter().zip(&values_after).enumerate()
+                    {
+                        if before == after {
+                            continue;
+                        }
+                        let Some(info) =
+                            daw_core::params::effect_param_info(card_kind, bank as u16)
+                        else {
+                            continue;
+                        };
+                        let target = if master {
+                            AutomationTarget::MasterDevice {
+                                device_uid: card_uid,
+                                param: info.index,
+                            }
+                        } else {
+                            AutomationTarget::DeviceParam {
+                                device_uid: card_uid,
+                                param: info.index,
+                            }
+                        };
+                        touched_controls.push((id, target));
+                        if daw_engine::effects::supports_native_effect_automation(
+                            card_kind,
+                            bank as u16,
+                        ) {
+                            gesture_reports.push((card_uid, info.index, info.normalize(*after)));
+                        }
                     }
                 }
-            }
-            if master {
-                let gap = channel_gap(ui, FX_CARD_HEIGHT, true);
-                if editing && let Some(TrackEffectRef::Builtin(uid)) = channel_move_target(ui, gap, id, None) {
-                    master_move = Some((uid, None));
+                if master {
+                    let gap = channel_gap(ui, FX_CARD_HEIGHT, true);
+                    if editing
+                        && let Some(TrackEffectRef::Builtin(uid)) =
+                            channel_move_target(ui, gap, id, None)
+                    {
+                        master_move = Some((uid, None));
+                    }
                 }
-            }
             };
             if in_channel {
                 draw_cards(ui);
@@ -997,12 +1116,18 @@ impl Studio {
                 (moved, other)
             });
             if let Some((moved, other)) = refs
-                && let Some(order) = self.project.track_mut(id).and_then(|track| track.device_chain.as_mut())
+                && let Some(order) = self
+                    .project
+                    .track_mut(id)
+                    .and_then(|track| track.device_chain.as_mut())
             {
                 if let Some(other) = other {
                     for entry in &mut order.effects {
-                        if *entry == moved { *entry = other; }
-                        else if *entry == other { *entry = moved; }
+                        if *entry == moved {
+                            *entry = other;
+                        } else if *entry == other {
+                            *entry = moved;
+                        }
                     }
                 } else {
                     order.effects.retain(|entry| *entry != moved);
@@ -1018,13 +1143,10 @@ impl Studio {
         let pointer_drag_active = ui.ctx().input(|input| {
             input.pointer.any_down()
                 && !input.key_pressed(egui::Key::Escape)
-                && !input.events.iter().any(|event| matches!(
-                    event,
-                    egui::Event::PointerButton {
-                        pressed: false,
-                        ..
-                    }
-                ))
+                && !input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerButton { pressed: false, .. }))
         });
         if pointer_drag_active {
             for (owner, target) in touched_controls {
@@ -1033,9 +1155,15 @@ impl Studio {
         }
         for (uid, param, normalized) in gesture_reports {
             let target = if master {
-                AutomationTarget::MasterDevice { device_uid: uid, param }
+                AutomationTarget::MasterDevice {
+                    device_uid: uid,
+                    param,
+                }
             } else {
-                AutomationTarget::DeviceParam { device_uid: uid, param }
+                AutomationTarget::DeviceParam {
+                    device_uid: uid,
+                    param,
+                }
             };
             self.automation_knob_change(id, target, normalized);
         }
@@ -1057,25 +1185,24 @@ impl Studio {
     /// released even with another press in the frame, or Escape cancels the
     /// drag while held. Automation ownership remains covered by
     /// `automation_gesture`.
-    fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
+    pub(super) fn release_effect_pointer_ownership(&mut self, ctx: &egui::Context) {
         let drag_ended = ctx.input(|input| {
             !input.pointer.any_down()
                 || input.key_pressed(egui::Key::Escape)
-                || input.events.iter().any(|event| matches!(
-                    event,
-                    egui::Event::PointerButton {
-                        pressed: false,
-                        ..
-                    }
-                ))
+                || input
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, egui::Event::PointerButton { pressed: false, .. }))
         });
         if !drag_ended {
             return;
         }
-        self.history.gesture_faders.retain(|(_, target)| !matches!(
-            target,
-            AutomationTarget::MasterDevice { .. } | AutomationTarget::DeviceParam { .. }
-        ));
+        self.history.gesture_faders.retain(|(_, target)| {
+            !matches!(
+                target,
+                AutomationTarget::MasterDevice { .. } | AutomationTarget::DeviceParam { .. }
+            )
+        });
     }
 }
 
@@ -1158,9 +1285,10 @@ fn draw_eq8_curve(
             gains[band] = gain;
             changed = true;
         }
-        response.help("EQ BAND", format!(
-            "{hz:.0} Hz at {gain:+.1} dB. drag for gain, double-click resets."
-        ));
+        response.help(
+            "EQ BAND",
+            format!("{hz:.0} Hz at {gain:+.1} dB. drag for gain, double-click resets."),
+        );
     }
     let steps = (plot.width() / 2.0).ceil().max(1.0) as usize;
     let points = (0..=steps)
@@ -1304,7 +1432,7 @@ fn hardware_panel_and_playback_survive_repeated_input_discovery() {
 /// Labelled dark knob for a device parameter in `range`, with value readout.
 /// Double-click returns to `default`. Returns true when the value changed.
 #[allow(clippy::too_many_arguments)]
-fn eg_device_knob(
+pub(super) fn eg_device_knob(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
     label: &str,
@@ -1321,28 +1449,38 @@ fn eg_device_knob(
     ui.push_id(id_salt, |ui| {
         // A fixed-width column: a centred layout would otherwise claim the
         // whole row and push the next knob (and a resizable window) outward.
-        ui.allocate_ui_with_layout(Vec2::new(58.0, 84.0),
-            egui::Layout::top_down(egui::Align::Center), |ui| {
-            ui.set_width(58.0);
-            ui.spacing_mut().item_spacing.y = 2.0;
-            ui.label(egui::RichText::new(label).font(eg_ui(11.0)).color(EG_BONE));
-            let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
-            let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
-            if response.double_clicked() {
-                *value = default.clamp(min, max);
-                changed = true;
-            } else if response.changed() {
-                *value = (min + normal * span).clamp(min, max);
-                changed = true;
-            }
-            // The readout follows the value while the knob turns.
-            if response.hovered() || response.dragged() {
-                response.help(&label.to_uppercase(), format!("{} · {hover}", format(*value)));
-            } else {
-                response.on_hover_text(hover);
-            }
-            ui.label(egui::RichText::new(format(*value)).font(eg_mono(10.0)).color(color));
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(58.0, 84.0),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.set_width(58.0);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(egui::RichText::new(label).font(eg_ui(11.0)).color(EG_BONE));
+                let mut normal = ((*value - min) / span).clamp(0.0, 1.0);
+                let response = eg_knob_wired(ui, &mut normal, 38.0, false, color);
+                if response.double_clicked() {
+                    *value = default.clamp(min, max);
+                    changed = true;
+                } else if response.changed() {
+                    *value = (min + normal * span).clamp(min, max);
+                    changed = true;
+                }
+                // The readout follows the value while the knob turns.
+                if response.hovered() || response.dragged() {
+                    response.help(
+                        &label.to_uppercase(),
+                        format!("{} · {hover}", format(*value)),
+                    );
+                } else {
+                    response.on_hover_text(hover);
+                }
+                ui.label(
+                    egui::RichText::new(format(*value))
+                        .font(eg_mono(10.0))
+                        .color(color),
+                );
+            },
+        );
     });
     changed
 }
@@ -1350,7 +1488,7 @@ fn eg_device_knob(
 impl Studio {
     /// Deepest compressor gain reduction (dB) on any of the track's graph
     /// nodes in the latest audio block. 0 when nothing is playing.
-    fn track_gain_reduction_db(&self, track_id: u64) -> f32 {
+    pub(super) fn track_gain_reduction_db(&self, track_id: u64) -> f32 {
         let Some(driver) = self.driver.as_ref() else {
             return 0.0;
         };
@@ -1372,12 +1510,16 @@ impl Studio {
 
 /// Needle ballistics: rises in about 30 ms, falls in about 300 ms, like the
 /// segment meters. Keeps repainting only while the needle is moving.
-fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32) -> f32 {
+pub(super) fn eg_spring_needle(ctx: &egui::Context, id: egui::Id, target_db: f32) -> f32 {
     let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
     let previous: f32 = ctx.data(|d| d.get_temp(id)).unwrap_or(0.0);
     let tau = if target_db > previous { 0.03 } else { 0.3 };
     let next = previous + (target_db - previous) * (1.0 - (-dt / tau).exp());
-    let next = if (next - target_db).abs() < 0.01 { target_db } else { next };
+    let next = if (next - target_db).abs() < 0.01 {
+        target_db
+    } else {
+        next
+    };
     ctx.data_mut(|d| d.insert_temp(id, next));
     if (next - target_db).abs() > 0.0 || target_db > 0.0 {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -1392,7 +1534,12 @@ fn eg_vu_fraction(reduction_db: f32) -> f32 {
 }
 
 /// Gain-reduction VU (FX-08): dot-matrix backdrop, scale, glowing needle.
-fn eg_gain_reduction_vu(painter: &egui::Painter, rect: Rect, reduction_db: f32, enabled: bool) {
+pub(super) fn eg_gain_reduction_vu(
+    painter: &egui::Painter,
+    rect: Rect,
+    reduction_db: f32,
+    enabled: bool,
+) {
     eg_lcd_backdrop(painter, rect);
     let pivot = Pos2::new(rect.center().x, rect.bottom() - 10.0);
     let radius = rect.height() - 26.0;
@@ -1406,22 +1553,47 @@ fn eg_gain_reduction_vu(painter: &egui::Painter, rect: Rect, reduction_db: f32, 
     for db in [0.0_f32, 1.0, 3.0, 6.0, 10.0, 20.0] {
         let angle = angle_of(eg_vu_fraction(db));
         let major = db == 0.0 || db >= 6.0 || db == 3.0;
-        painter.line_segment([at(angle, radius), at(angle, radius - if major { 7.0 } else { 4.0 })],
-            Stroke::new(1.0_f32, if db >= 10.0 { EG_AMBER } else { EG_ASH }));
+        painter.line_segment(
+            [
+                at(angle, radius),
+                at(angle, radius - if major { 7.0 } else { 4.0 }),
+            ],
+            Stroke::new(1.0_f32, if db >= 10.0 { EG_AMBER } else { EG_ASH }),
+        );
         if major {
-            painter.text(at(angle, radius + 8.0), egui::Align2::CENTER_CENTER,
-                format!("{db:.0}"), eg_mono(8.0), EG_ASH);
+            painter.text(
+                at(angle, radius + 8.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{db:.0}"),
+                eg_mono(8.0),
+                EG_ASH,
+            );
         }
     }
     let angle = angle_of(eg_vu_fraction(reduction_db));
     let color = if enabled { EG_EMBER } else { EG_SMOKE };
-    eg_glow_line(painter, [at(angle, 6.0), at(angle, radius - 2.0)], 1.5, color);
+    eg_glow_line(
+        painter,
+        [at(angle, 6.0), at(angle, radius - 2.0)],
+        1.5,
+        color,
+    );
     painter.circle_filled(pivot, 4.0, EG_GRAPHITE);
     painter.circle_stroke(pivot, 4.0, Stroke::new(1.0_f32, EG_LINE2));
-    painter.text(rect.left_top() + Vec2::new(8.0, 8.0), egui::Align2::LEFT_TOP, "GR · DB",
-        eg_mono(7.5), Color32::from_rgb(106, 53, 24));
-    painter.text(rect.right_top() + Vec2::new(-8.0, 8.0), egui::Align2::RIGHT_TOP,
-        format!("-{reduction_db:.1}"), eg_mono(10.0), if enabled { EG_EMBER } else { EG_SMOKE });
+    painter.text(
+        rect.left_top() + Vec2::new(8.0, 8.0),
+        egui::Align2::LEFT_TOP,
+        "GR · DB",
+        eg_mono(7.5),
+        Color32::from_rgb(106, 53, 24),
+    );
+    painter.text(
+        rect.right_top() + Vec2::new(-8.0, 8.0),
+        egui::Align2::RIGHT_TOP,
+        format!("-{reduction_db:.1}"),
+        eg_mono(10.0),
+        if enabled { EG_EMBER } else { EG_SMOKE },
+    );
     eg_scanlines(painter, rect);
 }
 

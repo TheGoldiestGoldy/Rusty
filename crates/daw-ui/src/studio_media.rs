@@ -1,43 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use daw_engine::media::{AssetId, MediaMemory, StreamedAsset};
+
+use super::*;
 
 #[cfg(test)]
-type PrepTestGate = Arc<(
-    std::sync::Mutex<(usize, bool)>,
-    std::sync::Condvar,
-)>;
+pub(super) type PrepTestGate = Arc<(std::sync::Mutex<(usize, bool)>, std::sync::Condvar)>;
 #[cfg(test)]
-type PrepTestGateSlot = std::sync::Mutex<Option<(PathBuf, usize, PrepTestGate)>>;
+pub(super) type PrepTestGateSlot = std::sync::Mutex<Option<(PathBuf, usize, PrepTestGate)>>;
 
 #[cfg(test)]
 static TEST_MEDIA_PREP_GATE: PrepTestGateSlot = std::sync::Mutex::new(None);
 #[cfg(test)]
 static TEST_MEDIA_PREP_GATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
-static TEST_MEDIA_PREP_WAITING: std::sync::atomic::AtomicBool =
+pub(super) static TEST_MEDIA_PREP_WAITING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
 static TEST_WARPED_PREP_GATE: PrepTestGateSlot = std::sync::Mutex::new(None);
 #[cfg(test)]
 static TEST_WARPED_PREP_GATE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
-static TEST_WARPED_PREP_WAITING: std::sync::atomic::AtomicBool =
+pub(super) static TEST_WARPED_PREP_WAITING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-static TEST_WARPED_PREP_CALLS: std::sync::Mutex<Vec<PathBuf>> =
+pub(super) static TEST_WARPED_PREP_CALLS: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
-static TEST_STREAMED_PREP_PLACEMENTS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
+pub(super) static TEST_STREAMED_PREP_PLACEMENTS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
-static TEST_STREAMED_PREP_PLAYHEADS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
+pub(super) static TEST_STREAMED_PREP_PLAYHEADS: std::sync::Mutex<Vec<(PathBuf, u64)>> =
     std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
 static TEST_HOLD_RETIREMENT_FLUSH: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
-static TEST_WAIT_FOR_WARP_READY: std::sync::Mutex<Option<PathBuf>> =
-    std::sync::Mutex::new(None);
+static TEST_WAIT_FOR_WARP_READY: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 #[cfg(test)]
 static TEST_SNAPSHOT_SESSION_FLAGS: std::sync::Mutex<Vec<bool>> = std::sync::Mutex::new(Vec::new());
 
@@ -50,7 +47,7 @@ fn note_test_snapshot_session(session: bool) {
 }
 
 #[cfg(test)]
-fn snapshot_session_flags() -> Vec<bool> {
+pub(super) fn snapshot_session_flags() -> Vec<bool> {
     TEST_SNAPSHOT_SESSION_FLAGS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -58,7 +55,7 @@ fn snapshot_session_flags() -> Vec<bool> {
 }
 
 #[cfg(test)]
-fn clear_snapshot_session_flags() {
+pub(super) fn clear_snapshot_session_flags() {
     TEST_SNAPSHOT_SESSION_FLAGS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -66,11 +63,11 @@ fn clear_snapshot_session_flags() {
 }
 
 #[cfg(test)]
-struct HoldRetirementFlushGuard;
+pub(super) struct HoldRetirementFlushGuard;
 
 #[cfg(test)]
 impl HoldRetirementFlushGuard {
-    fn enable() -> Self {
+    pub(super) fn enable() -> Self {
         TEST_HOLD_RETIREMENT_FLUSH.store(true, Ordering::Release);
         Self
     }
@@ -84,13 +81,13 @@ impl Drop for HoldRetirementFlushGuard {
 }
 
 #[cfg(test)]
-struct WarpReadyWaitGuard {
-    previous: Option<PathBuf>,
+pub(super) struct WarpReadyWaitGuard {
+    pub(super) previous: Option<PathBuf>,
 }
 
 #[cfg(test)]
 impl WarpReadyWaitGuard {
-    fn enable(path: &Path) -> Self {
+    pub(super) fn enable(path: &Path) -> Self {
         let previous = TEST_WAIT_FOR_WARP_READY
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -109,20 +106,21 @@ impl Drop for WarpReadyWaitGuard {
 }
 
 #[cfg(test)]
-struct PrepGateGuard {
-    media: bool,
-    previous: Option<(PathBuf, usize, PrepTestGate)>,
-    gate: PrepTestGate,
-    _serial: std::sync::MutexGuard<'static, ()>,
+pub(super) struct PrepGateGuard {
+    pub(super) media: bool,
+    pub(super) previous: Option<(PathBuf, usize, PrepTestGate)>,
+    pub(super) gate: PrepTestGate,
+    pub(super) _serial: std::sync::MutexGuard<'static, ()>,
 }
 
 #[cfg(test)]
 impl PrepGateGuard {
-    fn media(path: &Path, block_at: usize) -> Self {
+    pub(super) fn media(path: &Path, block_at: usize) -> Self {
         let serial = TEST_MEDIA_PREP_GATE_SERIAL
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let gate: PrepTestGate = Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+        let gate: PrepTestGate =
+            Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
         let previous = TEST_MEDIA_PREP_GATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -135,11 +133,12 @@ impl PrepGateGuard {
         }
     }
 
-    fn warped(path: &Path) -> Self {
+    pub(super) fn warped(path: &Path) -> Self {
         let serial = TEST_WARPED_PREP_GATE_SERIAL
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let gate: PrepTestGate = Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
+        let gate: PrepTestGate =
+            Arc::new((std::sync::Mutex::new((0, false)), std::sync::Condvar::new()));
         let previous = TEST_WARPED_PREP_GATE
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -152,11 +151,9 @@ impl PrepGateGuard {
         }
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         let (lock, cvar) = &*self.gate;
-        lock.lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .1 = true;
+        lock.lock().unwrap_or_else(|error| error.into_inner()).1 = true;
         cvar.notify_all();
     }
 }
@@ -231,12 +228,12 @@ fn wait_test_media_prep_gate(path: &Path) {
 fn wait_test_warped_prep_gate(path: &Path) {
     wait_test_prep_gate(&TEST_WARPED_PREP_GATE, path, &TEST_WARPED_PREP_WAITING);
 }
-struct LiveWarpClip {
-    clip: Box<Clip>,
-    warp: daw_core::WarpSettings,
+pub(super) struct LiveWarpClip {
+    pub(super) clip: Box<Clip>,
+    pub(super) warp: daw_core::WarpSettings,
 }
 
-enum LiveMediaClip {
+pub(super) enum LiveMediaClip {
     Arrangement {
         id: u64,
         placement: daw_engine::LaneClipPlacement,
@@ -249,10 +246,10 @@ enum LiveMediaClip {
 }
 
 #[derive(Default)]
-struct PreparedLiveMedia {
-    arrangement: HashMap<u64, daw_engine::StreamedLaneClip>,
-    session: HashMap<u64, daw_engine::session::SessionVoice>,
-    warped: HashMap<u64, Result<daw_engine::WarpedLaneClip, String>>,
+pub(super) struct PreparedLiveMedia {
+    pub(super) arrangement: HashMap<u64, daw_engine::StreamedLaneClip>,
+    pub(super) session: HashMap<u64, daw_engine::session::SessionVoice>,
+    pub(super) warped: HashMap<u64, Result<daw_engine::WarpedLaneClip, String>>,
 }
 
 impl PreparedLiveMedia {
@@ -265,7 +262,7 @@ impl PreparedLiveMedia {
         }
     }
 
-    fn include(&mut self, other: Self) {
+    pub(super) fn include(&mut self, other: Self) {
         self.arrangement.extend(other.arrangement);
         self.session.extend(other.session);
         self.warped.extend(other.warped);
@@ -275,47 +272,47 @@ impl PreparedLiveMedia {
 /// Everything a live graph compilation needs from media, snapshotted on the
 /// control thread so blocking demotion and streamed-window preparation can run
 /// on a worker thread.
-struct LiveMediaSnapshot {
-    sample_rate: u32,
-    clips: HashMap<AssetId, Vec<LiveMediaClip>>,
-    assets: HashMap<AssetId, (PathBuf, Arc<AudioAsset>)>,
+pub(super) struct LiveMediaSnapshot {
+    pub(super) sample_rate: u32,
+    pub(super) clips: HashMap<AssetId, Vec<LiveMediaClip>>,
+    pub(super) assets: HashMap<AssetId, (PathBuf, Arc<AudioAsset>)>,
     media_entries: Vec<(PathBuf, AssetId, bool)>,
     unresolved_clips: HashMap<PathBuf, Vec<LiveMediaClip>>,
     unresolved_frozen: Vec<(PathBuf, u64)>,
-    budget: usize,
-    streaming_enabled: bool,
-    loader: MediaLoader,
-    transport: Option<(u32, Arc<MediaTransport>)>,
-    playhead_frame: u64,
-    loop_start: Option<u64>,
-    tempo_map: daw_core::TempoMap,
+    pub(super) budget: usize,
+    pub(super) streaming_enabled: bool,
+    pub(super) loader: MediaLoader,
+    pub(super) transport: Option<(u32, Arc<MediaTransport>)>,
+    pub(super) playhead_frame: u64,
+    pub(super) loop_start: Option<u64>,
+    pub(super) tempo_map: daw_core::TempoMap,
     other_rate_assets: Vec<Arc<AudioAsset>>,
 }
 
-struct PreparedLiveMediaWork {
-    loader: MediaLoader,
-    prepared: PreparedLiveMedia,
-    replacements: HashMap<AssetId, Arc<AudioAsset>>,
-    loaded_media: Vec<(PathBuf, PreparedAudio)>,
-    created_transport: Option<(u32, Arc<MediaTransport>)>,
-    clear_other_rate: bool,
+pub(super) struct PreparedLiveMediaWork {
+    pub(super) loader: MediaLoader,
+    pub(super) prepared: PreparedLiveMedia,
+    pub(super) replacements: HashMap<AssetId, Arc<AudioAsset>>,
+    pub(super) loaded_media: Vec<(PathBuf, PreparedAudio)>,
+    pub(super) created_transport: Option<(u32, Arc<MediaTransport>)>,
+    pub(super) clear_other_rate: bool,
 }
 
-type RetirementJob = Box<dyn FnOnce() + Send + 'static>;
+pub(super) type RetirementJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Hard bound on retired ownership waiting in or executing on the executor.
-const MAX_RETIREMENT_JOBS: usize = 64;
+pub(super) const MAX_RETIREMENT_JOBS: usize = 64;
 /// Per-Studio bound across active publication preparations, deferred
 /// retirements and blocking media owners.
-const STUDIO_MEDIA_OWNERSHIP_LIMIT: usize = 4;
+pub(super) const STUDIO_MEDIA_OWNERSHIP_LIMIT: usize = 4;
 
-struct RetirementState {
-    queue: std::collections::VecDeque<RetirementJob>,
+pub(super) struct RetirementState {
+    pub(super) queue: std::collections::VecDeque<RetirementJob>,
     /// Bounded jobs retained when executor dispatch/spawn failed; flushed
     /// into `queue` once a worker is available.
-    pending: std::collections::VecDeque<RetirementJob>,
-    running: bool,
-    worker: bool,
+    pub(super) pending: std::collections::VecDeque<RetirementJob>,
+    pub(super) running: bool,
+    pub(super) worker: bool,
 }
 
 static RETIREMENT_STATE: Mutex<RetirementState> = Mutex::new(RetirementState {
@@ -333,13 +330,13 @@ static ORPHANED_RETIREMENTS: Mutex<std::collections::VecDeque<RetirementJob>> =
 
 /// Bounds one Studio's outstanding blocking media ownership: active
 /// publication jobs, deferred retirements and retired jobs share the limit.
-struct MediaOwnershipBudget {
-    used: std::sync::atomic::AtomicUsize,
-    limit: usize,
+pub(super) struct MediaOwnershipBudget {
+    pub(super) used: std::sync::atomic::AtomicUsize,
+    pub(super) limit: usize,
 }
 
-struct MediaOwnershipLease {
-    budget: Arc<MediaOwnershipBudget>,
+pub(super) struct MediaOwnershipLease {
+    pub(super) budget: Arc<MediaOwnershipBudget>,
 }
 
 impl Drop for MediaOwnershipLease {
@@ -349,19 +346,19 @@ impl Drop for MediaOwnershipLease {
 }
 
 #[derive(Clone)]
-struct MediaOwnershipPermit {
+pub(super) struct MediaOwnershipPermit {
     _lease: Arc<MediaOwnershipLease>,
 }
 
 impl MediaOwnershipBudget {
-    fn new(limit: usize) -> Arc<Self> {
+    pub(super) fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             used: std::sync::atomic::AtomicUsize::new(0),
             limit,
         })
     }
 
-    fn try_acquire(self: &Arc<Self>) -> Option<MediaOwnershipPermit> {
+    pub(super) fn try_acquire(self: &Arc<Self>) -> Option<MediaOwnershipPermit> {
         let mut current = self.used.load(Ordering::Acquire);
         loop {
             if current >= self.limit {
@@ -386,14 +383,14 @@ impl MediaOwnershipBudget {
     }
 
     #[cfg(test)]
-    fn outstanding(&self) -> usize {
+    pub(super) fn outstanding(&self) -> usize {
         self.used.load(Ordering::Acquire)
     }
 }
 
 #[cfg(test)]
 impl MediaOwnershipPermit {
-    fn shared_owners(&self) -> usize {
+    pub(super) fn shared_owners(&self) -> usize {
         Arc::strong_count(&self._lease)
     }
 }
@@ -479,7 +476,7 @@ fn ensure_retirement_worker(state: &mut RetirementState) -> bool {
 
 /// Retry retirement dispatch after an executor-spawn failure. Jobs stay in
 /// the bounded queue until a worker accepts and runs them.
-fn flush_pending_media_retirements() {
+pub(super) fn flush_pending_media_retirements() {
     #[cfg(test)]
     if TEST_HOLD_RETIREMENT_FLUSH.load(Ordering::Acquire) {
         return;
@@ -548,11 +545,8 @@ impl Drop for Studio {
                 }
             });
         if spawned.is_err() {
-            let jobs = std::mem::take(
-                &mut *shared
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            );
+            let jobs =
+                std::mem::take(&mut *shared.lock().unwrap_or_else(|error| error.into_inner()));
             let mut orphaned = ORPHANED_RETIREMENTS
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
@@ -576,12 +570,11 @@ impl Drop for Studio {
 /// Enqueue a retirement without blocking. Returns ownership to the caller
 /// when the bounded executor queue is full so no blocking owner is ever
 /// dropped on the UI/audio thread.
-fn retire_off_ui_job(job: RetirementJob) -> Result<(), RetirementJob> {
+pub(super) fn retire_off_ui_job(job: RetirementJob) -> Result<(), RetirementJob> {
     let mut state = RETIREMENT_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let outstanding =
-        state.queue.len() + state.pending.len() + usize::from(state.running);
+    let outstanding = state.queue.len() + state.pending.len() + usize::from(state.running);
     if outstanding >= MAX_RETIREMENT_JOBS {
         return Err(job);
     }
@@ -598,7 +591,7 @@ fn retire_off_ui_job(job: RetirementJob) -> Result<(), RetirementJob> {
     Ok(())
 }
 
-fn retire_off_ui(job: impl FnOnce() + Send + 'static) -> Result<(), RetirementJob> {
+pub(super) fn retire_off_ui(job: impl FnOnce() + Send + 'static) -> Result<(), RetirementJob> {
     retire_off_ui_job(Box::new(job))
 }
 
@@ -606,7 +599,7 @@ fn retire_off_ui(job: impl FnOnce() + Send + 'static) -> Result<(), RetirementJo
 /// whose Drop joins the read-ahead thread (potentially blocked in disk I/O).
 /// Transfer ownership to the retirement executor without touching the object
 /// on the UI thread.
-fn retire_media_transport(
+pub(super) fn retire_media_transport(
     transport: Arc<MediaTransport>,
     ownership: Option<MediaOwnershipPermit>,
 ) -> Result<(), RetirementJob> {
@@ -622,13 +615,13 @@ fn fail_next_retirement_spawns(count: u32) -> u32 {
 }
 
 #[cfg(test)]
-struct RetirementSpawnFailureGuard {
-    previous: u32,
+pub(super) struct RetirementSpawnFailureGuard {
+    pub(super) previous: u32,
 }
 
 #[cfg(test)]
 impl RetirementSpawnFailureGuard {
-    fn fail(count: u32) -> Self {
+    pub(super) fn fail(count: u32) -> Self {
         Self {
             previous: fail_next_retirement_spawns(count),
         }
@@ -643,7 +636,7 @@ impl Drop for RetirementSpawnFailureGuard {
 }
 
 #[cfg(test)]
-fn pending_retirement_count() -> usize {
+pub(super) fn pending_retirement_count() -> usize {
     let state = RETIREMENT_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -651,7 +644,7 @@ fn pending_retirement_count() -> usize {
 }
 
 #[cfg(test)]
-fn outstanding_retirement_count() -> usize {
+pub(super) fn outstanding_retirement_count() -> usize {
     let state = RETIREMENT_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -659,7 +652,7 @@ fn outstanding_retirement_count() -> usize {
 }
 
 #[cfg(test)]
-fn retirement_running() -> bool {
+pub(super) fn retirement_running() -> bool {
     RETIREMENT_STATE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -671,7 +664,7 @@ static TEST_FAIL_TRANSPORT_SPAWN_RATE: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(test)]
-fn fail_next_media_transport_spawn(sample_rate: u32) {
+pub(super) fn fail_next_media_transport_spawn(sample_rate: u32) {
     TEST_FAIL_TRANSPORT_SPAWN_RATE.store(sample_rate, Ordering::Release);
 }
 
@@ -683,12 +676,7 @@ fn ensure_live_transport(
     if transport.as_ref().map(|(rate, _)| *rate) != Some(sample_rate) {
         #[cfg(test)]
         if TEST_FAIL_TRANSPORT_SPAWN_RATE
-            .compare_exchange(
-                sample_rate,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(sample_rate, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             return Err("simulated media transport read-ahead thread spawn failure".into());
@@ -704,7 +692,7 @@ fn ensure_live_transport(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn new_streamed_warped_voice(
+pub(super) fn new_streamed_warped_voice(
     path: &Path,
     placement: daw_engine::LaneClipPlacement,
     asset: &Arc<StreamedAsset>,
@@ -863,17 +851,13 @@ fn prepare_streamed_clips_for(
 }
 
 impl Studio {
-    fn tick_to_frame_in(
-        &self,
-        tempo_map: &daw_core::TempoMap,
-        ticks: i64,
-    ) -> u64 {
+    fn tick_to_frame_in(&self, tempo_map: &daw_core::TempoMap, ticks: i64) -> u64 {
         tempo_map
             .sample_frame_at(MusicalTime::from_ticks(ticks.max(0)), self.sample_rate)
             .unwrap_or(0)
     }
 
-    fn arrangement_audio_placement(
+    pub(super) fn arrangement_audio_placement(
         &self,
         clip: &Clip,
         audio: &AudioClip,
@@ -881,7 +865,7 @@ impl Studio {
         self.arrangement_audio_placement_in_tempo(clip, audio, &self.project.tempo_map)
     }
 
-    fn arrangement_audio_placement_in_tempo(
+    pub(super) fn arrangement_audio_placement_in_tempo(
         &self,
         clip: &Clip,
         audio: &AudioClip,
@@ -898,14 +882,20 @@ impl Studio {
         );
         let mut end_frame = musical_end;
         let mut offset = audio.source_offset_frames;
-        if saved_map.is_some() || audio.timing_warp_settings().is_some_and(|warp| warp.follow_tempo) {
+        if saved_map.is_some()
+            || audio
+                .timing_warp_settings()
+                .is_some_and(|warp| warp.follow_tempo)
+        {
             // Mapped trims are stored at the map reference rate. Translate the
             // complete mapped window together when the clip has a sample nudge.
             let musical_start = self.tick_to_frame_in(tempo_map, clip.start.ticks());
             end_frame = start_frame.saturating_add(musical_end.saturating_sub(musical_start));
         }
         if let Some(map) = saved_map {
-            offset = map.tick_to_source(0, self.sample_rate).ok_or("invalid mapped source offset")?;
+            offset = map
+                .tick_to_source(0, self.sample_rate)
+                .ok_or("invalid mapped source offset")?;
         }
         Ok(daw_engine::LaneClipPlacement {
             start_frame,
@@ -927,7 +917,7 @@ impl Studio {
         })
     }
 
-    fn session_audio_placement(
+    pub(super) fn session_audio_placement(
         &self,
         clip: &Clip,
         audio: &AudioClip,
@@ -941,7 +931,9 @@ impl Studio {
         audio: &AudioClip,
         tempo_map: &daw_core::TempoMap,
     ) -> daw_engine::LaneClipPlacement {
-        let loop_frames = self.tick_to_frame_in(tempo_map, clip.session_loop_ticks()).max(1);
+        let loop_frames = self
+            .tick_to_frame_in(tempo_map, clip.session_loop_ticks())
+            .max(1);
         let min_fade = 32.min(loop_frames / 2);
         daw_engine::LaneClipPlacement {
             start_frame: self.playhead_frame,
@@ -958,7 +950,7 @@ impl Studio {
         }
     }
 
-    fn frozen_placement(end_frame: u64) -> daw_engine::LaneClipPlacement {
+    pub(super) fn frozen_placement(end_frame: u64) -> daw_engine::LaneClipPlacement {
         daw_engine::LaneClipPlacement {
             start_frame: 0,
             end_frame,
@@ -974,7 +966,7 @@ impl Studio {
 
     /// Snapshot all pure placement/media inputs on the control thread. No
     /// file reopening, cache locking or streamed window reads happen here.
-    fn live_media_snapshot(
+    pub(super) fn live_media_snapshot(
         &self,
         session: bool,
         tempo_map: &daw_core::TempoMap,
@@ -989,11 +981,14 @@ impl Studio {
             if !session && let Some(frozen) = &track.frozen {
                 let path = self.frozen_media_path(frozen);
                 if let Some(media) = self.media.get(&path) {
-                    clips.entry(media.asset.id()).or_default().push(LiveMediaClip::Arrangement {
-                        id: track.id,
-                        placement: Self::frozen_placement(media.frames()),
-                        warp: None,
-                    });
+                    clips
+                        .entry(media.asset.id())
+                        .or_default()
+                        .push(LiveMediaClip::Arrangement {
+                            id: track.id,
+                            placement: Self::frozen_placement(media.frames()),
+                            warp: None,
+                        });
                 } else {
                     unresolved_frozen.push((path, track.id));
                 }
@@ -1007,16 +1002,14 @@ impl Studio {
                     let item = if session || clip.session_capture.is_some() {
                         LiveMediaClip::Session {
                             clip: Box::new(clip.clone()),
-                            placement: self.session_audio_placement_in_tempo(clip, audio, tempo_map),
+                            placement: self
+                                .session_audio_placement_in_tempo(clip, audio, tempo_map),
                         }
                     } else {
                         LiveMediaClip::Arrangement {
                             id: clip.id,
-                            placement: self.arrangement_audio_placement_in_tempo(
-                                clip,
-                                audio,
-                                tempo_map,
-                            )?,
+                            placement: self
+                                .arrangement_audio_placement_in_tempo(clip, audio, tempo_map)?,
                             warp: audio.stretch_settings().map(|warp| {
                                 Box::new(LiveWarpClip {
                                     clip: Box::new(clip.clone()),
@@ -1091,7 +1084,9 @@ impl Studio {
 
     /// Perform all potentially blocking demotion, cache-lock and streamed
     /// window preparation for a live graph. Safe to run on a worker thread.
-    fn prepare_live_media_work(snapshot: LiveMediaSnapshot) -> Result<PreparedLiveMediaWork, String> {
+    pub(super) fn prepare_live_media_work(
+        snapshot: LiveMediaSnapshot,
+    ) -> Result<PreparedLiveMediaWork, String> {
         let LiveMediaSnapshot {
             sample_rate,
             mut clips,
@@ -1138,12 +1133,18 @@ impl Studio {
             if let Some(mut group) = unresolved_clips.remove(&path) {
                 clips.entry(id).or_default().append(&mut group);
             }
-            for (_, track_id) in unresolved_frozen.iter().filter(|(target, _)| target == &path) {
-                clips.entry(id).or_default().push(LiveMediaClip::Arrangement {
-                    id: *track_id,
-                    placement: Self::frozen_placement(frames),
-                    warp: None,
-                });
+            for (_, track_id) in unresolved_frozen
+                .iter()
+                .filter(|(target, _)| target == &path)
+            {
+                clips
+                    .entry(id)
+                    .or_default()
+                    .push(LiveMediaClip::Arrangement {
+                        id: *track_id,
+                        placement: Self::frozen_placement(frames),
+                        warp: None,
+                    });
             }
         }
         let mut created_transport = None;
@@ -1156,11 +1157,8 @@ impl Studio {
         for (id, clip_group) in &clips {
             let (path, asset) = &assets[id];
             if let AudioAsset::Streamed(asset) = asset.as_ref() {
-                let transport = ensure_live_transport(
-                    sample_rate,
-                    &mut transport,
-                    &mut created_transport,
-                )?;
+                let transport =
+                    ensure_live_transport(sample_rate, &mut transport, &mut created_transport)?;
                 prepared.include(prepare_streamed_clips_for(
                     path,
                     clip_group,
@@ -1228,11 +1226,8 @@ impl Studio {
                     unreachable!("demotion produces a disk asset")
                 };
                 let extra = if let Some(clip_group) = clips.get(&id) {
-                    let transport = ensure_live_transport(
-                        sample_rate,
-                        &mut transport,
-                        &mut created_transport,
-                    )?;
+                    let transport =
+                        ensure_live_transport(sample_rate, &mut transport, &mut created_transport)?;
                     prepare_streamed_clips_for(
                         &path,
                         clip_group,
@@ -1291,7 +1286,7 @@ impl Studio {
 
     /// Retry deferred retirements first; they already hold Studio ownership
     /// permits and never block the UI thread when dispatched.
-    fn flush_deferred_retirements(&mut self) {
+    pub(super) fn flush_deferred_retirements(&mut self) {
         if self.deferred_retirements.is_empty() {
             return;
         }
@@ -1307,7 +1302,7 @@ impl Studio {
     /// Retain a retirement when the bounded executor queue is saturated.
     /// Callers hold a Studio ownership permit, so this list is bounded by
     /// `STUDIO_MEDIA_OWNERSHIP_LIMIT` in production.
-    fn defer_retirement_job(&mut self, job: RetirementJob) {
+    pub(super) fn defer_retirement_job(&mut self, job: RetirementJob) {
         match retire_off_ui_job(job) {
             Ok(()) => {}
             Err(job) => {
@@ -1321,7 +1316,7 @@ impl Studio {
     }
 
     /// Install a worker-prepared live-media result on the control thread.
-    fn apply_prepared_live_media(
+    pub(super) fn apply_prepared_live_media(
         &mut self,
         work: PreparedLiveMediaWork,
         ownership: MediaOwnershipPermit,
@@ -1373,7 +1368,10 @@ impl Studio {
 
     /// Prepare the current live graph's media synchronously. Publication uses
     /// `live_media_snapshot` + `prepare_live_media_work` on a worker instead.
-    fn prepare_live_media(&mut self, session: bool) -> Result<PreparedLiveMedia, String> {
+    pub(super) fn prepare_live_media(
+        &mut self,
+        session: bool,
+    ) -> Result<PreparedLiveMedia, String> {
         // Synchronous replacements retire the previous read-ahead transport
         // too, so they require the same bounded Studio admission as workers.
         let ownership = self.media_ownership.try_acquire().ok_or_else(|| {
@@ -1397,7 +1395,7 @@ impl Studio {
         memory
     }
 
-    fn media_retained_bytes(&self) -> std::io::Result<usize> {
+    pub(super) fn media_retained_bytes(&self) -> std::io::Result<usize> {
         let previous = self
             .media_other_rate
             .iter()
@@ -1417,7 +1415,7 @@ impl Studio {
         Ok(bytes.saturating_add(resident.bytes()))
     }
 
-    fn settings_media(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn settings_media(&mut self, ui: &mut egui::Ui) {
         eg_group_row(ui, "media", None);
         ui.add_space(4.0);
         let recording = self.recorder.is_some() || self.midi_take.is_some();
@@ -1433,13 +1431,16 @@ impl Studio {
         );
         let (text, color) = match note {
             StreamingNote::ForcedResident => (
-                "RUSTIE_STREAMING=0 forces resident audio for this run.", EG_ASH,
+                "RUSTIE_STREAMING=0 forces resident audio for this run.",
+                EG_ASH,
             ),
             StreamingNote::LegacyResident => (
-                "resident audio from an older setting. run with RUSTIE_STREAMING=1 or remove the media-streaming preference to return to automatic streaming.", EG_AMBER,
+                "resident audio from an older setting. run with RUSTIE_STREAMING=1 or remove the media-streaming preference to return to automatic streaming.",
+                EG_AMBER,
             ),
             StreamingNote::ForcedStreaming => (
-                "RUSTIE_STREAMING=1 streams this run; the older resident preference is still saved.", EG_ASH,
+                "RUSTIE_STREAMING=1 streams this run; the older resident preference is still saved.",
+                EG_ASH,
             ),
             StreamingNote::None => ("", EG_ASH),
         };
@@ -1485,14 +1486,14 @@ impl Studio {
 /// What the media section says about the active streaming mode. `active`
 /// is the loader's actual choice, never the saved preference alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StreamingNote {
+pub(super) enum StreamingNote {
     ForcedResident,
     LegacyResident,
     ForcedStreaming,
     None,
 }
 
-fn streaming_note(
+pub(super) fn streaming_note(
     override_value: Option<&std::ffi::OsStr>,
     active: bool,
     saved_automatic: bool,
@@ -1506,14 +1507,14 @@ fn streaming_note(
 }
 
 #[derive(Clone)]
-struct CachedPeaks {
-    bucket_frames: u64,
+pub(super) struct CachedPeaks {
+    pub(super) bucket_frames: u64,
     first_bucket: u64,
-    peaks: Arc<[f32]>,
+    pub(super) peaks: Arc<[f32]>,
 }
 
 impl CachedPeaks {
-    fn amplitude(&self, first: u64, last: u64) -> f32 {
+    pub(super) fn amplitude(&self, first: u64, last: u64) -> f32 {
         let start = (first / self.bucket_frames).saturating_sub(self.first_bucket) as usize;
         let end = (last / self.bucket_frames)
             .saturating_sub(self.first_bucket)
@@ -1530,7 +1531,12 @@ impl CachedPeaks {
 impl PreparedAudio {
     /// Choose a mip for the visible source interval. Cache a bounded padded
     /// window so a small scroll or an unchanged repaint reuses the same read.
-    fn waveform_peaks(&self, first: u64, last: u64, columns: usize) -> Option<CachedPeaks> {
+    pub(super) fn waveform_peaks(
+        &self,
+        first: u64,
+        last: u64,
+        columns: usize,
+    ) -> Option<CachedPeaks> {
         let (first, last) = (first.min(last), first.max(last));
         let frames_per_column = last
             .saturating_sub(first)
@@ -1597,7 +1603,7 @@ fn peak_amplitude(peak: &Peak) -> f32 {
 
 /// Visible source columns, including source offset, reverse and varispeed.
 /// Both views draw from the same resident overview or streamed pyramid.
-fn clip_waveform_columns(
+pub(super) fn clip_waveform_columns(
     media: &PreparedAudio,
     audio: &AudioClip,
     visible: std::ops::Range<f32>,
@@ -1633,18 +1639,18 @@ fn clip_waveform_columns(
 const WAVEFORM_COLUMN_PX: f32 = 3.0;
 const MAX_WAVEFORM_COLUMNS: usize = 2048;
 
-struct WaveformViewport {
-    visible: std::ops::Range<f32>,
-    clip_x: f32,
-    frames_per_pixel: f64,
-    length_frames: u64,
+pub(super) struct WaveformViewport {
+    pub(super) visible: std::ops::Range<f32>,
+    pub(super) clip_x: f32,
+    pub(super) frames_per_pixel: f64,
+    pub(super) length_frames: u64,
 }
 
 /// Waveform columns for one Arrangement audio clip. `clip_span` is the
 /// clip's painted rectangle and `view` the part of the screen that can show
 /// it; `viewport.visible` is ignored in favour of the two.
 #[allow(clippy::too_many_arguments)]
-fn arrangement_waveform_columns(
+pub(super) fn arrangement_waveform_columns(
     media: &PreparedAudio,
     clip: &Clip,
     audio: &AudioClip,
@@ -1655,7 +1661,12 @@ fn arrangement_waveform_columns(
     view: std::ops::Range<f32>,
     viewport: WaveformViewport,
 ) -> Vec<(f32, f32)> {
-    let WaveformViewport { clip_x, frames_per_pixel, length_frames, .. } = viewport;
+    let WaveformViewport {
+        clip_x,
+        frames_per_pixel,
+        length_frames,
+        ..
+    } = viewport;
     // Only the part on screen is summarised: spreading the columns over a
     // long clip left a few isolated ticks in view. The first column snaps to a
     // grid fixed to the clip to limit shimmer while scrolling.
@@ -1664,7 +1675,8 @@ fn arrangement_waveform_columns(
     if !(left < right && left.is_finite() && right.is_finite()) {
         return Vec::new();
     }
-    let visible = clip_x + ((left - clip_x) / WAVEFORM_COLUMN_PX).floor() * WAVEFORM_COLUMN_PX..right;
+    let visible =
+        clip_x + ((left - clip_x) / WAVEFORM_COLUMN_PX).floor() * WAVEFORM_COLUMN_PX..right;
     if let Some(capture) = &clip.session_capture {
         // A performed Session clip repeats its own loop and never follows an
         // Arrangement warp map. This mirrors Session replay: each cycle starts
@@ -1678,7 +1690,9 @@ fn arrangement_waveform_columns(
                 .sample_frame_at(MusicalTime::from_ticks(tick.max(0)), sample_rate)
                 .ok()
         };
-        let opening = capture.opening_audio.map(|state| state.playback_position(sample_rate));
+        let opening = capture
+            .opening_audio
+            .map(|state| state.playback_position(sample_rate));
         let columns = ((visible.end - visible.start) / WAVEFORM_COLUMN_PX) as usize;
         let columns = columns.clamp(1, MAX_WAVEFORM_COLUMNS);
         let step = (visible.end - visible.start) / columns as f32;
@@ -1691,7 +1705,9 @@ fn arrangement_waveform_columns(
             }
             let tick = clip_start.saturating_add(into_clip as i64);
             let cycle = (into_clip as i64).saturating_add(phase) / loop_ticks;
-            let origin = clip_start.saturating_sub(phase).saturating_add(cycle.saturating_mul(loop_ticks));
+            let origin = clip_start
+                .saturating_sub(phase)
+                .saturating_add(cycle.saturating_mul(loop_ticks));
             // Replay shortens the cycle that was under way at the cue.
             let cycle_frames = frame_at(origin.saturating_add(loop_ticks))?
                 .saturating_sub(frame_at(origin.max(clip_start))?)
@@ -1720,19 +1736,38 @@ fn arrangement_waveform_columns(
     }
     let resolved_map = if arrangement_warp_supported(audio, media) {
         audio.warp.as_ref().and_then(|warp| {
-            resolved_warp_map(warp, audio.source_offset_frames, clip.duration.ticks(), sample_rate)
-                .ok()
-                .flatten()
+            resolved_warp_map(
+                warp,
+                audio.source_offset_frames,
+                clip.duration.ticks(),
+                sample_rate,
+            )
+            .ok()
+            .flatten()
         })
     } else {
         None
     };
     match resolved_map {
         Some(map) => mapped_clip_waveform_columns(
-            media, &map, clip.start, tempo_map, sample_rate,
-            WaveformViewport { visible, ..viewport },
+            media,
+            &map,
+            clip.start,
+            tempo_map,
+            sample_rate,
+            WaveformViewport {
+                visible,
+                ..viewport
+            },
         ),
-        None => clip_waveform_columns(media, audio, visible, clip_x, frames_per_pixel, length_frames),
+        None => clip_waveform_columns(
+            media,
+            audio,
+            visible,
+            clip_x,
+            frames_per_pixel,
+            length_frames,
+        ),
     }
 }
 
@@ -1751,19 +1786,28 @@ fn peak_columns(media: &PreparedAudio, ranges: Vec<(f32, (u64, u64))>) -> Vec<(f
     let Some(first) = ranges.iter().map(|&(_, (first, _))| first).min() else {
         return Vec::new();
     };
-    let last = ranges.iter().map(|&(_, (_, last))| last).max().unwrap_or(first);
+    let last = ranges
+        .iter()
+        .map(|&(_, (_, last))| last)
+        .max()
+        .unwrap_or(first);
     let window = media.waveform_peaks(first, last, ranges.len());
     ranges
         .iter()
         .map(|&(x, (first, last))| {
-            (x, window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)))
+            (
+                x,
+                window
+                    .as_ref()
+                    .map_or(0.0, |peaks| peaks.amplitude(first, last)),
+            )
         })
         .collect()
 }
 
 /// Waveform placement for a mapped warp clip. The saved source/tick map and
 /// project TempoMap define the same source frame that the render schedule uses.
-fn mapped_clip_waveform_columns(
+pub(super) fn mapped_clip_waveform_columns(
     media: &PreparedAudio,
     map: &daw_core::WarpMap,
     clip_start: MusicalTime,
@@ -1771,7 +1815,12 @@ fn mapped_clip_waveform_columns(
     sample_rate: u32,
     viewport: WaveformViewport,
 ) -> Vec<(f32, f32)> {
-    let WaveformViewport { visible, clip_x, frames_per_pixel, length_frames } = viewport;
+    let WaveformViewport {
+        visible,
+        clip_x,
+        frames_per_pixel,
+        length_frames,
+    } = viewport;
     let width = visible.end - visible.start;
     if media.frames() == 0 || !width.is_finite() || width <= 0.0 || sample_rate == 0 {
         return Vec::new();
@@ -1791,33 +1840,46 @@ fn mapped_clip_waveform_columns(
         let tick = tempo_map.tick_at_frame(frame, sample_rate).ok()?;
         map.tick_to_source(tick.checked_sub(clip_start.ticks())?, sample_rate)
     };
-    let ranges: Vec<_> = (0..columns).filter_map(|column| {
-        let x = visible.start + column as f32 * step;
-        let start = source_at(x)?;
-        let end = source_at((x + step).min(visible.end)).unwrap_or(start);
-        let first = start.min(end).min(media.frames() - 1);
-        let last = start.max(end).min(media.frames() - 1);
-        Some((x, first, last))
-    }).collect();
+    let ranges: Vec<_> = (0..columns)
+        .filter_map(|column| {
+            let x = visible.start + column as f32 * step;
+            let start = source_at(x)?;
+            let end = source_at((x + step).min(visible.end)).unwrap_or(start);
+            let first = start.min(end).min(media.frames() - 1);
+            let last = start.max(end).min(media.frames() - 1);
+            Some((x, first, last))
+        })
+        .collect();
     let Some(first) = ranges.iter().map(|&(_, first, _)| first).min() else {
         return Vec::new();
     };
-    let last = ranges.iter().map(|&(_, _, last)| last).max().unwrap_or(first);
+    let last = ranges
+        .iter()
+        .map(|&(_, _, last)| last)
+        .max()
+        .unwrap_or(first);
     let window = media.waveform_peaks(first, last, ranges.len());
-    ranges.iter().map(|&(x, first, last)| (
-        x,
-        window.as_ref().map_or(0.0, |peaks| peaks.amplitude(first, last)),
-    )).collect()
+    ranges
+        .iter()
+        .map(|&(x, first, last)| {
+            (
+                x,
+                window
+                    .as_ref()
+                    .map_or(0.0, |peaks| peaks.amplitude(first, last)),
+            )
+        })
+        .collect()
 }
 
-fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
+pub(super) fn arrangement_warp_supported(audio: &AudioClip, prepared: &PreparedAudio) -> bool {
     audio.stretch_settings().is_some()
         || (audio.beats_settings().is_some()
             && matches!(prepared.asset.as_ref(), AudioAsset::Resident(_)))
 }
 
 /// True when a requested timing warp cannot render in Arrangement.
-fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
+pub(super) fn warp_unavailable(media: &HashMap<PathBuf, PreparedAudio>, audio: &AudioClip) -> bool {
     audio.warp_requested()
         && !media
             .get(&audio.source)

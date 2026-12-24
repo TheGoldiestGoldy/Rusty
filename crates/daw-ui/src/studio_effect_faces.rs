@@ -1,11 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Native insert faces. The stage shows settings, never invented audio.
 // Reserve the stage first and paint after input so a drag is visible this frame.
-const FX_CARD_WIDTH: f32 = 312.0;
-const FX_CARD_HEIGHT: f32 = 336.0;
+
+use super::*;
+
+pub(super) const FX_CARD_WIDTH: f32 = 312.0;
+pub(super) const FX_CARD_HEIGHT: f32 = 336.0;
 
 /// A drop owns a device ID and a gap, never a stale index into the chain.
-fn move_master_insert(chain: &mut [BuiltinEffect], uid: u64, before: Option<u64>) -> bool {
+pub(super) fn move_master_insert(
+    chain: &mut [BuiltinEffect],
+    uid: u64,
+    before: Option<u64>,
+) -> bool {
     let Some(from) = chain.iter().position(|fx| fx.uid == uid) else {
         return false;
     };
@@ -26,7 +33,7 @@ fn move_master_insert(chain: &mut [BuiltinEffect], uid: u64, before: Option<u64>
     true
 }
 
-fn fx_host_card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn fx_host_card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
     eg_panel_frame().fill(EG_CARBON).show(ui, |ui| {
         let size = Vec2::new(FX_CARD_WIDTH, FX_CARD_HEIGHT) - Vec2::splat(18.0);
         ui.set_width(size.x);
@@ -42,12 +49,12 @@ fn fx_host_card(ui: &mut egui::Ui, draw: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn fx_stage(ui: &mut egui::Ui) -> Rect {
+pub(super) fn fx_stage(ui: &mut egui::Ui) -> Rect {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 112.0), Sense::hover());
     rect
 }
 
-fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
+pub(super) fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
     if !ui.is_rect_visible(rect) {
         return;
     }
@@ -166,7 +173,7 @@ fn paint_fx_stage(ui: &egui::Ui, rect: Rect, fx: &BuiltinEffect) {
     }
 }
 
-fn fx_dials(ui: &mut egui::Ui, count: usize, draw: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn fx_dials(ui: &mut egui::Ui, count: usize, draw: impl FnOnce(&mut egui::Ui)) {
     let gap = ((ui.available_width() - 58.0 * count as f32) / count as f32).max(0.0);
     ui.add_space(4.0);
     ui.horizontal(|ui| {
@@ -176,7 +183,7 @@ fn fx_dials(ui: &mut egui::Ui, count: usize, draw: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn fx_meter(ui: &mut egui::Ui, uid: u64, gain_reduction: f32, enabled: bool) {
+pub(super) fn fx_meter(ui: &mut egui::Ui, uid: u64, gain_reduction: f32, enabled: bool) {
     ui.menu_button("meter", |ui| {
         let (vu, _) = ui.allocate_exact_size(Vec2::new(216.0, 104.0), Sense::hover());
         let shown = if enabled { gain_reduction } else { 0.0 };

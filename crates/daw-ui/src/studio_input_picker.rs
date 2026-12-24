@@ -4,9 +4,11 @@
 // "AIR 192|6 · in 1", "AIR 192|6 · in 1+2 (stereo)", plus Auto. It reads the
 // cached device list only; discovery runs off the UI thread.
 
+use super::*;
+
 /// What the user picked in an input drop-down.
 #[derive(Clone, Debug, PartialEq)]
-enum InputChoice {
+pub(super) enum InputChoice {
     Tap(AudioInputTap),
     /// Let Rusty pick the preferred physical input when a take starts.
     Auto,
@@ -25,19 +27,27 @@ fn tap_stage_label(stage: TrackTapStage) -> &'static str {
     }
 }
 
-fn input_tap_sources(project: &Project) -> Vec<(u64, String)> {
-    project.tracks.iter()
-        .filter(|track| matches!(track.kind, TrackKind::Audio | TrackKind::Midi | TrackKind::Group | TrackKind::Return))
+pub(super) fn input_tap_sources(project: &Project) -> Vec<(u64, String)> {
+    project
+        .tracks
+        .iter()
+        .filter(|track| {
+            matches!(
+                track.kind,
+                TrackKind::Audio | TrackKind::Midi | TrackKind::Group | TrackKind::Return
+            )
+        })
         .map(|track| (track.id, track.name.clone()))
         .collect()
 }
 
-fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<String> {
+pub(super) fn input_tap_label(tap: AudioInputTap, sources: &[(u64, String)]) -> Option<String> {
     match tap {
         AudioInputTap::Master => Some("master".into()),
-        AudioInputTap::Track { track_id, stage } =>
-            sources.iter().find(|(id, _)| *id == track_id)
-                .map(|(_, name)| format!("{name} · {}", tap_stage_label(stage))),
+        AudioInputTap::Track { track_id, stage } => sources
+            .iter()
+            .find(|(id, _)| *id == track_id)
+            .map(|(_, name)| format!("{name} · {}", tap_stage_label(stage))),
     }
 }
 
@@ -49,7 +59,9 @@ fn input_channel_short(channels: InputChannelMap) -> String {
 }
 
 fn input_button_text(channels: InputChannelMap, auto: bool) -> String {
-    if auto { return "AUTO".into(); }
+    if auto {
+        return "AUTO".into();
+    }
     match channels {
         InputChannelMap::Mono(first) => format!("IN {}", first + 1),
         InputChannelMap::Stereo(first) => format!("{}+{}", first + 1, first + 2),
@@ -72,8 +84,15 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
         };
         for channels in InputChannelMap::options(source.channels) {
             entries.push((
-                format!("{name} · {}{}", input_channel_short(channels),
-                    if channels.legacy().is_some() { "" } else { " (session only)" }),
+                format!(
+                    "{name} · {}{}",
+                    input_channel_short(channels),
+                    if channels.legacy().is_some() {
+                        ""
+                    } else {
+                        " (session only)"
+                    }
+                ),
                 InputChoice::Source {
                     id: source.saved_id().into_owned(),
                     label: source.label.clone(),
@@ -87,24 +106,26 @@ fn input_menu_entries(devices: &[CaptureSource]) -> Vec<(String, InputChoice)> {
 
 /// An existing audio track and the hardware input it records from.
 #[derive(Clone, Debug, PartialEq)]
-struct InputOccupant {
-    track_id: u64,
-    name: String,
-    source: cpal::DeviceId,
-    channels: InputChannelMap,
+pub(super) struct InputOccupant {
+    pub(super) track_id: u64,
+    pub(super) name: String,
+    pub(super) source: cpal::DeviceId,
+    pub(super) channels: InputChannelMap,
     /// The track's open input is delivering a level right now. False means
     /// only that nothing is known, never that the input is disconnected.
-    signal: bool,
+    pub(super) signal: bool,
 }
 
 /// The occupants last published for the drop-downs, shared through egui.
-type InputOccupants = Arc<Vec<InputOccupant>>;
+pub(super) type InputOccupants = Arc<Vec<InputOccupant>>;
 
-fn input_occupants_id() -> egui::Id { egui::Id::new("slate_input_occupants") }
+fn input_occupants_id() -> egui::Id {
+    egui::Id::new("slate_input_occupants")
+}
 
 /// Whether two device identities reach the same physical inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InputRelation {
+pub(super) enum InputRelation {
     Same,
     Distinct,
     /// Aliases that cannot be told apart, such as Pulse and ALSA names.
@@ -113,16 +134,25 @@ enum InputRelation {
 
 fn input_relation(a: &cpal::DeviceId, b: &cpal::DeviceId) -> InputRelation {
     use cpal::HostId::{Alsa, PulseAudio};
-    if a == b { return InputRelation::Same; }
+    if a == b {
+        return InputRelation::Same;
+    }
     match (a.host(), b.host()) {
         (Alsa, Alsa) => {
             // Only these PCM kinds name a kernel card and device directly.
-            let exact = |id: &cpal::DeviceId| ["hw:", "plughw:", "dsnoop:"].iter()
-                .any(|kind| id.id().starts_with(kind));
+            let exact = |id: &cpal::DeviceId| {
+                ["hw:", "plughw:", "dsnoop:"]
+                    .iter()
+                    .any(|kind| id.id().starts_with(kind))
+            };
             match (alsa_card(a), alsa_card(b)) {
                 (Some(first), Some(second)) if first != second => InputRelation::Distinct,
                 (Some(_), Some(_)) if exact(a) && exact(b) => {
-                    if device_index(a) == device_index(b) { InputRelation::Same } else { InputRelation::Distinct }
+                    if device_index(a) == device_index(b) {
+                        InputRelation::Same
+                    } else {
+                        InputRelation::Distinct
+                    }
                 }
                 _ => InputRelation::Unknown,
             }
@@ -134,7 +164,7 @@ fn input_relation(a: &cpal::DeviceId, b: &cpal::DeviceId) -> InputRelation {
 
 /// Why a new track's input has to be chosen by the user.
 #[derive(Clone, Debug, PartialEq)]
-enum AskReason {
+pub(super) enum AskReason {
     /// Every input of the preferred interface is taken.
     Full,
     /// Only inputs the project format cannot save are free.
@@ -145,7 +175,7 @@ enum AskReason {
 
 /// The input a manually added audio track should start with.
 #[derive(Clone, Debug, PartialEq)]
-enum NewInputPlan {
+pub(super) enum NewInputPlan {
     /// The first free mono input of the preferred interface that can be saved.
     Assign(InputChoice),
     /// No input can be assigned safely: ask before creating.
@@ -158,19 +188,23 @@ enum NewInputPlan {
 fn audio_add_heading(plan: &NewInputPlan) -> String {
     match plan {
         NewInputPlan::Ask(AskReason::Full) => "all inputs in use · choose one to share".into(),
-        NewInputPlan::Ask(AskReason::SessionOnly) =>
-            "inputs 1 and 2 are in use · share one or choose a session only input".into(),
-        NewInputPlan::Ask(AskReason::Ambiguous(names)) =>
-            format!("this interface may already be in use by {names} · choose an input"),
+        NewInputPlan::Ask(AskReason::SessionOnly) => {
+            "inputs 1 and 2 are in use · share one or choose a session only input".into()
+        }
+        NewInputPlan::Ask(AskReason::Ambiguous(names)) => {
+            format!("this interface may already be in use by {names} · choose an input")
+        }
         // An input became free, or the hardware changed, while asking.
-        NewInputPlan::Assign(_) | NewInputPlan::Unassigned => "choose an input for the new track".into(),
+        NewInputPlan::Assign(_) | NewInputPlan::Unassigned => {
+            "choose an input for the new track".into()
+        }
     }
 }
 
 /// A manual Add Audio that has not created its track yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingAudioAdd {
-    group: Option<u64>,
+pub(super) struct PendingAudioAdd {
+    pub(super) group: Option<u64>,
     /// False while the first device discovery is running. Once true, only an
     /// explicit pick creates the track.
     asking: bool,
@@ -187,14 +221,18 @@ fn input_channel_members(channels: InputChannelMap) -> std::ops::Range<usize> {
 /// real hardware, not a monitor or loopback, with a known channel count.
 fn assignable_input_source(source: &CaptureSource) -> bool {
     let id = source.id.id();
-    let loopback = [id, source.label.as_str()].iter()
+    let loopback = [id, source.label.as_str()]
+        .iter()
         .any(|text| text.to_ascii_lowercase().contains("loopback"));
     // Discovery reports two placeholder channels for a JACK graph without
     // numbered ports, and for an ALSA default PCM it could not query.
     let placeholder = source.saved_id() == ALSA_DEFAULT_INPUT
         || (source.saved_id() == JACK_DEFAULT_INPUT
-            && source.channels == 2 && source.label == "JACK capture");
-    source.channels > 0 && !loopback && !placeholder
+            && source.channels == 2
+            && source.label == "JACK capture");
+    source.channels > 0
+        && !loopback
+        && !placeholder
         && is_physical_capture_source(id, &source.label)
 }
 
@@ -207,19 +245,31 @@ fn input_occupants(
     session_channels: &HashMap<u64, InputChannelMap>,
     devices: &[CaptureSource],
 ) -> Vec<InputOccupant> {
-    let alsa_listed = devices.iter().any(|source| source.id.host() == cpal::HostId::Alsa);
-    tracks.iter()
-        .filter(|track| track.kind == TrackKind::Audio && track.input_tap.is_none()
-            && (track.armed || track.record_input_id.is_some() || track.record_input.is_some()))
+    let alsa_listed = devices
+        .iter()
+        .any(|source| source.id.host() == cpal::HostId::Alsa);
+    tracks
+        .iter()
+        .filter(|track| {
+            track.kind == TrackKind::Audio
+                && track.input_tap.is_none()
+                && (track.armed || track.record_input_id.is_some() || track.record_input.is_some())
+        })
         .filter_map(|track| {
-            let channels = session_channels.get(&track.id).copied()
+            let channels = session_channels
+                .get(&track.id)
+                .copied()
                 .unwrap_or_else(|| track.record_input_channels.into());
             let (source, channels) = match select_track_capture_source(
-                track.record_input_id.as_deref(), track.record_input.as_deref(), devices,
+                track.record_input_id.as_deref(),
+                track.record_input.as_deref(),
+                devices,
             ) {
                 Ok(source) => {
                     let channels = channels.for_source(source.channels);
-                    if !channels.supported_by(source.channels) { return None; }
+                    if !channels.supported_by(source.channels) {
+                        return None;
+                    }
                     (source.id.clone(), channels)
                 }
                 // Other drivers do not list ALSA devices, so a saved ALSA
@@ -230,15 +280,25 @@ fn input_occupants(
                 }
                 Err(_) => return None,
             };
-            Some(InputOccupant { track_id: track.id, name: track.name.clone(), source, channels, signal: false })
+            Some(InputOccupant {
+                track_id: track.id,
+                name: track.name.clone(),
+                source,
+                channels,
+                signal: false,
+            })
         })
         .collect()
 }
 
 /// Up to three track names, then how many more there are.
-fn join_track_names(names: &[&str]) -> String {
+pub(super) fn join_track_names(names: &[&str]) -> String {
     let shown = names[..names.len().min(3)].join(", ");
-    if names.len() > 3 { format!("{shown} +{}", names.len() - 3) } else { shown }
+    if names.len() > 3 {
+        format!("{shown} +{}", names.len() - 3)
+    } else {
+        shown
+    }
 }
 
 /// The tracks using any of these channels, other than `except`.
@@ -249,22 +309,29 @@ fn input_use_note(
     except: Option<u64>,
 ) -> Option<String> {
     let wanted = input_channel_members(channels);
-    let names = |relation| occupants.iter()
-        .filter(|occupant| {
-            let taken = input_channel_members(occupant.channels);
-            Some(occupant.track_id) != except
-                && wanted.start < taken.end && taken.start < wanted.end
-                && input_relation(&occupant.source, source) == relation
-        })
-        .map(|occupant| occupant.name.as_str())
-        .collect::<Vec<_>>();
-    let notes: Vec<_> = [(InputRelation::Same, "in use by"), (InputRelation::Unknown, "may be in use by")]
-        .into_iter()
-        .filter_map(|(relation, text)| {
-            let names = names(relation);
-            (!names.is_empty()).then(|| format!("{text} {}", join_track_names(&names)))
-        })
-        .collect();
+    let names = |relation| {
+        occupants
+            .iter()
+            .filter(|occupant| {
+                let taken = input_channel_members(occupant.channels);
+                Some(occupant.track_id) != except
+                    && wanted.start < taken.end
+                    && taken.start < wanted.end
+                    && input_relation(&occupant.source, source) == relation
+            })
+            .map(|occupant| occupant.name.as_str())
+            .collect::<Vec<_>>()
+    };
+    let notes: Vec<_> = [
+        (InputRelation::Same, "in use by"),
+        (InputRelation::Unknown, "may be in use by"),
+    ]
+    .into_iter()
+    .filter_map(|(relation, text)| {
+        let names = names(relation);
+        (!names.is_empty()).then(|| format!("{text} {}", join_track_names(&names)))
+    })
+    .collect();
     (!notes.is_empty()).then(|| notes.join(" · "))
 }
 
@@ -276,12 +343,19 @@ fn input_entry_label(
     occupants: &[InputOccupant],
     except: Option<u64>,
 ) -> String {
-    let InputChoice::Source { id, channels, .. } = choice else { return label };
-    let Some(source) = devices.iter().find(|source| source.saved_id() == id.as_str()) else { return label };
+    let InputChoice::Source { id, channels, .. } = choice else {
+        return label;
+    };
+    let Some(source) = devices
+        .iter()
+        .find(|source| source.saved_id() == id.as_str())
+    else {
+        return label;
+    };
     let mut label = label;
-    if occupants.iter().any(|occupant| occupant.signal
-        && occupant.source == source.id && occupant.channels == *channels)
-    {
+    if occupants.iter().any(|occupant| {
+        occupant.signal && occupant.source == source.id && occupant.channels == *channels
+    }) {
         label.push_str(" · signal");
     }
     if let Some(note) = input_use_note(&source.id, *channels, occupants, except) {
@@ -297,14 +371,17 @@ fn plan_new_track_input(candidates: &[CaptureSource], occupants: &[InputOccupant
     let Ok(source) = select_capture_source(None, candidates) else {
         return NewInputPlan::Unassigned;
     };
-    let taken = |channel: usize| occupants.iter().any(|occupant| {
-        input_channel_members(occupant.channels).contains(&channel)
-            && input_relation(&occupant.source, &source.id) == InputRelation::Same
-    });
+    let taken = |channel: usize| {
+        occupants.iter().any(|occupant| {
+            input_channel_members(occupant.channels).contains(&channel)
+                && input_relation(&occupant.source, &source.id) == InputRelation::Same
+        })
+    };
     if (0..source.channels).all(&taken) {
         return NewInputPlan::Ask(AskReason::Full);
     }
-    let unknown: Vec<_> = occupants.iter()
+    let unknown: Vec<_> = occupants
+        .iter()
         .filter(|occupant| input_relation(&occupant.source, &source.id) == InputRelation::Unknown)
         .map(|occupant| occupant.name.as_str())
         .collect();
@@ -313,11 +390,13 @@ fn plan_new_track_input(candidates: &[CaptureSource], occupants: &[InputOccupant
     }
     (0..source.channels)
         .find(|channel| !taken(*channel) && InputChannelMap::Mono(*channel).legacy().is_some())
-        .map_or(NewInputPlan::Ask(AskReason::SessionOnly), |channel| NewInputPlan::Assign(InputChoice::Source {
-            id: source.saved_id().into_owned(),
-            label: source.label.clone(),
-            channels: InputChannelMap::Mono(channel),
-        }))
+        .map_or(NewInputPlan::Ask(AskReason::SessionOnly), |channel| {
+            NewInputPlan::Assign(InputChoice::Source {
+                id: source.saved_id().into_owned(),
+                label: source.label.clone(),
+                channels: InputChannelMap::Mono(channel),
+            })
+        })
 }
 
 /// The prompt's rows: the normal input menu without auto, naming the tracks
@@ -326,40 +405,53 @@ fn shared_input_entries(
     candidates: &[CaptureSource],
     occupants: &[InputOccupant],
 ) -> Vec<(String, InputChoice)> {
-    input_menu_entries(candidates).into_iter()
+    input_menu_entries(candidates)
+        .into_iter()
         .filter(|(_, choice)| matches!(choice, InputChoice::Source { .. }))
-        .map(|(label, choice)| (input_entry_label(label, &choice, candidates, occupants, None), choice))
+        .map(|(label, choice)| {
+            (
+                input_entry_label(label, &choice, candidates, occupants, None),
+                choice,
+            )
+        })
         .collect()
 }
 
 /// The track's saved input, as it appears in the drop-down.
-struct TrackInputView {
-    track_id: u64,
-    tap: Option<AudioInputTap>,
-    auto: bool,
-    id: Option<String>,
-    label: Option<String>,
-    channels: InputChannelMap,
+pub(super) struct TrackInputView {
+    pub(super) track_id: u64,
+    pub(super) tap: Option<AudioInputTap>,
+    pub(super) auto: bool,
+    pub(super) id: Option<String>,
+    pub(super) label: Option<String>,
+    pub(super) channels: InputChannelMap,
 }
 
 impl TrackInputView {
-    fn of(track: &Track) -> Self {
+    pub(super) fn of(track: &Track) -> Self {
         Self {
             track_id: track.id,
             tap: track.input_tap,
-            auto: track.input_tap.is_none() && track.record_input_id.is_none() && track.record_input.is_none(),
+            auto: track.input_tap.is_none()
+                && track.record_input_id.is_none()
+                && track.record_input.is_none(),
             id: track.record_input_id.clone(),
             label: track.record_input.clone(),
             channels: track.record_input_channels.into(),
         }
     }
 
-    fn matches(&self, choice: &InputChoice) -> bool {
+    pub(super) fn matches(&self, choice: &InputChoice) -> bool {
         match choice {
             InputChoice::Tap(tap) => self.tap == Some(*tap),
             InputChoice::Auto => self.auto,
-            InputChoice::Source { id, label, channels } => {
-                self.tap.is_none() && !self.auto
+            InputChoice::Source {
+                id,
+                label,
+                channels,
+            } => {
+                self.tap.is_none()
+                    && !self.auto
                     && (self.id.as_deref() == Some(id.as_str())
                         || (self.id.is_none() && self.label.as_deref() == Some(label.as_str())))
                     && self.channels == *channels
@@ -368,8 +460,9 @@ impl TrackInputView {
     }
 
     /// A saved input that the current device list does not contain.
-    fn missing(&self, devices: Option<&[CaptureSource]>) -> bool {
-        self.tap.is_none() && !self.auto
+    pub(super) fn missing(&self, devices: Option<&[CaptureSource]>) -> bool {
+        self.tap.is_none()
+            && !self.auto
             && devices.is_some_and(|devices| {
                 select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices)
                     .is_err()
@@ -379,9 +472,20 @@ impl TrackInputView {
     /// The other tracks recording from this track's input, if any.
     fn sharing(&self, devices: &[CaptureSource], occupants: &[InputOccupant]) -> Option<String> {
         // An unarmed auto track has no input of its own yet, so it shares none.
-        if !occupants.iter().any(|occupant| occupant.track_id == self.track_id) { return None; }
-        let source = select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices).ok()?;
-        input_use_note(&source.id, self.channels.for_source(source.channels), occupants, Some(self.track_id))
+        if !occupants
+            .iter()
+            .any(|occupant| occupant.track_id == self.track_id)
+        {
+            return None;
+        }
+        let source =
+            select_track_capture_source(self.id.as_deref(), self.label.as_deref(), devices).ok()?;
+        input_use_note(
+            &source.id,
+            self.channels.for_source(source.channels),
+            occupants,
+            Some(self.track_id),
+        )
     }
 }
 
@@ -409,7 +513,7 @@ fn input_menu_rows(
 
 /// Draw the compact drop-down. Returns the user's new choice, if any.
 /// `devices` is `None` until the first background discovery finishes.
-fn input_dropdown(
+pub(super) fn input_dropdown(
     ui: &mut egui::Ui,
     salt: impl std::hash::Hash,
     current: &TrackInputView,
@@ -417,22 +521,30 @@ fn input_dropdown(
     tap_sources: &[(u64, String)],
     enabled: bool,
 ) -> Option<InputChoice> {
-    let list = devices.and_then(|result| result.as_ref().ok()).map(Vec::as_slice);
-    let tap_label = current.tap.and_then(|tap| input_tap_label(tap, tap_sources));
+    let list = devices
+        .and_then(|result| result.as_ref().ok())
+        .map(Vec::as_slice);
+    let tap_label = current
+        .tap
+        .and_then(|tap| input_tap_label(tap, tap_sources));
     let missing = current.missing(list) || (current.tap.is_some() && tap_label.is_none());
     let button = match current.tap {
         Some(AudioInputTap::Master) => "MST".to_owned(),
         Some(AudioInputTap::Track { .. }) => "TAP".to_owned(),
         None => input_button_text(current.channels, current.auto),
     };
-    let occupants = ui.ctx().data(|data| data.get_temp::<InputOccupants>(input_occupants_id()))
+    let occupants = ui
+        .ctx()
+        .data(|data| data.get_temp::<InputOccupants>(input_occupants_id()))
         .unwrap_or_default();
     let sharing = current.sharing(list.unwrap_or(&[]), &occupants);
     let mut text = egui::RichText::new(button)
         .font(eg_mono(9.0))
         .color(if missing { RECORDING_RED } else { EG_BONE });
     // The key has no room for a word; the tip and the menu name the tracks.
-    if sharing.is_some() { text = text.underline(); }
+    if sharing.is_some() {
+        text = text.underline();
+    }
     let mut picked = None;
     ui.push_id(salt, |ui| {
         ui.add_enabled_ui(enabled, |ui| {
@@ -520,8 +632,10 @@ fn input_dropdown(
 }
 
 impl Studio {
-    fn live_input_channels(&self, track: &Track) -> InputChannelMap {
-        self.session_input_channels.get(&track.id).copied()
+    pub(super) fn live_input_channels(&self, track: &Track) -> InputChannelMap {
+        self.session_input_channels
+            .get(&track.id)
+            .copied()
             .unwrap_or_else(|| track.record_input_channels.into())
     }
 
@@ -532,13 +646,13 @@ impl Studio {
     }
 
     /// Non-blocking snapshot of the known inputs for drawing a drop-down.
-    fn input_devices_snapshot(&mut self) -> Option<Result<Vec<CaptureSource>, String>> {
+    pub(super) fn input_devices_snapshot(&mut self) -> Option<Result<Vec<CaptureSource>, String>> {
         self.capture_device_cache().cloned()
     }
 
     /// Write a drop-down choice to the track, exactly as the Devices window
     /// does: input id, label and channel selection.
-    fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
+    pub(super) fn apply_track_input(&mut self, track_id: u64, choice: InputChoice) {
         if self.recorder.is_some() {
             self.status = "stop to change input".into();
             return;
@@ -549,11 +663,17 @@ impl Studio {
         };
         let sources = input_tap_sources(&self.project);
         let tap_label = tap.and_then(|tap| input_tap_label(tap, &sources));
-        if let Some(AudioInputTap::Track { track_id: source, .. }) = tap {
-            let keys: Vec<_> = resolved_sidechains(&self.project).into_iter()
-                .map(|(keyed, _, source)| (source, keyed)).collect();
+        if let Some(AudioInputTap::Track {
+            track_id: source, ..
+        }) = tap
+        {
+            let keys: Vec<_> = resolved_sidechains(&self.project)
+                .into_iter()
+                .map(|(keyed, _, source)| (source, keyed))
+                .collect();
             if tap_label.is_none() || self.project.routing_reaches(track_id, source, &keys) {
-                self.error = Some("that input is unavailable or would feed back into its source.".into());
+                self.error =
+                    Some("that input is unavailable or would feed back into its source.".into());
                 return;
             }
         }
@@ -576,7 +696,11 @@ impl Studio {
                 track.record_input_channels = RecordInputChannels::default();
                 self.status = format!("{} • input: auto", track.name);
             }
-            InputChoice::Source { id, label, channels } => {
+            InputChoice::Source {
+                id,
+                label,
+                channels,
+            } => {
                 self.store_source_input(track_id, id, label, channels);
             }
         }
@@ -594,8 +718,16 @@ impl Studio {
 
     /// Save a hardware input on a track. Channels the project format cannot
     /// represent stay in the session map and are never written to the project.
-    fn store_source_input(&mut self, track_id: u64, id: String, label: String, channels: InputChannelMap) {
-        let Some(track) = self.project.track_mut(track_id) else { return };
+    fn store_source_input(
+        &mut self,
+        track_id: u64,
+        id: String,
+        label: String,
+        channels: InputChannelMap,
+    ) {
+        let Some(track) = self.project.track_mut(track_id) else {
+            return;
+        };
         self.status = format!("{} • {label} · {}", track.name, channels.menu_label());
         track.record_input = Some(label);
         track.record_input_id = Some(id);
@@ -614,7 +746,8 @@ impl Studio {
 
     /// Input occupants with the levels their already open inputs report.
     fn occupants_on(&self, devices: &[CaptureSource]) -> Vec<InputOccupant> {
-        let mut occupants = input_occupants(&self.project.tracks, &self.session_input_channels, devices);
+        let mut occupants =
+            input_occupants(&self.project.tracks, &self.session_input_channels, devices);
         for occupant in &mut occupants {
             occupant.signal = matches!(self.track_input_status(occupant.track_id),
                 TrackInputStatus::Ready { peak } if peak > 0.001);
@@ -623,19 +756,25 @@ impl Studio {
     }
 
     fn known_input_devices(&self) -> &[CaptureSource] {
-        self.capture_devices.as_ref().and_then(|(_, result)| result.as_ref().ok())
-            .map(Vec::as_slice).unwrap_or(&[])
+        self.capture_devices
+            .as_ref()
+            .and_then(|(_, result)| result.as_ref().ok())
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 
     /// Manual Add Audio, optionally into a group. The track gets the first free
     /// input the project can save; otherwise nothing changes until the user picks.
-    fn request_audio_track(&mut self, group: Option<u64>) {
+    pub(super) fn request_audio_track(&mut self, group: Option<u64>) {
         if self.project.tracks.len() >= MAX_TRACKS {
             self.pending_audio_add = None;
             self.add_audio_track(); // Reports the limit; adds nothing.
             return;
         }
-        self.pending_audio_add = Some(PendingAudioAdd { group, asking: false });
+        self.pending_audio_add = Some(PendingAudioAdd {
+            group,
+            asking: false,
+        });
         self.advance_audio_add();
     }
 
@@ -647,7 +786,9 @@ impl Studio {
         // other source would be unavailable there.
         #[cfg(feature = "native-pipewire")]
         if self.backend == Backend::PipeWire {
-            devices.retain(|source| self.pipewire.input.as_deref() == Some(source.saved_id().as_ref()));
+            devices.retain(|source| {
+                self.pipewire.input.as_deref() == Some(source.saved_id().as_ref())
+            });
         }
         let occupants = self.occupants_on(&devices);
         devices.retain(assignable_input_source);
@@ -656,15 +797,25 @@ impl Studio {
 
     /// Create the waiting track if its input is clear, or start asking.
     fn advance_audio_add(&mut self) {
-        let Some(pending) = self.pending_audio_add else { return };
-        if pending.group.is_some_and(|group| !self.project.tracks.iter()
-            .any(|track| track.id == group && track.kind == TrackKind::Group))
-        {
+        let Some(pending) = self.pending_audio_add else {
+            return;
+        };
+        if pending.group.is_some_and(|group| {
+            !self
+                .project
+                .tracks
+                .iter()
+                .any(|track| track.id == group && track.kind == TrackKind::Group)
+        }) {
             self.pending_audio_add = None;
             return;
         }
-        if pending.asking { return; }
-        let Some((candidates, occupants)) = self.new_track_inputs() else { return };
+        if pending.asking {
+            return;
+        }
+        let Some((candidates, occupants)) = self.new_track_inputs() else {
+            return;
+        };
         match plan_new_track_input(&candidates, &occupants) {
             NewInputPlan::Assign(choice) => self.finish_audio_add(Some(choice)),
             NewInputPlan::Unassigned => {
@@ -675,48 +826,76 @@ impl Studio {
                 }
             }
             NewInputPlan::Ask(_) => {
-                self.pending_audio_add = Some(PendingAudioAdd { asking: true, ..pending });
+                self.pending_audio_add = Some(PendingAudioAdd {
+                    asking: true,
+                    ..pending
+                });
             }
         }
     }
 
     /// Create the waiting track with `choice`, or on auto when there is none.
     fn finish_audio_add(&mut self, choice: Option<InputChoice>) {
-        let Some(pending) = self.pending_audio_add.take() else { return };
+        let Some(pending) = self.pending_audio_add.take() else {
+            return;
+        };
         let before = self.project.tracks.len();
         self.add_audio_track();
-        if self.project.tracks.len() == before { return; }
-        let Some(id) = self.selected_track else { return };
+        if self.project.tracks.len() == before {
+            return;
+        }
+        let Some(id) = self.selected_track else {
+            return;
+        };
         // The new track is not part of any running take, so unlike
         // `apply_track_input` this needs no recorder check.
-        if let Some(InputChoice::Source { id: source, label, channels }) = choice {
+        if let Some(InputChoice::Source {
+            id: source,
+            label,
+            channels,
+        }) = choice
+        {
             self.store_source_input(id, source, label, channels);
-            let sharing = self.project.tracks.iter().find(|track| track.id == id)
-                .and_then(|track| self.track_input_view(track)
-                    .sharing(self.known_input_devices(), &self.known_input_occupants()));
+            let sharing = self
+                .project
+                .tracks
+                .iter()
+                .find(|track| track.id == id)
+                .and_then(|track| {
+                    self.track_input_view(track)
+                        .sharing(self.known_input_devices(), &self.known_input_occupants())
+                });
             if let Some(note) = sharing {
                 self.status.push_str(&format!(" · also {note}"));
             }
             #[cfg(feature = "native-pipewire")]
-            if self.backend == Backend::PipeWire { self.restart_for_edit(); }
+            if self.backend == Backend::PipeWire {
+                self.restart_for_edit();
+            }
         }
-        if pending.group.is_some() { self.assign_group(id, pending.group); }
+        if pending.group.is_some() {
+            self.assign_group(id, pending.group);
+        }
     }
 
     /// The window for an Add Audio waiting on discovery or on a shared input.
-    fn draw_audio_input_prompt(&mut self, ctx: &egui::Context) {
+    pub(super) fn draw_audio_input_prompt(&mut self, ctx: &egui::Context) {
         self.advance_audio_add();
         // This runs every frame, so the track drop-downs can name sharers
         // without each of their callers passing the occupants along.
         let known: InputOccupants = Arc::new(self.known_input_occupants());
         ctx.data_mut(|data| data.insert_temp(input_occupants_id(), known));
-        let Some(pending) = self.pending_audio_add else { return };
+        let Some(pending) = self.pending_audio_add else {
+            return;
+        };
         let (heading, entries) = if pending.asking {
             self.new_track_inputs()
-                .map(|(candidates, occupants)| (
-                    audio_add_heading(&plan_new_track_input(&candidates, &occupants)),
-                    shared_input_entries(&candidates, &occupants),
-                ))
+                .map(|(candidates, occupants)| {
+                    (
+                        audio_add_heading(&plan_new_track_input(&candidates, &occupants)),
+                        shared_input_entries(&candidates, &occupants),
+                    )
+                })
                 .unwrap_or_default()
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -728,7 +907,8 @@ impl Studio {
         let mut cancelled = false;
         eg_window("new audio track input")
             .id(egui::Id::new("slate_new_audio_input"))
-            .collapsible(false).resizable(false)
+            .collapsible(false)
+            .resizable(false)
             .show(ctx, |ui| {
                 if !pending.asking {
                     ui.weak("looking for inputs…");
@@ -740,15 +920,23 @@ impl Studio {
                         ui.weak("session only inputs are not saved with the project.");
                     }
                     ui.weak("cancel to add no track.");
-                    egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        for (label, choice) in entries {
-                            if ui.button(label).clicked() { picked = Some(choice); }
-                        }
-                    });
+                    egui::ScrollArea::vertical()
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            for (label, choice) in entries {
+                                if ui.button(label).clicked() {
+                                    picked = Some(choice);
+                                }
+                            }
+                        });
                 }
                 ui.separator();
-                if ui.button("cancel").clicked() { cancelled = true; }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) { cancelled = true; }
+                if ui.button("cancel").clicked() {
+                    cancelled = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancelled = true;
+                }
             });
         if cancelled {
             self.pending_audio_add = None;
@@ -758,7 +946,7 @@ impl Studio {
     }
 
     /// The drop-down for one audio track, applying the choice at once.
-    fn track_input_dropdown(&mut self, ui: &mut egui::Ui, track_id: u64) {
+    pub(super) fn track_input_dropdown(&mut self, ui: &mut egui::Ui, track_id: u64) {
         let Some(view) = self
             .project
             .tracks
@@ -770,439 +958,22 @@ impl Studio {
         };
         let devices = self.input_devices_snapshot();
         let tap_sources = input_tap_sources(&self.project);
-        if let Some(choice) =
-            input_dropdown(ui, ("track-input", track_id), &view, devices.as_ref(), &tap_sources, self.recorder.is_none())
-        {
+        if let Some(choice) = input_dropdown(
+            ui,
+            ("track-input", track_id),
+            &view,
+            devices.as_ref(),
+            &tap_sources,
+            self.recorder.is_none(),
+        ) {
             self.apply_track_input(track_id, choice);
         }
     }
 }
 
 #[cfg(test)]
-mod new_track_input_tests {
-    use super::*;
-
-    type Discovery = std::sync::mpsc::Sender<Result<Vec<CaptureSource>, String>>;
-
-    fn pulse(id: &str, label: &str, channels: usize) -> CaptureSource {
-        CaptureSource {
-            id: cpal::DeviceId::new(cpal::HostId::PulseAudio, id),
-            label: label.into(),
-            channels,
-        }
-    }
-
-    fn air() -> CaptureSource {
-        pulse("alsa_input.usb-AIR_192_6", "AIR 192|6", 2)
-    }
-
-    fn mono(source: &CaptureSource, channel: usize) -> InputChoice {
-        InputChoice::Source {
-            id: source.saved_id().into_owned(),
-            label: source.label.clone(),
-            channels: InputChannelMap::Mono(channel),
-        }
-    }
-
-    /// An empty project whose device discovery is a channel the test owns, so
-    /// no real device query can start while the sender is alive.
-    fn studio(devices: Option<Vec<CaptureSource>>) -> (Studio, Discovery) {
-        let mut studio = Studio::with_project(48_000, Studio::empty_project());
-        studio.project.tracks.clear();
-        studio.backend = Backend::PulseAudio;
-        let (sender, receiver) = std::sync::mpsc::channel();
-        studio.capture_refresh = Some(receiver);
-        studio.capture_devices = devices.map(|devices| (Instant::now(), Ok(devices)));
-        (studio, sender)
-    }
-
-    fn plan(tracks: &[Track], devices: &[CaptureSource]) -> NewInputPlan {
-        plan_with(tracks, &HashMap::new(), devices)
-    }
-
-    fn plan_with(
-        tracks: &[Track],
-        session: &HashMap<u64, InputChannelMap>,
-        devices: &[CaptureSource],
-    ) -> NewInputPlan {
-        let occupants = input_occupants(tracks, session, devices);
-        let candidates: Vec<_> = devices.iter()
-            .filter(|source| assignable_input_source(source)).cloned().collect();
-        plan_new_track_input(&candidates, &occupants)
-    }
-
-    fn alsa(id: &str, channels: usize) -> CaptureSource {
-        CaptureSource {
-            id: cpal::DeviceId::new(cpal::HostId::Alsa, id),
-            label: format!("ALSA · {id}"),
-            channels,
-        }
-    }
-
-    fn row_labels(devices: &[CaptureSource], occupants: &[InputOccupant]) -> Vec<String> {
-        shared_input_entries(devices, occupants).into_iter().map(|(label, _)| label).collect()
-    }
-
-    fn track_on(id: u64, source: &CaptureSource, channels: RecordInputChannels) -> Track {
-        let mut track = Track::new(id, format!("AUDIO {id}"), TrackKind::Audio);
-        track.record_input = Some(source.label.clone());
-        track.record_input_id = Some(source.saved_id().into_owned());
-        track.record_input_channels = channels;
-        track
-    }
-
-    #[test]
-    fn unarmed_armed_auto_and_stereo_tracks_all_reserve_their_channels() {
-        let devices = [air()];
-        assert_eq!(plan(&[], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-        let mut first = track_on(1, &devices[0], RecordInputChannels::Mono1);
-        for armed in [false, true] {
-            first.armed = armed;
-            assert_eq!(plan(&[first.clone()], &devices), NewInputPlan::Assign(mono(&devices[0], 1)));
-        }
-        // Freeing input 1 makes it the next choice again.
-        let second = track_on(2, &devices[0], RecordInputChannels::Mono2);
-        assert_eq!(plan(&[second], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-        let stereo = track_on(3, &devices[0], RecordInputChannels::Stereo);
-        assert_eq!(plan(&[stereo], &devices), NewInputPlan::Ask(AskReason::Full));
-        // An auto track has no input of its own until it is armed.
-        let mut auto = Track::new(4, "Auto", TrackKind::Audio);
-        assert_eq!(plan(&[auto.clone()], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-        auto.armed = true;
-        assert_eq!(plan(&[auto], &devices), NewInputPlan::Ask(AskReason::Full));
-    }
-
-    #[test]
-    fn taps_other_kinds_and_missing_devices_reserve_nothing() {
-        let devices = [air()];
-        let mut tap = track_on(1, &devices[0], RecordInputChannels::Stereo);
-        tap.input_tap = Some(AudioInputTap::Master);
-        let midi = Track::new(2, "Keys", TrackKind::Midi);
-        let gone = track_on(3, &pulse("alsa_input.gone", "Old mic", 2), RecordInputChannels::Stereo);
-        assert_eq!(plan(&[tap, midi, gone], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-    }
-
-    #[test]
-    fn session_channels_reserve_only_when_the_device_has_them() {
-        let devices = [pulse("alsa_input.quad", "Quad", 4)];
-        let tracks = [
-            track_on(1, &devices[0], RecordInputChannels::Stereo),
-            track_on(2, &devices[0], RecordInputChannels::Stereo),
-        ];
-        let mut session = HashMap::from([(2, InputChannelMap::Mono(2))]);
-        assert_eq!(plan_with(&tracks, &session, &devices), NewInputPlan::Ask(AskReason::SessionOnly));
-        assert_eq!(row_labels(&devices, &input_occupants(&tracks, &session, &devices)), [
-            "Quad · in 1 · in use by AUDIO 1",
-            "Quad · in 2 · in use by AUDIO 1",
-            "Quad · in 3 (session only) · in use by AUDIO 2",
-            "Quad · in 4 (session only)",
-            "Quad · in 1+2 (stereo) · in use by AUDIO 1",
-            "Quad · in 3+4 (stereo) (session only) · in use by AUDIO 2",
-        ]);
-        session.insert(2, InputChannelMap::Stereo(2));
-        assert_eq!(plan_with(&tracks, &session, &devices), NewInputPlan::Ask(AskReason::Full));
-        session.insert(2, InputChannelMap::Mono(9));
-        assert_eq!(plan_with(&tracks, &session, &devices), NewInputPlan::Ask(AskReason::SessionOnly));
-        // A session-only route leaves inputs 1 and 2 free to assign.
-        session.insert(2, InputChannelMap::Mono(2));
-        assert_eq!(plan_with(&tracks[1..], &session, &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-    }
-
-    #[test]
-    fn only_a_full_interface_says_all_inputs_are_in_use() {
-        assert_eq!(audio_add_heading(&NewInputPlan::Ask(AskReason::Full)),
-            "all inputs in use · choose one to share");
-        for reason in [AskReason::SessionOnly, AskReason::Ambiguous("Vox".into())] {
-            assert!(!audio_add_heading(&NewInputPlan::Ask(reason)).contains("all inputs"));
-        }
-    }
-
-    #[test]
-    fn alsa_and_pulse_names_are_compared_without_guessing() {
-        use InputRelation::{Distinct, Same, Unknown};
-        let hw = alsa("hw:CARD=A6,DEV=0", 2);
-        for (other, relation) in [
-            (alsa("hw:CARD=A6,DEV=0", 2), Same),
-            (alsa("plughw:CARD=A6,DEV=0", 2), Same),
-            (alsa("hw:CARD=A6,DEV=1", 2), Distinct),
-            (alsa("hw:CARD=PCH,DEV=0", 2), Distinct),
-            (alsa("front:CARD=A6,DEV=0", 2), Unknown),
-            (alsa("default", 2), Unknown),
-            (air(), Unknown),
-        ] {
-            assert_eq!(input_relation(&hw.id, &other.id), relation, "{}", other.label);
-            assert_eq!(input_relation(&other.id, &hw.id), relation, "{}", other.label);
-        }
-        assert_eq!(input_relation(&air().id, &pulse("alsa_input.b", "B", 2).id), Distinct);
-    }
-
-    #[test]
-    fn an_ambiguous_alias_asks_and_names_the_track() {
-        let devices = [air(), alsa("hw:CARD=A6,DEV=0", 2), alsa("plughw:CARD=A6,DEV=0", 2)];
-        let ambiguous = NewInputPlan::Ask(AskReason::Ambiguous("AUDIO 1".into()));
-        let tracks = [track_on(1, &devices[1], RecordInputChannels::Mono1)];
-        assert_eq!(plan(&tracks, &devices), ambiguous);
-        let rows = row_labels(&devices, &input_occupants(&tracks, &HashMap::new(), &devices));
-        assert_eq!(rows[0], "AIR 192|6 · in 1 · may be in use by AUDIO 1");
-        assert_eq!(rows[1], "AIR 192|6 · in 2");
-        assert_eq!(rows[6], "ALSA · plughw:CARD=A6,DEV=0 · in 1 · in use by AUDIO 1");
-        // The Pulse driver does not list the saved ALSA route at all.
-        assert_eq!(plan(&tracks, &devices[..1]), ambiguous);
-        // Without the Pulse name, hw and plughw are known to be one device.
-        assert_eq!(plan(&tracks, &devices[1..]), NewInputPlan::Assign(mono(&devices[1], 1)));
-        // Where ALSA is listed, a missing ALSA device is known to be gone.
-        let gone = track_on(1, &alsa("hw:CARD=Gone,DEV=0", 2), RecordInputChannels::Mono1);
-        assert_eq!(plan(&[gone], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-        // The same Pulse name is not ambiguous.
-        let same = track_on(1, &devices[0], RecordInputChannels::Mono1);
-        assert_eq!(plan(&[same], &devices), NewInputPlan::Assign(mono(&devices[0], 1)));
-    }
-
-    #[test]
-    fn sharing_names_the_other_tracks_on_both_destinations() {
-        let (mut studio, _discovery) = studio(Some(vec![air()]));
-        for _ in 0..3 { studio.apply_track_action(TrackAction::AddAudio); }
-        studio.project.tracks[0].name = "Vox".into();
-        studio.finish_audio_add(Some(mono(&air(), 0)));
-        studio.project.tracks[2].name = "Double".into();
-        assert!(studio.status.ends_with("also in use by Vox"), "{}", studio.status);
-
-        let ctx = eg_test_context();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.draw_delete_window(ctx));
-        let occupants = ctx.data(|data| data.get_temp::<InputOccupants>(input_occupants_id())).unwrap();
-        let sharing: Vec<_> = studio.project.tracks.iter()
-            .map(|track| studio.track_input_view(track).sharing(&[air()], &occupants)).collect();
-        assert_eq!(sharing, [Some("in use by Double".to_owned()), None, Some("in use by Vox".to_owned())]);
-    }
-
-    #[test]
-    fn long_sharer_lists_are_shortened() {
-        assert_eq!(join_track_names(&["A", "B", "C"]), "A, B, C");
-        assert_eq!(join_track_names(&["A", "B", "C", "D", "E"]), "A, B, C +2");
-    }
-
-    #[test]
-    fn monitors_loopbacks_and_unknown_channel_counts_are_never_assigned() {
-        let skipped = [
-            pulse("alsa_output.pci.monitor", "Speakers", 2),
-            pulse("sink", "Monitor of Speakers", 2),
-            pulse("alsa_input.platform-snd_aloop", "Loopback Analog Stereo", 2),
-            pulse("alsa_input.unknown", "Unknown", 0),
-            CaptureSource {
-                id: cpal::DeviceId::new(cpal::HostId::Alsa, "default"),
-                label: "ALSA default PCM (stereo)".into(),
-                channels: 2,
-            },
-            jack_capture_source(0),
-        ];
-        assert_eq!(plan(&[], &skipped), NewInputPlan::Unassigned);
-        assert!(assignable_input_source(&jack_capture_source(2)));
-        let mut devices = skipped.to_vec();
-        devices.push(pulse("alsa_input.mic", "Mic", 1));
-        assert_eq!(plan(&[], &devices), NewInputPlan::Assign(mono(&devices[6], 0)));
-    }
-
-    #[test]
-    fn equal_labels_are_told_apart_by_stable_id() {
-        let devices = [pulse("alsa_input.a", "USB Mic", 1), pulse("alsa_input.b", "USB Mic", 1)];
-        let on_b = track_on(1, &devices[1], RecordInputChannels::Mono1);
-        assert_eq!(plan(&[on_b], &devices), NewInputPlan::Assign(mono(&devices[0], 0)));
-        let on_a = track_on(1, &devices[0], RecordInputChannels::Mono1);
-        let occupants = input_occupants(&[on_a], &HashMap::new(), &devices);
-        assert_eq!(plan_new_track_input(&devices, &occupants), NewInputPlan::Ask(AskReason::Full));
-        assert_eq!(row_labels(&devices, &occupants), [
-            "USB Mic (alsa_input.a) · in 1 · in use by AUDIO 1",
-            "USB Mic (alsa_input.b) · in 1",
-        ]);
-    }
-
-    #[test]
-    fn manual_adds_take_input_1_then_2_then_ask_and_can_cancel_or_share() {
-        let (mut studio, _discovery) = studio(Some(vec![air()]));
-        studio.apply_track_action(TrackAction::AddAudio);
-        studio.apply_track_action(TrackAction::AddAudio);
-        assert_eq!(studio.project.tracks.len(), 2);
-        for (track, channels) in studio.project.tracks.iter()
-            .zip([RecordInputChannels::Mono1, RecordInputChannels::Mono2])
-        {
-            assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
-            assert_eq!(track.record_input_channels, channels);
-        }
-
-        let before = (studio.project.clone(), studio.next_id, studio.selected_track);
-        studio.dirty = false;
-        studio.apply_track_action(TrackAction::AddAudio);
-        assert_eq!(studio.pending_audio_add, Some(PendingAudioAdd { group: None, asking: true }));
-        let ctx = eg_test_context();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| studio.draw_delete_window(ctx));
-        assert!(studio.pending_audio_add.is_some(), "the prompt waits for the user");
-        let escape = egui::Event::Key {
-            key: egui::Key::Escape,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: egui::Modifiers::NONE,
-        };
-        let _ = ctx.run(
-            egui::RawInput { events: vec![escape], ..Default::default() },
-            |ctx| studio.draw_delete_window(ctx),
-        );
-        assert!(studio.pending_audio_add.is_none());
-        assert_eq!((studio.project.clone(), studio.next_id, studio.selected_track), before);
-        assert!(!studio.dirty, "asking and cancelling must not edit the project");
-
-        studio.apply_track_action(TrackAction::AddAudio);
-        studio.finish_audio_add(Some(mono(&air(), 0)));
-        assert_eq!(studio.project.tracks.len(), 3);
-        assert_eq!(studio.project.tracks[..2], before.0.tracks[..], "existing tracks keep their inputs");
-        assert_eq!(studio.project.tracks[2].record_input_channels, RecordInputChannels::Mono1);
-        assert!(studio.pending_audio_add.is_none());
-    }
-
-    #[test]
-    fn group_adds_follow_the_same_rule_and_land_in_the_group() {
-        let (mut studio, _discovery) = studio(Some(vec![air()]));
-        studio.apply_track_action(TrackAction::NewGroup(None));
-        let group = studio.selected_track.unwrap();
-        for _ in 0..3 { studio.apply_track_action(TrackAction::AddAudioToGroup(group)); }
-        assert_eq!(studio.project.tracks.len(), 3, "the third add waits");
-        assert_eq!(studio.pending_audio_add, Some(PendingAudioAdd { group: Some(group), asking: true }));
-        studio.finish_audio_add(Some(mono(&air(), 1)));
-        let members: Vec<_> = studio.project.tracks.iter()
-            .filter(|track| track.group_id == Some(group))
-            .map(|track| track.record_input_channels).collect();
-        assert_eq!(members, [
-            RecordInputChannels::Mono1, RecordInputChannels::Mono2, RecordInputChannels::Mono2,
-        ]);
-
-        studio.apply_track_action(TrackAction::AddAudioToGroup(group));
-        studio.remove_track_confirmed(group);
-        studio.advance_audio_add();
-        assert!(studio.pending_audio_add.is_none(), "a deleted group drops its waiting track");
-        assert_eq!(studio.project.tracks.len(), 3);
-    }
-
-    #[test]
-    fn a_song_with_an_imported_clip_still_starts_at_input_1() {
-        let (mut studio, _discovery) = studio(Some(vec![air()]));
-        studio.add_audio_track(); // As a file drop does: on auto, not armed.
-        for _ in 0..2 { studio.apply_track_action(TrackAction::AddAudio); }
-        assert!(studio.pending_audio_add.is_none());
-        assert_eq!(studio.project.tracks[0].record_input_id, None);
-        let occupants = studio.known_input_occupants();
-        let sharing: Vec<_> = studio.project.tracks.iter()
-            .map(|track| studio.track_input_view(track).sharing(&[air()], &occupants)).collect();
-        assert_eq!(sharing, [None, None, None]);
-        let inputs: Vec<_> = studio.project.tracks[1..].iter()
-            .map(|track| track.record_input_channels).collect();
-        assert_eq!(inputs, [RecordInputChannels::Mono1, RecordInputChannels::Mono2]);
-    }
-
-    #[test]
-    fn routes_survive_duplicate_save_reopen_and_reversed_enumeration() {
-        let other = pulse("alsa_input.zz-other", "Other", 2);
-        let (mut studio, _discovery) = studio(Some(vec![air(), other.clone()]));
-        for _ in 0..2 { studio.apply_track_action(TrackAction::AddAudio); }
-        let second = studio.project.tracks[1].id;
-        studio.apply_track_action(TrackAction::DuplicateChannel(second));
-        assert_eq!(studio.project.tracks.len(), 3);
-        let saved = daw_core::project_to_json(&studio.project, true).unwrap();
-        studio.project = load_project_bytes(&saved).unwrap().project;
-        studio.capture_devices = Some((Instant::now(), Ok(vec![other, air()])));
-        let routes: Vec<_> = studio.project.tracks.iter().map(|track| {
-            let (source, channels) = studio.track_capture_settings(Some(track.id)).unwrap();
-            (source.label.clone(), channels)
-        }).collect();
-        let on = |channel| ("AIR 192|6".to_owned(), InputChannelMap::Mono(channel));
-        assert_eq!(routes, [on(0), on(1), on(1)], "a copy keeps its input and nothing is reassigned");
-    }
-
-    #[test]
-    fn a_duplicate_keeps_an_input_the_project_cannot_save() {
-        let quad = pulse("alsa_input.quad", "Quad", 4);
-        let (mut studio, _discovery) = studio(Some(vec![quad.clone()]));
-        studio.add_audio_track();
-        let id = studio.selected_track.unwrap();
-        studio.apply_track_input(id, mono(&quad, 2));
-        studio.apply_track_action(TrackAction::DuplicateChannel(id));
-        let copy = studio.selected_track.unwrap();
-        assert_ne!(copy, id);
-        let (_, channels) = studio.track_capture_settings(Some(copy)).unwrap();
-        assert_eq!(channels, InputChannelMap::Mono(2));
-    }
-
-    #[test]
-    fn a_waiting_track_is_dropped_with_its_project_or_driver() {
-        for switch_driver in [false, true] {
-            let (mut studio, _discovery) = studio(None);
-            studio.apply_track_action(TrackAction::AddAudio);
-            assert!(studio.pending_audio_add.is_some());
-            if switch_driver {
-                studio.set_backend(Backend::Alsa);
-            } else {
-                assert!(studio.install_project_at(None, Studio::empty_project(), HashMap::new(), Vec::new()));
-            }
-            assert!(studio.pending_audio_add.is_none(), "driver change: {switch_driver}");
-            assert!(studio.project.tracks.iter().all(|track| track.kind != TrackKind::Audio));
-        }
-    }
-
-    #[test]
-    fn a_level_is_shown_only_for_an_input_that_reports_one() {
-        let devices = [air()];
-        let mut occupants = input_occupants(
-            &[track_on(1, &devices[0], RecordInputChannels::Mono2)], &HashMap::new(), &devices);
-        assert_eq!(row_labels(&devices, &occupants)[1], "AIR 192|6 · in 2 · in use by AUDIO 1");
-        occupants[0].signal = true;
-        let rows = row_labels(&devices, &occupants);
-        assert_eq!(rows[0], "AIR 192|6 · in 1");
-        assert_eq!(rows[1], "AIR 192|6 · in 2 · signal · in use by AUDIO 1");
-        assert!(!rows[2].contains("signal"), "stereo needs its own level: {}", rows[2]);
-    }
-
-    #[test]
-    fn adding_waits_for_the_first_discovery() {
-        let (mut studio, discovery) = studio(None);
-        studio.apply_track_action(TrackAction::AddAudio);
-        assert!(studio.project.tracks.is_empty());
-        assert_eq!(studio.pending_audio_add, Some(PendingAudioAdd { group: None, asking: false }));
-        discovery.send(Ok(vec![air()])).unwrap();
-        studio.advance_audio_add();
-        assert_eq!(studio.project.tracks.len(), 1);
-        assert_eq!(studio.project.tracks[0].record_input_channels, RecordInputChannels::Mono1);
-    }
-
-    #[test]
-    fn without_known_hardware_or_from_record_the_track_stays_auto() {
-        let (mut studio, _discovery) = studio(Some(vec![pulse("alsa_input.unknown", "Unknown", 0)]));
-        studio.apply_track_action(TrackAction::AddAudio);
-        studio.capture_devices = Some((Instant::now(), Err("no server".into())));
-        studio.apply_track_action(TrackAction::AddAudio);
-        studio.capture_devices = Some((Instant::now(), Ok(vec![air()])));
-        studio.add_audio_track(); // Record's own path assigns nothing.
-        assert_eq!(studio.project.tracks.len(), 3);
-        assert!(studio.project.tracks.iter().all(|track| TrackInputView::of(track).auto));
-    }
-
-    #[test]
-    fn a_third_physical_input_is_only_used_when_picked_and_is_never_saved() {
-        let quad = pulse("alsa_input.quad", "Quad", 4);
-        let (mut studio, _discovery) = studio(Some(vec![quad.clone()]));
-        for _ in 0..3 { studio.apply_track_action(TrackAction::AddAudio); }
-        assert_eq!(studio.project.tracks.len(), 2, "input 3 is not assigned without asking");
-        assert_eq!(studio.pending_audio_add, Some(PendingAudioAdd { group: None, asking: true }));
-        assert!(studio.session_input_channels.is_empty());
-
-        studio.finish_audio_add(Some(mono(&quad, 2)));
-        assert_eq!(studio.project.tracks.len(), 3);
-        let id = studio.selected_track.unwrap();
-        assert_eq!(studio.session_input_channels.get(&id), Some(&InputChannelMap::Mono(2)));
-        assert_eq!(studio.session_input_channels.len(), 1);
-        let track = studio.project.tracks.iter().find(|track| track.id == id).unwrap();
-        assert_eq!(track.record_input_channels, RecordInputChannels::default());
-        assert!(studio.status.contains("session only"));
-    }
-}
+#[path = "studio_new_track_input_tests.rs"]
+mod new_track_input_tests;
 
 #[cfg(test)]
 mod input_picker_tests {
@@ -1218,7 +989,10 @@ mod input_picker_tests {
 
     #[test]
     fn menu_lists_auto_and_each_channel_of_each_input() {
-        let labels: Vec<_> = input_menu_entries(&air()).into_iter().map(|(l, _)| l).collect();
+        let labels: Vec<_> = input_menu_entries(&air())
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
         assert_eq!(
             labels,
             [
@@ -1249,7 +1023,11 @@ mod input_picker_tests {
         let frame = |events: Vec<egui::Event>, rects: &mut Vec<Rect>| {
             let mut result = None;
             let _ = ctx.run(
-                egui::RawInput { screen_rect: Some(screen), events, ..Default::default() },
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         rects.clear();
@@ -1277,12 +1055,18 @@ mod input_picker_tests {
         let choice = picked.expect("clicked In 2 in the drop-down");
         studio.apply_track_input(id, choice);
         let track = studio.project.tracks.iter().find(|t| t.id == id).unwrap();
-        assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
+        assert_eq!(
+            track.record_input_id.as_deref(),
+            Some("alsa_input.usb-AIR_192_6")
+        );
         assert_eq!(track.record_input_channels, RecordInputChannels::Mono2);
         let json = serde_json::to_string(&studio.project).unwrap();
         let reopened: daw_core::Project = serde_json::from_str(&json).unwrap();
         let track = reopened.tracks.iter().find(|t| t.id == id).unwrap();
-        assert_eq!(track.record_input_id.as_deref(), Some("alsa_input.usb-AIR_192_6"));
+        assert_eq!(
+            track.record_input_id.as_deref(),
+            Some("alsa_input.usb-AIR_192_6")
+        );
         assert_eq!(track.record_input_channels, RecordInputChannels::Mono2);
         assert_eq!(track.record_input.as_deref(), Some("AIR 192|6"));
     }
@@ -1294,7 +1078,10 @@ mod input_picker_tests {
             Track::new(1, "Source", TrackKind::Audio),
             Track::new(2, "Destination", TrackKind::Audio),
         ];
-        let tap = |track_id| AudioInputTap::Track { track_id, stage: TrackTapStage::PostMixer };
+        let tap = |track_id| AudioInputTap::Track {
+            track_id,
+            stage: TrackTapStage::PostMixer,
+        };
         studio.apply_track_input(2, InputChoice::Tap(tap(1)));
         assert_eq!(studio.project.tracks[1].input_tap, Some(tap(1)));
         studio.apply_track_input(1, InputChoice::Tap(tap(2)));

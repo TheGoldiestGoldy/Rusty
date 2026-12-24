@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Asking the user for a path without stopping playback, meters or recording.
-use crate::file_window::{Answer, FileWindow};
 
-type WindowAnswered = Box<dyn FnOnce(&mut Studio, Answer)>;
+use super::*;
+
+pub(super) type WindowAnswered = Box<dyn FnOnce(&mut Studio, Answer)>;
 
 const FILE_WINDOW_OPEN: &str = "answer the open file window, or press esc here to cancel it";
 
 /// The one open file window and what to do with its answer.
-struct OpenFileWindow {
-    window: FileWindow,
+pub(super) struct OpenFileWindow {
+    pub(super) window: FileWindow,
     /// The project it was opened for. An answer never reaches another one.
-    project: u64,
-    cancelled: bool,
-    answered: WindowAnswered,
+    pub(super) project: u64,
+    pub(super) cancelled: bool,
+    pub(super) answered: WindowAnswered,
 }
 
 /// The path in a chooser's output. Only the final line ending is removed: a
@@ -25,11 +26,19 @@ fn chosen_path(output: &[u8]) -> Option<PathBuf> {
 
 impl Studio {
     /// Open a zenity window and run `answered` when it closes.
-    fn open_file_window(&mut self, args: &[&str], answered: impl FnOnce(&mut Self, Answer) + 'static) {
+    pub(super) fn open_file_window(
+        &mut self,
+        args: &[&str],
+        answered: impl FnOnce(&mut Self, Answer) + 'static,
+    ) {
         self.open_window_command(Command::new("zenity").args(args), answered);
     }
 
-    fn open_window_command(&mut self, command: &mut Command, answered: impl FnOnce(&mut Self, Answer) + 'static) {
+    fn open_window_command(
+        &mut self,
+        command: &mut Command,
+        answered: impl FnOnce(&mut Self, Answer) + 'static,
+    ) {
         if self.file_window.is_some() {
             self.status = FILE_WINDOW_OPEN.into();
             return;
@@ -52,8 +61,14 @@ impl Studio {
     }
 
     /// Like [`Self::open_file_window`], for windows that return one path.
-    fn choose_path(&mut self, args: &[&str], chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
-        self.open_file_window(args, |studio, answer| studio.with_chosen_path(answer, chosen));
+    pub(super) fn choose_path(
+        &mut self,
+        args: &[&str],
+        chosen: impl FnOnce(&mut Self, PathBuf) + 'static,
+    ) {
+        self.open_file_window(args, |studio, answer| {
+            studio.with_chosen_path(answer, chosen)
+        });
     }
 
     fn with_chosen_path(&mut self, answer: Answer, chosen: impl FnOnce(&mut Self, PathBuf)) {
@@ -68,7 +83,7 @@ impl Studio {
         }
     }
 
-    fn choose_audio_file(&mut self, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
+    pub(super) fn choose_audio_file(&mut self, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
         self.choose_path(
             &[
                 "--file-selection",
@@ -79,14 +94,24 @@ impl Studio {
         );
     }
 
-    fn choose_project_to_open(&mut self, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
+    pub(super) fn choose_project_to_open(
+        &mut self,
+        chosen: impl FnOnce(&mut Self, PathBuf) + 'static,
+    ) {
         self.choose_path(
-            &["--file-selection", "--title=open rusty project", "--file-filter=rusty projects | *.rusty"],
+            &[
+                "--file-selection",
+                "--title=open rusty project",
+                "--file-filter=rusty projects | *.rusty",
+            ],
             chosen,
         );
     }
 
-    fn choose_project_to_save(&mut self, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
+    pub(super) fn choose_project_to_save(
+        &mut self,
+        chosen: impl FnOnce(&mut Self, PathBuf) + 'static,
+    ) {
         self.choose_path(
             &[
                 "--file-selection",
@@ -100,9 +125,17 @@ impl Studio {
         );
     }
 
-    fn choose_folder(&mut self, title: &str, chosen: impl FnOnce(&mut Self, PathBuf) + 'static) {
+    pub(super) fn choose_folder(
+        &mut self,
+        title: &str,
+        chosen: impl FnOnce(&mut Self, PathBuf) + 'static,
+    ) {
         self.choose_path(
-            &["--file-selection", "--directory", &format!("--title={title}")],
+            &[
+                "--file-selection",
+                "--directory",
+                &format!("--title={title}"),
+            ],
             |studio, path| {
                 if path.is_dir() {
                     chosen(studio, path);
@@ -115,26 +148,42 @@ impl Studio {
     /// input, so an answer always finds the project, selection and dialog it
     /// was asked for. Escape closes the window. Releases pass, or a held key
     /// or button would stay down.
-    fn hold_input_for_file_window(&mut self, input: &mut egui::RawInput) {
-        let Some(open) = &mut self.file_window else { return };
+    pub(super) fn hold_input_for_file_window(&mut self, input: &mut egui::RawInput) {
+        let Some(open) = &mut self.file_window else {
+            return;
+        };
         input.dropped_files.clear();
         input.hovered_files.clear();
         input.events.retain(|event| match event {
-            egui::Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: true,
+                ..
+            } => {
                 open.cancelled = true;
                 false
             }
-            egui::Event::Key { pressed, .. } | egui::Event::PointerButton { pressed, .. } => !pressed,
-            egui::Event::PointerMoved(_) | egui::Event::PointerGone | egui::Event::WindowFocused(_) => true,
+            egui::Event::Key { pressed, .. } | egui::Event::PointerButton { pressed, .. } => {
+                !pressed
+            }
+            egui::Event::PointerMoved(_)
+            | egui::Event::PointerGone
+            | egui::Event::WindowFocused(_) => true,
             _ => false,
         });
     }
 
     /// Run the answer of a window that has closed, once a frame. True when
     /// an answer ran.
-    fn poll_file_window(&mut self, ctx: &egui::Context) -> bool {
-        let Some(open) = &mut self.file_window else { return false };
-        let answer = if open.cancelled { Some(Answer::Cancelled) } else { open.window.poll() };
+    pub(super) fn poll_file_window(&mut self, ctx: &egui::Context) -> bool {
+        let Some(open) = &mut self.file_window else {
+            return false;
+        };
+        let answer = if open.cancelled {
+            Some(Answer::Cancelled)
+        } else {
+            open.window.poll()
+        };
         let answered = answer.is_some();
         if let Some(answer) = answer {
             let open = self.file_window.take().expect("checked above");
@@ -187,7 +236,9 @@ mod file_window_tests {
 
     fn ask(studio: &mut Studio, script: &str) {
         studio.open_window_command(Command::new("sh").args(["-c", script]), |studio, answer| {
-            studio.with_chosen_path(answer, |studio, path| studio.status = format!("chose {}", path.display()));
+            studio.with_chosen_path(answer, |studio, path| {
+                studio.status = format!("chose {}", path.display())
+            });
         });
     }
 
@@ -209,7 +260,11 @@ mod file_window_tests {
         ask(&mut studio, "echo /music/old.wav");
         assert!(studio.install_unsaved_project(Studio::empty_project()));
         answer(&mut studio);
-        assert!(studio.status.starts_with("another project opened"), "{}", studio.status);
+        assert!(
+            studio.status.starts_with("another project opened"),
+            "{}",
+            studio.status
+        );
     }
 
     #[test]
@@ -224,7 +279,11 @@ mod file_window_tests {
             modifiers: egui::Modifiers::NONE,
         };
         let mut input = egui::RawInput {
-            events: vec![key(egui::Key::Delete, true), key(egui::Key::A, false), egui::Event::Text("x".into())],
+            events: vec![
+                key(egui::Key::Delete, true),
+                key(egui::Key::A, false),
+                egui::Event::Text("x".into()),
+            ],
             dropped_files: vec![egui::DroppedFile::default()],
             ..Default::default()
         };
@@ -264,12 +323,20 @@ mod file_window_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         ask(&mut studio, "sleep 30");
         let mut input = egui::RawInput::default();
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
         let output = ctx.run(input, |ctx| {
             studio.poll_file_window(ctx);
         });
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(commands.contains(&egui::ViewportCommand::CancelClose), "{commands:?}");
+        assert!(
+            commands.contains(&egui::ViewportCommand::CancelClose),
+            "{commands:?}"
+        );
     }
 
     #[test]
@@ -277,7 +344,10 @@ mod file_window_tests {
         let mut studio = Studio::with_sample_rate(48_000);
         studio.pending_after_save = Some(NewProjectTarget::Blank);
         ask(&mut studio, "exit 1");
-        assert!(studio.pending_after_save.is_some(), "the save window is still open");
+        assert!(
+            studio.pending_after_save.is_some(),
+            "the save window is still open"
+        );
         answer(&mut studio);
         assert_eq!(studio.pending_after_save, None);
         assert_eq!(studio.error, None);
@@ -297,7 +367,12 @@ mod file_window_tests {
         fs::write(root.join("taken.rusty"), b"{}").unwrap();
         studio.save_project_to(root.join("taken.rusty"), Some(false));
         assert!(studio.save_job.is_none());
-        assert!(studio.error.as_deref().is_some_and(|error| error.contains("already contains")));
+        assert!(
+            studio
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("already contains"))
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

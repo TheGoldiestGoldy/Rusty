@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use std::ffi::{c_int, c_void};
-use std::io::{Seek, SeekFrom};
 
-struct LameHandle {
-    state: std::ptr::NonNull<c_void>,
-    close: unsafe extern "C" fn(*mut c_void) -> c_int,
+use super::*;
+
+use std::ffi::{c_int, c_void};
+
+pub(super) struct LameHandle {
+    pub(super) state: std::ptr::NonNull<c_void>,
+    pub(super) close: unsafe extern "C" fn(*mut c_void) -> c_int,
 }
 
 impl Drop for LameHandle {
@@ -15,7 +17,7 @@ impl Drop for LameHandle {
     }
 }
 
-fn write_export_mp3(
+pub(super) fn write_export_mp3(
     output: &Path,
     rate: u32,
     format: ExportFormat,
