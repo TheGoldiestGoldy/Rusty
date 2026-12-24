@@ -308,7 +308,7 @@ pub(super) struct LivePluginRuntime {
     /// The insert this worker was started for, and the class it asked for: the
     /// worker may answer with a more exact `class_id`. See `serves`.
     pub(super) uid: u64,
-    asked_class: String,
+    pub(super) asked_class: String,
     /// The saved state in the project that this worker continues from. It
     /// differs from the insert's when undo or a preset replaced that state.
     pub(super) continues: std::cell::RefCell<Option<daw_core::plugin_state::PluginStateBlob>>,
