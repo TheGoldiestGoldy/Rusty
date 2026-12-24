@@ -3424,8 +3424,9 @@ fn select_track_capture_source<'a>(
                     && source.id.id() == id && (legacy_label == Some(source.label.as_str())
                         || (source.saved_id() == JACK_DEFAULT_INPUT && legacy_label == Some("JACK capture (stereo)")))
             })
-        }).ok_or_else(|| {
-            "the selected recording device is unavailable. choose a new input in devices.".into()
+        }).ok_or_else(|| match legacy_label {
+            Some(label) => format!("the selected recording device is unavailable. reconnect {label}, or choose another input."),
+            None => "the selected recording device is unavailable. choose a new input in devices.".into(),
         });
     }
     let Some(label) = legacy_label else {

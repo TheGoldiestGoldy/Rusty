@@ -228,7 +228,7 @@ impl Studio {
             }
             TrackAction::AddAutomation(id, target) => self.add_automation_lane(id, target),
             TrackAction::AddLastTouchedAutomation(id) => self.add_last_touched_automation(id),
-            TrackAction::AddAudio => self.add_audio_track(),
+            TrackAction::AddAudio => self.request_audio_track(None),
             TrackAction::ImportAudioToTrack(id) => {
                 if let Some(path) = Self::pick_path(false, true) {
                     self.session_append_audio(id, path);
@@ -245,8 +245,7 @@ impl Studio {
             }
             TrackAction::AddAudioToGroup(group) => {
                 if self.project.tracks.iter().any(|t| t.id == group && t.kind == TrackKind::Group) {
-                    self.add_audio_track();
-                    if let Some(id) = self.selected_track { self.assign_group(id, Some(group)); }
+                    self.request_audio_track(Some(group));
                 }
             }
             TrackAction::NewGroup(member) => {
@@ -322,6 +321,8 @@ impl Studio {
     }
 
     fn draw_delete_window(&mut self, ctx: &egui::Context) {
+        // Drawn here so every track prompt shares one call per frame.
+        self.draw_audio_input_prompt(ctx);
         let Some(id) = self.track_delete else { return };
         let Some(track) = self.project.tracks.iter().find(|t| t.id == id) else {
             self.track_delete = None;

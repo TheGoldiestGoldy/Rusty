@@ -337,6 +337,7 @@ impl Studio {
         self.capture_refresh = None;
         self.input_probes.clear();
         self.auto_inputs.clear();
+        self.pending_audio_add = None;
         self.session_input_channels.clear();
         self.hardware_outputs = HardwareOutputRouting::default();
         self.settings.confirmed_input_calibrations.clear();

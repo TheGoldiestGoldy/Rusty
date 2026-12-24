@@ -419,6 +419,8 @@ pub struct Studio {
     session_input_channels: HashMap<u64, InputChannelMap>,
     /// Device and label each armed AUTO track was following when armed.
     auto_inputs: HashMap<u64, (cpal::DeviceId, String)>,
+    /// An Add Audio still waiting for discovery or for the user's input choice.
+    pending_audio_add: Option<PendingAudioAdd>,
     hardware_outputs: HardwareOutputRouting,
     fx_rebuild_pending: bool,
     schedule_refresh_pending: bool,
@@ -1474,6 +1476,7 @@ impl Studio {
             input_probes: HashMap::new(),
             session_input_channels: HashMap::new(),
             auto_inputs: HashMap::new(),
+            pending_audio_add: None,
             hardware_outputs: HardwareOutputRouting::default(),
             fx_rebuild_pending: false,
             schedule_refresh_pending: false,
@@ -5279,6 +5282,7 @@ impl Studio {
         self.plugin_manager.inspect_only = true;
         self.session_input_channels.clear();
         self.auto_inputs.clear();
+        self.pending_audio_add = None;
         self.hardware_outputs = HardwareOutputRouting::default();
         self.folded_arrangement_groups.clear();
         self.instrument_tones.clear();
