@@ -1,7 +1,7 @@
 # Rustie Agent Report: 2026-12-24 / background plug-in startup
 
 > **Status:** Implemented. Tested with the test plug-in and a fake worker; not tried in the running app.
-> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `6c1ceb9` merged
+> **Workspace:** `Rusty-wt/plugin-start`, branch `claude/plugin-start`, from `4f1c431`, with `main` at `3c0c646` merged
 > **Agent and date:** Claude, 24 December 2026
 
 ## 1. What I implemented
@@ -63,12 +63,21 @@ A third review, of `8f10bd2`, found two more. Both were real. Looking for the sa
 
 A fourth review, of `dae0af3`, found one data-loss fault: a value set by hand while no audio ran reached the next worker but never the project. Fixed in `studio_plugin_hand_set.rs`:
 
-- Each running worker keeps the list of values set by hand that no saved state holds yet. A capture clears the list only when a stream runs and the audio thread has taken every value. Undo does not clear it; loading a preset on the card does.
+- Each running worker keeps the list of values set by hand that no saved state holds yet. A capture clears the list only when a stream runs and the audio thread has taken every value. Loading a preset on the card clears it, and so do undo and redo (see the fifth review).
 - The next worker for the insert gets those values. This also holds after Stop, Play again, a cancelled wait, or a failed start. Once it has them, its state is captured into the project, which is marked as changed.
 - Save during the wait does not wait. While a value is unsaved, the project stays marked as changed and the status line says so.
 - A drag longer than the 256-place queue keeps its end: `set_param` remembers what did not fit, and it is sent once a stream runs.
 - This also covers the same loss on `main` when playback is simply stopped.
 - The master has no plug-ins. Channel, group and rack plug-ins use the same path.
+
+A fifth review, of `040d4da`, found that those unsaved values beat undo and an older one could beat a newer preset. Both were real:
+
+| Finding | Fix |
+| --- | --- |
+| After undo or redo, the next worker got a value set before it, which replaced the restored state and cleared redo | Each history step forgets unsaved values of the plug-ins, in chains and racks, whose saved data it changed. Other plug-ins keep theirs. Every restore, also a click in the history panel, goes through `history_step`; the batched step undo of PR 297 changes only how steps are recorded |
+| While Play waited, a value from the plug-in's window came back over a preset loaded there after it | A capture that answers "my state changed" holds every value the plug-in had taken; only values still in the queue stay unsaved |
+
+Found while testing redo: with playback stopped, a knob turned after an undo first stored the parked worker's older state over the undone one. A parked worker no longer overwrites a state that undo or a preset replaced.
 
 Also fixed: a live edit used to replace a waiting Session take. Now it gives way, and still runs if the take is called off.
 
@@ -91,7 +100,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Check | Exact command or procedure | Observed result |
 | --- | --- | --- |
 | Rust format | `cargo fmt --all` | Applied |
-| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | 1687 passed, 0 failed (39 of them for this module) |
+| Rust tests | `python3 scripts/test-local.py -p daw-ui` on the final code | FULLCOUNT (44 of them for this module) |
 | Clippy | `cargo clippy -p daw-ui --all-targets --locked -- -D warnings` | Passed |
 | Release | only the probe test build | App release not built |
 | Source layout, licences | `check-source-layout.py`, `check-license-compliance.py` | Passed |
@@ -102,6 +111,7 @@ Play cost measured with a temporary release probe (not committed), 32 audio trac
 | Recheck findings | the new tests on the code of `63912ca` | The knob, window and preset tests for a recording, the window test for Play, and the publication test failed. The preset test for Play was added with the fix |
 | Third review | the 6 new tests on the code of `8f10bd2` | All 6 failed for the expected reason: replace, remove, reorder and undo in the saved file or project; two copies of a channel; duplicate during a wait. The error-label and wheel-burst fixes have no test of their own |
 | Fourth review | the 11 new tests on the code of `dae0af3` plus `main` at `6c1ceb9` | All 11 failed: Stop and Play again (channel, group, rack), Save during the wait (channel, rack), undo then a knob in a waiting take (2), Stop during the wait, a failed start, a knob while stopped, a long drag. The two rack tests first failed in their set-up; with that corrected, they failed for the expected reason |
+| Fifth review | the new undo, redo and preset tests on the code of `040d4da` | Undo, undo of only the last-touched mark, redo, and the preset during a Play wait failed. The test that an unrelated undo keeps the value passes before and after. The history-jump test was added with the fix and was not seen failing |
 | Test load | this module's tests run side by side | 9 of 28 failed on the starved computer and passed alone. Without a sound card, a silent stream runs flat out at realtime priority. The tests now take turns; then 28 passed together |
 
 The code was written before the tests; the tests were then shown to fail with the gate switched off.
@@ -117,6 +127,8 @@ The code was written before the tests; the tests were then shown to fail with th
 - A window change that the plug-in reports neither as a touched parameter nor as a changed state is not noticed.
 - While publication prepares a full restart, a preset loaded in a plug-in's window is not captured, as before.
 - A value still unsaved is in neither an autosave nor an export, and a channel copied or duplicated then gets the older value; the original keeps its own.
+- A knob set on the card while no audio runs, before a preset is loaded in the plug-in's own window, still goes to the next worker after that preset, because the plug-in never had it.
+- After an undo with playback stopped, the card still shows the parked worker's values. Setting a knob to exactly the value shown is then not noticed.
 - With a plug-in that never starts again, the project stays marked as changed after every Save, because the value is not in the file.
 - In a session with automation, the capture after a start also starts the offline worker in place, as letting go of a knob does.
 - The queue change is in `daw-engine` (interface side only). It is tested through `daw-ui`; the `daw-engine` tests were not run.

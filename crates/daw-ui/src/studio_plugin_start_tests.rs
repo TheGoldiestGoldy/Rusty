@@ -1567,3 +1567,20 @@ fn redo_wins_over_a_knob_turned_before_it() {
         plays_at(studio, folder, 0.9);
     });
 }
+
+#[test]
+fn a_history_jump_wins_over_a_knob_turned_before_it() {
+    each_place_and_wait(|studio, folder, place, waiting| {
+        edit_while_playing(studio, folder, waiting, |studio| {
+            for level in [0.5, 0.9] {
+                turn_knob(studio, place, &[level]);
+                note_history(studio);
+            }
+        });
+        let row = studio.history.position() - 2;
+        turn_knob(studio, place, &[0.6]);
+        studio.history_jump_to(row);
+        assert_eq!(studio.history.position(), row);
+        plays_at(studio, folder, 0.2);
+    });
+}

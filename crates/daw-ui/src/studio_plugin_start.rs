@@ -158,18 +158,26 @@ pub(super) fn capture_insert(
     runtime: &LivePluginRuntime,
     callback: Option<Duration>,
 ) -> Result<(), String> {
+    let at = (runtime.track, insert.uid);
     let unsaved = runtime.unsaved_values();
-    if starts.replaced_state(insert, runtime) {
+    // Without a stream too: a parked worker never plays what undo restored.
+    if starts.replaced_state(insert, runtime)
+        || callback.is_none() && *runtime.continues.borrow() != insert.state
+    {
         return Ok(());
     }
     let taken = !unsaved.is_empty() && runtime.has_taken_values(callback);
+    // A preset loaded in the plug-in's window is newer than what it had taken.
+    let untaken =
+        (starts.announced.get(&at) == Some(&true)).then(|| runtime.control.untaken_params());
     let before = insert.state.clone();
     capture_running_insert(insert, rate, runtime)?;
     runtime.continues.replace(insert.state.clone());
-    let at = (runtime.track, insert.uid);
     starts.state_captured(at, &before, &insert.state, &unsaved);
     if taken {
         runtime.values_saved();
+    } else if let Some(untaken) = untaken {
+        runtime.values_saved_except(&untaken);
     }
     Ok(())
 }
@@ -288,6 +296,7 @@ impl PluginStarts {
     ) {
         if self.announced.get(&at) == Some(&true) {
             self.announced.insert(at, false);
+            self.forget_changed(at);
             return;
         }
         for slot in &mut self.slots {
@@ -297,6 +306,18 @@ impl PluginStarts {
                 slot.set_by_hand(unsaved);
             }
         }
+    }
+
+    /// Values set by hand so far no longer count for this insert. A worker
+    /// waiting to get them is started again from the saved state.
+    pub(super) fn forget_changed(&mut self, at: InsertAt) {
+        self.slots.retain(|slot| {
+            let keep = slot.at != at || slot.changed.is_empty();
+            if !keep {
+                slot.cancel.store(true, Ordering::Release);
+            }
+            keep
+        });
     }
 
     /// The plug-in said that its state changed.

@@ -18,8 +18,8 @@ pub(super) type ByHand = Vec<(u32, f64)>;
 #[derive(Default)]
 pub(super) struct HandSet {
     seen: ByHand,
-    /// Set since the last state that surely holds them. By id: a knob turned
-    /// away and back still counts, because undo may have replaced the state.
+    /// Set since the last state that surely holds them, and since the last undo
+    /// or preset. By id: a knob turned away and back still counts.
     unsaved: BTreeSet<u32>,
     /// The worker started with unsaved values; capture them.
     capture_due: bool,
@@ -62,6 +62,12 @@ impl LivePluginRuntime {
         self.hand_set.borrow_mut().unsaved.clear();
     }
 
+    /// The project's state holds all but the values in `untaken`.
+    pub(super) fn values_saved_except(&self, untaken: &BTreeSet<u32>) {
+        let mut hand_set = self.hand_set.borrow_mut();
+        hand_set.unsaved.retain(|id| untaken.contains(id));
+    }
+
     /// Give unsaved values to this worker, which has just started.
     pub(super) fn hand_over(&self, values: &[(u32, f64)]) {
         for &(id, value) in values {
@@ -89,6 +95,14 @@ impl LivePluginRuntime {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+/// Every plug-in of the track, in its chain and in its racks.
+fn visit_inserts<'a>(track: &'a Track, mut visit: impl FnMut(&'a ClapLiveInsert)) {
+    track.live_inserts.iter().for_each(&mut visit);
+    for rack in &track.racks {
+        rack.visit_plugins(&mut |insert, _instrument| visit(insert));
     }
 }
 
@@ -153,19 +167,18 @@ impl Studio {
 
     pub(super) fn has_unsaved_plugin_values(&self) -> bool {
         self.project.tracks.iter().any(|track| {
-            let unsaved =
-                |insert: &ClapLiveInsert| !self.unsaved_plugin_values(track.id, insert).is_empty();
-            let mut found = track.live_inserts.iter().any(unsaved);
-            for rack in &track.racks {
-                rack.visit_plugins(&mut |insert, _instrument| found |= unsaved(insert));
-            }
+            let mut found = false;
+            visit_inserts(track, |insert| {
+                found |= !self.unsaved_plugin_values(track.id, insert).is_empty();
+            });
             found
         })
     }
 
-    /// A preset replaces everything set by hand before it.
+    /// A preset, undo or redo replaces everything set by hand before it.
     pub(super) fn forget_unsaved_plugin_values(&mut self, track: u64, uid: u64) {
         self.plugin_starts.kept.0.remove(&(track, uid));
+        self.plugin_starts.forget_changed((track, uid));
         if let Some(runtime) = self
             .live_plugin_controls
             .get(&(track, uid))
@@ -173,6 +186,33 @@ impl Studio {
         {
             runtime.unsaved_values();
             runtime.values_saved();
+            runtime.hand_set.borrow_mut().capture_due = false;
+        }
+    }
+
+    /// Undo and redo win over values set before them, in each insert that the
+    /// step changed. Other inserts keep theirs.
+    pub(super) fn forget_values_before_history_step(&mut self, before: &Project) {
+        let changed: Vec<(u64, u64)> = {
+            let mut old = HashMap::new();
+            for track in &before.tracks {
+                visit_inserts(track, |insert| {
+                    old.insert((track.id, insert.uid), insert);
+                });
+            }
+            let mut changed = Vec::new();
+            for track in &self.project.tracks {
+                visit_inserts(track, |insert| {
+                    let at = (track.id, insert.uid);
+                    if old.get(&at).is_some_and(|old| *old != insert) {
+                        changed.push(at);
+                    }
+                });
+            }
+            changed
+        };
+        for (track, uid) in changed {
+            self.forget_unsaved_plugin_values(track, uid);
         }
     }
 
