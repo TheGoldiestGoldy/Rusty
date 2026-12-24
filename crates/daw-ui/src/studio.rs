@@ -887,27 +887,9 @@ pub struct Studio {
     media_search_results: Vec<(PathBuf, PathBuf)>,
     driver: Option<AudioDriver>,
     parked_driver: Option<ParkedDriver>,
-    /// Master output meters (left / right), fed by the engine's per-channel
-    /// block peaks.
-    master_meter_left: EgMeter,
-    master_meter_right: EgMeter,
-    /// Per-track meters fed by engine node peaks.
-    track_meters: HashMap<u64, EgMeter>,
-    /// Per-track RMS meters fed by the engine's node RMS.
-    track_rms_meters: HashMap<u64, EgMeter>,
-    /// Tracks whose meter has latched a clip since the LED was clicked.
-    track_clips: HashSet<u64>,
+    meters: studio_meters::MeterState,
     /// Show each mixer strip's input/inserts/output/sends sections.
     mixer_sections_open: bool,
-    /// Master output has latched a clip (sample or true peak at 0 dBFS).
-    master_clip: bool,
-    /// Latest live master loudness and true peak from the engine.
-    master_loudness: daw_engine::MasterLoudness,
-    meters_need_repaint: bool,
-    /// Newest master scope samples read from the engine ring (reused).
-    scope_buffer: Vec<f32>,
-    /// `scope_buffer` resampled to the scope's width (reused).
-    scope_samples: Vec<f32>,
     output_warm_attempted: bool,
     backend: Backend,
     #[cfg(feature = "native-pipewire")]
@@ -1960,17 +1942,8 @@ impl Studio {
             media_search_results: Vec::new(),
             driver: None,
             parked_driver: None,
-            master_meter_left: EgMeter::default(),
-            master_meter_right: EgMeter::default(),
-            track_meters: HashMap::new(),
-            track_rms_meters: HashMap::new(),
-            track_clips: HashSet::new(),
+            meters: Default::default(),
             mixer_sections_open: true,
-            master_clip: false,
-            master_loudness: daw_engine::MasterLoudness::default(),
-            meters_need_repaint: false,
-            scope_buffer: vec![0.0; MASTER_SCOPE_SAMPLES],
-            scope_samples: Vec::with_capacity(512),
             output_warm_attempted: false,
             // Desktop PulseAudio usually owns the physical audio interface;
             // direct ALSA often opens a discovered but busy device.
@@ -5857,13 +5830,7 @@ impl Studio {
         // is current, so the old job is dropped with its receiver. Its WAV
         // stays in Music/Rusty Plugin Renders; it is never added here.
         self.plugin_job = None;
-        self.track_meters.clear();
-        self.track_rms_meters.clear();
-        self.track_clips.clear();
-        self.master_meter_left = EgMeter::default();
-        self.master_meter_right = EgMeter::default();
-        self.master_clip = false;
-        self.scope_samples.clear();
+        self.meters.reset_for_project();
         self.computer_keyboard_release_all();
         // Lane indices and track ids belong to the previous project.
         self.track_rename = None;
@@ -6622,9 +6589,8 @@ impl Studio {
         self.poll_audio_health(ctx);
         self.settings_shortcuts(ctx);
         self.midi_learn_shortcut(ctx);
-        self.meters_need_repaint = false;
         self.update_track_meters(ctx.input(|input| input.stable_dt).min(0.1));
-        if self.meters_need_repaint {
+        if self.meters.needs_repaint() {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         self.push_master_monitor();

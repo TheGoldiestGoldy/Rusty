@@ -1281,7 +1281,7 @@ impl Studio {
                         let dt = ui.input(|i| i.stable_dt);
                         let (peak_left, peak_right) = self.update_master_meters(dt);
                         // Motion rule FX-09: no repaints while stopped and silent.
-                        let live = self.playing || !self.master_meters_idle();
+                        let live = self.playing || !self.meters.master_idle();
                         if live {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
                         }
@@ -1296,7 +1296,7 @@ impl Studio {
                         // the meter; "out l/r · peak" ran past the window edge.
                         eg_label(&painter, meter_rect.left_top(), egui::Align2::LEFT_TOP, "out · peak", EG_ASH);
                         let ladder = Vec2::new(metrics.meter - 10.0, 7.0);
-                        for (row, meter, letter) in [(0.0, self.master_meter_left, "L"), (1.0, self.master_meter_right, "R")] {
+                        for (row, meter, letter) in [(0.0, self.meters.master().0, "L"), (1.0, self.meters.master().1, "R")] {
                             let rect = Rect::from_min_size(meter_rect.left_top() + Vec2::new(0.0, 16.0 + row * 10.0), ladder);
                             eg_segment_meter(&painter, rect, meter, 30, false);
                             painter.text(Pos2::new(meter_rect.right(), rect.center().y), egui::Align2::RIGHT_CENTER,
@@ -1311,7 +1311,7 @@ impl Studio {
                         let painter = ui.painter_at(scope_rect.expand(2.0));
                         // Live master waveform; a flat centre line when stopped and silent.
                         self.refresh_master_scope(scope_rect.width().round() as usize, live);
-                        eg_scope(&painter, scope_rect, &self.scope_samples);
+                        eg_scope(&painter, scope_rect, self.meters.scope());
                         eg_scanlines(&painter, scope_rect);
                         scope_response.help("SCOPE", "master output waveform, live.");
                         self.hover_help_slot(ui);
@@ -2466,7 +2466,7 @@ impl Studio {
         let (grid_now, snap_now) = (self.effective_arrange_grid(), self.snap);
         let key_zoom = self.take_key_zoom(ZoomTarget::Arrangement);
         let primary = self.selected_clip;
-        let master_meter = self.master_meter_mono();
+        let master_meter = self.meters.master_mono();
         let lane_labels: Vec<Vec<_>> = self
             .project
             .tracks
@@ -2533,7 +2533,7 @@ impl Studio {
         let tempo_map = &self.project.tempo_map;
         ui.input(|input| self.arrange_drag.note_pointer(input));
         let plain_click = self.arrange_drag.plain_press();
-        let meters = self.track_meters.clone();
+        let meters = &self.meters;
         let mut zoom_result: Option<(f32, f32)> = None;
         let mut follow_scroll: Option<f32> = None;
         let mut last_viewport: Option<(f32, f32)> = None;
@@ -3081,7 +3081,7 @@ impl Studio {
                         Pos2::new(head_rect.right() - 10.0, row_y + 36.0),
                         Pos2::new(head_rect.right() - 6.0, row_y + row_h - 8.0));
                     eg_segment_meter(&painter, meter_rect,
-                        meters.get(&track.id).copied().unwrap_or_default(), 12, true);
+                        meters.track(track.id), 12, true);
                     help_at(ui, meter_rect.expand2(Vec2::new(3.0, 0.0)), "TRACK METER", "level of this track after its fader.");
                     let picker = Rect::from_min_size(row_rect.min + Vec2::new(12.0, row_h - 21.0), Vec2::new(145.0, 18.0));
                     if !recording {
